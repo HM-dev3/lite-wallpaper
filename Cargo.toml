@@ -33,3 +33,4 @@ opt-level = 3
 
 [workspace.lints.clippy]
 field_reassign_with_default = "allow"
+needless_range_loop = "allow"

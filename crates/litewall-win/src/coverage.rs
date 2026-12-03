@@ -611,8 +611,7 @@ impl CoverageClassifier {
             }
             current = unsafe { GetWindow(value, GW_HWNDNEXT) }.ok();
         }
-        for index in 0..count {
-            let item = self.candidates[index];
+        for &item in self.candidates.iter().take(count) {
             let mut pid = 0u32;
             let thread = unsafe { GetWindowThreadProcessId(item.hwnd, Some(&mut pid)) };
             let mut cloak = 0u32;
