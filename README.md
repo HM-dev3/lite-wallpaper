@@ -38,6 +38,21 @@
 
 ---
 
+## Official 3D Launch Film (16:9 · 60 FPS)
+
+<div align="center">
+  <a href="./docs/media/LiteWallpaper-2.0.0-Launch-Promo-16x9.mp4">
+    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 2.0 Official 3D Launch Film" width="100%" />
+  </a>
+  <p>
+    <a href="./docs/media/LiteWallpaper-2.0.0-Launch-Promo-16x9.mp4"><strong>Watch in Repository (1080p60 MP4)</strong></a> ·
+    <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v2.0.0/LiteWallpaper-2.0.0-Launch-Promo-16x9.mp4"><strong>Download Release MP4</strong></a> ·
+    <sub>Signed Official Release — <a href="https://hasibm.com">hasibm.com</a> · <a href="https://github.com/HM-dev3/lite-wallpaper">github.com/HM-dev3/lite-wallpaper</a></sub>
+  </p>
+</div>
+
+---
+
 ## Why Lite Wallpaper?
 
 Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemons that stay resident even when you aren't looking at your desktop. **Lite Wallpaper 2.0.0** is engineered from the ground up in pure Rust to give you native GPU video behind your icons with **zero bloat**:
@@ -46,6 +61,17 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 - **Zero-Copy Hardware Pipeline:** Hardware DXVA `NV12` decode (`H.264`, `HEVC`, `AV1`) and `D3D11_USAGE_DEFAULT` `BGRA` surfaces (animated `GIF`s and up to `8K` static images) render directly through the Direct3D 11 Video Processor into DXGI flip swapchains (`0` CPU frame readbacks).
 - **Decoupled Dual-Process Design:** Opening **Lite Wallpaper** launches `LiteWallpaper.exe` on demand. Close the window when you finish configuring and it exits cleanly (`0 MB` UI memory), leaving only the lightweight headless `LiteWallpaper.Runtime.exe` driving your desktop.
 - **Static-CRT Portability:** Compiled with `+crt-static` into two self-contained Windows x64 executables requiring zero VC++ redistributable downloads or admin rights.
+
+### How It Compares
+
+| Dimension | Lite Wallpaper 2.0 | Lively Wallpaper | Wallpaper Engine |
+| --- | --- | --- | --- |
+| **Price & License** | **100% Free & Open Source** | Free & Open Source | Paid (Steam Store) |
+| **Package / Installer Footprint** | **`1.4 MB` Setup (`1.27 MB` ZIP)** | ~200–300+ MB + WebView2 / .NET | Large Steam install + Workshop client |
+| **Core Stack** | **Pure Rust + D3D11 + Media Foundation** | .NET + WebView2 / Chromium hosts | Proprietary C++ + Steam integration + CEF web views |
+| **UI RAM When Window Closed** | **`0 MB` (`LiteWallpaper.exe` exits)** | Background tray/UI host remains resident | Background Steam/UI host remains resident |
+| **Fullscreen Gaming Impact** | **Instant `DXGI_STATUS_OCCLUDED` auto-pause (`0` frames pumped)** | Rule-based process/fullscreen pause | Rule-based pause |
+| **Setup & Dependencies** | **Zero DLLs · Portable static-CRT** | Requires .NET / WebView2 runtime | Requires Steam client |
 
 ---
 
@@ -255,6 +281,7 @@ $commit = (git rev-parse HEAD).Trim()
 Created by **Hasib (`@HM-dev3`)**.
 
 <p>
+  <a href="https://hasibm.com">Website (hasibm.com)</a> ·
   <a href="https://github.com/HM-dev3">GitHub (@HM-dev3)</a> ·
   <a href="https://t.me/hasib_on">Telegram (@hasib_on)</a> ·
   <a href="https://x.com/hasib_on">X (@hasib_on)</a> ·
