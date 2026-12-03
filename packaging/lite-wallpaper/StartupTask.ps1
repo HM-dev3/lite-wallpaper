@@ -1,0 +1,65 @@
+# Task Scheduler COM only. The action is the installed runtime, never PowerShell.
+$liteTaskName='Lite Wallpaper Startup'
+$liteTaskSource='LiteWallpaper/Startup/v1'
+$liteRunKey='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+function Get-LiteTaskStore {
+ $service=New-Object -ComObject 'Schedule.Service';$service.Connect()
+ return @{service=$service;folder=$service.GetFolder('\');sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}
+}
+function Get-LiteTask($store) {
+ try{return $store.folder.GetTask($liteTaskName)}catch{
+  $code=$_.Exception.GetBaseException().HResult
+  if($code -eq -2147024894 -or $code -eq -2147024893){return $null};throw
+ }
+}
+function Test-LiteTaskOwned($task,$store) {
+ return $task.Definition.RegistrationInfo.Source -ceq $liteTaskSource -and (Test-LiteTaskUser $task.Definition.Principal.UserId $store.sid)
+}
+function Test-LiteTaskUser([string]$User,[string]$Sid) {
+ if($User -ieq $Sid){return $true}
+ try{return ([Security.Principal.NTAccount]::new($User).Translate([Security.Principal.SecurityIdentifier]).Value -ieq $Sid)}catch{return $false}
+}
+function Get-LiteLegacyRuns {
+ $entries=@()
+ $values=Get-ItemProperty -LiteralPath $liteRunKey -ErrorAction SilentlyContinue
+ foreach($name in @('Lite Wallpaper','LiteWallpaper','QuietWall')){
+  $property=if($values){$values.PSObject.Properties[$name]}else{$null}
+  $command=if($property){$property.Value}else{$null}
+  if(-not $command -or $command -notmatch '(?i)^(".*"|[^"].*) --autostart\s*$'){continue}
+  $path=$Matches[1].Trim('"');$file=[IO.Path]::GetFileName($path)
+  if($file -iin @('LiteWallpaper.Runtime.exe','QuietWall.Runtime.exe','quietwall-runtime.exe')){$entries+=@{name=$name;path=$path;command=$command}}
+ }
+ return $entries
+}
+function Get-LiteStartupEnabled {
+ $store=Get-LiteTaskStore;$task=Get-LiteTask $store
+ return ($task -and (Test-LiteTaskOwned $task $store) -and $task.Enabled) -or @(Get-LiteLegacyRuns).Count -gt 0
+}
+function Set-LiteStartupTask([string]$RuntimePath) {
+ $path=[IO.Path]::GetFullPath($RuntimePath)
+ if(-not(Test-Path -LiteralPath $path -PathType Leaf) -or $path.StartsWith('\\') -or $path.Contains('"')){throw 'Local installed runtime path required'}
+ $store=Get-LiteTaskStore;$prior=Get-LiteTask $store
+ if($prior -and -not(Test-LiteTaskOwned $prior $store)){throw 'Startup task name belongs to another user/application'}
+ $definition=$store.service.NewTask(0)
+ $definition.RegistrationInfo.Source=$liteTaskSource
+ $definition.RegistrationInfo.Description='Start the native wallpaper runtime at this user''s logon; no UI or helper.'
+ $definition.Principal.UserId=$store.sid;$definition.Principal.LogonType=3;$definition.Principal.RunLevel=0
+ $settings=$definition.Settings;$settings.Enabled=$true;$settings.StartWhenAvailable=$true
+ $settings.DisallowStartIfOnBatteries=$false;$settings.StopIfGoingOnBatteries=$false
+ $settings.RunOnlyIfIdle=$false;$settings.RunOnlyIfNetworkAvailable=$false
+ $settings.ExecutionTimeLimit='PT0S';$settings.AllowHardTerminate=$false;$settings.MultipleInstances=2;$settings.Priority=5
+ $trigger=$definition.Triggers.Create(9);$trigger.UserId=$store.sid;$trigger.Delay='PT0S'
+ $action=$definition.Actions.Create(0);$action.Path=$path;$action.Arguments='--autostart';$action.WorkingDirectory=Split-Path $path
+ $registered=$store.folder.RegisterTaskDefinition($liteTaskName,$definition,6,$store.sid,$null,3,$null)
+ $verified=$registered.Definition
+ if(-not(Test-LiteTaskOwned $registered $store) -or -not $registered.Enabled -or $verified.Principal.LogonType -ne 3 -or $verified.Principal.RunLevel -ne 0 -or $verified.Triggers.Count -ne 1 -or $verified.Triggers.Item(1).Type -ne 9 -or -not(Test-LiteTaskUser $verified.Triggers.Item(1).UserId $store.sid) -or ($verified.Triggers.Item(1).Delay -and $verified.Triggers.Item(1).Delay -cne 'PT0S') -or $verified.Actions.Count -ne 1 -or $verified.Actions.Item(1).Path -ine $path -or $verified.Actions.Item(1).Arguments -cne '--autostart' -or $verified.Settings.ExecutionTimeLimit -cne 'PT0S' -or $verified.Settings.DisallowStartIfOnBatteries -or $verified.Settings.StopIfGoingOnBatteries){throw 'Startup task verification failed'}
+ # Migrate only recognized product commands, after the task is verified.
+ foreach($entry in Get-LiteLegacyRuns){Remove-ItemProperty -LiteralPath $liteRunKey -Name $entry.name}
+}
+function Remove-LiteStartupTask([string]$ExpectedRuntimePath='') {
+ $store=Get-LiteTaskStore;$task=Get-LiteTask $store
+ if($task -and (Test-LiteTaskOwned $task $store)){
+  if(-not $ExpectedRuntimePath -or ($task.Definition.Actions.Count -eq 1 -and $task.Definition.Actions.Item(1).Path -ieq [IO.Path]::GetFullPath($ExpectedRuntimePath))){$store.folder.DeleteTask($liteTaskName,0)}
+ }
+ foreach($entry in Get-LiteLegacyRuns){if(-not $ExpectedRuntimePath -or $entry.path -ieq [IO.Path]::GetFullPath($ExpectedRuntimePath)){Remove-ItemProperty -LiteralPath $liteRunKey -Name $entry.name}}
+}

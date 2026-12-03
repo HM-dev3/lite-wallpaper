@@ -1,0 +1,3379 @@
+//! Runtime control owner: desktop topology, up to 8 output hosts, coverage
+//! leases, event-driven media admission, tray, IPC commands and diagnostics.
+
+use crate::playlists;
+use litewall_core::blocker::{playback_blocker, BlockerInput};
+use litewall_core::build;
+use litewall_core::config::{Command, Config, OutputAssignment};
+use litewall_core::coverage::{
+    Certificate, Coalescer, State as CoverageState, Token, CERTIFICATE_AGE_US,
+};
+use litewall_core::output_policy::output_policy;
+use litewall_core::output_selection::resolve_outputs;
+use litewall_core::output_topology::OutputMapping;
+use litewall_core::playlist::{Playlist, PlaylistCursor, Rng};
+use litewall_core::policy::{
+    self, Generations, Policy, DESKTOP_COVERED, FOCUSED_APP, FULLSCREEN, INVALID_HOST, LOCKED,
+    PAUSED, REMOTE, SAVER, STOPPING, SUSPENDING,
+};
+use litewall_core::presenters::{OutputIdentity, OutputRecord};
+use litewall_core::resource_gate::ResourceGate;
+use litewall_core::session_gate::SessionGate;
+use litewall_core::startup_trace::{startup_trace, Stage};
+use litewall_core::trace::RENEWAL_LEAD_US;
+use litewall_core::{now_us, Error, Json, Result};
+use litewall_media::{
+    Binding, VideoSession, VIDEO_FAILED_MESSAGE, VIDEO_READY_MESSAGE, VIDEO_RETIRED_MESSAGE,
+    VIDEO_WAITING_MESSAGE,
+};
+use litewall_win::coverage::{CoverageClassifier, CoverageSnapshot};
+use litewall_win::desktop::{
+    inspect_topology, observe_foreground, DesktopHost, Topology, CONTROLLER_CLASS, CONTROL_CLASS,
+    HOST_DESTROYED_MESSAGE,
+};
+use litewall_win::error::{hr, require};
+use litewall_win::handles::OwnedHandle;
+use litewall_win::ipc::PipeServer;
+use litewall_win::qos::{QosMode, ThreadQos};
+use litewall_win::session::{is_remote_session, power_snapshot, read_session};
+use litewall_win::strings::to_wide;
+use litewall_win::tray::{Action as TrayAction, RuntimeTray, TRAY_CALLBACK};
+use litewall_win::{fileio, imaging, paths, strings, wallpaper};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    CreateMemoryResourceNotification, HighMemoryResourceNotification, LowMemoryResourceNotification,
+};
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::SystemServices::{
+    GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, ShowWindow, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
+    QS_ALLINPUT, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+
+const VISIBILITY_MESSAGE: u32 = WM_APP + 7;
+const COVERAGE_MESSAGE: u32 = WM_APP + 8;
+const STARTUP_HOUSEKEEPING_MESSAGE: u32 = WM_APP + 11;
+const INBOX_WAKE_MESSAGE: u32 = WM_APP + 12;
+const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
+
+#[derive(Clone, Debug)]
+enum QueuedPower {
+    Suspend,
+    Resume,
+    Setting { guid: windows::core::GUID, value: u32 },
+}
+
+#[derive(Clone, Debug)]
+enum QueuedMsg {
+    TaskbarCreated,
+    HostDestroyed { host: u64 },
+    VideoReady { host: u64 },
+    VideoFailed { host: u64 },
+    VideoWaiting,
+    VideoRetired,
+    Visibility,
+    Coverage,
+    TrayCallback { lparam: isize },
+    TrayCommand { id: u32 },
+    Power(QueuedPower),
+    WtsSessionChange,
+    DisplayChange,
+    DeviceChange { event_type: u32 },
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueuedWinEvent {
+    event: u32,
+    hwnd: isize,
+    object: i32,
+    child: i32,
+}
+
+#[derive(Default)]
+struct CallbackInbox {
+    hwnd: isize,
+    taskbar_message: u32,
+    msgs: VecDeque<QueuedMsg>,
+    events: VecDeque<QueuedWinEvent>,
+}
+
+static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+fn inbox() -> &'static Mutex<CallbackInbox> {
+    static INSTANCE: OnceLock<Mutex<CallbackInbox>> = OnceLock::new();
+    INSTANCE.get_or_init(|| Mutex::new(CallbackInbox::default()))
+}
+
+fn energy_saver_guid() -> windows::core::GUID {
+    windows::core::GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000)
+}
+
+fn base_generations() -> Generations {
+    Generations::new()
+}
+
+struct Target {
+    mapping: OutputMapping,
+    assignment: OutputAssignment,
+    media: Arc<OutputRecord>,
+    host: DesktopHost,
+    classifier: CoverageClassifier,
+    certificate: Certificate,
+    coalescer: Coalescer,
+    local_mask: u32,
+    dynamic: bool,
+    ready: bool,
+    poster_verified: bool,
+    poster_error: String,
+    proof: Token,
+    topology_id: u64,
+    notified_mask: u32,
+    released: bool,
+}
+
+struct Rotation {
+    playlist: Playlist,
+    cursor: PlaylistCursor,
+    due: Option<Instant>,
+    eligible: bool,
+}
+
+pub struct Controller {
+    window: HWND,
+    taskbar_message: u32,
+    tray: RuntimeTray,
+    qos: ThreadQos,
+    hooks: Vec<HWINEVENTHOOK>,
+    power_notifications: Vec<windows::Win32::System::Power::HPOWERNOTIFY>,
+    wts: bool,
+    memory_low: Option<OwnedHandle>,
+    memory_high: Option<OwnedHandle>,
+    memory_low_active: bool,
+    kernel_memory_low: bool,
+    soft_memory_recheck_at: Option<Instant>,
+    last_memory_pressure: litewall_win::session::MemoryPressure,
+    memory_query_ok: bool,
+    memory_transitions: u64,
+    saver_active: bool,
+    energy_saver_active: bool,
+    ac_dc: u8,
+    session_gate: SessionGate,
+    resource_gate: ResourceGate,
+    policy: Policy,
+    config: Config,
+    directory: std::path::PathBuf,
+    targets: Vec<Target>,
+    media: Option<VideoSession>,
+    last_video: Json,
+    completed_counters: Json,
+    shell_process: Option<OwnedHandle>,
+    topology: Topology,
+    generations: Generations,
+    assignment_epoch: u64,
+    next_host: u64,
+    next_output_id: u64,
+    next_incarnation: u64,
+    topology_id: u64,
+    output_ids: BTreeMap<String, u64>,
+    session_generation: u64,
+    state: String,
+    error: String,
+    recovery_reason: String,
+    shutdown: bool,
+    rotations: BTreeMap<String, Rotation>,
+    rng: Rng,
+    started: Instant,
+    run_deadline: Option<Instant>,
+    needs_rebuild: bool,
+    rebuild_at: Option<Instant>,
+    suspended_restore: bool,
+    resource_restore: bool,
+    resource_retry_at: Option<Instant>,
+    resource_retry_attempts: u32,
+    visibility_dirty: bool,
+    gate_dirty: bool,
+    foreground: HWND,
+    notifications_sent: u32,
+    unresolved_outputs: Vec<String>,
+    recovery_attempts: u32,
+    recovery_count: u64,
+    last_ready_at: Option<Instant>,
+}
+
+impl Controller {
+    pub fn create() -> Result<Box<Self>> {
+        let directory = paths::data_directory()?;
+        SHUTDOWN_SIGNALED.store(false, Ordering::Release);
+        {
+            let mut box_q = inbox().lock().unwrap();
+            box_q.msgs.clear();
+            box_q.events.clear();
+            box_q.hwnd = 0;
+            box_q.taskbar_message = 0;
+        }
+        let mut controller = Box::new(Self {
+            window: HWND::default(),
+            taskbar_message: 0,
+            tray: RuntimeTray::new(),
+            qos: ThreadQos::new(),
+            hooks: Vec::new(),
+            power_notifications: Vec::new(),
+            wts: false,
+            memory_low: None,
+            memory_high: None,
+            memory_low_active: false,
+            kernel_memory_low: false,
+            soft_memory_recheck_at: None,
+            last_memory_pressure: litewall_win::session::MemoryPressure::default(),
+            memory_query_ok: false,
+            memory_transitions: 0,
+            saver_active: false,
+            energy_saver_active: false,
+            ac_dc: 255,
+            session_gate: SessionGate::default(),
+            resource_gate: ResourceGate::default(),
+            policy: Policy::new(0),
+            config: Config::default(),
+            directory,
+            targets: Vec::new(),
+            media: None,
+            last_video: Json::object(),
+            completed_counters: Json::object(),
+            shell_process: None,
+            topology: Topology::default(),
+            generations: base_generations(),
+            assignment_epoch: 1,
+            next_host: 1,
+            next_output_id: 0,
+            next_incarnation: 0,
+            topology_id: 0,
+            output_ids: BTreeMap::new(),
+            session_generation: 1,
+            state: "starting".into(),
+            error: String::new(),
+            recovery_reason: String::new(),
+            shutdown: false,
+            rotations: BTreeMap::new(),
+            rng: Rng::from_entropy(),
+            started: Instant::now(),
+            run_deadline: None,
+            needs_rebuild: false,
+            rebuild_at: None,
+            suspended_restore: false,
+            resource_restore: false,
+            resource_retry_at: None,
+            resource_retry_attempts: 0,
+            visibility_dirty: true,
+            gate_dirty: false,
+            foreground: HWND::default(),
+            notifications_sent: 0,
+            unresolved_outputs: Vec::new(),
+            recovery_attempts: 0,
+            recovery_count: 0,
+            last_ready_at: None,
+        });
+        controller.initialize()?;
+        Ok(controller)
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        self.qos.set(QosMode::Deadline);
+        let class = to_wide(CONTROLLER_CLASS);
+        let title = to_wide("Lite Wallpaper controller");
+        let module =
+            unsafe { GetModuleHandleW(None) }.map_err(|_| Error::new("controller class"))?;
+        let instance = windows::Win32::Foundation::HINSTANCE(module.0);
+        let (big_icon, small_icon) = litewall_win::icon::load_app_icons(instance);
+        let window_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            hInstance: instance,
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            hIcon: big_icon,
+            hIconSm: small_icon,
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassExW(&window_class) };
+        if atom == 0 && litewall_win::error::last_error() != 1410 {
+            return Err(litewall_win::error::win32_error(
+                "controller class",
+                litewall_win::error::last_error(),
+            ));
+        }
+        let taskbar = to_wide("TaskbarCreated");
+        self.taskbar_message = unsafe { RegisterWindowMessageW(PCWSTR(taskbar.as_ptr())) };
+        self.window = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .map_err(|_| {
+            litewall_win::error::win32_error("controller window", litewall_win::error::last_error())
+        })?;
+        litewall_win::icon::apply_window_icons(self.window, big_icon, small_icon);
+        {
+            let mut box_q = inbox().lock().unwrap();
+            box_q.hwnd = self.window.0 as isize;
+            box_q.taskbar_message = self.taskbar_message;
+        }
+        self.wts = unsafe { WTSRegisterSessionNotification(self.window, 0) }.is_ok();
+        require(self.wts, "session events")?;
+        for guid in [
+            GUID_CONSOLE_DISPLAY_STATE,
+            GUID_POWER_SAVING_STATUS,
+            GUID_ACDC_POWER_SOURCE,
+        ] {
+            let notification = hr(
+                unsafe {
+                    RegisterPowerSettingNotification(
+                        HANDLE(self.window.0),
+                        &guid,
+                        DEVICE_NOTIFY_WINDOW_HANDLE,
+                    )
+                },
+                "power events",
+            )?;
+            self.power_notifications.push(notification);
+        }
+        if let Ok(notification) = unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(self.window.0),
+                &energy_saver_guid(),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        } {
+            self.power_notifications.push(notification);
+        }
+        self.memory_low = Some(
+            OwnedHandle::new(hr(
+                unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) },
+                "controller resource notifications",
+            )?)
+            .ok_or_else(|| Error::new("controller resource notifications"))?,
+        );
+        self.memory_high = Some(
+            OwnedHandle::new(hr(
+                unsafe { CreateMemoryResourceNotification(HighMemoryResourceNotification) },
+                "controller resource notifications",
+            )?)
+            .ok_or_else(|| Error::new("controller resource notifications"))?,
+        );
+        for range in litewall_win::event_hooks::BETA_SESSION_HOOKS {
+            let hook = unsafe {
+                SetWinEventHook(
+                    range.first,
+                    range.last,
+                    None,
+                    Some(event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if hook.0.is_null() {
+                return Err(Error::new("foreground event subscriptions"));
+            }
+            self.hooks.push(hook);
+        }
+        self.session_snapshot(false);
+        self.attach_tray();
+        Ok(())
+    }
+
+    fn notify_ui(&mut self) {
+        let name = to_wide(CONTROL_CLASS);
+        if let Ok(window) = unsafe { FindWindowW(PCWSTR(name.as_ptr()), None) } {
+            if !window.0.is_null() {
+                let _ =
+                    unsafe { PostMessageW(Some(window), UI_REFRESH_MESSAGE, WPARAM(0), LPARAM(0)) };
+                self.notifications_sent = self.notifications_sent.wrapping_add(1);
+            }
+        }
+    }
+
+    fn open_ui(&self) -> Result<()> {
+        let exe = paths::executable()?;
+        let ui = exe
+            .parent()
+            .map(|parent| parent.join("LiteWallpaper.exe"))
+            .ok_or_else(|| Error::new("Runtime location"))?;
+        let operation = to_wide("open");
+        let file = to_wide(&ui.to_string_lossy());
+        let directory = to_wide(
+            &ui.parent()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        );
+        let result = unsafe {
+            ShellExecuteW(
+                Some(self.window),
+                PCWSTR(operation.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                None,
+                PCWSTR(directory.as_ptr()),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            )
+        };
+        require(result.0 as isize > 32, "Open Lite Wallpaper controls")
+    }
+
+    fn global_mask(&self) -> u32 {
+        self.policy.gates & !(FULLSCREEN | DESKTOP_COVERED | INVALID_HOST | FOCUSED_APP | SAVER)
+    }
+
+    fn foreground_app_focused(&self, foreground: HWND) -> bool {
+        if foreground.0.is_null()
+            || !unsafe { IsWindow(Some(foreground)) }.as_bool()
+            || !unsafe { IsWindowVisible(foreground) }.as_bool()
+            || unsafe { IsIconic(foreground) }.as_bool()
+        {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(foreground, Some(&mut pid));
+        }
+        if pid == unsafe { GetCurrentProcessId() } {
+            return false;
+        }
+        let mut class = [0u16; 128];
+        let length = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetClassNameW(foreground, &mut class)
+        };
+        if length <= 0 {
+            return false;
+        }
+        let class = strings::to_utf8_lossy(&class[..length as usize]);
+        !matches!(
+            class.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "SHELLDLL_DefView"
+                | "LiteWallpaperControl"
+                | "QuietWallProductionHost"
+                | "QuietWallRuntimeController"
+                | "#32768"
+                | "tooltips_class32"
+        )
+    }
+
+    fn conserving(&self) -> bool {
+        self.saver_active || self.energy_saver_active || self.ac_dc == 1
+    }
+
+    fn publish_policy(&mut self, acknowledge: bool) {
+        if self.shutdown {
+            return;
+        }
+        let global = self.global_mask();
+        let foreground = unsafe { GetForegroundWindow() };
+        self.foreground = foreground;
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let app_focused = self.foreground_app_focused(foreground);
+        let conserving = self.conserving();
+        let mut any_fullscreen = false;
+        let mut unblock_occlusion = false;
+        let mut became_visible = false;
+        let mut releases = Vec::new();
+        for index in 0..self.targets.len() {
+            let target = &self.targets[index];
+            if target.media.admission.read(false, None).gates & INVALID_HOST != 0 && !target.dynamic
+            {
+                continue;
+            }
+            let observation = observe_foreground(foreground, target.mapping.bounds_rect(), own_pid);
+            let full = observation.inhibits();
+            any_fullscreen |= full;
+            let decision = output_policy(
+                &target.assignment.settings.behavior,
+                &litewall_core::output_policy::PolicyObservation {
+                    fullscreen: full,
+                    focused: app_focused,
+                    conserving,
+                },
+            );
+            let target = &mut self.targets[index];
+            target.local_mask = decision.local;
+            let mask = global | decision.local;
+            target.media.admission.set_policy_gates(mask, None);
+            if decision.release && !target.released {
+                releases.push(index);
+                continue;
+            }
+            if target.released {
+                if !full {
+                    self.needs_rebuild = true;
+                    self.rebuild_at
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(200));
+                } else {
+                    let fullscreen = FULLSCREEN;
+                    target
+                        .media
+                        .admission
+                        .set_policy_gates(mask | fullscreen, None);
+                }
+                continue;
+            }
+            if target.dynamic {
+                if let Some(media) = &self.media {
+                    let gates = target.media.admission.read(false, None).gates;
+                    if gates == 0 && target.media.presentation_blocked() {
+                        unblock_occlusion = true;
+                    }
+                    if gates == 0 && target.ready && target.notified_mask != 0 {
+                        became_visible = true;
+                    }
+                    let result = media.set_output_gates(target.media.identity, gates, acknowledge);
+                    if let Err(error) = result {
+                        self.error = error.to_string();
+                    }
+                    if target.notified_mask != gates {
+                        target.notified_mask = gates;
+                        self.notifications_sent = self.notifications_sent.wrapping_add(1);
+                    }
+                }
+            }
+        }
+        if let Some(media) = &self.media {
+            media.set_fullscreen_active(any_fullscreen);
+            if unblock_occlusion {
+                media.presentation_changed();
+            }
+        }
+        for index in releases {
+            self.release_target(index);
+        }
+        if became_visible {
+            self.ensure_hosts_attached();
+        }
+        self.notify_ui();
+    }
+
+    fn release_target(&mut self, index: usize) {
+        if index >= self.targets.len() || self.targets[index].released {
+            return;
+        }
+        self.targets[index].released = true;
+        let identity = self.targets[index].media.identity;
+        if let Some(media) = &self.media {
+            media.remove_output(identity);
+        }
+        self.targets[index]
+            .media
+            .admission
+            .set_policy_gates(self.global_mask() | FULLSCREEN, None);
+        let mapping = self.targets[index].mapping.clone();
+        let assignment = self.targets[index].assignment.clone();
+        match self.poster_for(&mapping, &assignment) {
+            Ok(()) => {
+                self.targets[index].poster_verified = true;
+                self.targets[index].poster_error.clear();
+            }
+            Err(error) => {
+                self.targets[index].poster_verified = false;
+                self.targets[index].poster_error = capability_message(&error);
+            }
+        }
+        self.targets[index].dynamic = false;
+        self.targets[index].ready = false;
+        self.notify_ui();
+    }
+
+    fn poster_for(&self, mapping: &OutputMapping, assignment: &OutputAssignment) -> Result<()> {
+        let poster = std::path::Path::new(&assignment.poster);
+        let image = imaging::compose_output_poster(poster, mapping, &assignment.fit, None)?;
+        if !wallpaper::install_managed_poster(mapping, &image.to_string_lossy())? {
+            return Err(Error::new(
+                "Windows did not verify the composed static wallpaper.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn invalidate_target(&mut self, index: usize, immediate: bool) {
+        if index >= self.targets.len() {
+            return;
+        }
+        let now = now_us();
+        let token = self.coverage_token(index);
+        let global = self.global_mask();
+        let target = &mut self.targets[index];
+        target.certificate.revoke();
+        target.coalescer.invalidate(now, immediate);
+        target.proof = token;
+        target.media.admission.scope(token);
+        target
+            .media
+            .admission
+            .set_policy_gates(global | target.local_mask, None);
+        target.media.admission.revoke_coverage(None);
+        if target.dynamic {
+            if let Some(media) = &self.media {
+                let gates = target.media.admission.read(false, None).gates;
+                let _ = media.set_output_gates(target.media.identity, gates, false);
+            }
+        }
+        self.notify_ui();
+    }
+
+    fn coverage_token(&self, index: usize) -> Token {
+        let target = &self.targets[index];
+        Token {
+            output: target.media.identity.incarnation,
+            shell: target.media.generations.shell,
+            host: target.media.generations.host,
+            session: self.session_generation,
+            event: target.coalescer.event_generation,
+            output_id: target.media.identity.id,
+            topology: target.topology_id,
+        }
+    }
+
+    fn messages_pending(&self) -> bool {
+        let mut message = MSG::default();
+        unsafe {
+            PeekMessageW(
+                &mut message,
+                None,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+            )
+            .as_bool()
+        }
+    }
+
+    fn service_coverage(&mut self) {
+        if self.shutdown || self.media.is_none() {
+            return;
+        }
+        let own_pid = unsafe { GetCurrentProcessId() };
+        for index in 0..self.targets.len() {
+            if !self.targets[index].dynamic
+                || self.targets[index].released
+                || self.targets[index].assignment.settings.behavior.covered == "keep"
+            {
+                continue;
+            }
+            let now = now_us();
+            let positive = self.targets[index].certificate.positive;
+            let due = self.targets[index].coalescer.due(now);
+            if positive
+                && now < self.targets[index].certificate.expires_at - RENEWAL_LEAD_US
+                && !due
+            {
+                continue;
+            }
+            if positive {
+                let captured = self.targets[index].certificate;
+                if now < captured.expires_at {
+                    let host = self.targets[index].host.window();
+                    let target_bounds = self.targets[index].mapping.bounds;
+                    let valid = self.targets[index]
+                        .classifier
+                        .validate(&self.topology, host, target_bounds);
+                    let drained = !self.messages_pending();
+                    let token = self.coverage_token(index);
+                    let accepted = valid
+                        && drained
+                        && token == captured.token
+                        && self
+                            .media
+                            .as_ref()
+                            .map(|media| {
+                                media.renew_output_coverage(
+                                    self.targets[index].media.identity,
+                                    &captured,
+                                    now,
+                                    token,
+                                    None,
+                                )
+                            })
+                            .transpose()
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false);
+                    if accepted {
+                        self.targets[index].certificate.observed_at = now;
+                        self.targets[index].certificate.expires_at = now + CERTIFICATE_AGE_US;
+                        let events = self.targets[index].coalescer.event_generation;
+                        let leases = self.targets[index].coalescer.lease_generation;
+                        let hints = self.targets[index].coalescer.discovery_generation;
+                        self.targets[index].coalescer.publish(
+                            events,
+                            leases,
+                            CoverageState::Covered,
+                            hints,
+                        );
+                        self.targets[index].media.admission.set_policy_gates(
+                            self.global_mask() | self.targets[index].local_mask,
+                            None,
+                        );
+                        continue;
+                    }
+                }
+                self.invalidate_target(index, true);
+                continue;
+            }
+            if !due {
+                continue;
+            }
+            let host = self.targets[index].host.window();
+            let target_bounds = self.targets[index].mapping.bounds;
+            let snapshot: CoverageSnapshot = self.targets[index].classifier.snapshot(
+                &self.topology,
+                host,
+                own_pid,
+                target_bounds,
+            );
+            let drained = !self.messages_pending();
+            let token = self.coverage_token(index);
+            self.targets[index].proof = token;
+            self.targets[index].media.admission.scope(token);
+            let covered = drained && snapshot.result.state == CoverageState::Covered;
+            let witnesses = self.targets[index].classifier.witness_count();
+            let issued = self.targets[index].certificate.issue(
+                token,
+                token,
+                now,
+                now_us(),
+                witnesses,
+                covered,
+            );
+            let accepted = issued
+                && self
+                    .media
+                    .as_ref()
+                    .map(|media| {
+                        media.issue_output_coverage(
+                            self.targets[index].media.identity,
+                            &self.targets[index].certificate,
+                        )
+                    })
+                    .transpose()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+            if !accepted {
+                self.targets[index].certificate.revoke();
+                self.targets[index].media.admission.set_policy_gates(
+                    self.global_mask() | self.targets[index].local_mask,
+                    None,
+                );
+                self.targets[index].media.admission.revoke_coverage(None);
+            }
+            let events = self.targets[index].coalescer.event_generation;
+            let leases = self.targets[index].coalescer.lease_generation;
+            let hints = self.targets[index].coalescer.discovery_generation;
+            self.targets[index].coalescer.publish(
+                events,
+                leases,
+                if accepted {
+                    snapshot.result.state
+                } else {
+                    CoverageState::Unknown
+                },
+                hints,
+            );
+            self.notify_ui();
+        }
+    }
+
+    fn session_snapshot(&mut self, force: bool) {
+        let observation = read_session();
+        self.session_gate.observe(&observation, now_us());
+        self.policy.set(LOCKED, self.session_gate.locked());
+        self.policy.set(REMOTE, is_remote_session());
+        let (saver, ac_dc) = power_snapshot();
+        self.saver_active = saver;
+        self.ac_dc = ac_dc;
+        self.resource_snapshot(force);
+        self.power_policy();
+        self.gate_dirty = true;
+    }
+
+    fn resource_snapshot(&mut self, force: bool) {
+        let pressure = self
+            .memory_low
+            .as_ref()
+            .map(|handle| litewall_win::session::read_memory_pressure(handle.get()))
+            .unwrap_or_default();
+        self.memory_query_ok = pressure.query_ok;
+        self.last_memory_pressure = pressure;
+        let prev_kernel_low = self.kernel_memory_low;
+        self.kernel_memory_low = pressure.query_ok && pressure.kernel_low;
+        let changed = self.resource_gate.observe(
+            self.memory_query_ok,
+            pressure.is_critical(),
+            now_us(),
+            force,
+        );
+        self.memory_low_active = self.resource_gate.active();
+        self.policy
+            .set(policy::RESOURCE_PRESSURE, self.memory_low_active);
+        if self.kernel_memory_low && !self.memory_low_active {
+            if !prev_kernel_low {
+                if let Some(media) = &self.media {
+                    media.trim_memory();
+                }
+            }
+            self.soft_memory_recheck_at = Some(Instant::now() + Duration::from_secs(5));
+        } else {
+            self.soft_memory_recheck_at = None;
+        }
+        if changed {
+            self.memory_transitions += 1;
+            self.gate_dirty = true;
+        }
+    }
+
+    fn power_policy(&mut self) {
+        let conserving = self.conserving();
+        let all_pause = if self.config.assignments.is_empty() {
+            self.config.settings.behavior.power == "pause"
+        } else {
+            self.config
+                .assignments
+                .iter()
+                .all(|assignment| assignment.settings.behavior.power == "pause")
+        };
+        self.policy.set(SAVER, conserving && all_pause);
+        if let Some(media) = &self.media {
+            media.settings(
+                &self.config.settings,
+                self.config.settings.effective_rate(conserving),
+            );
+            for target in &self.targets {
+                if target.dynamic {
+                    media.output_settings(
+                        target.media.identity,
+                        &target.assignment.settings,
+                        target.assignment.settings.effective_rate(conserving),
+                    );
+                }
+            }
+        }
+    }
+
+    fn reconcile_transient(&mut self) {
+        let now = now_us();
+        if self.session_gate.due(now) {
+            let observation = read_session();
+            if self.session_gate.observe(&observation, now) {
+                self.policy.set(LOCKED, self.session_gate.locked());
+                self.gate_dirty = true;
+            }
+        }
+        if self.resource_gate.due(now) {
+            self.resource_snapshot(false);
+        }
+        if self
+            .soft_memory_recheck_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.soft_memory_recheck_at = None;
+            self.resource_snapshot(false);
+        }
+    }
+
+    fn stop_domain(&mut self) {
+        if let Some(mut media) = self.media.take() {
+            let snapshot = media.snapshot(false);
+            accumulate_counters(&mut self.completed_counters, &snapshot);
+            self.last_video = snapshot;
+            media.stop();
+        }
+        self.targets.clear();
+        self.shell_process = None;
+        self.rotations.clear();
+    }
+
+    fn fallback_internal(&mut self, reason: &str) {
+        let posters: Vec<(OutputMapping, OutputAssignment)> = self
+            .targets
+            .iter()
+            .map(|target| (target.mapping.clone(), target.assignment.clone()))
+            .collect();
+        self.stop_domain();
+        self.error = reason.to_string();
+        self.recovery_reason = reason.to_string();
+        self.state = "static-fallback".into();
+        if !posters.is_empty() {
+            for (mapping, assignment) in posters {
+                let _ = self.poster_for(&mapping, &assignment);
+            }
+        } else if !self.config.poster.is_empty() {
+            let _ = wallpaper::set_static_wallpaper(
+                &self.config.poster,
+                if self.config.fit.is_empty() {
+                    "fill"
+                } else {
+                    &self.config.fit
+                },
+            );
+        }
+        self.persist_status();
+        self.notify_ui();
+    }
+
+    fn start_domain(&mut self) -> Result<()> {
+        self.stop_domain();
+        if self.policy.has(policy::RESOURCE_PRESSURE) {
+            self.enter_resource_fallback("system low-memory state; static poster required");
+            return Ok(());
+        }
+        self.assignment_epoch += 1;
+        self.topology_id += 1;
+        self.topology = inspect_topology(true);
+        startup_trace().mark(Stage::Mapping);
+        if !self.topology.qualified() || self.topology.outputs.is_empty() {
+            let reason = if self.topology.reason.is_empty() {
+                "desktop host structure is not ready or unsupported".to_string()
+            } else {
+                self.topology.reason.clone()
+            };
+            self.fallback_internal(&reason);
+            let _ = self.schedule_auto_recovery("Waiting for desktop host", &reason);
+            return Ok(());
+        }
+        let _ = wallpaper::restore_managed_wallpapers(
+            &self.config.output,
+            self.config.output.is_empty(),
+        );
+        let resolved = resolve_outputs(&self.config, &self.topology.outputs);
+        self.unresolved_outputs = resolved.unresolved.clone();
+        let global = self.global_mask();
+        let mut dynamic = 0usize;
+        let mut failures = Vec::new();
+        for mapping in self.topology.outputs.clone().into_iter().take(8) {
+            let assignment = if self.config.monitor_mode == "per-monitor" {
+                resolved.concrete.assignment(&mapping.monitor)
+            } else {
+                OutputAssignment {
+                    monitor: mapping.monitor.clone(),
+                    path: self.config.path.clone(),
+                    poster: self.config.poster.clone(),
+                    fit: self.config.fit.clone(),
+                    playlist: String::new(),
+                    identity: mapping.stable_identity.clone(),
+                    settings: self.config.settings.clone(),
+                    playlist_index: 0,
+                }
+            };
+            let id = if let Some(id) = self.output_ids.get(&mapping.monitor) {
+                *id
+            } else {
+                self.next_output_id += 1;
+                self.output_ids
+                    .insert(mapping.monitor.clone(), self.next_output_id);
+                self.next_output_id
+            };
+            self.next_incarnation += 1;
+            self.next_host += 1;
+            let generations = Generations {
+                shell: self.topology.birth,
+                host: self.next_host,
+                graphics: 1,
+                media: self.assignment_epoch,
+            };
+            let incarnation = self.next_incarnation;
+            let mut record = OutputRecord::new(
+                OutputIdentity { id, incarnation },
+                generations,
+                global | INVALID_HOST,
+                Certificate::default(),
+            );
+            record.topology_generation = self.topology_id;
+            let media = Arc::new(record);
+            let proof = Token {
+                output: incarnation,
+                shell: generations.shell,
+                host: generations.host,
+                session: self.session_generation,
+                event: 1,
+                output_id: id,
+                topology: self.topology_id,
+            };
+            media.admission.scope(proof);
+            let mut target = Target {
+                mapping: mapping.clone(),
+                assignment: assignment.clone(),
+                media: media.clone(),
+                host: DesktopHost::default(),
+                classifier: CoverageClassifier::new()?,
+                certificate: Certificate::default(),
+                coalescer: Coalescer::default(),
+                local_mask: 0,
+                dynamic: false,
+                ready: false,
+                poster_verified: false,
+                poster_error: String::new(),
+                proof,
+                topology_id: self.topology_id,
+                notified_mask: u32::MAX,
+                released: false,
+            };
+            match self.poster_for(&mapping, &assignment) {
+                Ok(()) => target.poster_verified = true,
+                Err(error) => {
+                    target.poster_error = capability_message(&error);
+                    failures.push(format!("poster: {}", target.poster_error));
+                }
+            }
+            if !mapping.supported {
+                failures.push("output unsupported".into());
+            }
+            if mapping.supported && target.poster_verified {
+                let callback = litewall_core::output_topology::OutputCallback {
+                    output: media.identity,
+                    topology: self.topology_id,
+                    host: generations.host,
+                };
+                match target
+                    .host
+                    .create_output(&self.topology, &mapping, self.window, callback)
+                {
+                    Ok(()) => {
+                        target.dynamic = true;
+                        target.media.admission.set_policy_gates(global, None);
+                        dynamic += 1;
+                    }
+                    Err(error) => failures.push(format!("host: {}", capability_message(&error))),
+                }
+            }
+            self.targets.push(target);
+        }
+        if dynamic == 0 {
+            let reason = if failures.is_empty() {
+                "targeted poster/host attachment".to_string()
+            } else {
+                format!("targeted poster/host attachment: {}", failures.join("; "))
+            };
+            self.fallback_internal(&reason);
+            let _ = self.schedule_auto_recovery("Waiting for desktop host", &reason);
+            return Ok(());
+        }
+        let shell = hr(
+            unsafe {
+                OpenProcess(
+                    windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
+                        PROCESS_QUERY_LIMITED_INFORMATION.0 | 0x0010_0000,
+                    ),
+                    false,
+                    self.topology.pid,
+                )
+            },
+            "shell process notification",
+        )?;
+        let shell =
+            OwnedHandle::new(shell).ok_or_else(|| Error::new("shell process notification"))?;
+        let mut created = windows::Win32::Foundation::FILETIME::default();
+        let mut exited = windows::Win32::Foundation::FILETIME::default();
+        let mut kernel = windows::Win32::Foundation::FILETIME::default();
+        let mut user = windows::Win32::Foundation::FILETIME::default();
+        if unsafe {
+            windows::Win32::System::Threading::GetProcessTimes(
+                shell.get(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .is_err()
+        {
+            return Err(Error::new("shell lease birth"));
+        }
+        let stamp = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        require(stamp == self.topology.birth, "shell lease identity")?;
+        self.shell_process = Some(shell);
+        let conserving = self.conserving();
+        let mut bindings = Vec::new();
+        for target in &self.targets {
+            if !target.dynamic {
+                continue;
+            }
+            let mut asset = self.config.clone();
+            asset.assignments.clear();
+            asset.path = target.assignment.path.clone();
+            asset.poster = target.assignment.poster.clone();
+            asset.fit = target.assignment.fit.clone();
+            asset.settings = target.assignment.settings.clone();
+            let binding = Binding {
+                window: target.host.window(),
+                output: target.media.clone(),
+                fit: target.assignment.fit.clone(),
+                expected_adapter: target.mapping.adapter,
+                assignment: asset,
+                effective_rate: target.assignment.settings.effective_rate(conserving),
+            };
+            bindings.push(binding);
+        }
+        match VideoSession::new(self.window, self.config.clone(), bindings) {
+            Ok(media) => {
+                if self.config.monitor_mode == "span" {
+                    let crops = self.compute_span_crops();
+                    if !crops.is_empty() {
+                        media.set_span_crops(crops);
+                    }
+                }
+                self.media = Some(media);
+                startup_trace().mark(Stage::Host);
+                self.state = if self.config.kind == "image" {
+                    "static-gpu".into()
+                } else {
+                    "video-starting".into()
+                };
+                self.error.clear();
+                self.recovery_reason.clear();
+                self.publish_policy(false);
+                self.attach_tray();
+                self.load_rotations();
+                self.notify_ui();
+                Ok(())
+            }
+            Err(error) => {
+                let reason = capability_message(&error);
+                if Self::is_resource_pressure_reason(&reason) {
+                    self.enter_resource_fallback(&reason);
+                } else {
+                    self.fallback_internal(&reason);
+                    let _ = self.schedule_auto_recovery("Automatic playback recovery", &reason);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn compute_span_crops(
+        &self,
+    ) -> Vec<(OutputIdentity, Option<windows::Win32::Foundation::RECT>)> {
+        let mut v_left = i32::MAX;
+        let mut v_top = i32::MAX;
+        let mut v_right = i32::MIN;
+        let mut v_bottom = i32::MIN;
+        for t in &self.targets {
+            if t.dynamic {
+                v_left = v_left.min(t.mapping.bounds.left);
+                v_top = v_top.min(t.mapping.bounds.top);
+                v_right = v_right.max(t.mapping.bounds.right);
+                v_bottom = v_bottom.max(t.mapping.bounds.bottom);
+            }
+        }
+        let v_w = i64::from((v_right - v_left).max(1));
+        let v_h = i64::from((v_bottom - v_top).max(1));
+        self.targets
+            .iter()
+            .filter(|t| t.dynamic)
+            .map(|t| {
+                let b = t.mapping.bounds;
+                let rect = windows::Win32::Foundation::RECT {
+                    left: ((i64::from(b.left - v_left) * 10_000) / v_w).clamp(0, 9_999) as i32,
+                    top: ((i64::from(b.top - v_top) * 10_000) / v_h).clamp(0, 9_999) as i32,
+                    right: ((i64::from(b.right - v_left) * 10_000) / v_w).clamp(1, 10_000) as i32,
+                    bottom: ((i64::from(b.bottom - v_top) * 10_000) / v_h).clamp(1, 10_000)
+                        as i32,
+                };
+                (t.media.identity, Some(rect))
+            })
+            .collect()
+    }
+
+    fn attach_tray(&mut self) {
+        if self.tray.registered() {
+            return;
+        }
+        let module = unsafe { GetModuleHandleW(None) };
+        if let Ok(module) = module {
+            self.tray
+                .attach(self.window, windows::Win32::Foundation::HINSTANCE(module.0));
+        }
+    }
+
+    fn request_rebuild(&mut self, reason: &str) {
+        self.request_rebuild_after(reason, Duration::from_millis(150));
+    }
+
+    fn request_rebuild_after(&mut self, reason: &str, delay: Duration) {
+        if self.shutdown || !self.config.active {
+            return;
+        }
+        self.needs_rebuild = true;
+        let candidate = Instant::now() + delay;
+        self.rebuild_at = Some(self.rebuild_at.map_or(candidate, |prev| prev.max(candidate)));
+        self.recovery_reason = reason.to_string();
+        self.invalidate_all_coverage();
+    }
+
+    fn invalidate_all_coverage(&mut self) {
+        for index in 0..self.targets.len() {
+            if self.targets[index].dynamic {
+                self.invalidate_target(index, true);
+            }
+        }
+    }
+
+    fn is_resource_pressure_reason(reason: &str) -> bool {
+        let lower = reason.to_ascii_lowercase();
+        lower.contains("low-memory")
+            || lower.contains("low memory")
+            || lower.contains("memory pressure")
+            || lower.contains("graphics budget")
+            || lower.contains("budget exceeded")
+            || lower.contains("allocation budget")
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn is_transient_gpu_reason(reason: &str) -> bool {
+        let lower = reason.to_ascii_lowercase();
+        lower.contains("removed")
+            || lower.contains("reset")
+            || lower.contains("device")
+            || lower.contains("gpu")
+            || lower.contains("swapchain")
+            || lower.contains("timeout")
+            || lower.contains("capacity")
+    }
+
+    fn is_terminal_media_reason(reason: &str) -> bool {
+        let lower = reason.to_ascii_lowercase();
+        lower.contains("missing")
+            || lower.contains("not found")
+            || lower.contains("choose an existing local")
+            || lower.contains("cannot find the file")
+            || lower.contains("path not found")
+            || lower.contains("hdr")
+            || lower.contains("10-bit")
+            || lower.contains("bt.2020")
+            || lower.contains("interlaced")
+            || lower.contains("4k")
+            || lower.contains("codec")
+            || lower.contains("unsupported decoded format")
+            || lower.contains("unsupported format")
+            || lower.contains("no video stream")
+            || lower.contains("contains no frames")
+    }
+
+    fn auto_recovery_delay(attempt: u32) -> Duration {
+        let ms = match attempt {
+            0 => 250,
+            1 => 500,
+            2 => 1_000,
+            3 => 2_000,
+            4 => 5_000,
+            5 => 10_000,
+            _ => 30_000,
+        };
+        Duration::from_millis(ms)
+    }
+
+    fn has_existing_media_asset(&self) -> bool {
+        (!self.config.path.is_empty() && std::path::Path::new(&self.config.path).is_file())
+            || self
+                .config
+                .assignments
+                .iter()
+                .any(|assignment| {
+                    !assignment.path.is_empty() && std::path::Path::new(&assignment.path).is_file()
+                })
+    }
+
+    fn schedule_auto_recovery(&mut self, prefix: &str, reason: &str) -> bool {
+        if Self::is_resource_pressure_reason(reason) {
+            self.enter_resource_fallback(reason);
+            return true;
+        }
+        if self.shutdown
+            || !self.config.active
+            || !matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+            || !self.has_existing_media_asset()
+            || Self::is_terminal_media_reason(reason)
+        {
+            return false;
+        }
+        if !self.needs_rebuild {
+            let attempt = self.recovery_attempts;
+            self.recovery_attempts = self.recovery_attempts.saturating_add(1);
+            self.recovery_count += 1;
+            let delay = Self::auto_recovery_delay(attempt);
+            self.request_rebuild_after(&format!("{prefix}: {reason}"), delay);
+        }
+        true
+    }
+
+    fn ensure_hosts_attached(&mut self) {
+        if self.shutdown || self.needs_rebuild || self.targets.is_empty() {
+            return;
+        }
+        let broken = self.targets.iter().any(|target| {
+            target.dynamic
+                && !target.released
+                && !target.host.ensure_attached(&self.topology, target.ready)
+        });
+        if broken {
+            self.request_rebuild("Explorer/host Z-order detached");
+        }
+    }
+
+    fn resource_retry_backoff_secs(attempt: u32) -> u64 {
+        match attempt {
+            0 => 10,
+            1 => 15,
+            _ => 30,
+        }
+    }
+
+    fn clear_resource_restore(&mut self) {
+        self.resource_restore = false;
+        self.resource_retry_at = None;
+        self.resource_retry_attempts = 0;
+    }
+
+    fn schedule_resource_retry(&mut self) {
+        let delay = Duration::from_secs(Self::resource_retry_backoff_secs(
+            self.resource_retry_attempts,
+        ));
+        self.resource_retry_attempts = self.resource_retry_attempts.saturating_add(1);
+        self.resource_retry_at = Some(Instant::now() + delay);
+    }
+
+    fn graphics_budget_ready(&self) -> bool {
+        let mut adapters: Vec<u64> = Vec::new();
+        for output in &self.topology.outputs {
+            if output.supported && !adapters.contains(&output.adapter) {
+                adapters.push(output.adapter);
+            }
+        }
+        if adapters.is_empty() {
+            adapters.push(0);
+        }
+        adapters
+            .into_iter()
+            .all(litewall_media::d3d::graphics_budget_available)
+    }
+
+    fn enter_resource_fallback(&mut self, reason: &str) {
+        self.resource_snapshot(true);
+        let is_media_kind = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
+        self.resource_restore |= self.config.active && is_media_kind;
+        if self.resource_restore && !self.memory_low_active {
+            self.schedule_resource_retry();
+        } else {
+            self.resource_retry_at = None;
+        }
+        if self.media.is_some() || !self.targets.is_empty() || self.state != "static-fallback" {
+            self.fallback_internal(reason);
+        } else {
+            self.error = reason.to_string();
+            self.recovery_reason = reason.to_string();
+            self.persist_status();
+            self.notify_ui();
+        }
+    }
+
+    fn check_terminate_gates(&mut self) {
+        let is_media_kind = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
+        if self.media.is_some() {
+            if self.policy.has(SUSPENDING | REMOTE) {
+                self.suspended_restore |= self.config.active && is_media_kind;
+                self.fallback_internal(
+                    "power/session policy uses static poster; explicit resume requalifies",
+                );
+                return;
+            }
+            if self.policy.has(policy::RESOURCE_PRESSURE) {
+                self.enter_resource_fallback("system low-memory state; static poster required");
+                return;
+            }
+        }
+        if self.media.is_none()
+            && (self.suspended_restore || self.resource_restore)
+            && self.config.active
+            && is_media_kind
+            && !self.policy.has(
+                SUSPENDING | REMOTE | LOCKED | policy::DISPLAY_OFF | policy::RESOURCE_PRESSURE,
+            )
+        {
+            if let Some(retry_at) = self.resource_retry_at {
+                if Instant::now() < retry_at {
+                    return;
+                }
+            }
+            if self.resource_restore
+                && self.resource_retry_at.is_some()
+                && !self.graphics_budget_ready()
+            {
+                self.schedule_resource_retry();
+                return;
+            }
+            self.suspended_restore = false;
+            self.resource_restore = false;
+            self.resource_retry_at = None;
+            if let Err(error) = self.start_domain() {
+                let reason = capability_message(&error);
+                if Self::is_resource_pressure_reason(&reason) {
+                    self.enter_resource_fallback(&reason);
+                } else {
+                    self.fallback_internal(&reason);
+                    let _ = self.schedule_auto_recovery("Automatic resume recovery", &reason);
+                }
+            }
+        }
+    }
+
+    fn load_rotations(&mut self) {
+        self.rotations.clear();
+        if self
+            .config
+            .assignments
+            .iter()
+            .all(|assignment| assignment.playlist.is_empty())
+        {
+            return;
+        }
+        let Ok(lists) = playlists::load_playlists() else {
+            return;
+        };
+        for assignment in &self.config.assignments {
+            if assignment.playlist.is_empty() {
+                continue;
+            }
+            let Some(playlist) = lists.iter().find(|list| list.id == assignment.playlist) else {
+                continue;
+            };
+            if playlist.items.is_empty() {
+                continue;
+            }
+            let mut cursor = PlaylistCursor::default();
+            cursor.reset(playlist, assignment.playlist_index, &mut self.rng);
+            self.rotations.insert(
+                assignment.monitor.clone(),
+                Rotation {
+                    playlist: playlist.clone(),
+                    cursor,
+                    due: None,
+                    eligible: false,
+                },
+            );
+        }
+    }
+
+    fn rotation_deadline(&self) -> Option<Instant> {
+        self.rotations
+            .values()
+            .filter_map(|rotation| rotation.due)
+            .min()
+    }
+
+    fn service_rotations(&mut self) {
+        if self.rotations.is_empty() || self.shutdown {
+            return;
+        }
+        let now_us_value = now_us();
+        let now = Instant::now();
+        let mut advance = Vec::new();
+        for (monitor, rotation) in &mut self.rotations {
+            if self.media.is_none() {
+                rotation.eligible = false;
+                rotation.due = None;
+                continue;
+            }
+            let target = self
+                .targets
+                .iter()
+                .find(|target| &target.mapping.monitor == monitor);
+            let eligible = target.is_some_and(|target| {
+                target.dynamic
+                    && target.ready
+                    && target
+                        .media
+                        .admission
+                        .read(true, Some(now_us_value))
+                        .effective(now_us_value)
+                        == 0
+            });
+            if !eligible || rotation.playlist.seconds == 0 {
+                rotation.eligible = false;
+                rotation.due = None;
+                continue;
+            }
+            if !rotation.eligible {
+                rotation.eligible = true;
+                rotation.due =
+                    Some(now + Duration::from_secs(u64::from(rotation.playlist.seconds)));
+            } else if rotation.due.is_some_and(|due| now >= due) {
+                advance.push(monitor.clone());
+            }
+        }
+        for monitor in advance {
+            let mut command = Command::default();
+            command.verb = "next".into();
+            command.output = monitor.clone();
+            let result = self.execute(command, None);
+            if result.bool_field("ok") == Some(false) {
+                if let Some(rotation) = self.rotations.get_mut(&monitor) {
+                    rotation.playlist.seconds = 0;
+                    rotation.due = None;
+                }
+                eprintln!(
+                    "playlist stopped: {}",
+                    result.str_field("error").unwrap_or("unknown error")
+                );
+            }
+        }
+    }
+
+    fn active_assignments(&self) -> Vec<OutputAssignment> {
+        if !self.config.assignments.is_empty() {
+            return self.config.assignments.clone();
+        }
+        self.targets
+            .iter()
+            .map(|target| self.config.assignment(&target.mapping.monitor))
+            .collect()
+    }
+
+    fn select_playlist_item(
+        &self,
+        assignment: &mut OutputAssignment,
+        playlist: &Playlist,
+        index: usize,
+    ) -> Result<()> {
+        let source = playlist
+            .items
+            .get(index)
+            .ok_or_else(|| Error::new("Playlist index"))?;
+        let library = playlists::read_library()?;
+        let items = library
+            .get("items")
+            .and_then(Json::as_array)
+            .ok_or_else(|| Error::new("Playlist wallpaper was removed from library"))?;
+        let found = items
+            .iter()
+            .find(|item| item.get("path").and_then(Json::as_str) == Some(source.as_str()));
+        let found =
+            found.ok_or_else(|| Error::new("Playlist wallpaper was removed from library"))?;
+        let file = std::path::Path::new(source);
+        let bytes = found.get("bytes").and_then(Json::as_f64).unwrap_or(0.0);
+        let revision = found.get("revision").and_then(Json::as_str).unwrap_or("");
+        let facts = fileio::file_facts(file)
+            .map_err(|_| Error::new("Playlist source changed; add the video again"))?;
+        if !file.is_file() || bytes as u64 != facts.size || revision != facts.modified.to_string() {
+            return Err(Error::new("Playlist source changed; add the video again"));
+        }
+        assignment.path = source.clone();
+        assignment.poster = found
+            .get("poster")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        assignment.playlist = playlist.id.clone();
+        assignment.playlist_index = index;
+        let validated = self.validate_assignment(assignment.clone())?;
+        *assignment = validated;
+        Ok(())
+    }
+
+    fn validate_assignment(&self, mut assignment: OutputAssignment) -> Result<OutputAssignment> {
+        let source = paths::absolute(std::path::Path::new(&assignment.path))?;
+        require(
+            !source.to_string_lossy().starts_with(r"\\") && source.is_file(),
+            "Existing local assignment video",
+        )?;
+        assignment.path = source.to_string_lossy().to_string();
+        let poster_source = paths::absolute(std::path::Path::new(&assignment.poster))?;
+        imaging::validate_image(&poster_source)?;
+        let poster_dir = paths::poster_directory()?;
+        if poster_source.parent() != Some(&poster_dir) {
+            let id = if poster_source.parent().is_some_and(|parent| {
+                parent == self.directory.join("Library")
+                    || parent == self.directory.join("Prepared")
+            }) && poster_source
+                .extension()
+                .map(|ext| ext == "png")
+                .unwrap_or(false)
+                && poster_source
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().len() == 38)
+                    .unwrap_or(false)
+            {
+                poster_source
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            } else {
+                guid_string()
+            };
+            let extension = poster_source
+                .extension()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let target = poster_dir.join(format!("poster-{id}.{extension}"));
+            fileio::create_parent(&target)?;
+            let identical = target.is_file()
+                && fileio::file_size(&target).ok() == fileio::file_size(&poster_source).ok()
+                && std::fs::read(&target).ok() == std::fs::read(&poster_source).ok();
+            if !identical {
+                let final_target = if target.is_file() {
+                    poster_dir.join(format!("poster-{}.{extension}", guid_string()))
+                } else {
+                    target
+                };
+                fileio::copy_file(&poster_source, &final_target)?;
+                assignment.poster = final_target.to_string_lossy().to_string();
+            } else {
+                assignment.poster = target.to_string_lossy().to_string();
+            }
+        }
+        Ok(assignment)
+    }
+
+    fn record_recent(&self) {
+        let _ = (|| -> Result<()> {
+            let file = self.directory.join("recent.json");
+            let mut rows = if file.is_file() {
+                fileio::read_json(&file, 512 * 1024)?
+            } else {
+                Json::array()
+            };
+            let array = rows
+                .as_array_mut()
+                .ok_or_else(|| Error::new("Recent metadata bound"))?;
+            if array.len() > 64 {
+                return Err(Error::new("Recent metadata bound"));
+            }
+            let at = (litewall_win::session::now_filetime() / 10_000_000) as f64;
+            let paths: Vec<String> = if self.config.assignments.is_empty() {
+                vec![self.config.path.clone()]
+            } else {
+                self.config
+                    .assignments
+                    .iter()
+                    .map(|assignment| assignment.path.clone())
+                    .collect()
+            };
+            for path in paths {
+                array.retain(|row| row.get("path").and_then(Json::as_str) != Some(path.as_str()));
+                let mut item = Json::object();
+                item.set("path", path).set("at", at);
+                array.insert(0, item);
+                if array.len() > 64 {
+                    array.pop();
+                }
+            }
+            fileio::write_json(&file, &rows)
+        })();
+    }
+
+    fn persist_config(&mut self) {
+        let _ = fileio::write_json(&self.directory.join("config.json"), &self.config.json());
+    }
+
+    fn persist_status(&mut self) {
+        let status = self.snapshot(false);
+        let _ = fileio::write_json(&self.directory.join("last-status.json"), &status);
+    }
+
+    pub fn execute(&mut self, command: Command, restored: Option<&Config>) -> Json {
+        match self.execute_inner(command, restored) {
+            Ok(value) => value,
+            Err(error) => {
+                let mut value = Json::object();
+                value.set("ok", false).set("error", error.to_string());
+                value
+            }
+        }
+    }
+
+    fn execute_inner(&mut self, command: Command, restored: Option<&Config>) -> Result<Json> {
+        if command.run_for > 0 {
+            self.run_deadline = Some(Instant::now() + Duration::from_secs(u64::from(command.run_for)));
+        }
+        if command.fix_fit {
+            let _ = wallpaper::set_wallpaper_fit_fill();
+        }
+        if command.verb == "set-video"
+            && !command.output.is_empty()
+            && self.config.kind == "none"
+            && self.directory.join("config.json").is_file()
+        {
+            if let Ok(saved) =
+                fileio::read_json(&self.directory.join("config.json"), fileio::MESSAGE_LIMIT)
+                    .and_then(|value| Config::parse(&value))
+            {
+                self.config = saved;
+            }
+        }
+        match command.verb.as_str() {
+            "assign" => {
+                require(
+                    !command.assignments.is_empty() && command.assignments.len() <= 8,
+                    "Assignment bound",
+                )?;
+                let mut next = self.config.clone();
+                next.kind = "video".into();
+                next.output.clear();
+                next.assignments.clear();
+                for assignment in command.assignments {
+                    next.assignments.push(self.validate_assignment(assignment)?);
+                }
+                self.rotations.retain(|monitor, rotation| {
+                    next.assignments.iter().any(|assignment| {
+                        assignment.monitor == *monitor
+                            && assignment.playlist == rotation.playlist.id
+                    })
+                });
+                let first = next
+                    .assignments
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| Error::new("Assignment bound"))?;
+                next.path = first.path;
+                next.poster = first.poster;
+                next.fit = first.fit;
+                if !command.monitor_mode.is_empty() {
+                    next.monitor_mode = command.monitor_mode.clone();
+                }
+                next.active = true;
+                self.clear_resource_restore();
+                self.needs_rebuild = false;
+                self.rebuild_at = None;
+                self.recovery_attempts = 0;
+                self.config = next;
+                self.persist_config();
+                self.generations.media_changed();
+                self.session_snapshot(true);
+                self.publish_policy(true);
+                self.start_domain()?;
+                self.record_recent();
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "set-video" if !command.output.is_empty() && self.config.kind == "video" => {
+                let mut assignments = self.active_assignments();
+                let mut assignment = OutputAssignment::default();
+                assignment.monitor = command.output.clone();
+                assignment.identity = command.identity.clone();
+                assignment.path = command.path.clone();
+                assignment.poster = command.poster.clone();
+                assignment.fit = command.fit.clone();
+                assignment.settings = command.settings.clone();
+                litewall_core::output_selection::merge_assignment(&mut assignments, assignment);
+                require(assignments.len() <= 8, "Output assignment bound")?;
+                let mut assign = Command::default();
+                assign.verb = "assign".into();
+                assign.output = command.output;
+                assign.assignments = assignments;
+                assign.monitor_mode = command.monitor_mode;
+                self.execute_inner(assign, None)
+            }
+            "fit" => {
+                self.config.fit = command.fit.clone();
+                let mut target_id = None;
+                for t in &mut self.targets {
+                    if command.output.is_empty() || command.output == t.mapping.monitor {
+                        t.assignment.fit = command.fit.clone();
+                        if !command.output.is_empty() {
+                            target_id = Some(t.media.identity);
+                        }
+                    }
+                }
+                for assignment in &mut self.config.assignments {
+                    if command.output.is_empty() || command.output == assignment.monitor {
+                        assignment.fit = command.fit.clone();
+                    }
+                }
+                self.persist_config();
+                if let Some(media) = &self.media {
+                    media.set_fit(target_id, &command.fit);
+                }
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "monitor-mode" => {
+                self.config.monitor_mode = command.monitor_mode.clone();
+                self.persist_config();
+                if self.config.active && !self.config.path.is_empty() {
+                    if let Some(media) = &self.media {
+                        if self.config.monitor_mode == "span" {
+                            let crops = self.compute_span_crops();
+                            media.set_span_crops(crops);
+                        } else if self.config.monitor_mode == "duplicate" {
+                            let cleared: Vec<_> = self
+                                .targets
+                                .iter()
+                                .filter(|t| t.dynamic)
+                                .map(|t| (t.media.identity, None))
+                                .collect();
+                            media.set_span_crops(cleared);
+                        } else {
+                            self.start_domain()?;
+                        }
+                    } else {
+                        self.start_domain()?;
+                    }
+                }
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "settings" => {
+                if !command.output.is_empty() && self.config.assignments.is_empty() {
+                    self.config.assignments = self.active_assignments();
+                }
+                if !self.config.assignments.is_empty() {
+                    for assignment in &mut self.config.assignments {
+                        if command.output.is_empty() || command.output == assignment.monitor {
+                            assignment.settings = command.settings.clone();
+                        }
+                    }
+                    if command.output.is_empty() || self.config.assignments.len() == 1 {
+                        self.config.settings = command.settings.clone();
+                    }
+                } else {
+                    self.config.settings = command.settings.clone();
+                }
+                self.persist_config();
+                self.power_policy();
+                self.publish_policy(true);
+                Ok(self.snapshot(false))
+            }
+            "status" => Ok(self.snapshot(false)),
+            "diagnostics" => Ok(self.snapshot(true)),
+            "fix-fit" => {
+                wallpaper::set_wallpaper_fit_fill()?;
+                if self.config.active && self.media.is_none() {
+                    self.start_domain()?;
+                } else if let Some(media) = &self.media {
+                    media.native_state_changed();
+                }
+                Ok(self.snapshot(false))
+            }
+            "pause" => {
+                self.policy.set(PAUSED, true);
+                self.publish_policy(true);
+                self.state = if self.media.is_some() {
+                    "quiescent-retained".to_string()
+                } else {
+                    self.state.clone()
+                };
+                Ok(self.snapshot(false))
+            }
+            "resume" => {
+                self.invalidate_all_coverage();
+                self.policy.set(PAUSED, false);
+                self.clear_resource_restore();
+                self.session_snapshot(true);
+                if self.media.is_none()
+                    && matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+                    && self.config.active
+                    && !self
+                        .policy
+                        .has(SUSPENDING | SAVER | REMOTE | LOCKED | policy::DISPLAY_OFF)
+                {
+                    self.start_domain()?;
+                } else {
+                    self.publish_policy(true);
+                    if let Some(media) = &self.media {
+                        media.presentation_changed();
+                        self.ensure_hosts_attached();
+                        self.state = if self.config.kind == "image" {
+                            "static-gpu"
+                        } else if self.policy.eligible() {
+                            "video"
+                        } else {
+                            "quiescent-retained"
+                        }
+                        .into();
+                    }
+                }
+                Ok(self.snapshot(false))
+            }
+            "stop" | "restore" => {
+                self.suspended_restore = false;
+                self.clear_resource_restore();
+                self.needs_rebuild = false;
+                self.rebuild_at = None;
+                self.config.active = false;
+                self.persist_config();
+                self.rotations.clear();
+                self.shutdown = true;
+                self.policy.set(STOPPING, true);
+                self.stop_domain();
+                self.state = "stopped".into();
+                let mut value = self.snapshot(false);
+                if command.verb == "restore" {
+                    value.set(
+                        "static_restore",
+                        wallpaper::restore_managed_wallpapers("", false),
+                    );
+                }
+                let _ = fileio::write_json(&self.directory.join("last-status.json"), &value);
+                Ok(value)
+            }
+            "set-video" | "set-image" | "set-gif" => {
+                let restore = false;
+                self.execute_selection(&command, restore)?;
+                Ok(self.snapshot(false))
+            }
+            "start" | "autostart" => {
+                let candidate = match restored {
+                    Some(config) => config.clone(),
+                    None => Config::parse(&fileio::read_json(
+                        &self.directory.join("config.json"),
+                        fileio::MESSAGE_LIMIT,
+                    )?)?,
+                };
+                if command.verb == "autostart" && !candidate.active {
+                    self.config = candidate;
+                    self.state = "stopped".into();
+                    self.shutdown = true;
+                    return Ok(self.snapshot(false));
+                }
+                self.clear_resource_restore();
+                self.needs_rebuild = false;
+                self.rebuild_at = None;
+                self.recovery_attempts = 0;
+                self.config = candidate;
+                self.generations.media_changed();
+                self.generations.host += 1;
+                self.generations.graphics += 1;
+                self.session_snapshot(true);
+                self.start_domain()?;
+                self.record_recent();
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "playlist" | "next" | "previous" => {
+                self.execute_rotation(&command)?;
+                Ok(self.snapshot(false))
+            }
+            other => Err(Error::new(format!("unknown command {other}"))),
+        }
+    }
+
+    fn execute_selection(&mut self, command: &Command, _restore: bool) -> Result<()> {
+        let previous_poster = self.config.poster.clone();
+        let mut candidate = Config::default();
+        candidate.kind = match command.verb.as_str() {
+            "set-video" => "video".into(),
+            "set-gif" => "gif".into(),
+            _ => "image".into(),
+        };
+        candidate.fit = command.fit.clone();
+        candidate.monitor_mode = if command.monitor_mode.is_empty() {
+            self.config.monitor_mode.clone()
+        } else {
+            command.monitor_mode.clone()
+        };
+        candidate.output = command.output.clone();
+        candidate.settings = command.settings.clone();
+        let absolute = paths::absolute(std::path::Path::new(&command.path))?;
+        require(
+            !absolute.to_string_lossy().starts_with(r"\\") && absolute.is_file(),
+            "local asset file required",
+        )?;
+        candidate.path = absolute.to_string_lossy().to_string();
+        if candidate.kind == "video" {
+            let poster_source = paths::absolute(std::path::Path::new(&command.poster))?;
+            imaging::validate_image(&poster_source)?;
+            let poster_dir = paths::poster_directory()?;
+            std::fs::create_dir_all(&poster_dir)
+                .map_err(|error| Error::new(format!("poster directory: {error}")))?;
+            let id = guid_string();
+            let extension = poster_source
+                .extension()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let target = poster_dir.join(format!("poster-{id}.{extension}"));
+            fileio::copy_file(&poster_source, &target)?;
+            candidate.poster = target.to_string_lossy().to_string();
+        } else {
+            imaging::validate_image(&absolute)?;
+            candidate.poster = candidate.path.clone();
+        }
+        self.stop_domain();
+        self.clear_resource_restore();
+        self.needs_rebuild = false;
+        self.rebuild_at = None;
+        self.recovery_attempts = 0;
+        self.generations.media_changed();
+        self.generations.host += 1;
+        self.generations.graphics += 1;
+        let _ = wallpaper::restore_managed_wallpapers(
+            &candidate.output,
+            candidate.output.is_empty(),
+        );
+        candidate.active = true;
+        self.config = candidate;
+        self.persist_config();
+        self.retire_previous_poster(&previous_poster);
+        self.session_snapshot(true);
+        self.publish_policy(false);
+        self.start_domain()?;
+        self.record_recent();
+        self.persist_status();
+        Ok(())
+    }
+
+    fn retire_previous_poster(&self, previous: &str) {
+        if previous.is_empty() || previous == self.config.poster || previous == self.config.path {
+            return;
+        }
+        if self
+            .config
+            .assignments
+            .iter()
+            .any(|assignment| assignment.poster == previous)
+        {
+            return;
+        }
+        let path = std::path::Path::new(previous);
+        if let Ok(poster_dir) = paths::poster_directory() {
+            if path.parent() == Some(&poster_dir)
+                && path
+                    .file_name()
+                    .map(|name| {
+                        let name = name.to_string_lossy();
+                        name.len() >= 46 && name.starts_with("poster-{")
+                    })
+                    .unwrap_or(false)
+                && !wallpaper::poster_file_in_use(previous)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn execute_rotation(&mut self, command: &Command) -> Result<()> {
+        let mut assignments = self.active_assignments();
+        require(
+            !assignments.is_empty(),
+            "Apply a wallpaper before starting a playlist",
+        )?;
+        let lists = playlists::load_playlists()?;
+        for assignment in &mut assignments {
+            if !command.output.is_empty() && command.output != assignment.monitor {
+                continue;
+            }
+            if command.verb == "playlist" {
+                let playlist = lists
+                    .iter()
+                    .find(|playlist| playlist.id == command.playlist)
+                    .cloned()
+                    .ok_or_else(|| Error::new("Choose a nonempty playlist"))?;
+                require(!playlist.items.is_empty(), "Choose a nonempty playlist")?;
+                self.select_playlist_item(assignment, &playlist, 0)?;
+                let mut cursor = PlaylistCursor::default();
+                cursor.reset(&playlist, 0, &mut self.rng);
+                self.rotations.insert(
+                    assignment.monitor.clone(),
+                    Rotation {
+                        playlist,
+                        cursor,
+                        due: None,
+                        eligible: false,
+                    },
+                );
+            } else {
+                let playlist_id = self
+                    .rotations
+                    .get(&assignment.monitor)
+                    .map(|rotation| rotation.playlist.id.clone())
+                    .ok_or_else(|| Error::new("No playlist on this output"))?;
+                let playlist = lists
+                    .iter()
+                    .find(|playlist| playlist.id == playlist_id)
+                    .cloned()
+                    .ok_or_else(|| Error::new("Playlist was deleted; apply another wallpaper"))?;
+                let direction = if command.verb == "next" { 1 } else { -1 };
+                let mut chosen = None;
+                {
+                    let rotation = self.rotations.get_mut(&assignment.monitor).unwrap();
+                    if playlist.json().dump() != rotation.playlist.json().dump() {
+                        rotation.playlist = playlist.clone();
+                        let mut cursor = PlaylistCursor::default();
+                        cursor.reset(&playlist, assignment.playlist_index, &mut self.rng);
+                        rotation.cursor = cursor;
+                    }
+                    if let Some(index) = rotation.cursor.move_(&playlist, direction) {
+                        rotation.eligible = false;
+                        rotation.due = None;
+                        chosen = Some(index);
+                    } else {
+                        rotation.playlist.seconds = 0;
+                        rotation.due = None;
+                    }
+                }
+                let Some(index) = chosen else {
+                    continue;
+                };
+                self.select_playlist_item(assignment, &playlist, index)?;
+            }
+        }
+        playlists::save_playlists(&lists)?;
+        let mut assign = Command::default();
+        assign.verb = "assign".into();
+        assign.assignments = assignments;
+        self.execute_inner(assign, None)?;
+        Ok(())
+    }
+
+    fn snapshot(&mut self, diagnostics: bool) -> Json {
+        let mut value = Json::object();
+        value
+            .set("product", "Lite Wallpaper")
+            .set("control_protocol", 3)
+            .set("schema", 1)
+            .set("version", build::VERSION)
+            .set("build", build::metadata())
+            .set("pid", f64::from(unsafe { GetCurrentProcessId() }))
+            .set("state", self.state.clone())
+            .set("startup", startup_trace().json())
+            .set("control_qos", self.qos.json());
+        let mut tray = Json::object();
+        tray.set("owner", "runtime")
+            .set("registered", self.tray.registered())
+            .set("registrations", f64::from(self.tray.registrations()));
+        value.set("tray", tray);
+        value
+            .set(
+                "executable",
+                paths::executable()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            )
+            .set(
+                "data_directory",
+                self.directory.to_string_lossy().to_string(),
+            )
+            .set("configuration", self.config.json())
+            .set("topology", self.topology.json())
+            .set(
+                "windows_build",
+                f64::from(litewall_win::session::windows_build()),
+            )
+            .set("ac_dc_source", f64::from(self.ac_dc))
+            .set("energy_saver_active", self.energy_saver_active)
+            .set("battery_saver_active", self.saver_active)
+            .set("elapsed_seconds", self.started.elapsed().as_secs_f64());
+        if diagnostics {
+            value.set("restore_store", fileio::restore_store(&self.directory));
+        }
+        let mut resources = Json::object();
+        resources
+            .set("api", "QueryMemoryResourceNotification")
+            .set("low_memory", self.memory_low_active)
+            .set("kernel_low_memory", self.kernel_memory_low)
+            .set(
+                "memory_load_pct",
+                f64::from(self.last_memory_pressure.memory_load_pct),
+            )
+            .set(
+                "avail_phys_mb",
+                (self.last_memory_pressure.avail_phys_bytes / (1024 * 1024)) as f64,
+            )
+            .set(
+                "avail_commit_mb",
+                (self.last_memory_pressure.avail_commit_bytes / (1024 * 1024)) as f64,
+            )
+            .set("query_ok", self.memory_query_ok)
+            .set("transitions", self.memory_transitions as f64)
+            .set("auto_resume_pending", self.resource_restore);
+        value.set("resource_state", resources);
+        let mut mask = self.policy.gates;
+        let mut eligible = false;
+        let mut rows = Json::array();
+        let mut position_reason = String::new();
+        let mut hosts = 0u32;
+        for index in 0..self.targets.len() {
+            let target = &self.targets[index];
+            let gates = target.media.admission.read(true, None).effective(now_us());
+            mask |= gates;
+            eligible |= target.dynamic && gates == 0;
+            let mut row = Json::object();
+            row.set("id", target.media.identity.id as f64)
+                .set("incarnation", target.media.identity.incarnation as f64)
+                .set("monitor", target.mapping.monitor.clone())
+                .set("adapter", target.mapping.adapter.to_string())
+                .set("topology_generation", target.topology_id as f64)
+                .set("host_generation", target.media.generations.host as f64)
+                .set(
+                    "device_generation",
+                    target.media.generations.graphics as f64,
+                )
+                .set("dynamic", target.dynamic)
+                .set("poster_verified", target.poster_verified)
+                .set("gates", f64::from(gates))
+                .set("coverage", target.coalescer.state.name())
+                .set("policy_released", target.released)
+                .set("primary", target.mapping.primary)
+                .set("target", target.mapping.monitor.clone())
+                .set("stable_identity", target.mapping.stable_identity.clone())
+                .set(
+                    "power_reduced",
+                    self.conserving() && target.assignment.settings.behavior.power == "reduce",
+                )
+                .set(
+                    "effective_rate_milli",
+                    f64::from(target.assignment.settings.effective_rate(self.conserving())),
+                )
+                .set("assignment", target.assignment.json())
+                .set("ready", target.ready)
+                .set(
+                    "presenting",
+                    target.dynamic
+                        && target.ready
+                        && target.mapping.bounds.right > target.mapping.bounds.left
+                        && !target.host.window().0.is_null()
+                        && unsafe { IsWindowVisible(target.host.window()) }.as_bool()
+                        && target.media.presentation_recent(now_us()),
+                )
+                .set(
+                    "last_useful_present_us",
+                    target.media.last_useful_present_us() as f64,
+                )
+                .set("presentation_blocked", target.media.presentation_blocked())
+                .set("waiting_desktop", false)
+                .set(
+                    "width",
+                    f64::from(target.mapping.bounds.right - target.mapping.bounds.left),
+                )
+                .set(
+                    "height",
+                    f64::from(target.mapping.bounds.bottom - target.mapping.bounds.top),
+                )
+                .set("left", f64::from(target.mapping.bounds.left))
+                .set("top", f64::from(target.mapping.bounds.top))
+                .set(
+                    "certificate_positive",
+                    target.certificate.positive && now_us() < target.certificate.expires_at,
+                )
+                .set("certificate_serial", target.certificate.serial as f64)
+                .set(
+                    "expires_at_us",
+                    if target.certificate.positive {
+                        Json::Number(target.certificate.expires_at as f64)
+                    } else {
+                        Json::Null
+                    },
+                )
+                .set(
+                    "media_lease_misses",
+                    target.media.admission.snapshot().misses as f64,
+                )
+                .set("ack_current", target.media.admission.current_ack(None));
+            hosts += u32::from(
+                !target.host.window().0.is_null()
+                    && unsafe { IsWindow(Some(target.host.window())) }.as_bool(),
+            );
+            let mut why = BlockerInput {
+                gates,
+                dynamic: target.dynamic,
+                waiting_desktop: false,
+                unresolved_display: false,
+                unsupported_display: !target.mapping.supported,
+                poster_verified: target.poster_verified,
+                failure: String::new(),
+                wallpaper_position: String::new(),
+            };
+            if let Some(media) = &self.media {
+                why.failure = media.output_error(target.media.identity);
+            }
+            if why.failure.is_empty() && !target.poster_error.is_empty() {
+                why.failure = target.poster_error.clone();
+            }
+            if !target.dynamic {
+                let mut reason = String::new();
+                if !wallpaper::targeted_poster_allowed(&mut reason) {
+                    why.wallpaper_position = reason.clone();
+                    if position_reason.is_empty() {
+                        position_reason = reason;
+                    }
+                }
+                row.set(
+                    "fallback_reason",
+                    if (self.global_mask() & policy::RESOURCE_PRESSURE) != 0 {
+                        "low memory".to_string()
+                    } else if !why.failure.is_empty() {
+                        why.failure.clone()
+                    } else if !target.mapping.supported {
+                        "unsupported display".to_string()
+                    } else if !target.poster_error.is_empty() {
+                        target.poster_error.clone()
+                    } else {
+                        String::new()
+                    },
+                );
+            } else {
+                row.set("fallback_reason", "");
+            }
+            let blocker = playback_blocker(&why);
+            row.set("blocker", blocker.code)
+                .set("blocker_text", blocker.text);
+            if !why.wallpaper_position.is_empty() {
+                row.set("wallpaper_position_blocked", why.wallpaper_position);
+            }
+            rows.push(row);
+        }
+        value.set("outputs", rows);
+        {
+            let mut why = BlockerInput {
+                gates: mask,
+                dynamic: eligible,
+                waiting_desktop: false,
+                unresolved_display: false,
+                unsupported_display: false,
+                poster_verified: true,
+                failure: self.error.clone(),
+                wallpaper_position: position_reason,
+            };
+            if !eligible {
+                why.dynamic = false;
+                if self.policy.has(policy::RESOURCE_PRESSURE) {
+                    why.gates |= policy::RESOURCE_PRESSURE;
+                }
+            }
+            let blocker = playback_blocker(&why);
+            if !eligible {
+                value
+                    .set("blocker", blocker.code)
+                    .set("blocker_text", blocker.text);
+            }
+        }
+        let unresolved_json = {
+            let mut arr = Json::array();
+            for item in &self.unresolved_outputs {
+                arr.push(Json::String(item.clone()));
+            }
+            arr
+        };
+        let audio_muted = self
+            .media
+            .as_ref()
+            .map(|m| m.audio_muted_effective())
+            .unwrap_or(self.config.settings.audio.muted);
+        let agg_cover = if self.targets.is_empty()
+            || self
+                .targets
+                .iter()
+                .any(|t| t.dynamic && t.coalescer.state == CoverageState::Visible)
+        {
+            "VISIBLE"
+        } else if self
+            .targets
+            .iter()
+            .any(|t| t.dynamic && t.coalescer.state == CoverageState::Partial)
+        {
+            "PARTIAL"
+        } else if self
+            .targets
+            .iter()
+            .all(|t| !t.dynamic || t.coalescer.state == CoverageState::Covered)
+        {
+            "COVERED"
+        } else {
+            "UNKNOWN"
+        };
+        value
+            .set("gates", f64::from(mask))
+            .set("eligible", eligible)
+            .set("own_host_count", f64::from(hosts))
+            .set("retiring_host_count", 0)
+            .set(
+                "host_backend",
+                if hosts > 0 {
+                    match self.topology.backend {
+                        litewall_core::host::HostBackend::RaisedProgman => "raised-progman",
+                        litewall_core::host::HostBackend::ClassicWorkerW => "classic-workerw",
+                        litewall_core::host::HostBackend::Unsupported => "static",
+                    }
+                } else {
+                    "static"
+                },
+            )
+            .set("error", self.error.clone())
+            .set("last_recovery_reason", self.recovery_reason.clone())
+            .set("recovery_count", self.recovery_count as f64)
+            .set("monitor_mode", self.config.monitor_mode.clone())
+            .set("fps_cap", f64::from(self.config.settings.fps_cap))
+            .set("audio_muted", audio_muted)
+            .set("audio_volume", f64::from(self.config.settings.audio.volume))
+            .set("shipping_single_monitor_guard", false)
+            .set("guarded_multimonitor_beta", true)
+            .set("output_limit", 8)
+            .set("unresolved_outputs", unresolved_json)
+            .set("restoring", false);
+        let mut cover = Json::object();
+        cover
+            .set("state", agg_cover)
+            .set("reason", "")
+            .set("desktop_covered_bit", 512)
+            .set("enabled", !self.targets.is_empty())
+            .set("hooks_ok", true)
+            .set(
+                "dirty",
+                self.targets.iter().any(|target| target.coalescer.dirty),
+            )
+            .set("pending_work", 0)
+            .set("recurring_timer", false)
+            .set("renewal_lead_us", RENEWAL_LEAD_US as f64)
+            .set("provisional_age_us", CERTIFICATE_AGE_US as f64)
+            .set(
+                "scope",
+                "aggregate counters; proof and masks are per output",
+            );
+        value.set("coverage", cover);
+        let video = match &self.media {
+            Some(media) => media.snapshot(diagnostics),
+            None => self.last_video.clone(),
+        };
+        let decoder_count = if self.media.is_some() {
+            video.num_field("producer_count").unwrap_or(1.0)
+        } else {
+            0.0
+        };
+        let mut totals = Json::object();
+        for key in [
+            "frame_demand",
+            "presents",
+            "decoded_samples",
+            "dropped_stale",
+            "late_frames",
+            "decode_requests",
+            "loops",
+        ] {
+            let completed = self.completed_counters.num_field(key).unwrap_or(0.0);
+            let current = video
+                .get("counters")
+                .and_then(|counters| counters.num_field(key))
+                .unwrap_or(0.0);
+            totals.set(key, completed + current);
+        }
+        value
+            .set("video", video)
+            .set("decoder_count", decoder_count)
+            .set("lifetime_counters", totals);
+        let memory = litewall_win::process::sample_current();
+        if let Some(memory) = memory {
+            value
+                .set(
+                    "gdi_objects",
+                    f64::from(memory.gdi_objects),
+                )
+                .set(
+                    "user_objects",
+                    f64::from(memory.user_objects),
+                )
+                .set(
+                    "handle_count",
+                    f64::from(memory.handle_count),
+                )
+                .set(
+                    "process_memory",
+                    litewall_win::process::process_sample_json(&memory),
+                );
+        } else {
+            value.set("process_memory", Json::Null);
+        }
+        let qos_json = self.qos.json();
+        if let Some(t) = qos_json.num_field("transitions") {
+            value.set("qos_transitions", t);
+        }
+        let mut attribution = Json::object();
+        if let Some(video) = value.get("video") {
+            for key in [
+                "gpu_memory",
+                "retained_distinct_frames",
+                "surface_budget",
+                "producer_count",
+                "adapter_domain_count",
+                "format",
+            ] {
+                if let Some(item) = video.get(key) {
+                    attribution.set(key, item.clone());
+                }
+            }
+        }
+        let mut swapchain_bytes = 0u64;
+        let mut display_count = 0u32;
+        for target in &self.targets {
+            if !target.dynamic {
+                continue;
+            }
+            let width =
+                u64::from((target.mapping.bounds.right - target.mapping.bounds.left) as u32);
+            let height =
+                u64::from((target.mapping.bounds.bottom - target.mapping.bounds.top) as u32);
+            if width != 0 && height != 0 {
+                display_count += 1;
+                swapchain_bytes += width * height * 4 * 2;
+            }
+        }
+        attribution
+            .set("process_counters", "see process_memory")
+            .set("swapchain_buffers", 2)
+            .set("swapchain_estimate_bytes", swapchain_bytes as f64)
+            .set("display_count", f64::from(display_count))
+            .set(
+                "notes",
+                "Runtime process only; the UI is separate. Integrated-GPU decoder surfaces are system memory and can appear in private working set; discrete-GPU surfaces live in VRAM. Swapchain bytes are arithmetic.",
+            );
+        value.set("memory_attribution", attribution);
+        value.set(
+            "limitations",
+            "guarded beta: detected raised Progman or classic WorkerW, at most two unambiguous SDR outputs, <=4K pixel budget each, independent saved assignments; no cross-adapter surface sharing; physical multi-monitor qualification remains a release gate",
+        );
+        value.set("notifications_sent", f64::from(self.notifications_sent));
+        if self.state == "video" && startup_trace().presented() {
+            if let Some(startup) = value.get_mut("startup") {
+                if let Some(object) = startup.as_object_mut() {
+                    object.insert("phase".into(), Json::String("Playing".into()));
+                }
+            }
+        }
+        value
+    }
+
+    pub fn run(&mut self, pipe: &mut PipeServer) -> Result<i32> {
+        while !self.shutdown || pipe.writing() {
+            let mut message = MSG::default();
+            let mut count = 0;
+            while count < 64
+                && unsafe {
+                    PeekMessageW(
+                        &mut message,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                }
+                .as_bool()
+            {
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                count += 1;
+            }
+            self.drain_inbox();
+            self.reconcile_transient();
+            self.check_terminate_gates();
+            if self.needs_rebuild && self.rebuild_at.is_some_and(|at| Instant::now() >= at) {
+                self.qos.set(QosMode::Deadline);
+                self.needs_rebuild = false;
+                self.rebuild_at = None;
+                if let Err(error) = self.start_domain() {
+                    let reason = capability_message(&error);
+                    if Self::is_resource_pressure_reason(&reason) {
+                        self.enter_resource_fallback(&reason);
+                    } else {
+                        self.fallback_internal(&reason);
+                        let _ = self.schedule_auto_recovery("Automatic rebuild recovery", &reason);
+                    }
+                }
+            }
+            if self.visibility_dirty {
+                self.visibility_dirty = false;
+                self.publish_policy(false);
+            }
+            if self.gate_dirty {
+                self.gate_dirty = false;
+                self.publish_policy(false);
+            }
+            self.service_coverage();
+            self.service_rotations();
+            if self
+                .run_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+                && !self.shutdown
+            {
+                let mut stop = Command::default();
+                stop.verb = "stop".into();
+                let _ = self.execute_inner(stop, None);
+            }
+            if self.shutdown && !pipe.writing() {
+                break;
+            }
+            let mut waits = Vec::new();
+            waits.push(pipe.event());
+            if let Some(shell) = &self.shell_process {
+                waits.push(shell.get());
+            }
+            let memory_char = if self.kernel_memory_low || self.memory_low_active {
+                self.memory_high.as_ref()
+            } else {
+                self.memory_low.as_ref()
+            };
+            if self.memory_query_ok {
+                if let Some(memory_char) = memory_char {
+                    waits.push(memory_char.get());
+                }
+            }
+            let shell_index = self.shell_process.as_ref().map(|_| 1usize);
+            let memory_index = if self.memory_query_ok && memory_char.is_some() {
+                Some(waits.len() - 1)
+            } else {
+                None
+            };
+            let mut deadline: Option<Instant> = None;
+            if let Some(run) = self.run_deadline {
+                deadline = Some(deadline.map_or(run, |value| value.min(run)));
+            }
+            if let Some(pipe_deadline) = pipe.deadline() {
+                deadline = Some(deadline.map_or(pipe_deadline, |value| value.min(pipe_deadline)));
+            }
+            if let Some(rotation) = self.rotation_deadline() {
+                deadline = Some(deadline.map_or(rotation, |value| value.min(rotation)));
+            }
+            if let Some(rebuild) = self.rebuild_at {
+                deadline = Some(deadline.map_or(rebuild, |value| value.min(rebuild)));
+            }
+            if let Some(retry_at) = self.resource_retry_at {
+                deadline = Some(deadline.map_or(retry_at, |value| value.min(retry_at)));
+            }
+            if let Some(soft_at) = self.soft_memory_recheck_at {
+                deadline = Some(deadline.map_or(soft_at, |value| value.min(soft_at)));
+            }
+            for target in &self.targets {
+                if target.dynamic {
+                    if target.certificate.positive {
+                        let due_us = target.certificate.expires_at - RENEWAL_LEAD_US;
+                        let now = now_us();
+                        let due = Instant::now()
+                            + Duration::from_micros(due_us.saturating_sub(now).max(0) as u64);
+                        deadline = Some(deadline.map_or(due, |value| value.min(due)));
+                    }
+                    if target.coalescer.dirty {
+                        let due = Instant::now()
+                            + Duration::from_micros(
+                                target.coalescer.deadline.saturating_sub(now_us()).max(0) as u64,
+                            );
+                        deadline = Some(deadline.map_or(due, |value| value.min(due)));
+                    }
+                }
+            }
+            let session_due = self.session_gate.next_check_us();
+            if session_due != i64::MAX {
+                let due = Instant::now()
+                    + Duration::from_micros(session_due.saturating_sub(now_us()).max(0) as u64);
+                deadline = Some(deadline.map_or(due, |value| value.min(due)));
+            }
+            let resource_due = self.resource_gate.next_check_us();
+            if resource_due != i64::MAX {
+                let due = Instant::now()
+                    + Duration::from_micros(resource_due.saturating_sub(now_us()).max(0) as u64);
+                deadline = Some(deadline.map_or(due, |value| value.min(due)));
+            }
+            let timeout = deadline
+                .map(|deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX)
+                })
+                .unwrap_or(u32::MAX);
+            // Controller is a low-frequency control/event thread: stay on EcoQoS
+            // except while an active rebuild/command is running.
+            self.qos.set(if self.needs_rebuild {
+                QosMode::Deadline
+            } else {
+                QosMode::Eco
+            });
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&waits),
+                    timeout,
+                    QS_ALLINPUT,
+                    windows::Win32::UI::WindowsAndMessaging::MWMO_INPUTAVAILABLE,
+                )
+            };
+            let index = result.0 as usize;
+            let base = WAIT_OBJECT_0.0 as usize;
+            if index == base {
+                if let Some(raw) = pipe.service() {
+                    let response = match Command::parse(&raw) {
+                        Ok(command) => {
+                            let mut response = self.execute(command, None);
+                            if response.bool_field("ok").is_none() {
+                                response.set("ok", true);
+                            }
+                            response
+                        }
+                        Err(error) => {
+                            let mut response = Json::object();
+                            response.set("ok", false).set("error", error.to_string());
+                            response
+                        }
+                    };
+                    pipe.respond(&litewall_core::ipc::bounded_reply(response));
+                }
+            } else if Some(index) == shell_index.map(|value| base + value) {
+                self.invalidate_all_coverage();
+                self.policy.set(INVALID_HOST, true);
+                self.publish_policy(false);
+                self.request_rebuild("Explorer/host invalidated");
+            } else if Some(index) == memory_index.map(|value| base + value) {
+                self.resource_snapshot(true);
+            }
+            pipe.expire();
+        }
+        self.stop_domain();
+        self.state = "stopped".into();
+        self.persist_status();
+        Ok(0)
+    }
+
+    fn drain_inbox(&mut self) {
+        let (msgs, events) = {
+            let mut q = inbox().lock().unwrap();
+            (
+                q.msgs.drain(..).collect::<Vec<_>>(),
+                q.events.drain(..).collect::<Vec<_>>(),
+            )
+        };
+        for msg in msgs {
+            self.handle_queued_msg(msg);
+        }
+        for ev in events {
+            self.coverage_event(ev.event, HWND(ev.hwnd as *mut _), ev.object, ev.child);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn recovery_backoff_ms(attempt: u32) -> u64 {
+        (250u64 << attempt.min(3)).min(2_000)
+    }
+
+    fn display_topology_changed(&self) -> bool {
+        let probe = inspect_topology(false);
+        if probe.outputs.len() != self.topology.outputs.len() {
+            return true;
+        }
+        for (a, b) in probe.outputs.iter().zip(self.topology.outputs.iter()) {
+            if a.monitor != b.monitor || a.bounds != b.bounds || a.adapter != b.adapter {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn handle_queued_msg(&mut self, msg: QueuedMsg) {
+        match msg {
+            QueuedMsg::TaskbarCreated => {
+                if self.tray.registered() {
+                    self.tray.recreate();
+                } else {
+                    self.attach_tray();
+                }
+                self.invalidate_all_coverage();
+                self.request_rebuild("Deskband/Taskbar recreated");
+            }
+            QueuedMsg::HostDestroyed { host } => {
+                if self
+                    .targets
+                    .iter()
+                    .any(|target| target.media.generations.host == host)
+                {
+                    self.request_rebuild("Explorer/host invalidated");
+                }
+            }
+            QueuedMsg::VideoReady { host } => {
+                if let Some(target) = self
+                    .targets
+                    .iter_mut()
+                    .find(|target| target.media.generations.host == host)
+                {
+                    target.ready = true;
+                    unsafe {
+                        let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
+                    }
+                    self.state = if self.config.kind == "image" {
+                        "static-gpu"
+                    } else if self.policy.eligible() {
+                        "video"
+                    } else {
+                        "quiescent-retained"
+                    }
+                    .into();
+                    self.error.clear();
+                    self.recovery_attempts = 0;
+                    self.clear_resource_restore();
+                    self.last_ready_at = Some(Instant::now());
+                    self.notify_ui();
+                }
+            }
+            QueuedMsg::VideoFailed { host } => {
+                let Some(target_idx) = self
+                    .targets
+                    .iter()
+                    .position(|target| target.media.generations.host == host && target.dynamic)
+                else {
+                    return;
+                };
+                let Some(media) = &self.media else {
+                    return;
+                };
+                let output = self.targets[target_idx].media.identity;
+                let output_err = media.output_error(output);
+                let reason = if !output_err.is_empty() {
+                    output_err
+                } else {
+                    media.error()
+                };
+                let reason = if reason.is_empty() {
+                    "video could not start".to_string()
+                } else {
+                    reason
+                };
+                self.targets[target_idx].dynamic = false;
+                if Self::is_resource_pressure_reason(&reason) {
+                    self.enter_resource_fallback(&reason);
+                } else if !self.schedule_auto_recovery("Automatic GPU/decoder recovery", &reason) {
+                    self.fallback_internal(&reason);
+                }
+            }
+            QueuedMsg::VideoWaiting => {
+                self.notify_ui();
+            }
+            QueuedMsg::VideoRetired => {}
+            QueuedMsg::Visibility => {
+                self.visibility_dirty = true;
+            }
+            QueuedMsg::Coverage => {
+                self.service_coverage();
+            }
+            QueuedMsg::TrayCallback { lparam } => {
+                let l = LPARAM(lparam);
+                if litewall_win::tray::is_open_event(l) {
+                    let _ = self.open_ui();
+                } else if litewall_win::tray::is_menu_event(l) {
+                    let muted = self
+                        .media
+                        .as_ref()
+                        .map(|m| m.audio_muted_effective())
+                        .unwrap_or(self.config.settings.audio.muted);
+                    let action = self.tray.menu(
+                        self.policy.has(PAUSED),
+                        muted,
+                        !self.rotations.is_empty(),
+                    );
+                    if action != 0 {
+                        self.tray_action(action);
+                    }
+                }
+            }
+            QueuedMsg::TrayCommand { id } => {
+                self.tray_action(id);
+            }
+            QueuedMsg::Power(pwr) => match pwr {
+                QueuedPower::Suspend => {
+                    let active = self.media.is_some();
+                    let is_media = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
+                    self.suspended_restore |= active && self.config.active && is_media;
+                    self.policy.set(SUSPENDING, true);
+                    self.publish_policy(false);
+                }
+                QueuedPower::Resume => {
+                    self.policy.set(SUSPENDING, false);
+                    self.session_snapshot(true);
+                    self.publish_policy(false);
+                    if let Some(media) = &self.media {
+                        media.presentation_changed();
+                    }
+                    self.ensure_hosts_attached();
+                }
+                QueuedPower::Setting { guid, value } => {
+                    let mut display_restored = false;
+                    if guid == GUID_CONSOLE_DISPLAY_STATE {
+                        self.policy.set(policy::DISPLAY_OFF, value == 0);
+                        display_restored = value != 0;
+                    } else if guid == GUID_POWER_SAVING_STATUS {
+                        self.saver_active = value != 0;
+                    } else if guid == energy_saver_guid() {
+                        self.energy_saver_active = value != 0;
+                    } else if guid == GUID_ACDC_POWER_SOURCE {
+                        self.ac_dc = value as u8;
+                    }
+                    self.resource_snapshot(true);
+                    self.power_policy();
+                    self.invalidate_all_coverage();
+                    self.publish_policy(false);
+                    if display_restored {
+                        if let Some(media) = &self.media {
+                            media.presentation_changed();
+                        }
+                        self.ensure_hosts_attached();
+                    }
+                }
+            },
+            QueuedMsg::WtsSessionChange => {
+                self.invalidate_all_coverage();
+                self.session_snapshot(true);
+                self.publish_policy(false);
+                if let Some(media) = &self.media {
+                    media.presentation_changed();
+                }
+                self.ensure_hosts_attached();
+            }
+            QueuedMsg::DisplayChange => {
+                self.request_rebuild("display topology changed");
+            }
+            QueuedMsg::DeviceChange { event_type } => {
+                // Filter out non-display USB/storage device storms (0x0007 = DBT_DEVNODES_CHANGED).
+                if event_type == 0x0007 && self.display_topology_changed() {
+                    self.request_rebuild("display topology changed");
+                }
+            }
+            QueuedMsg::Shutdown => {
+                self.policy.set(STOPPING, true);
+                self.publish_policy(false);
+                self.shutdown = true;
+            }
+        }
+    }
+
+    fn tray_action(&mut self, action: u32) {
+        match action {
+            x if x == TrayAction::Open as u32 => {
+                let _ = self.open_ui();
+            }
+            x if x == TrayAction::PauseResume as u32 => {
+                let mut command = Command::default();
+                command.verb = if self.policy.has(PAUSED) {
+                    "resume".into()
+                } else {
+                    "pause".into()
+                };
+                let _ = self.execute_inner(command, None);
+                self.tray.tooltip(self.policy.has(PAUSED));
+            }
+            x if x == TrayAction::MuteToggle as u32 => {
+                let mut next_settings = self.config.settings.clone();
+                next_settings.audio.muted = !next_settings.audio.muted;
+                let mut command = Command::default();
+                command.verb = "settings".into();
+                command.settings = next_settings;
+                let _ = self.execute_inner(command, None);
+            }
+            x if x == TrayAction::Next as u32 || x == TrayAction::Previous as u32 => {
+                if let Some(monitor) = self.rotations.keys().next().cloned() {
+                    let mut command = Command::default();
+                    command.verb = if x == TrayAction::Next as u32 {
+                        "next".into()
+                    } else {
+                        "previous".into()
+                    };
+                    command.output = monitor;
+                    let _ = self.execute_inner(command, None);
+                }
+            }
+            x if x == TrayAction::Restore as u32 || x == TrayAction::Exit as u32 => {
+                let mut command = Command::default();
+                command.verb = "restore".into();
+                let _ = self.execute_inner(command, None);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        SHUTDOWN_SIGNALED.store(true, Ordering::Release);
+        {
+            let mut box_q = inbox().lock().unwrap();
+            box_q.hwnd = 0;
+            box_q.msgs.clear();
+            box_q.events.clear();
+        }
+        self.tray.remove();
+        self.policy.set(STOPPING, true);
+        self.stop_domain();
+        for hook in &self.hooks {
+            unsafe {
+                let _ = UnhookWinEvent(*hook);
+            }
+        }
+        self.hooks.clear();
+        for notification in &self.power_notifications {
+            unsafe {
+                let _ = UnregisterPowerSettingNotification(*notification);
+            }
+        }
+        self.power_notifications.clear();
+        if self.wts {
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(self.window);
+            }
+        }
+        if !self.window.0.is_null() && unsafe { IsWindow(Some(self.window)) }.as_bool() {
+            let _ = unsafe { DestroyWindow(self.window) };
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message == WM_NCCREATE {
+        return LRESULT(1);
+    }
+    if message == WM_NCDESTROY {
+        return LRESULT(0);
+    }
+    if message == INBOX_WAKE_MESSAGE {
+        return LRESULT(0);
+    }
+    let taskbar_msg = inbox().lock().unwrap().taskbar_message;
+    let queued = if message == taskbar_msg && taskbar_msg != 0 {
+        Some(QueuedMsg::TaskbarCreated)
+    } else if message == HOST_DESTROYED_MESSAGE {
+        Some(QueuedMsg::HostDestroyed { host: w.0 as u64 })
+    } else if message == VIDEO_READY_MESSAGE {
+        Some(QueuedMsg::VideoReady { host: w.0 as u64 })
+    } else if message == VIDEO_FAILED_MESSAGE {
+        Some(QueuedMsg::VideoFailed { host: w.0 as u64 })
+    } else if message == VIDEO_WAITING_MESSAGE {
+        Some(QueuedMsg::VideoWaiting)
+    } else if message == VIDEO_RETIRED_MESSAGE {
+        Some(QueuedMsg::VideoRetired)
+    } else if message == VISIBILITY_MESSAGE {
+        Some(QueuedMsg::Visibility)
+    } else if message == COVERAGE_MESSAGE || message == STARTUP_HOUSEKEEPING_MESSAGE {
+        Some(QueuedMsg::Coverage)
+    } else if message == TRAY_CALLBACK {
+        Some(QueuedMsg::TrayCallback { lparam: l.0 })
+    } else if message == WM_COMMAND {
+        let id = (w.0 as u32) & 0xFFFF;
+        if (TrayAction::Open as u32..=TrayAction::MuteToggle as u32).contains(&id) {
+            Some(QueuedMsg::TrayCommand { id })
+        } else {
+            None
+        }
+    } else if message == WM_POWERBROADCAST {
+        let power = match w.0 as u32 {
+            PBT_APMSUSPEND => Some(QueuedPower::Suspend),
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => Some(QueuedPower::Resume),
+            PBT_POWERSETTINGCHANGE if l.0 != 0 => {
+                let setting = unsafe { &*(l.0 as *const POWERBROADCAST_SETTING) };
+                if setting.DataLength == 4 {
+                    let value = unsafe {
+                        std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32)
+                    };
+                    Some(QueuedPower::Setting {
+                        guid: setting.PowerSetting,
+                        value,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        power.map(QueuedMsg::Power)
+    } else if message == WM_WTSSESSION_CHANGE {
+        Some(QueuedMsg::WtsSessionChange)
+    } else if message == WM_DISPLAYCHANGE || message == WM_DPICHANGED {
+        Some(QueuedMsg::DisplayChange)
+    } else if message == WM_DEVICECHANGE {
+        Some(QueuedMsg::DeviceChange {
+            event_type: w.0 as u32,
+        })
+    } else if message == WM_QUERYENDSESSION || message == WM_ENDSESSION || message == WM_CLOSE {
+        SHUTDOWN_SIGNALED.store(true, Ordering::Release);
+        Some(QueuedMsg::Shutdown)
+    } else {
+        None
+    };
+
+    if let Some(msg) = queued {
+        let mut q = inbox().lock().unwrap();
+        if q.msgs.len() < 1024 {
+            q.msgs.push_back(msg);
+        }
+        return if message == WM_POWERBROADCAST || message == WM_QUERYENDSESSION {
+            LRESULT(1)
+        } else {
+            LRESULT(0)
+        };
+    }
+    unsafe { DefWindowProcW(hwnd, message, w, l) }
+}
+
+unsafe extern "system" fn event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+        return;
+    }
+    let wake_hwnd = {
+        let mut q = inbox().lock().unwrap();
+        if q.hwnd == 0 {
+            return;
+        }
+        if q.events.len() < 4096 {
+            q.events.push_back(QueuedWinEvent {
+                event,
+                hwnd: hwnd.0 as isize,
+                object,
+                child,
+            });
+        }
+        q.hwnd
+    };
+    let _ = unsafe { PostMessageW(Some(HWND(wake_hwnd as *mut _)), INBOX_WAKE_MESSAGE, WPARAM(0), LPARAM(0)) };
+}
+
+impl Controller {
+    fn coverage_event(&mut self, event: u32, hwnd: HWND, object: i32, child: i32) {
+        if self.shutdown {
+            return;
+        }
+        if event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+            || (object == 0
+                && (hwnd == self.foreground || hwnd == unsafe { GetForegroundWindow() }))
+        {
+            self.visibility_dirty = true;
+            let _ = unsafe {
+                PostMessageW(Some(self.window), VISIBILITY_MESSAGE, WPARAM(0), LPARAM(0))
+            };
+        }
+        if event == litewall_win::event_hooks::EVENT_OBJECT_DESTROY
+            && (hwnd == self.topology.progman
+                || hwnd == self.topology.defview
+                || hwnd == self.topology.host_parent
+                || hwnd == self.topology.wallpaper_window
+                || hwnd == self.topology.icon_owner)
+        {
+            self.request_rebuild("Explorer/host invalidated");
+            return;
+        }
+        if event == litewall_win::event_hooks::EVENT_OBJECT_REORDER
+            && (hwnd == self.topology.progman
+                || hwnd == self.topology.host_parent
+                || hwnd == self.topology.defview)
+        {
+            self.ensure_hosts_attached();
+        }
+        let mut wake = false;
+        for index in 0..self.targets.len() {
+            if !self.targets[index].dynamic {
+                continue;
+            }
+            let host = self.targets[index].host.window();
+            let action = self.targets[index].classifier.event_action(
+                event,
+                hwnd,
+                object,
+                child,
+                &self.topology,
+                host,
+            );
+            match action {
+                litewall_core::coverage::EventAction::Revoke => {
+                    self.invalidate_target(
+                        index,
+                        event == litewall_win::event_hooks::EVENT_SYSTEM_MOVESIZEEND,
+                    );
+                    wake = true;
+                }
+                litewall_core::coverage::EventAction::Discover => {
+                    self.targets[index].coalescer.discover(now_us());
+                    wake = true;
+                }
+                litewall_core::coverage::EventAction::Ignore => {}
+            }
+        }
+        if wake {
+            let _ =
+                unsafe { PostMessageW(Some(self.window), COVERAGE_MESSAGE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+fn guid_string() -> String {
+    let guid = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap_or_default();
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        guid.data1,
+        guid.data2,
+        guid.data3,
+        guid.data4[0],
+        guid.data4[1],
+        guid.data4[2],
+        guid.data4[3],
+        guid.data4[4],
+        guid.data4[5],
+        guid.data4[6],
+        guid.data4[7]
+    )
+}
+
+fn capability_message(error: &Error) -> String {
+    litewall_media::capability::describe(error)
+}
+
+fn accumulate_counters(totals: &mut Json, video: &Json) {
+    let Some(counters) = video.get("counters") else {
+        return;
+    };
+    for key in [
+        "frame_demand",
+        "presents",
+        "decoded_samples",
+        "dropped_stale",
+        "late_frames",
+        "decode_requests",
+        "loops",
+    ] {
+        let previous = totals.num_field(key).unwrap_or(0.0);
+        let add = counters.num_field(key).unwrap_or(0.0);
+        totals.set(key, previous + add);
+    }
+}
+
+trait BoundsRect {
+    fn bounds_rect(&self) -> windows::Win32::Foundation::RECT;
+}
+
+impl BoundsRect for OutputMapping {
+    fn bounds_rect(&self) -> windows::Win32::Foundation::RECT {
+        windows::Win32::Foundation::RECT {
+            left: self.bounds.left,
+            top: self.bounds.top,
+            right: self.bounds.right,
+            bottom: self.bounds.bottom,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Controller;
+
+    #[test]
+    fn gpu_recovery_backoff_caps_at_2s() {
+        assert_eq!(Controller::recovery_backoff_ms(0), 250);
+        assert_eq!(Controller::recovery_backoff_ms(1), 500);
+        assert_eq!(Controller::recovery_backoff_ms(2), 1000);
+        assert_eq!(Controller::recovery_backoff_ms(3), 2000);
+        assert_eq!(Controller::recovery_backoff_ms(10), 2000);
+    }
+
+    #[test]
+    fn resource_pressure_reason_detection_matches_memory_and_budget() {
+        assert!(Controller::is_resource_pressure_reason(
+            "system low-memory state; static poster required Win32=0"
+        ));
+        assert!(Controller::is_resource_pressure_reason(
+            "graphics budget exceeded; static poster required"
+        ));
+        assert!(Controller::is_resource_pressure_reason(
+            "Allocation Budget exceeded"
+        ));
+        assert!(Controller::is_resource_pressure_reason(
+            "Windows memory pressure notification"
+        ));
+        assert!(!Controller::is_resource_pressure_reason(
+            "video could not start"
+        ));
+        assert!(!Controller::is_resource_pressure_reason(
+            "device removed HRESULT=0x887A0005"
+        ));
+    }
+
+    #[test]
+    fn resource_retry_backoff_caps_at_30s() {
+        assert_eq!(Controller::resource_retry_backoff_secs(0), 10);
+        assert_eq!(Controller::resource_retry_backoff_secs(1), 15);
+        assert_eq!(Controller::resource_retry_backoff_secs(2), 30);
+        assert_eq!(Controller::resource_retry_backoff_secs(10), 30);
+    }
+
+    #[test]
+    fn transient_gpu_reason_detection_is_case_insensitive() {
+        assert!(Controller::is_transient_gpu_reason("gpu driver reset"));
+        assert!(Controller::is_transient_gpu_reason("Swapchain Timeout"));
+        assert!(Controller::is_transient_gpu_reason(
+            "D3D11 device removed"
+        ));
+        assert!(Controller::is_transient_gpu_reason("presenter capacity"));
+        assert!(!Controller::is_transient_gpu_reason("unsupported codec"));
+    }
+
+    #[test]
+    fn auto_recovery_delay_scales_and_caps_at_30s() {
+        assert_eq!(Controller::auto_recovery_delay(0).as_millis(), 250);
+        assert_eq!(Controller::auto_recovery_delay(1).as_millis(), 500);
+        assert_eq!(Controller::auto_recovery_delay(2).as_millis(), 1_000);
+        assert_eq!(Controller::auto_recovery_delay(3).as_millis(), 2_000);
+        assert_eq!(Controller::auto_recovery_delay(4).as_millis(), 5_000);
+        assert_eq!(Controller::auto_recovery_delay(5).as_millis(), 10_000);
+        assert_eq!(Controller::auto_recovery_delay(6).as_millis(), 30_000);
+        assert_eq!(Controller::auto_recovery_delay(20).as_millis(), 30_000);
+    }
+
+    #[test]
+    fn terminal_media_reason_only_blocks_unrecoverable_errors() {
+        assert!(Controller::is_terminal_media_reason(
+            "Choose an existing local media file"
+        ));
+        assert!(Controller::is_terminal_media_reason(
+            "HDR / 10-bit video is unsupported"
+        ));
+        assert!(Controller::is_terminal_media_reason(
+            "Unsupported decoded format change"
+        ));
+        assert!(!Controller::is_terminal_media_reason(
+            "visible media read timeout"
+        ));
+        assert!(!Controller::is_terminal_media_reason(
+            "targeted poster/host attachment: host: mapped host behind icons"
+        ));
+        assert!(!Controller::is_terminal_media_reason(
+            "bounded loop seek HRESULT=3221225477"
+        ));
+    }
+}

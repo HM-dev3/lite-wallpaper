@@ -1,0 +1,576 @@
+use crate::json::Json;
+use crate::settings::PlaybackSettings;
+use crate::{Error, Result};
+
+pub const MESSAGE_LIMIT: usize = 65536;
+
+pub fn field(object: &Json, key: &str, fallback: &str) -> Result<String> {
+    match object.get(key) {
+        None => Ok(fallback.to_string()),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| Error::new(format!("invalid string {key}")))?;
+            if text.len() > 4096 || text.contains('\0') || !is_valid_utf8(text) {
+                return Err(Error::new(format!("invalid string {key}")));
+            }
+            Ok(text.to_string())
+        }
+    }
+}
+
+pub fn optional_string(object: &Json, key: &str) -> Result<String> {
+    field(object, key, "")
+}
+
+pub fn keys(object: &Json, allowed: &[&str]) -> Result<()> {
+    let map = object
+        .as_object()
+        .ok_or_else(|| Error::new("expected object"))?;
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::new(format!("unknown field {key}")));
+        }
+    }
+    Ok(())
+}
+
+pub const MAX_ASSIGNMENTS: usize = 8;
+
+pub fn fit_valid(fit: &str) -> Result<()> {
+    if !matches!(fit, "fill" | "fit" | "stretch" | "center") {
+        return Err(Error::new("fit must be fill, fit, stretch or center"));
+    }
+    Ok(())
+}
+
+pub fn monitor_mode_valid(mode: &str) -> Result<()> {
+    if !matches!(mode, "per-monitor" | "duplicate" | "span") {
+        return Err(Error::new(
+            "monitor_mode must be per-monitor, duplicate or span",
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_utf8(text: &str) -> bool {
+    // String input is always valid UTF-8 in Rust; reject lossy content that the
+    // previous wide-character conversion would have refused.
+    !text.contains('\u{FFFD}')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputAssignment {
+    pub monitor: String,
+    pub path: String,
+    pub poster: String,
+    pub fit: String,
+    pub playlist: String,
+    pub identity: String,
+    pub settings: PlaybackSettings,
+    pub playlist_index: usize,
+}
+
+impl Default for OutputAssignment {
+    fn default() -> Self {
+        Self {
+            monitor: String::new(),
+            path: String::new(),
+            poster: String::new(),
+            fit: "fill".into(),
+            playlist: String::new(),
+            identity: String::new(),
+            settings: PlaybackSettings::default(),
+            playlist_index: 0,
+        }
+    }
+}
+
+impl OutputAssignment {
+    pub fn json(&self) -> Json {
+        let mut value = Json::object();
+        value
+            .set("monitor", self.monitor.clone())
+            .set("path", self.path.clone())
+            .set("poster", self.poster.clone())
+            .set("fit", self.fit.clone())
+            .set("settings", self.settings.json())
+            .set("playlist", self.playlist.clone())
+            .set("playlist_index", self.playlist_index as f64);
+        if !self.identity.is_empty() {
+            value.set("identity", self.identity.clone());
+        }
+        value
+    }
+
+    pub fn parse(value: &Json) -> Result<Self> {
+        keys(
+            value,
+            &[
+                "monitor",
+                "path",
+                "poster",
+                "fit",
+                "settings",
+                "playlist",
+                "playlist_index",
+                "identity",
+            ],
+        )?;
+        let mut assignment = OutputAssignment {
+            identity: field(value, "identity", "")?,
+            monitor: field(value, "monitor", "")?,
+            path: field(value, "path", "")?,
+            poster: field(value, "poster", "")?,
+            fit: field(value, "fit", "fill")?,
+            playlist: field(value, "playlist", "")?,
+            ..Default::default()
+        };
+        fit_valid(&assignment.fit)?;
+        if let Some(settings) = value.get("settings") {
+            assignment.settings = PlaybackSettings::parse(settings)?;
+        }
+        if let Some(index) = value.get("playlist_index") {
+            let number = index.as_f64().ok_or_else(|| Error::new("Playlist index"))?;
+            if !(0.0..64.0).contains(&number) || number != number.floor() {
+                return Err(Error::new("Playlist index"));
+            }
+            assignment.playlist_index = number as usize;
+        }
+        if assignment.monitor.is_empty()
+            || assignment.path.is_empty()
+            || assignment.poster.is_empty()
+        {
+            return Err(Error::new("Output assignment identity/source/poster"));
+        }
+        Ok(assignment)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub kind: String,
+    pub path: String,
+    pub poster: String,
+    pub fit: String,
+    pub monitor_mode: String,
+    pub output: String,
+    pub settings: PlaybackSettings,
+    pub assignments: Vec<OutputAssignment>,
+    pub active: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            kind: "none".into(),
+            path: String::new(),
+            poster: String::new(),
+            fit: "fill".into(),
+            monitor_mode: "per-monitor".into(),
+            output: String::new(),
+            settings: PlaybackSettings::default(),
+            assignments: Vec::new(),
+            active: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn assignment(&self, monitor: &str) -> OutputAssignment {
+        if let Some(found) = self.assignments.iter().find(|a| a.monitor == monitor) {
+            return found.clone();
+        }
+        OutputAssignment {
+            monitor: monitor.to_string(),
+            path: self.path.clone(),
+            poster: self.poster.clone(),
+            fit: self.fit.clone(),
+            playlist: String::new(),
+            identity: String::new(),
+            settings: self.settings.clone(),
+            playlist_index: 0,
+        }
+    }
+
+    pub fn json(&self) -> Json {
+        let mut value = Json::object();
+        value
+            .set("schema", 1)
+            .set("type", self.kind.clone())
+            .set("path", self.path.clone())
+            .set("poster", self.poster.clone())
+            .set("fit", self.fit.clone())
+            .set("monitor_mode", self.monitor_mode.clone());
+        if !self.output.is_empty() {
+            value.set("output", self.output.clone());
+        }
+        value
+            .set("settings", self.settings.json())
+            .set("active", self.active);
+        if !self.assignments.is_empty() {
+            let mut assignments = Json::array();
+            for assignment in &self.assignments {
+                assignments.push(assignment.json());
+            }
+            value.set("assignments", assignments);
+        }
+        value
+    }
+
+    pub fn parse(value: &Json) -> Result<Self> {
+        keys(
+            value,
+            &[
+                "schema",
+                "type",
+                "path",
+                "poster",
+                "fit",
+                "monitor_mode",
+                "output",
+                "settings",
+                "assignments",
+                "active",
+            ],
+        )?;
+        let schema = value
+            .get("schema")
+            .and_then(Json::as_f64)
+            .ok_or_else(|| Error::new("unsupported config schema"))?;
+        if schema != 1.0 {
+            return Err(Error::new("unsupported config schema"));
+        }
+        let mut config = Config {
+            kind: field(value, "type", "")?,
+            path: field(value, "path", "")?,
+            poster: field(value, "poster", "")?,
+            output: field(value, "output", "")?,
+            fit: field(value, "fit", "fill")?,
+            monitor_mode: field(value, "monitor_mode", "per-monitor")?,
+            ..Default::default()
+        };
+        fit_valid(&config.fit)?;
+        monitor_mode_valid(&config.monitor_mode)?;
+        if let Some(settings) = value.get("settings") {
+            config.settings = PlaybackSettings::parse(settings)?;
+        }
+        if let Some(active) = value.get("active") {
+            config.active = active
+                .as_bool()
+                .ok_or_else(|| Error::new("Active selection flag"))?;
+        }
+        if let Some(assignments) = value.get("assignments") {
+            let array = assignments
+                .as_array()
+                .ok_or_else(|| Error::new("Output assignment bound"))?;
+            if array.len() > MAX_ASSIGNMENTS {
+                return Err(Error::new("Output assignment bound"));
+            }
+            let mut monitors = std::collections::BTreeSet::new();
+            for item in array {
+                let assignment = OutputAssignment::parse(item)?;
+                if !monitors.insert(assignment.monitor.clone()) {
+                    return Err(Error::new("Duplicate output assignment"));
+                }
+                config.assignments.push(assignment);
+            }
+        }
+        if !matches!(config.kind.as_str(), "none" | "image" | "gif" | "video") {
+            return Err(Error::new("unsupported wallpaper type"));
+        }
+        if config.kind != "none" && config.path.is_empty() {
+            return Err(Error::new("path required"));
+        }
+        if config.kind == "video" && config.poster.is_empty() {
+            return Err(Error::new("video poster required"));
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Command {
+    pub verb: String,
+    pub path: String,
+    pub poster: String,
+    pub fit: String,
+    pub monitor_mode: String,
+    pub inject: String,
+    pub output: String,
+    pub identity: String,
+    pub run_for: u32,
+    pub settings: PlaybackSettings,
+    pub assignments: Vec<OutputAssignment>,
+    pub playlist: String,
+    pub direction: i32,
+    pub fix_fit: bool,
+}
+
+impl Default for Command {
+    fn default() -> Self {
+        Self {
+            verb: "status".into(),
+            path: String::new(),
+            poster: String::new(),
+            fit: "fill".into(),
+            monitor_mode: String::new(),
+            inject: String::new(),
+            output: String::new(),
+            identity: String::new(),
+            run_for: 0,
+            settings: PlaybackSettings::default(),
+            assignments: Vec::new(),
+            playlist: String::new(),
+            direction: 1,
+            fix_fit: false,
+        }
+    }
+}
+
+impl Command {
+    pub fn json(&self) -> Json {
+        let mut value = Json::object();
+        value
+            .set("command", self.verb.clone())
+            .set("path", self.path.clone())
+            .set("poster", self.poster.clone())
+            .set("fit", self.fit.clone())
+            .set("run_for", f64::from(self.run_for))
+            .set("inject", self.inject.clone());
+        if !self.monitor_mode.is_empty() {
+            value.set("monitor_mode", self.monitor_mode.clone());
+        }
+        if !self.output.is_empty() {
+            value.set("output", self.output.clone());
+        }
+        if !self.identity.is_empty() {
+            value.set("identity", self.identity.clone());
+        }
+        if self.verb == "settings" || self.verb == "set-video" {
+            value.set("settings", self.settings.json());
+        }
+        if self.verb == "assign" {
+            let mut assignments = Json::array();
+            for assignment in &self.assignments {
+                assignments.push(assignment.json());
+            }
+            value.set("assignments", assignments);
+        }
+        if !self.playlist.is_empty() {
+            value.set("playlist", self.playlist.clone());
+        }
+        if self.fix_fit {
+            value.set("fix_fit", true);
+        }
+        value
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.is_empty() || raw.len() > MESSAGE_LIMIT {
+            return Err(Error::new("command size limit"));
+        }
+        let value = Json::parse(raw)
+            .map_err(|error| Error::new(format!("invalid JSON command: {error}")))?;
+        keys(
+            &value,
+            &[
+                "command",
+                "path",
+                "poster",
+                "fit",
+                "monitor_mode",
+                "run_for",
+                "inject",
+                "output",
+                "identity",
+                "settings",
+                "assignments",
+                "playlist",
+                "fix_fit",
+            ],
+        )?;
+        let mut command = Command {
+            verb: field(&value, "command", "")?,
+            path: field(&value, "path", "")?,
+            poster: field(&value, "poster", "")?,
+            fit: field(&value, "fit", "fill")?,
+            monitor_mode: field(&value, "monitor_mode", "")?,
+            inject: field(&value, "inject", "")?,
+            output: field(&value, "output", "")?,
+            identity: field(&value, "identity", "")?,
+            playlist: field(&value, "playlist", "")?,
+            ..Default::default()
+        };
+        fit_valid(&command.fit)?;
+        if !command.monitor_mode.is_empty() {
+            monitor_mode_valid(&command.monitor_mode)?;
+        }
+        if let Some(fix) = value.get("fix_fit") {
+            command.fix_fit = fix
+                .as_bool()
+                .ok_or_else(|| Error::new("invalid fix_fit flag"))?;
+        }
+        if let Some(settings) = value.get("settings") {
+            command.settings = PlaybackSettings::parse(settings)?;
+        }
+        if let Some(assignments) = value.get("assignments") {
+            let array = assignments
+                .as_array()
+                .ok_or_else(|| Error::new("Output assignment bound"))?;
+            if array.len() > MAX_ASSIGNMENTS {
+                return Err(Error::new("Output assignment bound"));
+            }
+            let mut monitors = std::collections::BTreeSet::new();
+            for item in array {
+                let assignment = OutputAssignment::parse(item)?;
+                if !monitors.insert(assignment.monitor.clone()) {
+                    return Err(Error::new("Duplicate output assignment"));
+                }
+                command.assignments.push(assignment);
+            }
+        }
+        if command.verb == "assign" && command.assignments.is_empty() {
+            return Err(Error::new("Assignments required"));
+        }
+        const VERBS: [&str; 19] = [
+            "assign",
+            "autostart",
+            "playlist",
+            "next",
+            "previous",
+            "set-video",
+            "set-image",
+            "set-gif",
+            "fit",
+            "monitor-mode",
+            "settings",
+            "pause",
+            "resume",
+            "stop",
+            "restore",
+            "status",
+            "diagnostics",
+            "start",
+            "help",
+        ];
+        if !VERBS.contains(&command.verb.as_str()) && command.verb != "fix-fit" {
+            return Err(Error::new("unknown command"));
+        }
+        if command.verb == "monitor-mode" && command.monitor_mode.is_empty() {
+            return Err(Error::new("monitor_mode required"));
+        }
+        if let Some(limit) = value.get("run_for") {
+            let number = limit
+                .as_f64()
+                .ok_or_else(|| Error::new("invalid bounded duration"))?;
+            if !(0.0..=3600.0).contains(&number) || number != number.floor() {
+                return Err(Error::new("invalid bounded duration"));
+            }
+            command.run_for = number as u32;
+        }
+        if matches!(
+            command.verb.as_str(),
+            "set-video" | "set-image" | "set-gif"
+        ) && command.path.is_empty()
+        {
+            return Err(Error::new("asset required"));
+        }
+        if command.verb == "set-video" && command.poster.is_empty() {
+            return Err(Error::new("select a representative --poster image"));
+        }
+        if !command.inject.is_empty() {
+            return Err(Error::new("test injections disabled in production build"));
+        }
+        Ok(command)
+    }
+}
+
+/// Parses the runtime command line into a command document. File-backed options
+/// use the supplied reader so the core crate stays independent of the file system.
+pub fn command_from_args(
+    args: &[String],
+    mut read: impl FnMut(&str) -> Result<Json>,
+) -> Result<Command> {
+    let mut command = Command::default();
+    let mut verb_seen = false;
+    let mut fit_seen = false;
+    let mut index = 0;
+    while index < args.len() {
+        let key = args[index].clone();
+        let value = |index: &mut usize| -> Result<String> {
+            *index += 1;
+            args.get(*index)
+                .cloned()
+                .ok_or_else(|| Error::new(format!("missing value for {key}")))
+        };
+        if key == "--assign-file" {
+            if verb_seen {
+                return Err(Error::new("one command required"));
+            }
+            verb_seen = true;
+            command.verb = "assign".into();
+            let file = value(&mut index)?;
+            let parsed = read(&file)?;
+            let array = parsed
+                .as_array()
+                .ok_or_else(|| Error::new("Assignment file array"))?;
+            for item in array {
+                command.assignments.push(OutputAssignment::parse(item)?);
+            }
+        } else if key == "--playlist-id" {
+            command.playlist = value(&mut index)?;
+        } else if key == "--poster" {
+            command.poster = value(&mut index)?;
+        } else if key == "--fit" {
+            command.fit = value(&mut index)?;
+            fit_seen = true;
+        } else if key == "--monitor-mode" {
+            command.monitor_mode = value(&mut index)?;
+        } else if key == "--fix-fit" {
+            if !verb_seen {
+                command.verb = "fix-fit".into();
+                verb_seen = true;
+            } else {
+                command.fix_fit = true;
+            }
+        } else if key == "--inject" {
+            command.inject = value(&mut index)?;
+        } else if key == "--output" {
+            command.output = value(&mut index)?;
+        } else if key == "--identity" {
+            command.identity = value(&mut index)?;
+        } else if key == "--settings-file" {
+            let file = value(&mut index)?;
+            command.settings = PlaybackSettings::parse(&read(&file)?)?;
+        } else if key == "--run-for" {
+            let text = value(&mut index)?;
+            let number: u32 = text.parse().map_err(|_| Error::new("invalid duration"))?;
+            if number > 3600 || text.starts_with('-') || text.is_empty() {
+                return Err(Error::new("invalid duration"));
+            }
+            command.run_for = number;
+        } else {
+            if verb_seen || !key.starts_with("--") {
+                return Err(Error::new("one command required"));
+            }
+            command.verb = key[2..].to_string();
+            verb_seen = true;
+            if matches!(
+                command.verb.as_str(),
+                "set-video" | "set-image" | "set-gif"
+            ) {
+                command.path = value(&mut index)?;
+            }
+        }
+        index += 1;
+    }
+    if !verb_seen {
+        if !command.monitor_mode.is_empty() {
+            command.verb = "monitor-mode".into();
+        } else if fit_seen {
+            command.verb = "fit".into();
+        }
+    }
+    Command::parse(&command.json().dump())
+}

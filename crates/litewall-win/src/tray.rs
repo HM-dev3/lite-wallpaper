@@ -1,0 +1,219 @@
+//! Runtime-owned notification-area icon and context menu.
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    NOTIFYICON_VERSION_4,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+    TrackPopupMenuEx, MF_GRAYED, MF_SEPARATOR, MF_STRING, WM_NULL,
+};
+
+pub const TRAY_CALLBACK: u32 = 0x8000 + 61;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Action {
+    Open = 41001,
+    PauseResume = 41002,
+    Next = 41003,
+    Previous = 41004,
+    Restore = 41005,
+    Exit = 41006,
+    MuteToggle = 41007,
+}
+
+pub struct RuntimeTray {
+    icon: NOTIFYICONDATAW,
+    instance: Option<HINSTANCE>,
+    registered: bool,
+    registrations: u32,
+}
+
+impl Default for RuntimeTray {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn set_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
+    icon.szTip = [0; 128];
+    for (index, unit) in text.encode_utf16().take(127).enumerate() {
+        icon.szTip[index] = unit;
+    }
+}
+
+impl RuntimeTray {
+    pub fn new() -> Self {
+        Self {
+            icon: NOTIFYICONDATAW::default(),
+            instance: None,
+            registered: false,
+            registrations: 0,
+        }
+    }
+
+    pub fn attach(&mut self, window: HWND, instance: HINSTANCE) {
+        self.instance = Some(instance);
+        self.icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        self.icon.hWnd = window;
+        self.icon.uID = 1;
+        self.icon.uFlags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(
+            NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0 | NIF_SHOWTIP.0,
+        );
+        self.icon.uCallbackMessage = TRAY_CALLBACK;
+        self.icon.hIcon = crate::icon::load_app_icons(instance).1;
+        set_tip(&mut self.icon, "Lite Wallpaper \u{00b7} Open controls");
+        self.recreate();
+    }
+
+    pub fn recreate(&mut self) {
+        if self.icon.hWnd.0.is_null() {
+            return;
+        }
+        if self.registered {
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon);
+            }
+        }
+        self.registered = unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) }.as_bool();
+        if self.registered {
+            self.registrations += 1;
+            self.icon.Anonymous = NOTIFYICONDATAW_0 {
+                uVersion: NOTIFYICON_VERSION_4,
+            };
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &self.icon);
+            }
+        }
+    }
+
+    pub fn remove(&mut self) {
+        if !self.icon.hWnd.0.is_null() {
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon);
+            }
+        }
+        self.registered = false;
+        self.icon.hWnd = HWND::default();
+    }
+
+    pub fn tooltip(&mut self, paused: bool) {
+        if !self.registered {
+            return;
+        }
+        set_tip(
+            &mut self.icon,
+            if paused {
+                "Lite Wallpaper \u{00b7} Paused"
+            } else {
+                "Lite Wallpaper \u{00b7} Open controls"
+            },
+        );
+        self.icon.uFlags =
+            windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(NIF_TIP.0 | NIF_SHOWTIP.0);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.icon);
+        }
+        self.icon.uFlags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(
+            NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0 | NIF_SHOWTIP.0,
+        );
+    }
+
+    pub fn menu(&mut self, paused: bool, muted: bool, playlist: bool) -> u32 {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return 0;
+        };
+        let add = |text: &str, id: Action, enabled: bool| {
+            let wide = crate::strings::to_wide(text);
+            let flags = if enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let _ = unsafe {
+                AppendMenuW(
+                    menu,
+                    flags,
+                    id as usize,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                )
+            };
+        };
+        add("Open Lite Wallpaper", Action::Open, true);
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null()) };
+        add(
+            if paused { "Resume" } else { "Pause" },
+            Action::PauseResume,
+            true,
+        );
+        add(
+            if muted { "Unmute audio" } else { "Mute audio" },
+            Action::MuteToggle,
+            true,
+        );
+        add("Next wallpaper", Action::Next, playlist);
+        add("Previous wallpaper", Action::Previous, playlist);
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null()) };
+        add("Stop && restore", Action::Restore, true);
+        add("Exit Lite Wallpaper", Action::Exit, true);
+        let mut point = windows::Win32::Foundation::POINT::default();
+        let _ = unsafe { GetCursorPos(&mut point) };
+        unsafe {
+            let _ = SetForegroundWindow(self.icon.hWnd);
+        }
+        let command = unsafe {
+            TrackPopupMenuEx(
+                menu,
+                0x0100 | 0x0080 | 0x0002, // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+                point.x,
+                point.y,
+                self.icon.hWnd,
+                None,
+            )
+        };
+        unsafe {
+            let _ = PostMessageW(Some(self.icon.hWnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+        }
+        command.0 as u32
+    }
+
+    pub fn registered(&self) -> bool {
+        self.registered
+    }
+
+    pub fn registrations(&self) -> u32 {
+        self.registrations
+    }
+
+    pub fn window(&self) -> HWND {
+        self.icon.hWnd
+    }
+
+    pub fn instance(&self) -> Option<HINSTANCE> {
+        self.instance
+    }
+}
+
+impl Drop for RuntimeTray {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+pub fn is_open_event(lparam: LPARAM) -> bool {
+    let event = (lparam.0 as u32) & 0xFFFF;
+    event == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
+        || event == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK
+        || event == NIN_SELECT
+        || event == 1025 // NIN_KEYSELECT
+}
+
+pub fn is_menu_event(lparam: LPARAM) -> bool {
+    let event = (lparam.0 as u32) & 0xFFFF;
+    event == windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
+        || event == windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP
+}

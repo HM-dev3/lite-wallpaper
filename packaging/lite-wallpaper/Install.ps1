@@ -1,0 +1,234 @@
+param(
+    [switch]$NoLaunch,
+    [string]$InstallDir = '',
+    [switch]$DesktopShortcut,
+    [switch]$NoStartMenuShortcut,
+    [string]$StartWithWindows = ''
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System;
+using System.IO;
+using System.Text;
+public static class LiteInstallContext {
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+ public static extern int GetCurrentPackageFullName(ref uint length, System.Text.StringBuilder name);
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ static extern IntPtr CreateFile(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ static extern uint GetFinalPathNameByHandle(IntPtr handle, StringBuilder path, uint length, uint flags);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+ public static void VerifyDirectory(string path) {
+  if(!Directory.Exists(path)) return;
+  string probe=Path.Combine(path,".lite-install-check-"+Guid.NewGuid().ToString("N"));
+  IntPtr handle=CreateFile(probe,0xC0010080,7,IntPtr.Zero,1,0x04000100,IntPtr.Zero);
+  if(handle==new IntPtr(-1)) throw new IOException("Cannot verify installation directory: " + path);
+  var buffer=new StringBuilder(32768);
+  try {
+   uint size=GetFinalPathNameByHandle(handle,buffer,32768,0);
+   if(size==0 || size>=32768) throw new IOException("Cannot resolve installation directory");
+   string actual=buffer.ToString();if(actual.StartsWith(@"\\?\")) actual=actual.Substring(4);
+   if(!String.Equals(actual,Path.GetFullPath(probe),StringComparison.OrdinalIgnoreCase))
+    throw new IOException("Redirected AppData: run Install.cmd from Windows File Explorer");
+  } finally {CloseHandle(handle);}
+ }
+ public static void VerifyWritable(string path) {
+  Directory.CreateDirectory(path);
+  string probe=Path.Combine(path,".lite-install-write-"+Guid.NewGuid().ToString("N"));
+  IntPtr handle=CreateFile(probe,0xC0010080,7,IntPtr.Zero,1,0x04000100,IntPtr.Zero);
+  if(handle==new IntPtr(-1)) throw new IOException("Cannot write to installation directory: " + path);
+  CloseHandle(handle);
+ }
+ [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+ static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, string dwItem2);
+ [DllImport("shell32.dll")]
+ static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+ public static void RefreshShellIcons(string[] paths) {
+  if (paths != null) {
+   foreach (string path in paths) {
+    if (!String.IsNullOrWhiteSpace(path)) {
+     SHChangeNotify(0x00002000, 0x1005, path, null);
+    }
+   }
+  }
+  SHChangeNotify(0x08000000, 0x1000, IntPtr.Zero, IntPtr.Zero);
+ }
+}
+'@
+[uint32]$packageLength = 0
+if ([LiteInstallContext]::GetCurrentPackageFullName([ref]$packageLength, $null) -ne 15700) {
+    throw 'Run Install.cmd from Windows File Explorer. This packaged launcher redirects AppData; installing here would create a private copy invisible to Windows login.'
+}
+$source = $PSScriptRoot
+. (Join-Path $source 'StartupTask.ps1')
+
+$installRegistration = Get-ItemProperty -LiteralPath 'HKCU:\Software\LiteWallpaper' -ErrorAction SilentlyContinue
+$installProperty = if ($installRegistration) { $installRegistration.PSObject.Properties['InstallPath'] } else { $null }
+$priorInstall = if ($installProperty) { [string]$installProperty.Value } else { '' }
+
+$rawDest = $InstallDir.Trim()
+if ($rawDest) {
+    $trimmedDest = $rawDest.TrimEnd('\', '/')
+    if (-not $trimmedDest -or $trimmedDest -match '^[A-Za-z]:$') {
+        throw 'Choose a subfolder inside a drive instead of a drive root.'
+    }
+    if ($trimmedDest.StartsWith('\\')) {
+        throw 'Choose a local installation folder rather than a network UNC path.'
+    }
+    $destination = [IO.Path]::GetFullPath($trimmedDest)
+} elseif ($priorInstall -and -not [string]::IsNullOrWhiteSpace($priorInstall)) {
+    $destination = [IO.Path]::GetFullPath($priorInstall.Trim().TrimEnd('\', '/'))
+} else {
+    $destination = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\LiteWallpaper'))
+}
+
+$winDir = [IO.Path]::GetFullPath($env:WINDIR).TrimEnd('\')
+$rootPath = ([IO.Path]::GetPathRoot($destination) + '').TrimEnd('\')
+if ($destination.TrimEnd('\') -ieq $rootPath) {
+    throw 'Choose a dedicated installation folder rather than a drive root.'
+}
+if ($destination.TrimEnd('\') -ieq $winDir -or $destination.StartsWith($winDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Choose a user folder outside the Windows directory.'
+}
+if ([IO.Path]::GetFullPath($source).TrimEnd('\') -ieq $destination.TrimEnd('\')) {
+    throw 'Run installer from outside the target installation directory.'
+}
+
+[LiteInstallContext]::VerifyDirectory($env:LOCALAPPDATA)
+[LiteInstallContext]::VerifyDirectory((Join-Path $env:LOCALAPPDATA 'LiteWallpaper'))
+$appDataFull = [IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\')
+if ($destination.StartsWith($appDataFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    [LiteInstallContext]::VerifyDirectory((Join-Path $env:LOCALAPPDATA 'Programs'))
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    [LiteInstallContext]::VerifyDirectory($destination)
+} else {
+    [LiteInstallContext]::VerifyWritable($destination)
+}
+
+$manifest = Get-Content -LiteralPath (Join-Path $source 'package.json') -Raw | ConvertFrom-Json
+foreach ($file in $manifest.files) {
+    if ([IO.Path]::GetFileName($file.name) -ne $file.name) { throw 'Invalid package file name' }
+    if ((Get-FileHash -LiteralPath (Join-Path $source $file.name) -Algorithm SHA256).Hash -ne $file.sha256) { throw "Package verification failed: $($file.name)" }
+}
+
+$installedUi = Join-Path $destination 'LiteWallpaper.exe'
+if (Get-Process LiteWallpaper -ErrorAction SilentlyContinue) {
+    throw 'Close the Lite Wallpaper window, then run installation again'
+}
+
+$startupEnabled = Get-LiteStartupEnabled
+$configFile = Join-Path $env:LOCALAPPDATA 'LiteWallpaper\config.json'
+$selectionFile = Join-Path $env:LOCALAPPDATA 'LiteWallpaper\selection.json'
+$emptyStore = -not @('config.json', 'selection.json', 'Library\library.json', 'playlists.json' | Where-Object { Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA ('LiteWallpaper\' + $_)) }).Count -and -not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'QuietWall\config.json'))
+$freshInstall = -not $priorInstall -and $emptyStore
+if ($freshInstall) { $startupEnabled = $true }
+if ($StartWithWindows -ieq 'true') {
+    $startupEnabled = $true
+} elseif ($StartWithWindows -ieq 'false') {
+    $startupEnabled = $false
+}
+
+$wasActive = $false
+if (Test-Path $configFile) {
+    $prior = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
+    $wasActive = $prior.active -eq $true
+}
+$old = Join-Path $destination 'LiteWallpaper.Runtime.exe'
+$owners = @(Get-Process LiteWallpaper.Runtime, LiteWallpaperRuntime -ErrorAction SilentlyContinue)
+if ($owners.Count) {
+    $client = Start-Process -FilePath (Join-Path $source 'LiteWallpaper.Runtime.exe') -ArgumentList '--restore' -WindowStyle Hidden -PassThru
+    if (-not $client.WaitForExit(15000) -or $client.ExitCode -ne 0) { throw 'Stop/restore the current wallpaper before updating' }
+    foreach ($owner in $owners) {
+        if (-not $owner.WaitForExit(15000)) { throw 'Runtime did not stop; try Stop in the control app' }
+    }
+}
+
+New-Item -ItemType Directory -Path $destination -Force | Out-Null
+foreach ($file in $manifest.files) {
+    Copy-Item -LiteralPath (Join-Path $source $file.name) -Destination (Join-Path $destination $file.name) -Force
+}
+foreach ($name in @('package.json', 'Install.ps1', 'Install.cmd', 'Uninstall.ps1', 'Uninstall.cmd', 'StartupTask.ps1', 'README.txt', 'build-identity.json')) {
+    Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $destination $name) -Force
+}
+
+$destFull = [IO.Path]::GetFullPath($destination)
+New-Item -Path 'HKCU:\Software\LiteWallpaper' -Force | Out-Null
+Set-ItemProperty -LiteralPath 'HKCU:\Software\LiteWallpaper' -Name 'InstallPath' -Value $destFull
+
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Lite Wallpaper'
+New-Item -Path $uninstallKey -Force | Out-Null
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayName' -Value 'Lite Wallpaper'
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayVersion' -Value $manifest.version
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'InstallLocation' -Value $destFull
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'UninstallString' -Value ('"{0}"' -f (Join-Path $destFull 'Uninstall.cmd'))
+Set-ItemProperty -LiteralPath $uninstallKey -Name 'DisplayIcon' -Value ($installedUi + ',0')
+New-ItemProperty -LiteralPath $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -LiteralPath $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
+$installedBytes = @($manifest.files | ForEach-Object { $_.bytes } | Measure-Object -Sum).Sum
+if ($installedBytes -gt 0) {
+    New-ItemProperty -LiteralPath $uninstallKey -Name 'EstimatedSize' -Value ([int]($installedBytes / 1KB)) -PropertyType DWord -Force | Out-Null
+}
+$identityFile = Join-Path $source 'build-identity.json'
+if (Test-Path -LiteralPath $identityFile) {
+    $identityInfo = Get-Content -LiteralPath $identityFile -Raw | ConvertFrom-Json
+    if ($identityInfo.author -and $identityInfo.author -ne 'Not configured') {
+        Set-ItemProperty -LiteralPath $uninstallKey -Name 'Publisher' -Value $identityInfo.author
+    }
+}
+
+$shell = New-Object -ComObject WScript.Shell
+$refreshTargets = [System.Collections.Generic.List[string]]::new()
+$refreshTargets.Add($destFull)
+$refreshTargets.Add($installedUi)
+$refreshTargets.Add($old)
+if (-not $NoStartMenuShortcut) {
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Lite Wallpaper.lnk'
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = $installedUi
+    $link.WorkingDirectory = $destFull
+    $link.IconLocation = $installedUi + ',0'
+    $link.Description = 'Lite Wallpaper native controls'
+    $link.Save()
+    $refreshTargets.Add($shortcut)
+}
+if ($DesktopShortcut) {
+    $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Lite Wallpaper.lnk'
+    $dlink = $shell.CreateShortcut($desktopLnk)
+    $dlink.TargetPath = $installedUi
+    $dlink.WorkingDirectory = $destFull
+    $dlink.IconLocation = $installedUi + ',0'
+    $dlink.Description = 'Lite Wallpaper native controls'
+    $dlink.Save()
+    $refreshTargets.Add($desktopLnk)
+}
+try {
+    [LiteInstallContext]::RefreshShellIcons($refreshTargets.ToArray())
+    $ie4uinit = Join-Path $env:SystemRoot 'System32\ie4uinit.exe'
+    if (Test-Path -LiteralPath $ie4uinit) {
+        $refreshProc = Start-Process -FilePath $ie4uinit -ArgumentList '-show' -WindowStyle Hidden -PassThru
+        if ($refreshProc) { [void]$refreshProc.WaitForExit(5000) }
+    }
+} catch { }
+
+Write-Host "Installed Lite Wallpaper in $destFull"
+if ($emptyStore) {
+    New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($selectionFile)) -Force | Out-Null
+    $initial = @{ schema = 1; defaults_version = 1; optimizer_preset = 'efficient'; path = ''; output = 'primary'; fit = 'fill'; drafts = @() }
+    [IO.File]::WriteAllText($selectionFile, ($initial | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+}
+if ($startupEnabled) {
+    Set-LiteStartupTask $old
+} elseif ($StartWithWindows -ieq 'false') {
+    Remove-LiteStartupTask ''
+}
+
+if ($wasActive -and (Test-Path $configFile)) {
+    $saved = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
+    $saved.active = $true
+    $tmpConfig = "$configFile.$PID.pending"
+    [IO.File]::WriteAllText($tmpConfig, ($saved | ConvertTo-Json -Depth 16 -Compress), [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $tmpConfig -Destination $configFile -Force
+}
+Write-Host 'Installation complete. Your library, settings and playlists were preserved.'
+if (-not $NoLaunch) { Start-Process -FilePath $installedUi }

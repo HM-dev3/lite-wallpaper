@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/litewall-core",
+    "crates/litewall-win",
+    "crates/litewall-media",
+    "crates/litewall-runtime",
+    "crates/litewall-ui",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = ""
+authors = ["Hasib (@HM-dev3)"]
+
+[workspace.dependencies]
+litewall-core = { path = "crates/litewall-core" }
+litewall-win = { path = "crates/litewall-win" }
+litewall-media = { path = "crates/litewall-media" }
+windows = { version = "0.62.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.release.package."*"]
+opt-level = 3
+
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"

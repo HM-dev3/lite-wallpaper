@@ -1,0 +1,50 @@
+name: Windows CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-and-test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy lint check
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        shell: pwsh
+        run: cargo test --workspace
+      - name: Build static-CRT Release binaries
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --workspace
+      - name: Package and installer consistency
+        shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE/target/ci-package"
+          ./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/LiteWallpaper-ci" -Version '2.0.0'
+          $zip = Join-Path $out 'LiteWallpaper-ci-windows-x64.zip'
+          ./tools/lite-wallpaper/build-setup.ps1 -PackageZip $zip -OutputExe "$out/LiteWallpaper-ci-Setup.exe"
+          ./tools/lite-wallpaper/check-package.ps1 -PackageZip $zip -SetupExe "$out/LiteWallpaper-ci-Setup.exe" -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion '2.0.0'
+          if ($LASTEXITCODE) { throw 'Package integrity check failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-package
+          if-no-files-found: warn
+          path: |
+            target/ci-package/*.zip
+            target/ci-package/*.exe
+            target/ci-package/LiteWallpaper-ci/build-identity.json

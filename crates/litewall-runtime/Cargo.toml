@@ -1,0 +1,40 @@
+[package]
+name = "litewall-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "LiteWallpaperRuntime"
+path = "src/main.rs"
+
+[dependencies]
+litewall-core = { workspace = true, features = ["windows-errors"] }
+litewall-win = { workspace = true }
+litewall-media = { workspace = true }
+windows = { workspace = true, features = [
+  "std",
+  "Win32_Foundation",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Power",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0.11"
+
+[lints]
+workspace = true

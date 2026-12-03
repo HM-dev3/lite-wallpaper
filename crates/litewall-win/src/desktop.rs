@@ -1,0 +1,1042 @@
+//! Explorer desktop topology, the wallpaper host window and foreground
+//! geometry. One finite inspection per native event; no polling.
+
+use crate::error::{hr, require};
+use crate::strings::{eq_ignore_case, to_utf8_lossy, to_wide};
+use litewall_core::coverage::Rect;
+use litewall_core::host::foreground_geometry as geometry;
+use litewall_core::host::{choose_host_backend, host_qualified, HostBackend, HostSignals};
+use litewall_core::output_topology::{OutputCallback, OutputMapping};
+use litewall_core::startup_trace::{startup_trace, Stage};
+use litewall_core::{Error, Json, Result};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    SetLastError, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONULL,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, GetWindowDpiAwarenessContext, PhysicalToLogicalPointForPerMonitorDPI,
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, GetClassNameW,
+    GetClientRect, GetParent, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    RegisterClassW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWLP_USERDATA, GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV,
+    GW_OWNER, HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE, SMTO_ABORTIFHUNG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+};
+
+pub const HOST_DESTROYED_MESSAGE: u32 = 0x8000 + 4;
+pub const WM_APP_BASE: u32 = 0x8000;
+
+const HOST_CLASS: &str = "QuietWallProductionHost";
+
+#[derive(Debug, Clone, Default)]
+pub struct Topology {
+    pub progman: HWND,
+    pub defview: HWND,
+    pub icon_owner: HWND,
+    pub host_parent: HWND,
+    pub wallpaper_window: HWND,
+    pub backend: HostBackend,
+    pub shell_pending: bool,
+    pub pid: u32,
+    pub birth: u64,
+    pub build: u32,
+    pub monitors: u32,
+    pub raised: bool,
+    pub sdr: bool,
+    pub bounds: Rect,
+    pub kind: String,
+    pub reason: String,
+    pub outputs: Vec<OutputMapping>,
+}
+
+impl Topology {
+    pub fn qualified(&self) -> bool {
+        host_qualified(
+            self.backend != HostBackend::Unsupported,
+            self.monitors,
+            true,
+            true,
+        )
+    }
+
+    pub fn json(&self) -> Json {
+        let mut value = Json::object();
+        value
+            .set("classification", self.kind.clone())
+            .set("reason", self.reason.clone())
+            .set("qualified", self.qualified())
+            .set(
+                "backend",
+                match self.backend {
+                    HostBackend::RaisedProgman => "raised-progman",
+                    HostBackend::ClassicWorkerW => "classic-workerw",
+                    HostBackend::Unsupported => "unsupported",
+                },
+            )
+            .set("shell_pending", self.shell_pending)
+            .set("host_parent", (self.host_parent.0 as isize).to_string())
+            .set(
+                "wallpaper_window",
+                (self.wallpaper_window.0 as isize).to_string(),
+            )
+            .set("windows_build", f64::from(self.build))
+            .set("monitor_count", f64::from(self.monitors))
+            .set("sdr", self.sdr)
+            .set("shell_pid", f64::from(self.pid))
+            .set("shell_birth_100ns", self.birth.to_string())
+            .set("progman", self.progman.0 as isize as f64)
+            .set("defview", self.defview.0 as isize as f64)
+            .set("width", f64::from(self.bounds.right - self.bounds.left))
+            .set("height", f64::from(self.bounds.bottom - self.bounds.top));
+        value
+    }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 128];
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if length <= 0 {
+        String::new()
+    } else {
+        to_utf8_lossy(&buffer[..length as usize])
+    }
+}
+
+struct Inventory {
+    shells: Vec<HWND>,
+    progs: u32,
+    views: u32,
+    owner: HWND,
+}
+
+unsafe extern "system" fn collect_shells(hwnd: HWND, opaque: LPARAM) -> windows::core::BOOL {
+    let inventory = &mut *(opaque.0 as *mut Inventory);
+    let class = class_name(hwnd);
+    if class == "Progman" || class == "WorkerW" {
+        inventory.shells.push(hwnd);
+        if class == "Progman" {
+            inventory.progs += 1;
+        }
+    }
+    windows::core::BOOL(1)
+}
+
+unsafe extern "system" fn count_monitors(
+    _monitor: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    opaque: LPARAM,
+) -> windows::core::BOOL {
+    let count = &mut *(opaque.0 as *mut u32);
+    *count += 1;
+    windows::core::BOOL(1)
+}
+
+fn cover(bounds: Rect, window: RECT) -> bool {
+    window.left <= bounds.left
+        && window.top <= bounds.top
+        && window.right >= bounds.right
+        && window.bottom >= bounds.bottom
+}
+
+fn valid_rect(rect: RECT) -> bool {
+    rect.right > rect.left && rect.bottom > rect.top
+}
+
+fn shell_birth(pid: u32) -> Option<u64> {
+    let process = unsafe {
+        OpenProcess(
+            windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
+                PROCESS_QUERY_LIMITED_INFORMATION.0,
+            ),
+            false,
+            pid,
+        )
+    }
+    .ok()?;
+    let process = crate::handles::OwnedHandle::new(process)?;
+    let mut created = windows::Win32::Foundation::FILETIME::default();
+    let mut exited = windows::Win32::Foundation::FILETIME::default();
+    let mut kernel = windows::Win32::Foundation::FILETIME::default();
+    let mut user = windows::Win32::Foundation::FILETIME::default();
+    if unsafe {
+        GetProcessTimes(
+            process.get(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+fn executable_name(pid: u32) -> Option<String> {
+    let process = unsafe {
+        OpenProcess(
+            windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
+                PROCESS_QUERY_LIMITED_INFORMATION.0,
+            ),
+            false,
+            pid,
+        )
+    }
+    .ok()?;
+    let process = crate::handles::OwnedHandle::new(process)?;
+    let mut image = vec![0u16; 32768];
+    let mut chars = image.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            process.get(),
+            PROCESS_NAME_WIN32,
+            PWSTR(image.as_mut_ptr()),
+            &mut chars,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    image.truncate(chars as usize);
+    Some(String::from_utf16_lossy(&image))
+}
+
+fn find_worker(shell: &Topology, raised: bool, icon_owner: HWND) -> Option<(HWND, u32, u32)> {
+    let mut worker = HWND::default();
+    let mut raised_workers = 0u32;
+    let mut classic_workers = 0u32;
+    if raised {
+        let mut below_icons = false;
+        let mut current = unsafe { GetWindow(shell.progman, GW_CHILD) }.ok();
+        while let Some(window) = current.filter(|value| !value.0.is_null()) {
+            if window == shell.defview {
+                below_icons = true;
+                current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+                continue;
+            }
+            let mut owner = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut owner));
+            }
+            let mut rect = RECT::default();
+            let is_worker = class_name(window) == "WorkerW"
+                && owner == shell.pid
+                && unsafe { IsWindowVisible(window) }.as_bool()
+                && unsafe {
+                    FindWindowExW(
+                        Some(window),
+                        None,
+                        windows::core::w!("SHELLDLL_DefView"),
+                        None,
+                    )
+                }
+                .is_err()
+                && unsafe { GetWindowRect(window, &mut rect) }.is_ok()
+                && cover(shell.bounds, rect);
+            if is_worker {
+                raised_workers += 1;
+                if below_icons && worker.0.is_null() {
+                    worker = window;
+                }
+            }
+            current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+        }
+        if raised_workers == 0 {
+            worker = HWND::default();
+        }
+    }
+    if !raised
+        && unsafe { GetWindowLongPtrW(shell.progman, GWL_EXSTYLE) }
+            & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
+            == 0
+    {
+        let mut current = unsafe { GetWindow(icon_owner, GW_HWNDNEXT) }.ok();
+        while let Some(window) = current.filter(|value| !value.0.is_null()) {
+            let mut owner = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut owner));
+            }
+            let mut rect = RECT::default();
+            let is_worker = class_name(window) == "WorkerW"
+                && owner == shell.pid
+                && unsafe { IsWindowVisible(window) }.as_bool()
+                && unsafe {
+                    FindWindowExW(
+                        Some(window),
+                        None,
+                        windows::core::w!("SHELLDLL_DefView"),
+                        None,
+                    )
+                }
+                .is_err()
+                && unsafe { GetWindowRect(window, &mut rect) }.is_ok()
+                && cover(shell.bounds, rect);
+            if is_worker {
+                worker = window;
+                classic_workers += 1;
+            }
+            current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+        }
+        if classic_workers != 1 {
+            worker = HWND::default();
+        }
+    }
+    Some((worker, raised_workers, classic_workers))
+}
+
+static PREPARED_HWND: AtomicIsize = AtomicIsize::new(0);
+static PREPARED_BIRTH: AtomicU64 = AtomicU64::new(0);
+
+pub fn inspect_topology(prepare_host: bool) -> Topology {
+    let mut topology = Topology {
+        kind: "UnknownDesktop".into(),
+        shell_pending: true,
+        ..Default::default()
+    };
+    let prior = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let mut monitors = 0u32;
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(count_monitors),
+            LPARAM(&mut monitors as *mut u32 as isize),
+        );
+    }
+    topology.monitors = monitors;
+    let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    topology.bounds = Rect::new(x, y, x.saturating_add(width), y.saturating_add(height));
+    if !prior.0.is_null() {
+        unsafe {
+            SetThreadDpiAwarenessContext(prior);
+        }
+    }
+    topology.build = crate::session::windows_build();
+    topology.sdr = crate::mapping::all_active_sdr();
+    let mut inventory = Inventory {
+        shells: Vec::new(),
+        progs: 0,
+        views: 0,
+        owner: HWND::default(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_shells),
+            LPARAM(&mut inventory as *mut Inventory as isize),
+        );
+    }
+    for shell in &inventory.shells {
+        if class_name(*shell) == "Progman" {
+            topology.progman = *shell;
+        }
+        let mut child = unsafe { GetWindow(*shell, GW_CHILD) }.ok();
+        while let Some(window) = child.filter(|value| !value.0.is_null()) {
+            if class_name(window) == "SHELLDLL_DefView" {
+                inventory.views += 1;
+                topology.defview = window;
+                inventory.owner = *shell;
+            }
+            child = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+        }
+    }
+    if inventory.progs != 1
+        || inventory.views != 1
+        || topology.progman.0.is_null()
+        || topology.defview.0.is_null()
+    {
+        topology.shell_pending = inventory.progs <= 1 && inventory.views <= 1;
+        topology.reason = "missing or ambiguous shell".into();
+        return topology;
+    }
+    let mut pid = 0u32;
+    let mut view_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(topology.progman, Some(&mut pid));
+        GetWindowThreadProcessId(topology.defview, Some(&mut view_pid));
+    }
+    topology.pid = pid;
+    let image = executable_name(pid);
+    let birth = shell_birth(pid);
+    if birth.is_none()
+        || image
+            .map(|name| {
+                !eq_ignore_case(
+                    &std::path::Path::new(&name)
+                        .file_name()
+                        .map(|value| value.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    "explorer.exe",
+                )
+            })
+            .unwrap_or(true)
+        || view_pid != pid
+    {
+        topology.shell_pending = birth.is_none();
+        topology.kind = "ThirdPartyModifiedDesktop".into();
+        topology.reason = "shell identity mismatch or unavailable".into();
+        return topology;
+    }
+    topology.birth = birth.unwrap_or(0);
+    startup_trace().explorer_created(topology.birth);
+    startup_trace().mark(Stage::Shell);
+    startup_trace().mark(Stage::Mapping);
+    let mut view = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(topology.defview, &mut view);
+    }
+    topology.raised = inventory.owner == topology.progman
+        && unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
+            & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
+            != 0
+        && unsafe { GetWindowLongPtrW(topology.defview, GWL_EXSTYLE) } & (WS_EX_LAYERED.0 as isize)
+            != 0
+        && unsafe { IsWindowVisible(topology.defview) }.as_bool()
+        && view.right - view.left >= topology.bounds.right - topology.bounds.left
+        && view.bottom - view.top >= topology.bounds.bottom - topology.bounds.top;
+    topology.icon_owner = inventory.owner;
+    let (worker, raised_workers, classic_workers) =
+        find_worker(&topology, topology.raised, inventory.owner).unwrap_or((HWND::default(), 0, 0));
+    // Bounded Explorer preparation, once per observed absence in a shell
+    // incarnation, only in a host transaction.
+    if !worker.0.is_null() {
+        PREPARED_HWND.store(0, Ordering::Relaxed);
+        PREPARED_BIRTH.store(0, Ordering::Relaxed);
+    }
+    let can_prepare = if topology.raised {
+        raised_workers == 0
+    } else {
+        classic_workers == 0
+            && unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
+                & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
+                == 0
+    };
+    if worker.0.is_null()
+        && can_prepare
+        && prepare_host
+        && (PREPARED_HWND.load(Ordering::Relaxed) != topology.progman.0 as isize
+            || PREPARED_BIRTH.load(Ordering::Relaxed) != topology.birth)
+    {
+        PREPARED_HWND.store(topology.progman.0 as isize, Ordering::Relaxed);
+        PREPARED_BIRTH.store(topology.birth, Ordering::Relaxed);
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                topology.progman,
+                0x052C,
+                WPARAM(if topology.raised { 0xD } else { 0 }),
+                LPARAM(if topology.raised { 1 } else { 0 }),
+                SMTO_ABORTIFHUNG,
+                1000,
+                None,
+            );
+        }
+        return inspect_topology(false);
+    }
+    topology.wallpaper_window = worker;
+    let covers = cover(topology.bounds, view);
+    topology.backend = choose_host_backend(HostSignals {
+        identity: true,
+        unique: true,
+        icons_visible: unsafe { IsWindowVisible(topology.defview) }.as_bool(),
+        icons_cover: covers,
+        direct_icons: inventory.owner == topology.progman,
+        raised: unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
+            & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
+            != 0,
+        layered_icons: unsafe { GetWindowLongPtrW(topology.defview, GWL_EXSTYLE) }
+            & (WS_EX_LAYERED.0 as isize)
+            != 0,
+        worker_behind: !worker.0.is_null(),
+    });
+    topology.host_parent = if topology.backend == HostBackend::RaisedProgman {
+        topology.progman
+    } else {
+        worker
+    };
+    topology.shell_pending = topology.backend == HostBackend::Unsupported
+        && (!unsafe { IsWindowVisible(topology.defview) }.as_bool()
+            || !covers
+            || (worker.0.is_null() && can_prepare));
+    topology.kind = match topology.backend {
+        HostBackend::RaisedProgman => "RaisedDesktop",
+        HostBackend::ClassicWorkerW => "ClassicDesktop",
+        HostBackend::Unsupported => "UnknownDesktop",
+    }
+    .into();
+    topology.reason = if topology.qualified() {
+        "detected Explorer host structure"
+    } else {
+        "desktop host structure is not ready or unsupported"
+    }
+    .into();
+    if !topology.shell_pending {
+        topology.outputs = crate::mapping::inspect_output_mapping(&topology);
+    }
+    topology
+}
+
+#[derive(Clone, Copy)]
+struct HostTag {
+    controller: HWND,
+    identity: OutputCallback,
+}
+
+unsafe extern "system" fn host_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCCREATE {
+        let create = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        // The identity is supplied by DesktopHost through a boxed tag.
+        if !create.lpCreateParams.is_null() {
+            let tag = &*(create.lpCreateParams as *const HostTag);
+            let boxed = Box::into_raw(Box::new(*tag));
+            SetWindowLongPtrW(window, GWLP_USERDATA, boxed as isize);
+        }
+    }
+    if message == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    if message == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if message == WM_NCDESTROY {
+        let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut HostTag;
+        if !pointer.is_null() {
+            let tag = Box::from_raw(pointer);
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(tag.controller),
+                HOST_DESTROYED_MESSAGE,
+                WPARAM(tag.identity.host as usize),
+                LPARAM(tag.identity.topology as isize),
+            );
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        }
+    }
+    DefWindowProcW(window, message, wparam, lparam)
+}
+
+#[derive(Default)]
+pub struct DesktopHost {
+    hwnd: HWND,
+    identity: OutputCallback,
+}
+
+impl Drop for DesktopHost {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl DesktopHost {
+    pub fn window(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn identity(&self) -> OutputCallback {
+        self.identity
+    }
+
+    pub fn reposition(&mut self, bounds: Rect) -> bool {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return false;
+        }
+        let parent = match unsafe { GetParent(self.hwnd) } {
+            Ok(p) if !p.0.is_null() => p,
+            _ => return false,
+        };
+        let prior = unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent)) };
+        let physical = [
+            POINT {
+                x: bounds.left,
+                y: bounds.top,
+            },
+            POINT {
+                x: bounds.right,
+                y: bounds.bottom,
+            },
+        ];
+        let mut points = physical;
+        let converted = unsafe {
+            PhysicalToLogicalPointForPerMonitorDPI(Some(parent), &mut points[0]).as_bool()
+                && PhysicalToLogicalPointForPerMonitorDPI(Some(parent), &mut points[1]).as_bool()
+        } && {
+            let result = unsafe {
+                windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut points)
+            };
+            result != 0 || crate::error::last_error() == 0
+        };
+        if !converted {
+            points = physical;
+        }
+        let width = (points[1].x - points[0].x).max(1);
+        let height = (points[1].y - points[0].y).max(1);
+        let ok = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                points[0].x,
+                points[0].y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .is_ok();
+        if !prior.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(prior);
+            }
+        }
+        ok
+    }
+
+    pub fn release(&mut self) {
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+        self.hwnd = HWND::default();
+        self.identity = OutputCallback::default();
+    }
+
+    pub fn create(
+        &mut self,
+        topology: &Topology,
+        controller: HWND,
+        identity: OutputCallback,
+    ) -> Result<()> {
+        require(topology.outputs.len() == 1, "qualified single host mapping")?;
+        self.create_output(topology, &topology.outputs[0], controller, identity)
+    }
+
+    pub fn create_output(
+        &mut self,
+        topology: &Topology,
+        output: &OutputMapping,
+        controller: HWND,
+        identity: OutputCallback,
+    ) -> Result<()> {
+        require(
+            self.hwnd.0.is_null() && topology.qualified() && output.supported,
+            "qualified beta output host",
+        )?;
+        require(
+            topology.outputs.iter().any(|item| item == output),
+            "current output mapping",
+        )?;
+        self.identity = identity;
+        let class = to_wide(HOST_CLASS);
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(host_proc),
+            hInstance: unsafe {
+                let module = GetModuleHandleW(None).map_err(|_| Error::new("host class"))?;
+                HINSTANCE(module.0)
+            },
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassW(&window_class) };
+        if atom == 0 && crate::error::last_error() != 1410 {
+            return Err(crate::error::win32_error(
+                "host class",
+                crate::error::last_error(),
+            ));
+        }
+        let prior = unsafe {
+            SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(topology.host_parent))
+        };
+        let physical = [
+            POINT {
+                x: output.bounds.left,
+                y: output.bounds.top,
+            },
+            POINT {
+                x: output.bounds.right,
+                y: output.bounds.bottom,
+            },
+        ];
+        let mut points = physical;
+        let converted = unsafe {
+            PhysicalToLogicalPointForPerMonitorDPI(Some(topology.host_parent), &mut points[0])
+                .as_bool()
+                && PhysicalToLogicalPointForPerMonitorDPI(
+                    Some(topology.host_parent),
+                    &mut points[1],
+                )
+                .as_bool()
+        };
+        let converted = if converted {
+            let result = unsafe {
+                windows::Win32::Graphics::Gdi::MapWindowPoints(
+                    None,
+                    Some(topology.host_parent),
+                    &mut points,
+                )
+            };
+            result != 0 || crate::error::last_error() == 0
+        } else {
+            false
+        };
+        if !converted {
+            // A failed DPI conversion must not turn into a stale Win32 error
+            // from the already-registered host class. Physical coordinates are
+            // still valid for the per-monitor-aware runtime; the geometry
+            // check below rejects them if they are not.
+            points = physical;
+        }
+        let tag = HostTag {
+            controller,
+            identity,
+        };
+        let title = to_wide("Lite Wallpaper wallpaper");
+        let module = unsafe { GetModuleHandleW(None).map_err(|_| Error::new("host class"))? };
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE_TAG,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_CHILD,
+                points[0].x,
+                points[0].y,
+                points[1].x - points[0].x,
+                points[1].y - points[0].y,
+                Some(topology.host_parent),
+                None,
+                Some(HINSTANCE(module.0)),
+                Some(&tag as *const HostTag as *const core::ffi::c_void),
+            )
+        }
+        .unwrap_or_default();
+        if !prior.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(prior);
+            }
+        }
+        if window.0.is_null() {
+            return Err(crate::error::win32_error(
+                "create mapped output host",
+                crate::error::last_error(),
+            ));
+        }
+        let physical =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let mut actual = RECT::default();
+        let mut client = RECT::default();
+        let expected_w = (output.bounds.right - output.bounds.left).max(0);
+        let expected_h = (output.bounds.bottom - output.bounds.top).max(0);
+        let geometry = unsafe { GetWindowRect(window, &mut actual) }.is_ok()
+            && unsafe { GetClientRect(window, &mut client) }.is_ok()
+            && (actual.left - output.bounds.left).abs() <= 2
+            && (actual.top - output.bounds.top).abs() <= 2
+            && ((actual.right - actual.left) - expected_w).abs() <= 2
+            && ((actual.bottom - actual.top) - expected_h).abs() <= 2
+            && ((client.right - client.left) - expected_w).abs() <= 2
+            && ((client.bottom - client.top) - expected_h).abs() <= 2;
+        if !physical.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(physical);
+            }
+        }
+        if !geometry {
+            let _ = unsafe { DestroyWindow(window) };
+            return Err(Error::new("unqualified output DPI/pixel conversion"));
+        }
+        hr(
+            unsafe { SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA) },
+            "host alpha",
+        )?;
+        let fresh = inspect_topology(false);
+        let mapping_valid = fresh.qualified()
+            && fresh.pid == topology.pid
+            && fresh.birth == topology.birth
+            && fresh.progman == topology.progman
+            && fresh.defview == topology.defview
+            && fresh.host_parent == topology.host_parent
+            && fresh.wallpaper_window == topology.wallpaper_window
+            && fresh.backend == topology.backend
+            && fresh.outputs.iter().any(|item| item == output);
+        if !mapping_valid {
+            let _ = unsafe { DestroyWindow(window) };
+            return Err(Error::new("host output mapping before attach"));
+        }
+        let insert_after = if topology.backend == HostBackend::RaisedProgman {
+            Some(topology.defview)
+        } else {
+            Some(HWND_BOTTOM)
+        };
+        let position = unsafe {
+            SetWindowPos(
+                window,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        };
+        if position.is_err() {
+            let _ = unsafe { DestroyWindow(window) };
+            return Err(crate::error::win32_error(
+                "host z order",
+                crate::error::last_error(),
+            ));
+        }
+        let parent = unsafe { GetParent(window) }.ok();
+        let z_behind_defview = topology.backend != HostBackend::RaisedProgman
+            || is_behind_defview(window, topology.defview);
+        let z_ok = parent == Some(topology.host_parent) && z_behind_defview;
+        if !z_ok {
+            let _ = unsafe { DestroyWindow(window) };
+            return Err(Error::new("mapped host behind icons"));
+        }
+        self.hwnd = window;
+        Ok(())
+    }
+
+    pub fn ensure_attached(&self, topology: &Topology, expect_visible: bool) -> bool {
+        if self.hwnd.0.is_null() || !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return false;
+        }
+        if unsafe { GetParent(self.hwnd) }.ok() != Some(topology.host_parent) {
+            return false;
+        }
+        if topology.backend == HostBackend::RaisedProgman
+            && !is_behind_defview(self.hwnd, topology.defview)
+            && (unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(topology.defview),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+                )
+            }
+            .is_err()
+                || !is_behind_defview(self.hwnd, topology.defview))
+        {
+            return false;
+        }
+        if expect_visible && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        true
+    }
+}
+
+fn is_behind_defview(window: HWND, defview: HWND) -> bool {
+    let mut cursor = unsafe { GetWindow(window, GW_HWNDPREV) }.ok();
+    let mut hops = 0usize;
+    while let Some(prev) = cursor.filter(|h| !h.0.is_null()) {
+        if prev == defview {
+            return true;
+        }
+        if class_name(prev) != HOST_CLASS || hops >= 16 {
+            break;
+        }
+        hops += 1;
+        cursor = unsafe { GetWindow(prev, GW_HWNDPREV) }.ok();
+    }
+    false
+}
+
+const WS_EX_NOACTIVATE_TAG: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
+    windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0
+        | WS_EX_LAYERED.0
+        | WS_EX_TRANSPARENT.0,
+);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForegroundObservation {
+    pub valid: bool,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub zoomed: bool,
+    pub placement_maximized: bool,
+    pub frame: RECT,
+    pub monitor: RECT,
+    pub work: RECT,
+}
+
+impl ForegroundObservation {
+    pub fn inhibits(&self) -> bool {
+        self.valid && (self.fullscreen || self.maximized)
+    }
+}
+
+pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> ForegroundObservation {
+    let mut result = ForegroundObservation::default();
+    if window.0.is_null()
+        || !unsafe { IsWindow(Some(window)) }.as_bool()
+        || !unsafe { IsWindowVisible(window) }.as_bool()
+        || unsafe { IsIconic(window) }.as_bool()
+    {
+        return result;
+    }
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if thread == 0 || pid == 0 || pid == runtime_pid {
+        return result;
+    }
+    let class = class_name(window);
+    const EXCLUDED: [&str; 10] = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "SHELLDLL_DefView",
+        "LiteWallpaperControl",
+        "QuietWallProductionHost",
+        "QuietWallRuntimeController",
+        "#32768",
+        "tooltips_class32",
+    ];
+    if EXCLUDED.contains(&class.as_str()) {
+        return result;
+    }
+    let extended = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+    if extended & (WS_EX_TOOLWINDOW.0 as isize) != 0
+        && extended & (WS_EX_APPWINDOW.0 as isize) == 0
+        && unsafe { GetWindow(window, GW_OWNER) }.is_ok()
+    {
+        return result;
+    }
+    let mut cloaked = 0u32;
+    if unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_err()
+        || cloaked != 0
+    {
+        return result;
+    }
+    let dpi_context =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let mut frame = RECT::default();
+    let frame_ok = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok()
+        && valid_rect(frame);
+    if !frame_ok && unsafe { GetWindowRect(window, &mut frame) }.is_err() {
+        if !dpi_context.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(dpi_context);
+            }
+        }
+        return result;
+    }
+    let monitor_handle = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if monitor_handle.0.is_null()
+        || !unsafe { GetMonitorInfoW(monitor_handle, &mut monitor) }.as_bool()
+    {
+        if !dpi_context.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(dpi_context);
+            }
+        }
+        return result;
+    }
+    let mut placement = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
+        length: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>()
+            as u32,
+        ..Default::default()
+    };
+    let placement_ok = unsafe { GetWindowPlacement(window, &mut placement) }.is_ok()
+        && placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+    let zoomed = unsafe { IsZoomed(window) }.as_bool();
+    let mut final_pid = 0u32;
+    let final_thread = unsafe { GetWindowThreadProcessId(window, Some(&mut final_pid)) };
+    result.valid = final_thread == thread
+        && final_pid == pid
+        && unsafe { IsWindowVisible(window) }.as_bool()
+        && !unsafe { IsIconic(window) }.as_bool();
+    result.placement_maximized = placement_ok;
+    result.zoomed = zoomed;
+    result.frame = frame;
+    result.monitor = monitor.rcMonitor;
+    result.work = monitor.rcWork;
+    let to_rect = |value: RECT| Rect::new(value.left, value.top, value.right, value.bottom);
+    let dpi = unsafe { GetDpiForWindow(window) };
+    let tolerance = std::cmp::max(2, (4 * dpi as i32 + 48) / 96);
+    let geometry = geometry(
+        to_rect(frame),
+        to_rect(bounds),
+        to_rect(monitor.rcMonitor),
+        to_rect(monitor.rcWork),
+        zoomed || placement_ok,
+        tolerance,
+    );
+    result.fullscreen = geometry.fullscreen;
+    result.maximized = geometry.maximized;
+    if !dpi_context.0.is_null() {
+        unsafe {
+            SetThreadDpiAwarenessContext(dpi_context);
+        }
+    }
+    result
+}
+
+pub fn foreground_fullscreen(window: HWND, bounds: RECT, runtime_pid: u32) -> bool {
+    observe_foreground(window, bounds, runtime_pid).inhibits()
+}
+
+pub fn is_remote_session() -> bool {
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// The class/proc used by the UI process, exported so the runtime's foreground
+/// filter and the control app cannot drift.
+pub const CONTROL_CLASS: &str = "LiteWallpaperControl";
+pub const CONTROLLER_CLASS: &str = "QuietWallRuntimeController";

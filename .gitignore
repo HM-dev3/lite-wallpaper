@@ -1,0 +1,10 @@
+/target/
+/dist/
+/video_studio/
+*.obj
+*.pdb
+LiteWallpaper-*-Setup.exe
+LiteWallpaper-*-Setup.exe.json
+LiteWallpaper-*-Setup.rar
+LiteWallpaper-*-windows-x64.zip
+LiteWallpaper-*-Launch-Promo-*.mp4

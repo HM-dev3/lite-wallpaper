@@ -1,0 +1,2 @@
+# Raw measurement hashes refer to exact captured bytes, including line endings.
+experiments/evidence/** -text -whitespace

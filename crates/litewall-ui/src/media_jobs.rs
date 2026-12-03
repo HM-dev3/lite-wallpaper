@@ -1,0 +1,1207 @@
+//! One-frame preview and the explicit offline optimizer. Both run on the
+//! bounded UI worker; no decode happens while browsing.
+
+use litewall_core::json::Json;
+use litewall_core::optimizer::{
+    is_partial_copy_for, optimizer_target, partial_copy_name, stale_partial_copy,
+};
+use litewall_core::{Error, Result};
+use litewall_media::capability;
+use litewall_win::fileio::file_facts;
+use litewall_win::imaging;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Imaging::GUID_WICPixelFormat32bppBGRA;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject,
+};
+use windows::Win32::System::Variant::{VT_I8, VT_UI8};
+
+struct ComMedia {
+    co: bool,
+}
+
+impl ComMedia {
+    fn new() -> Result<Self> {
+        let status = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        if status.is_err() && status != windows::core::HRESULT(0x8001_0106u32 as i32) {
+            return Err(Error::new(format!(
+                "preview COM HRESULT={}",
+                status.0 as u32
+            )));
+        }
+        let mf = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
+        if let Err(error) = mf {
+            if status.is_ok() {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+            return Err(Error::new(format!(
+                "preview Media Foundation HRESULT={}",
+                error.code().0 as u32
+            )));
+        }
+        Ok(Self { co: status.is_ok() })
+    }
+}
+
+impl Drop for ComMedia {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            if self.co {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+struct ComInit {
+    co: bool,
+}
+
+impl ComInit {
+    fn new() -> Result<Self> {
+        let status = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        if status.is_err() && status != windows::core::HRESULT(0x8001_0106u32 as i32) {
+            return Err(Error::new(format!(
+                "preview COM HRESULT={}",
+                status.0 as u32
+            )));
+        }
+        Ok(Self { co: status.is_ok() })
+    }
+}
+
+impl Drop for ComInit {
+    fn drop(&mut self) {
+        if self.co {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn prop_uint64(value: &PROPVARIANT) -> Option<u64> {
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != VT_UI8 {
+            return None;
+        }
+        Some(inner.Anonymous.uhVal)
+    }
+}
+
+fn prop_i64(value: &PROPVARIANT) -> Option<i64> {
+    unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != VT_I8 {
+            return None;
+        }
+        Some(inner.Anonymous.hVal)
+    }
+}
+
+fn media_type_aperture(
+    media_type: &IMFMediaType,
+    coded_width: u32,
+    coded_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let mut area: MFVideoArea = Default::default();
+    let bytes = unsafe {
+        media_type.GetBlob(
+            &MF_MT_MINIMUM_DISPLAY_APERTURE,
+            std::slice::from_raw_parts_mut(
+                &mut area as *mut MFVideoArea as *mut u8,
+                std::mem::size_of::<MFVideoArea>(),
+            ),
+            None,
+        )
+    };
+    if bytes.is_err() {
+        return None;
+    }
+    if area.OffsetX.value >= 0
+        && area.OffsetY.value >= 0
+        && area.Area.cx > 0
+        && area.Area.cy > 0
+        && u64::from(area.OffsetX.value as u32) + area.Area.cx as u64 <= u64::from(coded_width)
+        && u64::from(area.OffsetY.value as u32) + area.Area.cy as u64 <= u64::from(coded_height)
+    {
+        Some((
+            area.OffsetX.value as u32,
+            area.OffsetY.value as u32,
+            area.Area.cx as u32,
+            area.Area.cy as u32,
+        ))
+    } else {
+        None
+    }
+}
+
+struct DecodedFrame {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+fn decode_frame(
+    reader: &IMFSourceReader,
+    native_width: u32,
+    native_height: u32,
+) -> Result<DecodedFrame> {
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let rgb = unsafe { MFCreateMediaType()? };
+    unsafe {
+        rgb.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        rgb.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(stream, None, &rgb)?;
+    }
+    let mut sample: Option<IMFSample> = None;
+    for _ in 0..64 {
+        let mut flags = 0u32;
+        let mut pts = 0i64;
+        let mut read: Option<IMFSample> = None;
+        unsafe {
+            reader.ReadSample(
+                stream,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut pts),
+                Some(&mut read),
+            )?;
+        }
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0
+            || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0
+        {
+            break;
+        }
+        if read.is_some() {
+            sample = read;
+            break;
+        }
+    }
+    let sample = sample.ok_or_else(|| Error::new("No presentable video frame"))?;
+    let actual = unsafe { reader.GetCurrentMediaType(stream)? };
+    let (decoded_width, decoded_height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
+    if decoded_width == 0
+        || decoded_height == 0
+        || u64::from(decoded_width) * u64::from(decoded_height) > 3840 * 2160
+    {
+        return Err(Error::new("preview pixel budget"));
+    }
+    let (mut width, mut height, left, top) = (
+        decoded_width.min(native_width),
+        decoded_height.min(native_height),
+        0,
+        0,
+    );
+    let (mut crop_left, mut crop_top) = (0u32, 0u32);
+    if let Some((x, y, cx, cy)) = media_type_aperture(&actual, decoded_width, decoded_height) {
+        crop_left = x;
+        crop_top = y;
+        width = cx;
+        height = cy;
+    }
+    let _ = left;
+    let _ = top;
+    let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let two_d: Option<IMF2DBuffer> = buffer.cast().ok();
+    let mut top_ptr: *mut u8 = std::ptr::null_mut();
+    let mut pitch: i32 = 0;
+    let locked2d = if let Some(two_d) = &two_d {
+        !unsafe { two_d.Lock2D(&mut top_ptr, &mut pitch) }.is_err()
+    } else {
+        false
+    };
+    let mut length = 0u32;
+    if !locked2d {
+        unsafe {
+            buffer.Lock(&mut top_ptr, None, Some(&mut length))?;
+        }
+        pitch = rgb_stride(
+            unsafe { actual.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.ok(),
+            decoded_width,
+        ) as i32;
+        if (pitch.unsigned_abs() as u64) * u64::from(decoded_height) > u64::from(length) {
+            unsafe {
+                let _ = buffer.Unlock();
+            }
+            return Err(Error::new("Invalid preview stride"));
+        }
+        if pitch < 0 {
+            unsafe {
+                top_ptr =
+                    top_ptr.add((decoded_height - 1) as usize * pitch.unsigned_abs() as usize);
+            }
+        }
+    }
+    if pitch.unsigned_abs() < decoded_width * 4 {
+        if locked2d {
+            unsafe {
+                if let Some(two_d) = &two_d {
+                    let _ = two_d.Unlock2D();
+                }
+            }
+        } else {
+            unsafe {
+                let _ = buffer.Unlock();
+            }
+        }
+        return Err(Error::new("Invalid preview row"));
+    }
+    for row in 0..height as usize {
+        let destination = &mut out[row * width as usize * 4..(row + 1) * width as usize * 4];
+        let source = unsafe {
+            std::slice::from_raw_parts(
+                top_ptr
+                    .offset((row + crop_top as usize) as isize * pitch as isize)
+                    .add(crop_left as usize * 4),
+                width as usize * 4,
+            )
+        };
+        destination.copy_from_slice(source);
+        for pixel in destination.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
+    if locked2d {
+        unsafe {
+            if let Some(two_d) = &two_d {
+                let _ = two_d.Unlock2D();
+            }
+        }
+    } else {
+        unsafe {
+            let _ = buffer.Unlock();
+        }
+    }
+    Ok(DecodedFrame {
+        pixels: out,
+        width,
+        height,
+    })
+}
+
+pub fn media_kind_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "gif" => "gif",
+        "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" => "image",
+        _ => "video",
+    }
+}
+
+pub fn query_startup_status() -> bool {
+    litewall_win::startup_task::task_startup_enabled()
+        || litewall_win::startup_task::legacy_startup_enabled()
+}
+
+pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
+    if video.to_string_lossy().starts_with(r"\\") || !video.is_file() {
+        return Err(Error::new("Choose an existing local media file"));
+    }
+    let kind = media_kind_for_path(video);
+    if kind == "gif" {
+        let _com = ComInit::new()?;
+        let facts = file_facts(video)?;
+        let gif = imaging::decode_gif(video)?;
+        let first = gif
+            .frames
+            .first()
+            .ok_or_else(|| Error::new("GIF contains no frames"))?;
+        imaging::save_png_from_bgra(&first.pixels, gif.width, gif.height, image, 1280, 720)?;
+        let facts_after = file_facts(video)?;
+        if facts_after.size != facts.size || facts_after.modified != facts.modified {
+            return Err(Error::new("Media changed during preview; choose it again"));
+        }
+        let total_ms: u64 = gif.frames.iter().map(|frame| u64::from(frame.delay_ms)).sum();
+        let seconds = total_ms as f64 / 1000.0;
+        let fps = if seconds > 0.0 {
+            gif.frames.len() as f64 / seconds
+        } else {
+            10.0
+        };
+        let mut result = Json::object();
+        result
+            .set("path", video.to_string_lossy().to_string())
+            .set("poster", image.to_string_lossy().to_string())
+            .set("kind", "gif")
+            .set("width", f64::from(gif.width))
+            .set("height", f64::from(gif.height))
+            .set("fps", fps)
+            .set("seconds", seconds)
+            .set("bytes", facts.size as f64)
+            .set("revision", facts.modified.to_string())
+            .set("codec", "GIF")
+            .set("prepared_path", "")
+            .set("prepared_revision", "")
+            .set("profile_candidate", false)
+            .set("compatibility", "Native")
+            .set("compatibility_reason", "")
+            .set("preview_available", true)
+            .set("coded_width", f64::from(gif.width))
+            .set("coded_height", f64::from(gif.height))
+            .set("rate_numerator", fps.round().max(1.0))
+            .set("rate_denominator", 1.0)
+            .set("compatibility_version", 7);
+        return Ok(result);
+    }
+    if kind == "image" {
+        let _com = ComInit::new()?;
+        let facts = file_facts(video)?;
+        let still = imaging::read_still(video, 7680, 4320)?;
+        imaging::save_png_from_bgra(&still.pixels, still.width, still.height, image, 1280, 720)?;
+        let facts_after = file_facts(video)?;
+        if facts_after.size != facts.size || facts_after.modified != facts.modified {
+            return Err(Error::new("Image changed during preview; choose it again"));
+        }
+        let mut result = Json::object();
+        result
+            .set("path", video.to_string_lossy().to_string())
+            .set("poster", image.to_string_lossy().to_string())
+            .set("kind", "image")
+            .set("width", f64::from(still.width))
+            .set("height", f64::from(still.height))
+            .set("fps", 0.0)
+            .set("seconds", 0.0)
+            .set("bytes", facts.size as f64)
+            .set("revision", facts.modified.to_string())
+            .set("codec", "Image")
+            .set("prepared_path", "")
+            .set("prepared_revision", "")
+            .set("profile_candidate", false)
+            .set("compatibility", "Native")
+            .set("compatibility_reason", "")
+            .set("preview_available", true)
+            .set("coded_width", f64::from(still.width))
+            .set("coded_height", f64::from(still.height))
+            .set("rate_numerator", 0.0)
+            .set("rate_denominator", 1.0)
+            .set("compatibility_version", 7);
+        return Ok(result);
+    }
+    let facts = file_facts(video)?;
+    let _media = ComMedia::new()?;
+    let mut reader: Option<IMFSourceReader> = None;
+    let mut native: Option<IMFMediaType> = None;
+    let mut subtype = windows::core::GUID::zeroed();
+    let mut native_width = 0u32;
+    let mut native_height = 0u32;
+    let mut rate = 0u32;
+    let mut denominator = 0u32;
+    let mut seconds = 0.0f64;
+    for hardware in [false, true] {
+        let mut attributes: Option<IMFAttributes> = None;
+        unsafe {
+            MFCreateAttributes(&mut attributes, 3)?;
+        }
+        let attributes = attributes.ok_or_else(|| Error::new("preview attributes"))?;
+        unsafe {
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            attributes.SetUINT32(
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                u32::from(hardware),
+            )?;
+        }
+        let wide = litewall_win::strings::to_wide(&video.to_string_lossy());
+        let created = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes) };
+        let Ok(created) = created else {
+            continue;
+        };
+        unsafe {
+            let _ = created.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+            let _ = created.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true);
+        }
+        let created_native =
+            unsafe { created.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) };
+        let Ok(created_native) = created_native else {
+            continue;
+        };
+        let (width, height) = capability::mf_size(&created_native, &MF_MT_FRAME_SIZE)?;
+        if width == 0
+            || height == 0
+            || width > 7680
+            || height > 7680
+            || u64::from(width) * u64::from(height) > 7680 * 4320
+        {
+            return Err(Error::new("Preview supports up to an 8K pixel budget"));
+        }
+        let created_subtype = unsafe { created_native.GetGUID(&MF_MT_SUBTYPE) }?;
+        if let Ok((numerator, denominator_value)) =
+            capability::mf_ratio(&created_native, &MF_MT_FRAME_RATE)
+        {
+            rate = numerator;
+            denominator = denominator_value;
+        }
+        if let Ok(duration) = unsafe {
+            created.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+        } {
+            if let Some(ticks) = prop_uint64(&duration) {
+                seconds = ticks as f64 / 10_000_000.0;
+            }
+        }
+        reader = Some(created);
+        native = Some(created_native);
+        subtype = created_subtype;
+        native_width = width;
+        native_height = height;
+        break;
+    }
+    let reader = reader.ok_or_else(|| Error::new("Open video"))?;
+    let native = native.ok_or_else(|| Error::new("video information"))?;
+    let mut reason = capability::rejection(&native)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    let installed = capability::decoder_installed(&subtype);
+    if reason.is_empty() && !installed {
+        reason = "Missing Windows codec: install the native codec or choose an H.264 copy".into();
+    }
+    let pixels;
+    let visible_width;
+    let visible_height;
+    let preview_ok;
+    match decode_frame(&reader, native_width, native_height) {
+        Ok(frame) => {
+            pixels = frame.pixels;
+            visible_width = frame.width;
+            visible_height = frame.height;
+            preview_ok = true;
+        }
+        Err(error) => {
+            // Some HEVC/AV1 codecs only register hardware MFTs; retry once through
+            // the hardware reader path before falling back to a placeholder still.
+            let mut retried = None;
+            if let Ok((hardware_reader, _)) = {
+                let mut attributes: Option<IMFAttributes> = None;
+                unsafe { MFCreateAttributes(&mut attributes, 3) }.ok();
+                let attributes = attributes.ok_or_else(|| Error::new("preview attributes"))?;
+                unsafe {
+                    attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+                    attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+                }
+                let wide = litewall_win::strings::to_wide(&video.to_string_lossy());
+                let created =
+                    unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attributes) }?;
+                unsafe {
+                    let _ =
+                        created.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+                    let _ = created
+                        .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true);
+                }
+                Ok::<_, Error>((created, ()))
+            } {
+                if let Ok(frame) = decode_frame(&hardware_reader, native_width, native_height) {
+                    retried = Some(frame);
+                }
+            }
+            if let Some(frame) = retried {
+                pixels = frame.pixels;
+                visible_width = frame.width;
+                visible_height = frame.height;
+                preview_ok = true;
+            } else {
+                if reason.is_empty() {
+                    reason = format!(
+                        "Static fallback: preview decode unavailable: {}",
+                        capability::describe(&error)
+                    );
+                }
+                visible_width = 640;
+                visible_height = 360;
+                let mut fallback = vec![0u8; visible_width as usize * visible_height as usize * 4];
+                for pixel in fallback.chunks_exact_mut(4) {
+                    pixel[3] = 255;
+                }
+                pixels = fallback;
+                preview_ok = false;
+            }
+        }
+    }
+    imaging::save_png_from_bgra(&pixels, visible_width, visible_height, image, 1280, 720)?;
+    let facts_after = file_facts(video)?;
+    if facts_after.size != facts.size || facts_after.modified != facts.modified {
+        return Err(Error::new("Video changed during preview; choose it again"));
+    }
+    let mut result = Json::object();
+    result
+        .set("path", video.to_string_lossy().to_string())
+        .set("poster", image.to_string_lossy().to_string())
+        .set("kind", "video")
+        .set("width", f64::from(visible_width))
+        .set("height", f64::from(visible_height))
+        .set(
+            "fps",
+            if denominator == 0 {
+                0.0
+            } else {
+                f64::from(rate) / f64::from(denominator)
+            },
+        )
+        .set("seconds", seconds)
+        .set("bytes", facts.size as f64)
+        .set("revision", facts.modified.to_string())
+        .set("codec", capability::codec_name(&subtype))
+        .set("prepared_path", "")
+        .set("prepared_revision", "")
+        .set("profile_candidate", reason.is_empty())
+        .set(
+            "compatibility",
+            if reason.is_empty() {
+                "Native"
+            } else if !installed && capability::rejection(&native).is_err() {
+                "Missing codec"
+            } else {
+                "Unsupported"
+            },
+        )
+        .set("compatibility_reason", reason)
+        .set("preview_available", preview_ok)
+        .set("coded_width", f64::from(native_width))
+        .set("coded_height", f64::from(native_height))
+        .set("rate_numerator", f64::from(rate))
+        .set("rate_denominator", f64::from(denominator))
+        .set("compatibility_version", 7);
+    let _ = VT_I8;
+    let _ = prop_i64;
+    Ok(result)
+}
+
+fn rgb_stride(reported: Option<u32>, width: u32) -> u32 {
+    reported
+        .filter(|value| *value != 0)
+        .unwrap_or(width.saturating_mul(4))
+}
+
+fn frame_time(frame: u64, rate: u32, denominator: u32) -> i64 {
+    let ticks = 10_000_000u64 * u64::from(denominator);
+    (frame * (ticks / u64::from(rate)) + frame * (ticks % u64::from(rate)) / u64::from(rate)) as i64
+}
+
+fn video_type(
+    media_type: &IMFMediaType,
+    format: &windows::core::GUID,
+    width: u32,
+    height: u32,
+    rate: u32,
+    denominator: u32,
+) -> Result<()> {
+    unsafe {
+        media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        media_type.SetGUID(&MF_MT_SUBTYPE, format)?;
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        media_type.SetUINT64(&MF_MT_FRAME_SIZE, packed)?;
+        let rate_packed = (u64::from(rate) << 32) | u64::from(denominator);
+        media_type.SetUINT64(&MF_MT_FRAME_RATE, rate_packed)?;
+        media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1u64)?;
+        media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn optimization_plan(
+    source: &Path,
+    monitor_width: u32,
+    monitor_height: u32,
+    preset: &str,
+    adapter: u64,
+    monitor_refresh: f64,
+    fit: &str,
+    target_monitor: &str,
+    attached_displays: u32,
+) -> Result<Json> {
+    if !matches!(preset, "efficient" | "balanced" | "quality") {
+        return Err(Error::new("Unknown optimizer preset"));
+    }
+    if !matches!(fit, "fill" | "fit" | "stretch" | "center") {
+        return Err(Error::new("Unknown wallpaper fit for optimization"));
+    }
+    if monitor_width == 0 || monitor_height == 0 || monitor_width > 16384 || monitor_height > 16384
+    {
+        return Err(Error::new("Invalid target monitor"));
+    }
+    if !monitor_refresh.is_finite() || !(1.0..=1000.0).contains(&monitor_refresh) {
+        return Err(Error::new("Invalid target refresh"));
+    }
+    if source.to_string_lossy().starts_with(r"\\") || !source.is_file() {
+        return Err(Error::new("Optimizer local source"));
+    }
+    let _media = ComMedia::new()?;
+    let wide = litewall_win::strings::to_wide(&source.to_string_lossy());
+    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) }?;
+    let native =
+        unsafe { reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) }?;
+    let (mut width, mut height) = capability::mf_size(&native, &MF_MT_FRAME_SIZE)?;
+    let (rate, denominator) = capability::mf_ratio(&native, &MF_MT_FRAME_RATE)?;
+    if width == 0
+        || height == 0
+        || width > 3840
+        || height > 3840
+        || u64::from(width) * u64::from(height) > 3840 * 2160
+        || rate == 0
+        || denominator == 0
+        || rate < denominator
+        || u64::from(rate) > 240 * u64::from(denominator)
+    {
+        return Err(Error::new(
+            "Optimizer requires valid timing and source within the 4K pixel budget",
+        ));
+    }
+    let coded_width = width;
+    let coded_height = height;
+    if let Some((_, _, aperture_width, aperture_height)) =
+        media_type_aperture(&native, width, height)
+    {
+        width = aperture_width;
+        height = aperture_height;
+    }
+    let rotation = unsafe { native.GetUINT32(&MF_MT_VIDEO_ROTATION) }.unwrap_or(0);
+    if rotation != 0 {
+        return Err(Error::new("Rotated-source optimization is unsupported"));
+    }
+    if let Ok((par_n, par_d)) = capability::mf_ratio(&native, &MF_MT_PIXEL_ASPECT_RATIO) {
+        if par_n == 0 || par_n != par_d {
+            return Err(Error::new("Optimizer beta requires square pixels"));
+        }
+    }
+    let codec = unsafe { native.GetGUID(&MF_MT_SUBTYPE) }?;
+    let bitrate = unsafe { native.GetUINT32(&MF_MT_AVG_BITRATE) }.unwrap_or(0);
+    let profile = unsafe { native.GetUINT32(&MF_MT_MPEG2_PROFILE) }.unwrap_or(0);
+    let transfer = unsafe { native.GetUINT32(&MF_MT_TRANSFER_FUNCTION) }.unwrap_or(0);
+    if !capability::progressive_interlace(unsafe { native.GetUINT32(&MF_MT_INTERLACE_MODE) }.ok()) {
+        return Err(Error::new("Optimizer beta requires progressive source"));
+    }
+    if transfer == MFVideoTransFunc_2084.0 as u32 || transfer == MFVideoTransFunc_HLG.0 as u32 {
+        return Err(Error::new("HDR optimization is not supported"));
+    }
+    let duration = unsafe {
+        reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+    }?;
+    let seconds = prop_uint64(&duration)
+        .map(|ticks| ticks as f64 / 10_000_000.0)
+        .unwrap_or(0.0);
+    if seconds <= 0.0 || seconds > 3600.0 {
+        return Err(Error::new(
+            "Optimizer beta requires a known duration of at most one hour",
+        ));
+    }
+    let mut audio = false;
+    for index in 0..32u32 {
+        if let Ok(media_type) = unsafe { reader.GetNativeMediaType(index, 0) } {
+            if unsafe { media_type.GetGUID(&MF_MT_MAJOR_TYPE) }
+                .map(|major| major == MFMediaType_Audio)
+                .unwrap_or(false)
+            {
+                audio = true;
+            }
+        }
+    }
+    let facts = file_facts(source)?;
+    let mut plan = Json::object();
+    plan.set("source", source.to_string_lossy().to_string())
+        .set("revision", facts.modified.to_string())
+        .set("bytes", facts.size as f64)
+        .set("source_coded_width", f64::from(coded_width))
+        .set("source_coded_height", f64::from(coded_height))
+        .set("source_width", f64::from(width))
+        .set("source_height", f64::from(height))
+        .set("source_fps", f64::from(rate) / f64::from(denominator))
+        .set("source_codec", capability::codec_name(&codec))
+        .set("source_profile", f64::from(profile))
+        .set("source_bitrate", f64::from(bitrate))
+        .set("source_has_audio", audio)
+        .set("seconds", seconds)
+        .set("adapter", adapter.to_string())
+        .set("monitor_width", f64::from(monitor_width))
+        .set("monitor_height", f64::from(monitor_height))
+        .set("monitor_refresh", monitor_refresh)
+        .set("monitor_fit", fit)
+        .set("target_monitor", target_monitor)
+        .set("attached_displays", f64::from(attached_displays));
+    let target = optimizer_target(
+        width,
+        height,
+        rate,
+        denominator,
+        bitrate,
+        monitor_width,
+        monitor_height,
+        monitor_refresh,
+        preset,
+        fit,
+    );
+    let (mut tw, mut th, tn, mut td) = (
+        target.width,
+        target.height,
+        target.numerator,
+        target.denominator,
+    );
+    let mut device_ok = capability::native_device_support(&MFVideoFormat_H264, tw, th, adapter);
+    if !device_ok {
+        let reduction = 1.0f64
+            .min(1920.0 / f64::from(tw))
+            .min(1080.0 / f64::from(th));
+        tw = (((tw as f64 * reduction) as u32) / 2 * 2).max(2);
+        th = (((th as f64 * reduction) as u32) / 2 * 2).max(2);
+        if u64::from(tn) > 30 * u64::from(td) {
+            td *= 2;
+        }
+        device_ok = capability::native_device_support(&MFVideoFormat_H264, tw, th, adapter);
+    }
+    plan.set("target_device_supported", device_ok).set(
+        "source_device_supported",
+        capability::native_device_support(&codec, coded_width, coded_height, adapter),
+    );
+    let factor = if preset == "efficient" {
+        0.07
+    } else if preset == "quality" {
+        0.16
+    } else {
+        0.10
+    };
+    let mut target_bitrate =
+        ((f64::from(tw) * f64::from(th) * (f64::from(tn) / f64::from(td)) * factor)
+            .clamp(1_000_000.0, 50_000_000.0)) as u32;
+    if bitrate >= 1_000_000 {
+        target_bitrate = target_bitrate.min(bitrate);
+    }
+    plan.set("preset", preset)
+        .set("width", f64::from(tw))
+        .set("height", f64::from(th))
+        .set("rate_numerator", f64::from(tn))
+        .set("rate_denominator", f64::from(td))
+        .set("fps", f64::from(tn) / f64::from(td))
+        .set("bitrate", f64::from(target_bitrate))
+        .set(
+            "estimated_bytes",
+            seconds * f64::from(target_bitrate) / 8.0 * 1.01,
+        )
+        .set("estimated_bytes_rough", true)
+        .set(
+            "estimated_bytes_label",
+            "rough estimate from the target bitrate; the finished file's size differs",
+        )
+        .set(
+            "native_decoder_installed",
+            capability::decoder_installed(&codec),
+        )
+        .set(
+            "target_decoder_installed",
+            capability::decoder_installed(&MFVideoFormat_H264),
+        );
+    let compatible = capability::rejection(&native).is_ok()
+        && plan.bool_field("source_device_supported").unwrap_or(false)
+        && plan.bool_field("native_decoder_installed").unwrap_or(false);
+    let fewer_pixels = u64::from(width) * u64::from(height) >= 2 * u64::from(tw) * u64::from(th);
+    let lower_rate = u64::from(rate) * u64::from(td) != u64::from(tn) * u64::from(denominator);
+    plan.set("already_compatible", compatible && !fewer_pixels && !lower_rate)
+        .set(
+            "conversion_useful",
+            device_ok && (fewer_pixels || lower_rate || !compatible),
+        )
+        .set(
+            "expected_benefit",
+            if !device_ok {
+                "No supported target decoder"
+            } else if fewer_pixels {
+                "Fewer decoded pixels; resource savings require measurement"
+            } else if lower_rate {
+                "Fewer decoded frames; reduced cadence is an explicit quality choice"
+            } else if !compatible {
+                "Compatible native hardware decode target"
+            } else {
+                "Source already suits the display; keep the original"
+            },
+        )
+        .set("encoder", "H.264 Main / SDR BT.709 / square pixels / no audio")
+        .set(
+            "note",
+            "No upscaling; aspect is retained within even-pixel rounding. Copy size follows the selected wallpaper fit: Fill covers the display, Fit keeps the whole frame, Stretch maps each axis. Efficiency may reduce cadence to suit a 30 FPS budget. Balanced fits the display; High Quality retains source detail, up to the existing 4K budget. Cinema rates remain rational; up to 60 FPS is retained when the display can use it. Audio is omitted only when a useful optional copy is made. Conversion is lossy, size is a rough estimate, and runtime savings are not guaranteed.",
+        );
+    let _ = VT_I8;
+    let _ = prop_i64;
+    Ok(plan)
+}
+
+pub fn optimize_copy(
+    source: &Path,
+    destination: &Path,
+    plan: &Json,
+    progress: impl Fn(u32),
+    cancel: &AtomicBool,
+) -> Result<Json> {
+    let identity = litewall_win::ipc::local_identity()?;
+    let mutex =
+        unsafe { CreateMutexW(None, false, PCWSTR(identity.mutex.as_ptr())) }.map_err(|error| {
+            Error::new(format!(
+                "Optimizer instance ownership HRESULT={}",
+                error.code().0 as u32
+            ))
+        })?;
+    let mutex = litewall_win::OwnedHandle::new(mutex)
+        .ok_or_else(|| Error::new("Optimizer instance ownership"))?;
+    if unsafe { WaitForSingleObject(mutex.get(), 0) } != WAIT_OBJECT_0 {
+        return Err(Error::new("Stop runtime before offline conversion"));
+    }
+    struct Release(litewall_win::OwnedHandle);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = ReleaseMutex(self.0.get());
+            }
+        }
+    }
+    let _release = Release(mutex);
+    if source == destination
+        || destination.exists()
+        || destination
+            .extension()
+            .map(|ext| ext != "mp4")
+            .unwrap_or(true)
+    {
+        return Err(Error::new("Choose a new optional MP4 copy"));
+    }
+    let facts = file_facts(source)?;
+    let plan_source = plan.str_field("source").unwrap_or("");
+    let plan_revision = plan.str_field("revision").unwrap_or("");
+    let plan_bytes = plan.num_field("bytes").unwrap_or(0.0);
+    if plan_source != source.to_string_lossy()
+        || plan_revision != facts.modified.to_string()
+        || plan_bytes != facts.size as f64
+    {
+        return Err(Error::new("Source changed after analysis"));
+    }
+    let expected = optimization_plan(
+        source,
+        plan.num_field("monitor_width").unwrap_or(0.0) as u32,
+        plan.num_field("monitor_height").unwrap_or(0.0) as u32,
+        plan.str_field("preset").unwrap_or("balanced"),
+        plan.str_field("adapter")
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0),
+        plan.num_field("monitor_refresh").unwrap_or(60.0),
+        plan.str_field("monitor_fit").unwrap_or("fill"),
+        plan.str_field("target_monitor").unwrap_or(""),
+        plan.num_field("attached_displays").unwrap_or(0.0) as u32,
+    )?;
+    if expected.bool_field("conversion_useful") != Some(true) {
+        return Err(Error::new(
+            "Source already suits this target; keep the original rather than recompressing it",
+        ));
+    }
+    if expected.bool_field("target_device_supported") != Some(true) {
+        return Err(Error::new(
+            "Selected adapter lacks a supported H.264 decoder; no useful native target is available",
+        ));
+    }
+    for key in [
+        "width",
+        "height",
+        "rate_numerator",
+        "rate_denominator",
+        "bitrate",
+        "seconds",
+    ] {
+        if plan.num_field(key) != expected.num_field(key) {
+            return Err(Error::new("Optimizer plan changed; analyze again"));
+        }
+    }
+    let target_w = expected.num_field("width").unwrap_or(0.0) as u32;
+    let target_h = expected.num_field("height").unwrap_or(0.0) as u32;
+    let rate = expected.num_field("rate_numerator").unwrap_or(0.0) as u32;
+    let denominator = expected.num_field("rate_denominator").unwrap_or(1.0) as u32;
+    let bitrate = expected.num_field("bitrate").unwrap_or(0.0) as u32;
+    let _media = ComMedia::new()?;
+    let stem = destination
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    cleanup_stale_partials(destination)?;
+    let partial_name = partial_copy_name(
+        &stem,
+        unsafe { GetCurrentProcessId() },
+        litewall_win::session::now_filetime() as i64,
+    );
+    let partial = destination.with_file_name(partial_name);
+    if partial.exists() {
+        return Err(Error::new("Optimizer partial path already exists"));
+    }
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let cleanup = Cleanup(partial.clone());
+    let source_wide = litewall_win::strings::to_wide(&source.to_string_lossy());
+    let mut attributes: Option<IMFAttributes> = None;
+    unsafe {
+        MFCreateAttributes(&mut attributes, 3)?;
+    }
+    let attributes = attributes.ok_or_else(|| Error::new("Optimizer reader attributes"))?;
+    unsafe {
+        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
+    }
+    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(source_wide.as_ptr()), &attributes) }?;
+    unsafe {
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
+    }
+    let rgb = unsafe { MFCreateMediaType() }?;
+    video_type(
+        &rgb,
+        &MFVideoFormat_RGB32,
+        target_w,
+        target_h,
+        rate,
+        denominator,
+    )?;
+    unsafe {
+        reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &rgb)?;
+    }
+    let actual =
+        unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }?;
+    let (decoded_width, decoded_height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
+    if decoded_width != target_w || decoded_height != target_h {
+        return Err(Error::new("Offline resize unavailable"));
+    }
+    let partial_wide = litewall_win::strings::to_wide(&partial.to_string_lossy());
+    let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(partial_wide.as_ptr()), None, None) }?;
+    let encoded = unsafe { MFCreateMediaType() }?;
+    video_type(
+        &encoded,
+        &MFVideoFormat_H264,
+        target_w,
+        target_h,
+        rate,
+        denominator,
+    )?;
+    unsafe {
+        encoded.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        encoded.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+        encoded.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        encoded.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        encoded.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        encoded.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    }
+    let stream = unsafe { writer.AddStream(&encoded)? };
+    unsafe {
+        writer.SetInputMediaType(stream, &actual, None)?;
+        writer.BeginWriting()?;
+    }
+    let mut origin = 0i64;
+    let mut last = -1i64;
+    let mut known = false;
+    let mut frames = 0u64;
+    let mut decoded_end = 0i64;
+    let mut empty = 0u32;
+    let mut previous: Option<IMFSample> = None;
+    let limit = (plan.num_field("seconds").unwrap_or(0.0) * 10_000_000.0) as i64 + 10_000_000;
+    let mut last_progress = 101u32;
+    let emit =
+        |pixels: &IMFSample, frames: &mut u64, writer: &IMFSinkWriter, stream: u32| -> Result<()> {
+            let sample = unsafe { MFCreateSample() }?;
+            let count = unsafe { pixels.GetBufferCount() }?;
+            for index in 0..count {
+                let buffer = unsafe { pixels.GetBufferByIndex(index) }?;
+                unsafe {
+                    sample.AddBuffer(&buffer)?;
+                }
+            }
+            let at = frame_time(*frames, rate, denominator);
+            let end = frame_time(*frames + 1, rate, denominator);
+            unsafe {
+                sample.SetSampleTime(at)?;
+                sample.SetSampleDuration(end - at)?;
+                writer.WriteSample(stream, &sample)?;
+            }
+            *frames += 1;
+            Ok(())
+        };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::new(
+                "Conversion cancelled or exceeded the one-hour offline limit",
+            ));
+        }
+        let mut flags = 0u32;
+        let mut pts = 0i64;
+        let mut sample: Option<IMFSample> = None;
+        unsafe {
+            reader.ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut pts),
+                Some(&mut sample),
+            )?;
+        }
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(Error::new("Optimizer source format changed"));
+        }
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            let actual = unsafe {
+                reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?
+            };
+            let subtype = unsafe { actual.GetGUID(&MF_MT_SUBTYPE) }?;
+            let (width, height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
+            if subtype != MFVideoFormat_RGB32 || width != target_w || height != target_h {
+                return Err(Error::new("Optimizer decoded format changed"));
+            }
+            unsafe {
+                writer.SetInputMediaType(stream, &actual, None)?;
+            }
+        }
+        let had_sample = sample.is_some();
+        if let Some(sample) = sample {
+            let interlaced =
+                unsafe { sample.GetUINT32(&MFSampleExtension_Interlaced) }.unwrap_or(0);
+            if interlaced != 0 {
+                return Err(Error::new(
+                    "Interlaced frames cannot be optimized in this beta",
+                ));
+            }
+            empty = 0;
+            if !known {
+                origin = pts;
+                known = true;
+            }
+            if pts < origin || (last >= 0 && pts - origin <= last) {
+                return Err(Error::new(
+                    "Optimizer requires ordered presentation timestamps",
+                ));
+            }
+            let relative = pts - origin;
+            if relative > limit {
+                return Err(Error::new("Optimizer timing exceeds analyzed duration"));
+            }
+            let duration = unsafe { sample.GetSampleDuration() }?;
+            if duration <= 0 || duration > 10_000_000 {
+                return Err(Error::new("Optimizer valid frame duration"));
+            }
+            decoded_end = relative + duration;
+            let percent = (100.0 * relative as f64 / (limit - 10_000_000) as f64).min(99.0) as u32;
+            if percent != last_progress {
+                last_progress = percent;
+                progress(percent);
+            }
+            if let Some(previous_sample) = &previous {
+                while frame_time(frames, rate, denominator) < relative
+                    && frame_time(frames, rate, denominator) < limit
+                {
+                    emit(previous_sample, &mut frames, &writer, stream)?;
+                }
+            }
+            previous = Some(sample);
+            last = relative;
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            break;
+        }
+        if previous.is_none() && !had_sample {
+            empty += 1;
+            if empty >= 1024 {
+                return Err(Error::new("Optimizer source made no progress"));
+            }
+        }
+    }
+    let previous = previous.ok_or_else(|| Error::new("Optimizer source had no frames"))?;
+    if !known {
+        return Err(Error::new("Optimizer source had no frames"));
+    }
+    while frame_time(frames, rate, denominator) < decoded_end {
+        emit(&previous, &mut frames, &writer, stream)?;
+    }
+    unsafe {
+        writer.Finalize()?;
+    }
+    drop(writer);
+    drop(reader);
+    let after = file_facts(source)?;
+    if after.size != facts.size || after.modified != facts.modified {
+        return Err(Error::new("Original changed during conversion"));
+    }
+    std::fs::rename(&partial, destination)
+        .map_err(|error| Error::new(format!("publish optimized copy: {error}")))?;
+    std::mem::forget(cleanup);
+    progress(100);
+    let mut result = Json::object();
+    result
+        .set("path", destination.to_string_lossy().to_string())
+        .set("original", source.to_string_lossy().to_string())
+        .set("frames", frames as f64)
+        .set("bytes", file_facts(destination)?.size as f64);
+    let _ = GUID_WICPixelFormat32bppBGRA;
+    let _ = is_partial_copy_for;
+    Ok(result)
+}
+
+fn cleanup_stale_partials(destination: &Path) -> Result<()> {
+    let directory = destination.parent().unwrap_or_else(|| Path::new("."));
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    let stem = destination
+        .file_stem()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let now = std::time::SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+                continue;
+            };
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if stale_partial_copy(&name, &stem, modified, now) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn unused(_: HANDLE) {}
+
+#[cfg(test)]
+mod tests {
+    use super::rgb_stride;
+
+    #[test]
+    fn zero_or_missing_stride_uses_row_width() {
+        assert_eq!(rgb_stride(Some(0), 1920), 7680);
+        assert_eq!(rgb_stride(None, 640), 2560);
+        assert_eq!(rgb_stride(Some(8192), 1920), 8192);
+    }
+}
