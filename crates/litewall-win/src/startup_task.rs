@@ -149,7 +149,7 @@ fn same_user(name: &str, expected: &str) -> bool {
     if sid_size == 0 || sid_size > 68 || domain_chars > 32768 {
         return false;
     }
-    let mut sid = vec![0u8; sid_size as usize];
+    let mut sid = vec![0u32; (sid_size as usize).div_ceil(4)];
     let mut domain = vec![0u16; domain_chars as usize + 1];
     if unsafe {
         LookupAccountNameW(
@@ -174,6 +174,7 @@ fn same_user(name: &str, expected: &str) -> bool {
         )
     }
     .is_err()
+        || text.0.is_null()
     {
         return false;
     }
@@ -205,6 +206,7 @@ fn ours(command: &str) -> bool {
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_default();
     eq_ignore_case(&name, "LiteWallpaper.Runtime.exe")
+        || eq_ignore_case(&name, "LiteWallpaperRuntime.exe")
         || eq_ignore_case(&name, "QuietWall.Runtime.exe")
         || eq_ignore_case(&name, "quietwall-runtime.exe")
 }
@@ -212,9 +214,9 @@ fn ours(command: &str) -> bool {
 fn legacy(remove: bool) -> bool {
     let run_key = to_wide(RUN_KEY);
     let mut found = false;
+    let mut command = [0u16; 512];
     for name in LEGACY_NAMES {
         let wide_name = to_wide(name);
-        let mut command = vec![0u16; 32768];
         let mut bytes = (command.len() * 2) as u32;
         let status = unsafe {
             RegGetValueW(
@@ -230,22 +232,20 @@ fn legacy(remove: bool) -> bool {
         if status.0 != 0 {
             continue;
         }
-        let text = to_utf8_lossy(&command);
+        let len = (bytes as usize / 2).min(command.len());
+        let text = to_utf8_lossy(&command[..len]);
         if !ours(&text) {
             continue;
         }
         found = true;
         if remove {
-            let status = unsafe {
+            let _ = unsafe {
                 RegDeleteKeyValueW(
                     HKEY_CURRENT_USER,
                     windows::core::PCWSTR(run_key.as_ptr()),
                     windows::core::PCWSTR(wide_name.as_ptr()),
                 )
             };
-            if status.0 != 0 && status.0 != 2 {
-                return found;
-            }
         }
     }
     found
@@ -272,7 +272,17 @@ pub fn task_startup_enabled() -> bool {
     result.unwrap_or(false)
 }
 
-fn variant_bstr(value: &BSTR) -> VARIANT {
+struct OwnedVariant(VARIANT);
+
+impl Drop for OwnedVariant {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Variant::VariantClear(&mut self.0);
+        }
+    }
+}
+
+fn variant_bstr(value: &BSTR) -> OwnedVariant {
     use windows::Win32::System::Variant::{VARIANT_0, VARIANT_0_0};
     let inner = VARIANT_0_0 {
         vt: VT_BSTR,
@@ -285,7 +295,7 @@ fn variant_bstr(value: &BSTR) -> VARIANT {
     };
     let mut outer = VARIANT_0::default();
     outer.Anonymous = core::mem::ManuallyDrop::new(inner);
-    VARIANT { Anonymous: outer }
+    OwnedVariant(VARIANT { Anonymous: outer })
 }
 
 fn verify(store: &Store, task: &IRegisteredTask, path: &str) -> Result<()> {
@@ -472,8 +482,8 @@ pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Resul
         "single task invocation",
     )?;
     hr(
-        unsafe { settings.SetPriority(5) },
-        "normal startup priority",
+        unsafe { settings.SetPriority(4) },
+        "above normal startup priority",
     )?;
     let triggers = hr(unsafe { definition.Triggers() }, "startup triggers")?;
     let trigger = hr(
@@ -520,7 +530,7 @@ pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Resul
                 &BSTR::from(TASK_NAME),
                 &definition,
                 TASK_CREATE_OR_UPDATE.0,
-                &user,
+                &user.0,
                 &empty,
                 TASK_LOGON_INTERACTIVE_TOKEN,
                 &empty,

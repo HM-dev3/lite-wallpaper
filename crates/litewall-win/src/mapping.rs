@@ -39,32 +39,37 @@ fn output_mapping_targets() -> Result<Vec<OutputMapping>> {
 }
 
 pub fn active_paths() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-    let mut path_count = 0u32;
-    let mut mode_count = 0u32;
-    let status = unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    };
-    if status.0 != 0 || path_count == 0 || path_count > 16 || mode_count == 0 || mode_count > 64 {
-        return None;
+    for _ in 0..3 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if status.0 != 0 || path_count == 0 || path_count > 16 || mode_count == 0 || mode_count > 64 {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status.0 == 0 && path_count > 0 {
+            paths.truncate(path_count as usize);
+            modes.truncate(mode_count as usize);
+            return Some((paths, modes));
+        }
+        if status.0 != 122 {
+            return None;
+        }
     }
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-    let status = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    };
-    if status.0 != 0 || path_count == 0 {
-        return None;
-    }
-    paths.truncate(path_count as usize);
-    modes.truncate(mode_count as usize);
-    Some((paths, modes))
+    None
 }
 
 pub fn all_active_sdr() -> bool {
@@ -80,8 +85,19 @@ pub fn all_active_sdr() -> bool {
             id: path.targetInfo.id,
         };
         let status = unsafe { DisplayConfigGetDeviceInfo(&mut color.header) };
-        let enabled = unsafe { (color.Anonymous.value >> 1) & 1 } != 0;
-        if status != 0 || enabled {
+        if status != 0 {
+            // Virtual/RDP/legacy display drivers may return ERROR_NOT_SUPPORTED (50);
+            // those outputs do not support HDR.
+            if status == 50 {
+                continue;
+            }
+            return false;
+        }
+        let val = unsafe { color.Anonymous.value };
+        let advanced_enabled = (val & 0x2) != 0;
+        let wide_color_enforced = (val & 0x4) != 0;
+        // Win11 24H2 ACM sets advancedColorEnabled + wideColorEnforced on SDR displays.
+        if advanced_enabled && !wide_color_enforced {
             return false;
         }
     }
@@ -96,7 +112,13 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
         Ok(targets) => targets,
         Err(_) => return Vec::new(),
     };
+    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
+        match unsafe { CreateDXGIFactory1() } {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
     let mut result = Vec::new();
+    let mut source_ids: Vec<(u64, u32)> = Vec::new();
     for path in &paths {
         let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
         if index >= modes.len()
@@ -104,7 +126,7 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
             || modes[index].id != path.sourceInfo.id
             || luid(modes[index].adapterId) != luid(path.sourceInfo.adapterId)
         {
-            return Vec::new();
+            continue;
         }
         let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
         target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -114,17 +136,17 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
             id: path.targetInfo.id,
         };
         if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
-            return Vec::new();
+            continue;
         }
         let source = unsafe { modes[index].Anonymous.sourceMode };
         if source.width == 0 || source.height == 0 || source.width > 16384 || source.height > 16384
         {
-            return Vec::new();
+            continue;
         }
         let right = i64::from(source.position.x) + i64::from(source.width);
         let bottom = i64::from(source.position.y) + i64::from(source.height);
         if right > i64::from(i32::MAX) || bottom > i64::from(i32::MAX) {
-            return Vec::new();
+            continue;
         }
         let bounds = Rect::new(
             source.position.x,
@@ -138,12 +160,13 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
             .filter(|candidate| candidate.monitor == monitor && candidate.bounds == bounds)
             .count();
         if matches != 1 {
-            return Vec::new();
+            continue;
         }
         let mut output = OutputMapping::default();
         output.monitor = monitor;
         output.bounds = bounds;
-        output.adapter = luid(path.sourceInfo.adapterId);
+        let src_adapter = luid(path.sourceInfo.adapterId);
+        output.adapter = src_adapter;
         output.source = path.sourceInfo.id;
         output.target = path.targetInfo.id;
         let native_rect = RECT {
@@ -166,18 +189,18 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
                 monitor_info.rcMonitor.bottom,
             ) != bounds
         {
-            return Vec::new();
+            continue;
         }
         output.primary = monitor_info.dwFlags & MONITORINFOF_PRIMARY != 0;
         // Match the same HMONITOR -> DXGI adapter resolution used by the media
         // owner. DisplayConfig source LUIDs can differ on hybrid systems.
-        let owner = match dxgi_output_owner(monitor_handle) {
+        let owner = match dxgi_output_owner_with_factory(&factory, monitor_handle) {
             Ok(owner) => owner,
-            Err(_) => return Vec::new(),
+            Err(_) => continue,
         };
         let owner_desc = match unsafe { owner.GetDesc1() } {
             Ok(desc) => desc,
-            Err(_) => return Vec::new(),
+            Err(_) => continue,
         };
         output.adapter = luid(owner_desc.AdapterLuid);
         let mut adapter = DISPLAYCONFIG_ADAPTER_NAME::default();
@@ -223,23 +246,15 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
                 output.dpi = dpi_x;
             }
         }
-        let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
-        color.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-            size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-            adapterId: path.targetInfo.adapterId,
-            id: path.targetInfo.id,
-        };
-        let _ = unsafe { DisplayConfigGetDeviceInfo(&mut color.header) };
         output.supported =
             shell.qualified() && luid(path.sourceInfo.adapterId) == luid(path.targetInfo.adapterId);
+        source_ids.push((src_adapter, path.sourceInfo.id));
         result.push(output);
     }
     for index in 0..result.len() {
         for prior in 0..index {
             if result[index].monitor == result[prior].monitor
-                || (result[index].adapter == result[prior].adapter
-                    && result[index].source == result[prior].source)
+                || source_ids[index] == source_ids[prior]
                 || area(clip(result[index].bounds, result[prior].bounds)) != 0
             {
                 result[index].supported = false;
@@ -253,11 +268,18 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
 pub fn dxgi_output_owner(
     monitor: windows::Win32::Graphics::Gdi::HMONITOR,
 ) -> Result<IDXGIAdapter1> {
+    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
+        hr(unsafe { CreateDXGIFactory1() }, "DXGI factory")?;
+    dxgi_output_owner_with_factory(&factory, monitor)
+}
+
+fn dxgi_output_owner_with_factory(
+    factory: &windows::Win32::Graphics::Dxgi::IDXGIFactory1,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Result<IDXGIAdapter1> {
     if monitor.0.is_null() {
         return Err(Error::new("mapped output monitor required"));
     }
-    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
-        hr(unsafe { CreateDXGIFactory1() }, "DXGI factory")?;
     for index in 0..16u32 {
         let adapter = match unsafe { factory.EnumAdapters1(index) } {
             Ok(adapter) => adapter,

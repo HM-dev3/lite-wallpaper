@@ -283,7 +283,8 @@ impl<P> ProducerFanout<P> {
     }
 
     pub fn request(&mut self) -> Option<ProducerToken> {
-        if !self.wants_read() || self.surfaces() >= Self::SURFACE_LIMIT {
+        let active_surfaces = self.surfaces();
+        if !self.wants_read() || active_surfaces >= Self::SURFACE_LIMIT {
             return None;
         }
         self.receipt = None;
@@ -291,7 +292,7 @@ impl<P> ProducerFanout<P> {
         let mut token = self.token;
         token.read = self.reads;
         self.request = Some(token);
-        self.high_water = std::cmp::max(self.high_water, self.surfaces() + 1);
+        self.high_water = std::cmp::max(self.high_water, active_surfaces + 1);
         Some(token)
     }
 
@@ -316,10 +317,11 @@ impl<P> ProducerFanout<P> {
         duration: i64,
         due: i64,
     ) -> Option<FrameRef<P>> {
+        let active_surfaces = self.surfaces();
         if self.receipt != Some(token)
             || duration <= 0
             || due < 0
-            || self.surfaces() >= Self::SURFACE_LIMIT
+            || active_surfaces >= Self::SURFACE_LIMIT
         {
             return None;
         }
@@ -336,9 +338,11 @@ impl<P> ProducerFanout<P> {
         self.latest = Some(frame.clone());
         self.arena.push(Arc::downgrade(&frame));
         self.decoded += 1;
-        self.high_water = std::cmp::max(self.high_water, self.surfaces());
+        self.high_water = std::cmp::max(self.high_water, active_surfaces + 1);
         for consumer in &mut self.consumers {
-            if !consumer.retiring && consumer.eligible && !consumer.blocked {
+            let in_flight =
+                consumer.pending.is_some() && same_frame(&consumer.pending, &consumer.gpu);
+            if !consumer.retiring && consumer.eligible && !consumer.blocked && !in_flight {
                 consumer.pending = Some(frame.clone());
             }
         }
@@ -504,6 +508,10 @@ impl<P> ProducerFanout<P> {
         }
         // Prior epoch GPU uses retain their original completion key.
         true
+    }
+
+    pub fn release_latest(&mut self) {
+        self.latest = None;
     }
 
     pub fn consumer_output_ids(&self) -> impl Iterator<Item = OutputIdentity> + '_ {

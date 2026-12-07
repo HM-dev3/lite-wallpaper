@@ -1,0 +1,76 @@
+app-id: com.hasib.LiteWallpaper
+runtime: org.kde.Platform
+runtime-version: '6.8'
+sdk: org.kde.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: litewallpaper
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.kde.plasmashell
+  - --talk-name=org.kde.KWin
+  - --talk-name=org.kde.kglobalaccel
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.PowerManagement
+  - --talk-name=org.freedesktop.login1
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --own-name=com.hasib.LiteWallpaper
+  - --filesystem=xdg-videos:ro
+  - --filesystem=xdg-pictures:ro
+  - --filesystem=xdg-data/plasma:rw
+  - --filesystem=xdg-data/kwin:rw
+  - --filesystem=xdg-config/autostart:rw
+  - --env=QML_IMPORT_PATH=/app/lib/qml
+  - --env=QML2_IMPORT_PATH=/app/lib/qml
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: libmpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dmanpage-build=false
+      - -Dtests=false
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.39.0.tar.gz
+        sha256: 2ca92437affb62c2b559b4419ea4785c70d023590500e8a52e95ea3ab4554683
+
+  - name: litewall-qml-plugin
+    buildsystem: cmake-ninja
+    subdir: linux/plasma/plugin
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DLITEWALL_QML_INSTALL_DIR=/app/lib/qml
+    sources:
+      - type: dir
+        path: ../../..
+
+  - name: litewallpaper
+    buildsystem: simple
+    build-commands:
+      - cargo build --manifest-path linux/Cargo.toml --release --offline --workspace
+      - install -Dm0755 linux/target/release/litewallpaper /app/bin/litewallpaper
+      - install -Dm0755 linux/target/release/litewallpaper-runtime /app/bin/litewallpaper-runtime
+      - install -Dm0755 linux/target/release/litewallpaper-player /app/bin/litewallpaper-player
+      - install -d /app/share/plasma/wallpapers/com.hasib.litewallpaper
+      - cp -a linux/plasma/package-plasma6/. /app/share/plasma/wallpapers/com.hasib.litewallpaper/
+      - install -d /app/share/kwin/scripts/com.hasib.litewallpaper.watcher
+      - cp -a linux/plasma/kwin-watcher/. /app/share/kwin/scripts/com.hasib.litewallpaper.watcher/
+      - install -Dm0644 linux/assets/com.hasib.LiteWallpaper.desktop /app/share/applications/com.hasib.LiteWallpaper.desktop
+      - install -Dm0644 linux/assets/com.hasib.LiteWallpaper.metainfo.xml /app/share/metainfo/com.hasib.LiteWallpaper.metainfo.xml
+      - |
+        for size in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do
+          install -Dm0644 "linux/assets/icons/hicolor/${size}/apps/com.hasib.LiteWallpaper.png" \
+            "/app/share/icons/hicolor/${size}/apps/com.hasib.LiteWallpaper.png"
+        done
+    sources:
+      - type: dir
+        path: ../../..

@@ -17,6 +17,7 @@ pub const STOPPING: GateBits = 256;
 pub const DESKTOP_COVERED: GateBits = 512;
 pub const FOCUSED_APP: GateBits = 1024;
 pub const RESOURCE_PRESSURE: GateBits = 2048;
+pub const APP_RULE: GateBits = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generations {
@@ -87,7 +88,7 @@ impl Policy {
 }
 
 /// Source and wall clocks are separate. All values use signed 100 ns units.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Timeline {
     pub source_origin_pts: i64,
     pub wall_epoch: i64,
@@ -102,11 +103,26 @@ pub struct Timeline {
     pub rate_milli: i32,
 }
 
+impl Default for Timeline {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Timeline {
     pub fn new() -> Self {
         Self {
+            source_origin_pts: 0,
+            wall_epoch: 0,
+            active_relative_anchor: 0,
+            end_relative: 0,
+            last_pts: 0,
+            source_known: false,
+            wall_known: false,
+            resume_pending: false,
+            loop_boundary: None,
+            underruns: 0,
             rate_milli: 1000,
-            ..Default::default()
         }
     }
 
@@ -130,6 +146,9 @@ impl Timeline {
         }
         if let Some(now) = now.filter(|now| *now >= 0) {
             if self.wall_known && self.source_known && !self.resume_pending {
+                if self.rate_milli < 50 || self.rate_milli > 4000 {
+                    return Err(Error::new("invalid playback rate timing"));
+                }
                 if now < self.wall_epoch {
                     let remaining = self.wall_epoch - now;
                     if remaining > i64::MAX / i64::from(self.rate_milli) {
@@ -213,34 +232,42 @@ impl Timeline {
             return Err(Error::new("unobserved presentation sample"));
         }
         let relative = Self::difference(pts, self.source_origin_pts)?;
-        if !self.wall_known || self.resume_pending {
-            self.wall_epoch = now;
-            self.active_relative_anchor = relative;
-            if !self.resume_pending {
-                if let Some(boundary) = self.loop_boundary {
-                    if now > boundary {
-                        self.underruns += 1;
-                    } else {
-                        self.wall_epoch = boundary;
+        let (next_epoch, next_anchor, next_underruns, update_wall) =
+            if !self.wall_known || self.resume_pending {
+                let mut epoch = now;
+                let mut underruns = self.underruns;
+                if !self.resume_pending {
+                    if let Some(boundary) = self.loop_boundary {
+                        if now > boundary {
+                            underruns += 1;
+                        } else {
+                            epoch = boundary;
+                        }
                     }
                 }
+                (epoch, relative, underruns, true)
+            } else {
+                (self.wall_epoch, self.active_relative_anchor, self.underruns, false)
+            };
+        let due = if relative >= next_anchor {
+            Self::add(next_epoch, self.scale(relative - next_anchor)?)?
+        } else {
+            let earlier = self.scale(next_anchor - relative)?;
+            if earlier > next_epoch {
+                0
+            } else {
+                next_epoch - earlier
             }
+        };
+        if update_wall {
+            self.wall_epoch = next_epoch;
+            self.active_relative_anchor = next_anchor;
+            self.underruns = next_underruns;
             self.wall_known = true;
             self.resume_pending = false;
             self.loop_boundary = None;
         }
-        if relative >= self.active_relative_anchor {
-            return Self::add(
-                self.wall_epoch,
-                self.scale(relative - self.active_relative_anchor)?,
-            );
-        }
-        let earlier = self.scale(self.active_relative_anchor - relative)?;
-        Ok(if earlier > self.wall_epoch {
-            0
-        } else {
-            self.wall_epoch - earlier
-        })
+        Ok(due)
     }
 
     pub fn loop_clockwise(&mut self) -> Result<()> {

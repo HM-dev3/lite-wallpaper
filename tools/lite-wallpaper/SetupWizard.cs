@@ -923,6 +923,10 @@ internal sealed class SetupWizard : Form
             SetupTheme.ApplyWindowIcons(Handle, bigIcon, smallIcon);
         };
         Disposed += delegate {
+            if (bigIcon != null) {
+                if (ReferenceEquals(Icon, bigIcon)) Icon = null;
+                bigIcon.Dispose();
+            }
             if (smallIcon != null) smallIcon.Dispose();
         };
 
@@ -1576,7 +1580,7 @@ internal sealed class SetupWizard : Form
         }
         try {
             using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")) {
-                if (key != null && (key.GetValue("Lite Wallpaper") != null || key.GetValue("LiteWallpaper") != null)) return true;
+                if (key != null && (key.GetValue("Lite Wallpaper") != null || key.GetValue("LiteWallpaper") != null || key.GetValue("QuietWall") != null)) return true;
             }
         } catch { }
         return false;
@@ -1615,11 +1619,13 @@ internal sealed class SetupWizard : Form
                 if (resource == null) throw new InvalidOperationException("Setup payload is missing.");
                 if (Hash(resource) != PayloadHash) throw new InvalidOperationException("Setup payload checksum failed.");
                 resource.Position = 0;
+                string rootPrefix = Path.GetFullPath(root);
+                if (!rootPrefix.EndsWith(Path.DirectorySeparatorChar.ToString())) rootPrefix += Path.DirectorySeparatorChar;
                 using (var zip = new ZipArchive(resource, ZipArchiveMode.Read)) {
                     foreach (var entry in zip.Entries) {
                         if (string.IsNullOrEmpty(entry.Name)) continue;
-                        string target = Path.GetFullPath(Path.Combine(root, entry.FullName));
-                        if (!target.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Invalid package path.");
+                        string target = Path.GetFullPath(Path.Combine(rootPrefix, entry.FullName));
+                        if (!target.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Invalid package path.");
                         Directory.CreateDirectory(Path.GetDirectoryName(target));
                         using (var source = entry.Open()) using (var file = File.Create(target)) source.CopyTo(file);
                     }
@@ -1631,8 +1637,11 @@ internal sealed class SetupWizard : Form
             foreach (var directory in Directory.GetDirectories(root)) if (File.Exists(Path.Combine(directory, "package.json"))) candidates.Add(directory);
             if (candidates.Count != 1) throw new InvalidOperationException("Expected exactly one payload root inside the package.");
             discovered = candidates[0];
-            if (!string.Equals(Path.GetFileName(discovered), PayloadRoot, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Payload root '" + Path.GetFileName(discovered) + "' does not match the verified root '" + PayloadRoot + "'.");
+            string discoveredRoot = string.Equals(discovered, root, StringComparison.OrdinalIgnoreCase)
+                ? ""
+                : Path.GetFileName(discovered);
+            if (!string.Equals(discoveredRoot, PayloadRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Payload root '" + discoveredRoot + "' does not match the verified root '" + PayloadRoot + "'.");
             string payload = discovered;
             var manifest = ReadManifest(Path.Combine(payload, "package.json"));
             if ((string)manifest["commit"] != Commit) throw new InvalidOperationException("Unexpected runtime build identity.");

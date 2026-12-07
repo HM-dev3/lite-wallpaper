@@ -38,7 +38,7 @@ impl Default for ThreadQos {
 impl ThreadQos {
     pub fn new() -> Self {
         Self {
-            capable: crate::session::windows_build() >= 22000,
+            capable: crate::session::windows_build() >= 16299,
             failed: false,
             error: 0,
             transitions: 0,

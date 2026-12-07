@@ -103,7 +103,9 @@ pub fn backdrop_is_uncertain(status: i32, kind: u32) -> bool {
             && status != ERROR_INVALID_DATA
             && status != ERROR_NOT_FOUND;
     }
-    kind > 0
+    // DWM_SYSTEMBACKDROP_TYPE: 0 = DWMSBT_AUTO, 1 = DWMSBT_NONE (explicitly opaque),
+    // 2 = MAINWINDOW (Mica), 3 = TRANSIENTWINDOW (Acrylic), 4 = TABBEDWINDOW.
+    kind > 1
 }
 
 #[derive(Debug, Clone)]

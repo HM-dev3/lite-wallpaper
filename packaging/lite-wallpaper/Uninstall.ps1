@@ -10,17 +10,23 @@ if ($manifest.product -cne 'Lite Wallpaper') {
 }
 
 . (Join-Path $directory 'StartupTask.ps1')
-if (Get-Process LiteWallpaper -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $directory 'LiteWallpaper.exe') }) {
+$uiExe = Join-Path $directory 'LiteWallpaper.exe'
+if (Get-Process LiteWallpaper -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $uiExe } catch { $false } }) {
     throw 'Close the Lite Wallpaper window before uninstalling'
 }
 $engine = Join-Path $directory 'LiteWallpaper.Runtime.exe'
 $owners = @(Get-Process LiteWallpaper.Runtime, LiteWallpaperRuntime -ErrorAction SilentlyContinue)
-$client = Start-Process -FilePath $engine -ArgumentList '--restore' -WindowStyle Hidden -PassThru
-if (-not $client.WaitForExit(15000) -or $client.ExitCode -ne 0) {
-    throw 'Stop/restore wallpaper before uninstalling'
-}
-foreach ($owner in $owners) {
-    if (-not $owner.WaitForExit(15000)) { throw 'Runtime still active' }
+if ($owners.Count) {
+    if (-not (Test-Path -LiteralPath $engine)) {
+        throw 'Stop/restore wallpaper before uninstalling'
+    }
+    $client = Start-Process -FilePath $engine -ArgumentList '--restore' -WindowStyle Hidden -PassThru
+    if (-not $client.WaitForExit(15000) -or $client.ExitCode -ne 0) {
+        throw 'Stop/restore wallpaper before uninstalling'
+    }
+    foreach ($owner in $owners) {
+        if (-not $owner.WaitForExit(15000)) { throw 'Runtime still active' }
+    }
 }
 $journal = Join-Path $env:LOCALAPPDATA 'LiteWallpaper\static-restore.json'
 if ((Test-Path $journal) -and @((Get-Content $journal -Raw | ConvertFrom-Json)).Count -ne 0) {

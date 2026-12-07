@@ -145,15 +145,19 @@ impl Admission {
 
     pub fn set_policy_gates(&self, policy_gates: u32, now: Option<i64>) -> AdmissionRecord {
         let mut inner = self.inner.lock().unwrap();
+        let before_gates = inner.current.gates;
         Self::expire(&mut inner, Self::time(now));
-        inner.current.gates = (policy_gates & !DESKTOP_COVERED)
+        let next = (policy_gates & !DESKTOP_COVERED)
             | if inner.current.lease.positive {
                 DESKTOP_COVERED
             } else {
                 0
             }
             | if inner.accepting { 0 } else { INVALID_HOST };
-        inner.current.revision += 1;
+        if inner.current.gates != next || before_gates != inner.current.gates {
+            inner.current.gates = next;
+            inner.current.revision += 1;
+        }
         inner.current.clone()
     }
 

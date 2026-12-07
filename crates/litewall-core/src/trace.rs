@@ -78,9 +78,9 @@ pub struct Row {
     pub phase_us: [i64; PHASE_COUNT],
 }
 
-#[derive(Default)]
 pub struct RenewalTrace {
-    rows: Vec<Option<Row>>,
+    rows: Vec<Row>,
+    capacity: usize,
     count: u64,
     first_miss: Option<Row>,
     totals: [i64; PHASE_COUNT],
@@ -94,11 +94,28 @@ pub struct RenewalTrace {
     wake: u32,
 }
 
+impl Default for RenewalTrace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RenewalTrace {
     pub fn new() -> Self {
         Self {
-            rows: vec![None; 1024],
-            ..Default::default()
+            rows: Vec::new(),
+            capacity: 1024,
+            count: 0,
+            first_miss: None,
+            totals: [0; PHASE_COUNT],
+            maxima: [0; PHASE_COUNT],
+            pending: [0; PHASE_COUNT],
+            longest: 0,
+            longest_phase: Phase::Messages,
+            wait_entry: 0,
+            wait_return: 0,
+            timeout: 0,
+            wake: 0,
         }
     }
 
@@ -130,13 +147,21 @@ impl RenewalTrace {
         row.phase_us = self.pending;
         row.longest_us = self.longest;
         row.longest_phase = self.longest_phase as u32;
-        let index = ((self.count - 1) % self.rows.len() as u64) as usize;
-        self.rows[index] = Some(row.clone());
-        if self.first_miss.is_none()
+        let cap = self.capacity.max(1);
+        let index = ((self.count - 1) % cap as u64) as usize;
+        let is_miss = self.first_miss.is_none()
             && row.outcome != Outcome::Success as u32
-            && row.c >= row.expiry
-        {
-            self.first_miss = Some(row);
+            && row.c >= row.expiry;
+        if index >= self.rows.len() {
+            if is_miss {
+                self.first_miss = Some(row.clone());
+            }
+            self.rows.push(row);
+        } else {
+            if is_miss {
+                self.first_miss = Some(row.clone());
+            }
+            self.rows[index] = row;
         }
         self.pending = [0; PHASE_COUNT];
         self.longest = 0;
@@ -229,12 +254,13 @@ impl RenewalTrace {
             totals.push(self.totals[index] as f64);
             maxima.push(self.maxima[index] as f64);
         }
-        let retained = self.count.min(self.rows.len() as u64);
+        let cap = self.capacity.max(1);
+        let retained = self.count.min(cap as u64);
         let mut rows = Json::array();
         let start = self.count - retained;
         for sequence in start..self.count {
-            let index = (sequence % self.rows.len() as u64) as usize;
-            if let Some(row) = &self.rows[index] {
+            let index = (sequence % cap as u64) as usize;
+            if let Some(row) = self.rows.get(index) {
                 rows.push(Self::row_json(row));
             }
         }
@@ -315,40 +341,46 @@ impl Default for OwnerTrace {
 impl OwnerTrace {
     pub fn new() -> Self {
         Self {
-            rows: (0..4096).map(|_| OwnerRow::default()).collect(),
+            rows: (0..128).map(|_| OwnerRow::default()).collect(),
             count: AtomicU64::new(0),
         }
     }
 
     pub fn record(&self, kind: OwnerKind, revision: u64, mask: u32) {
-        let sequence = self.count.load(Ordering::Relaxed) + 1;
+        let sequence = self.count.fetch_add(1, Ordering::AcqRel) + 1;
         let row = &self.rows[((sequence - 1) % self.rows.len() as u64) as usize];
-        row.sequence.store(0, Ordering::Relaxed);
+        row.sequence.store(0, Ordering::Release);
         row.at.store(now_us() as u64, Ordering::Relaxed);
         row.revision.store(revision, Ordering::Relaxed);
         row.mask.store(u64::from(mask), Ordering::Relaxed);
         row.kind.store(u64::from(kind as u32), Ordering::Relaxed);
-        row.sequence.store(sequence, Ordering::Relaxed);
-        self.count.store(sequence, Ordering::Relaxed);
+        row.sequence.store(sequence, Ordering::Release);
     }
 
     pub fn json(&self) -> Json {
         let mut result = Json::object();
         let mut rows = Json::array();
-        let count = self.count.load(Ordering::Relaxed);
+        let count = self.count.load(Ordering::Acquire);
         let start = if count > 32 { count - 32 + 1 } else { 1 };
         for sequence in start..=count {
             let row = &self.rows[((sequence - 1) % self.rows.len() as u64) as usize];
-            if row.sequence.load(Ordering::Relaxed) != sequence {
+            if row.sequence.load(Ordering::Acquire) != sequence {
+                continue;
+            }
+            let at = row.at.load(Ordering::Relaxed);
+            let rev = row.revision.load(Ordering::Relaxed);
+            let mask = row.mask.load(Ordering::Relaxed);
+            let kind = row.kind.load(Ordering::Relaxed);
+            if row.sequence.load(Ordering::Acquire) != sequence {
                 continue;
             }
             let mut value = Json::array();
             value
                 .push(sequence as f64)
-                .push(row.at.load(Ordering::Relaxed) as f64)
-                .push(row.revision.load(Ordering::Relaxed) as f64)
-                .push(row.mask.load(Ordering::Relaxed) as f64)
-                .push(row.kind.load(Ordering::Relaxed) as f64);
+                .push(at as f64)
+                .push(rev as f64)
+                .push(mask as f64)
+                .push(kind as f64);
             rows.push(value);
         }
         result

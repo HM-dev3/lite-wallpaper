@@ -167,6 +167,7 @@ pub fn set_static_wallpaper(image: &str, fit: &str) -> Result<()> {
     )?;
     require(count > 0, "wallpaper monitor available")?;
     let image = to_wide(image);
+    let mut updated = 0u32;
     for index in 0..count {
         let id = hr(
             unsafe { api.GetMonitorDevicePathAt(index) },
@@ -175,6 +176,17 @@ pub fn set_static_wallpaper(image: &str, fit: &str) -> Result<()> {
         if id.0.is_null() {
             continue;
         }
+        let attached = match unsafe { api.GetMonitorRECT(windows::core::PCWSTR(id.0)) } {
+            Ok(rect) => rect.right > rect.left && rect.bottom > rect.top,
+            Err(_) => false,
+        };
+        if !attached {
+            unsafe {
+                CoTaskMemFree(Some(id.0 as *const _));
+            }
+            continue;
+        }
+        updated += 1;
         let result = unsafe {
             api.SetWallpaper(
                 windows::core::PCWSTR(id.0),
@@ -211,6 +223,7 @@ pub fn set_static_wallpaper(image: &str, fit: &str) -> Result<()> {
             return Err(Error::new("poster API path verification"));
         }
     }
+    require(updated > 0, "attached wallpaper monitor")?;
     Ok(())
 }
 
@@ -427,11 +440,15 @@ pub fn install_managed_poster(output: &OutputMapping, image: &str) -> Result<boo
     {
         return Ok(true);
     }
+    let mut reason = String::new();
+    if !position_allows_targeted_poster(&api.api, &mut reason) {
+        return Ok(false);
+    }
     if let Some(row) = rows.as_array_mut().and_then(|array| array.get_mut(index)) {
         row.set("pending", image);
     }
     write_journal(&rows)?;
-    let installed = set_output_static_wallpaper(output, image)?;
+    let installed = targeted_poster(&mut api, output, image)?;
     if installed {
         if let Some(row) = rows.as_array_mut().and_then(|array| array.get_mut(index)) {
             row.set("owned", image).set("pending", "");

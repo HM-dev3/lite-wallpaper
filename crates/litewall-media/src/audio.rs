@@ -7,15 +7,17 @@ use litewall_win::handles::Event;
 use litewall_win::strings::to_wide;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Foundation::{S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     eConsole, eMultimedia, eRender, AudioSessionStateActive, IAudioClient, IAudioRenderClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    WAVEFORMATEX,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSourceReader, MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType,
@@ -32,30 +34,57 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForMultipleObjects};
 use windows::Win32::System::Variant::VT_I8;
-use windows::core::Interface;
 
-#[derive(Clone)]
-struct SharedAudioState {
-    settings: AudioSettings,
-    playback_active: bool,
-    fullscreen_active: bool,
-    rate_milli: i32,
-    path: PathBuf,
-    is_video: bool,
+const AUDCLNT_E_DEVICE_INVALIDATED_HR: i32 = 0x8889_0004u32 as i32;
+
+pub fn is_system_sounds_hr(hr: windows::core::HRESULT) -> bool {
+    hr == S_OK
+}
+
+struct AudioAtomics {
+    muted: AtomicBool,
+    volume: AtomicI32,
+    auto_mute_fullscreen: AtomicBool,
+    auto_mute_other_audio: AtomicBool,
+    playback_active: AtomicBool,
+    fullscreen_active: AtomicBool,
+    rate_milli: AtomicI32,
+    is_video: AtomicBool,
+    has_path: AtomicBool,
+    other_audio_active: AtomicBool,
+    no_audio_stream: AtomicBool,
+}
+
+impl AudioAtomics {
+    fn new() -> Self {
+        let def = AudioSettings::default();
+        Self {
+            muted: AtomicBool::new(def.muted),
+            volume: AtomicI32::new(def.volume),
+            auto_mute_fullscreen: AtomicBool::new(def.auto_mute_fullscreen),
+            auto_mute_other_audio: AtomicBool::new(def.auto_mute_other_audio),
+            playback_active: AtomicBool::new(false),
+            fullscreen_active: AtomicBool::new(false),
+            rate_milli: AtomicI32::new(1000),
+            is_video: AtomicBool::new(false),
+            has_path: AtomicBool::new(false),
+            other_audio_active: AtomicBool::new(false),
+            no_audio_stream: AtomicBool::new(false),
+        }
+    }
 }
 
 pub struct AudioController {
-    shared: Arc<Mutex<SharedAudioState>>,
+    path: Arc<Mutex<PathBuf>>,
+    atomics: Arc<AudioAtomics>,
     stop: Arc<AtomicBool>,
     loop_seek_seq: Arc<AtomicU32>,
     loop_seek_pts: Arc<AtomicI64>,
     wake: Option<Event>,
     worker: Option<JoinHandle<()>>,
     last_other_check: Instant,
-    other_audio_active: bool,
 }
 
 impl Default for AudioController {
@@ -67,44 +96,50 @@ impl Default for AudioController {
 impl AudioController {
     pub fn new() -> Self {
         Self {
-            shared: Arc::new(Mutex::new(SharedAudioState {
-                settings: AudioSettings::default(),
-                playback_active: false,
-                fullscreen_active: false,
-                rate_milli: 1000,
-                path: PathBuf::new(),
-                is_video: false,
-            })),
+            path: Arc::new(Mutex::new(PathBuf::new())),
+            atomics: Arc::new(AudioAtomics::new()),
             stop: Arc::new(AtomicBool::new(false)),
             loop_seek_seq: Arc::new(AtomicU32::new(0)),
             loop_seek_pts: Arc::new(AtomicI64::new(0)),
             wake: Event::new(false, false).ok(),
             worker: None,
             last_other_check: Instant::now() - Duration::from_secs(5),
-            other_audio_active: false,
         }
     }
 
     pub fn set_media(&mut self, path: &Path, is_video: bool) {
-        let changed = {
-            let mut st = self.shared.lock().unwrap();
-            let diff = st.path != path || st.is_video != is_video;
-            st.path = path.to_path_buf();
-            st.is_video = is_video;
-            diff
+        let path_changed = {
+            let mut cur = self.path.lock().unwrap();
+            if *cur != path {
+                *cur = path.to_path_buf();
+                true
+            } else {
+                false
+            }
         };
-        if changed {
+        let kind_changed = self.atomics.is_video.swap(is_video, Ordering::AcqRel) != is_video;
+        self.atomics
+            .has_path
+            .store(!path.as_os_str().is_empty(), Ordering::Release);
+        if path_changed || kind_changed {
+            self.atomics.no_audio_stream.store(false, Ordering::Release);
             self.stop_worker();
         }
         self.reconcile_worker();
     }
 
     pub fn set_settings(&mut self, settings: &AudioSettings, rate_milli: i32) {
-        {
-            let mut st = self.shared.lock().unwrap();
-            st.settings = settings.clone();
-            st.rate_milli = rate_milli;
-        }
+        self.atomics.muted.store(settings.muted, Ordering::Release);
+        self.atomics
+            .volume
+            .store(settings.volume, Ordering::Release);
+        self.atomics
+            .auto_mute_fullscreen
+            .store(settings.auto_mute_fullscreen, Ordering::Release);
+        self.atomics
+            .auto_mute_other_audio
+            .store(settings.auto_mute_other_audio, Ordering::Release);
+        self.atomics.rate_milli.store(rate_milli, Ordering::Release);
         if let Some(wake) = &self.wake {
             wake.set();
         }
@@ -112,12 +147,13 @@ impl AudioController {
     }
 
     pub fn set_playback_active(&mut self, active: bool) {
+        if self
+            .atomics
+            .playback_active
+            .swap(active, Ordering::AcqRel)
+            == active
         {
-            let mut st = self.shared.lock().unwrap();
-            if st.playback_active == active {
-                return;
-            }
-            st.playback_active = active;
+            return;
         }
         if let Some(wake) = &self.wake {
             wake.set();
@@ -126,12 +162,13 @@ impl AudioController {
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self
+            .atomics
+            .fullscreen_active
+            .swap(fullscreen, Ordering::AcqRel)
+            == fullscreen
         {
-            let mut st = self.shared.lock().unwrap();
-            if st.fullscreen_active == fullscreen {
-                return;
-            }
-            st.fullscreen_active = fullscreen;
+            return;
         }
         if let Some(wake) = &self.wake {
             wake.set();
@@ -150,19 +187,28 @@ impl AudioController {
     }
 
     pub fn effective_muted(&mut self) -> bool {
-        let st = self.shared.lock().unwrap().clone();
-        if st.settings.muted || st.settings.volume <= 0 || !st.is_video || st.path.as_os_str().is_empty() {
+        if self.atomics.muted.load(Ordering::Acquire)
+            || self.atomics.volume.load(Ordering::Acquire) <= 0
+            || !self.atomics.is_video.load(Ordering::Acquire)
+            || !self.atomics.has_path.load(Ordering::Acquire)
+            || self.atomics.no_audio_stream.load(Ordering::Acquire)
+        {
             return true;
         }
-        if st.settings.auto_mute_fullscreen && st.fullscreen_active {
+        if self.atomics.auto_mute_fullscreen.load(Ordering::Acquire)
+            && self.atomics.fullscreen_active.load(Ordering::Acquire)
+        {
             return true;
         }
-        if st.settings.auto_mute_other_audio {
-            if self.last_other_check.elapsed() >= Duration::from_millis(500) {
+        if self.atomics.auto_mute_other_audio.load(Ordering::Acquire) {
+            if self.worker.is_none() && self.last_other_check.elapsed() >= Duration::from_millis(500)
+            {
                 self.last_other_check = Instant::now();
-                self.other_audio_active = other_app_audio_active();
+                self.atomics
+                    .other_audio_active
+                    .store(other_app_audio_active(), Ordering::Release);
             }
-            if self.other_audio_active {
+            if self.atomics.other_audio_active.load(Ordering::Acquire) {
                 return true;
             }
         }
@@ -170,34 +216,37 @@ impl AudioController {
     }
 
     pub fn tick_auto_mute(&mut self) {
-        let needs_check = {
-            let st = self.shared.lock().unwrap();
-            !st.settings.muted
-                && st.settings.volume > 0
-                && st.is_video
-                && st.playback_active
-                && st.settings.auto_mute_other_audio
-        };
+        if let Some(handle) = &self.worker {
+            if handle.is_finished() {
+                let _ = self.worker.take().unwrap().join();
+            } else {
+                // Active audio worker polls WASAPI session status on its own thread.
+                return;
+            }
+        }
+        let needs_check = !self.atomics.muted.load(Ordering::Acquire)
+            && self.atomics.volume.load(Ordering::Acquire) > 0
+            && self.atomics.is_video.load(Ordering::Acquire)
+            && self.atomics.playback_active.load(Ordering::Acquire)
+            && !self.atomics.no_audio_stream.load(Ordering::Acquire)
+            && self.atomics.auto_mute_other_audio.load(Ordering::Acquire);
         if needs_check && self.last_other_check.elapsed() >= Duration::from_millis(500) {
             self.last_other_check = Instant::now();
-            let active = other_app_audio_active();
-            if active != self.other_audio_active {
-                self.other_audio_active = active;
-                if let Some(wake) = &self.wake {
-                    wake.set();
-                }
-            }
+            self.atomics
+                .other_audio_active
+                .store(other_app_audio_active(), Ordering::Release);
         }
     }
 
     fn wants_worker(&self) -> bool {
-        let st = self.shared.lock().unwrap();
-        st.is_video
-            && !st.path.as_os_str().is_empty()
-            && st.playback_active
-            && !st.settings.muted
-            && st.settings.volume > 0
-            && !(st.settings.auto_mute_fullscreen && st.fullscreen_active)
+        self.atomics.is_video.load(Ordering::Acquire)
+            && self.atomics.has_path.load(Ordering::Acquire)
+            && !self.atomics.no_audio_stream.load(Ordering::Acquire)
+            && self.atomics.playback_active.load(Ordering::Acquire)
+            && !self.atomics.muted.load(Ordering::Acquire)
+            && self.atomics.volume.load(Ordering::Acquire) > 0
+            && !(self.atomics.auto_mute_fullscreen.load(Ordering::Acquire)
+                && self.atomics.fullscreen_active.load(Ordering::Acquire))
     }
 
     fn reconcile_worker(&mut self) {
@@ -217,19 +266,15 @@ impl AudioController {
                 None => return,
             };
             self.stop.store(false, Ordering::Release);
-            let shared = self.shared.clone();
+            let path = self.path.clone();
+            let atomics = self.atomics.clone();
             let stop = self.stop.clone();
             let loop_seq = self.loop_seek_seq.clone();
             let loop_pts = self.loop_seek_pts.clone();
-            let other_muted_check = {
-                let st = shared.lock().unwrap();
-                st.settings.auto_mute_other_audio
-            };
-            let _ = other_muted_check;
             self.worker = std::thread::Builder::new()
                 .name("litewallpaper-audio".into())
                 .spawn(move || {
-                    audio_thread_main(shared, stop, loop_seq, loop_pts, wake_dup);
+                    audio_thread_main(path, atomics, stop, loop_seq, loop_pts, wake_dup);
                 })
                 .ok();
         } else {
@@ -286,7 +331,8 @@ impl Drop for ComScope {
 }
 
 fn audio_thread_main(
-    shared: Arc<Mutex<SharedAudioState>>,
+    path_lock: Arc<Mutex<PathBuf>>,
+    atomics: Arc<AudioAtomics>,
     stop: Arc<AtomicBool>,
     loop_seq: Arc<AtomicU32>,
     loop_pts: Arc<AtomicI64>,
@@ -300,11 +346,11 @@ fn audio_thread_main(
     };
 
     let path = {
-        let st = shared.lock().unwrap();
-        if st.path.as_os_str().is_empty() {
+        let cur = path_lock.lock().unwrap();
+        if cur.as_os_str().is_empty() {
             return;
         }
-        st.path.clone()
+        cur.clone()
     };
 
     let Ok(enumerator) = (unsafe {
@@ -312,142 +358,193 @@ fn audio_thread_main(
     }) else {
         return;
     };
-    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }) else {
-        return;
-    };
-    let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
-        return;
-    };
-    let Ok(mix_ptr) = (unsafe { client.GetMixFormat() }) else {
-        return;
-    };
-    let mix = unsafe { *mix_ptr };
-    unsafe {
-        CoTaskMemFree(Some(mix_ptr as *const _));
-    }
-
-    let channels = u32::from(mix.nChannels).max(1);
-    let sample_rate = mix.nSamplesPerSec.max(8000);
-    let Ok(reader) = open_audio_reader(&path, channels, sample_rate) else {
-        return;
-    };
-
-    let Ok(audio_event) = Event::new(false, false) else {
-        return;
-    };
-    let block_align = channels * 4;
-    let avg_bytes = sample_rate * block_align;
-    let target_fmt = WAVEFORMATEX {
-        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-        nChannels: channels as u16,
-        nSamplesPerSec: sample_rate,
-        nAvgBytesPerSec: avg_bytes,
-        nBlockAlign: block_align as u16,
-        wBitsPerSample: 32,
-        cbSize: 0,
-    };
-
-    if unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            1_000_000, // 100 ms buffer
-            0,
-            &target_fmt,
-            None,
-        )
-    }
-    .is_err()
-    {
-        return;
-    }
-    if unsafe { client.SetEventHandle(audio_event.get()) }.is_err() {
-        return;
-    }
-    let Ok(buffer_frames) = (unsafe { client.GetBufferSize() }) else {
-        return;
-    };
-    let Ok(render) = (unsafe { client.GetService::<IAudioRenderClient>() }) else {
-        return;
-    };
-
-    let mut last_seq = loop_seq.load(Ordering::Acquire);
-    let mut pcm_queue: VecDeque<f32> = VecDeque::with_capacity((sample_rate * channels) as usize);
-    let mut eos = false;
-
-    if unsafe { client.Start() }.is_err() {
-        return;
-    }
-
+    let own_pid = unsafe { GetCurrentProcessId() };
     let mut last_other_check = Instant::now() - Duration::from_secs(2);
     let mut other_active = false;
-    let handles = [audio_event.get(), wake_handle.get()];
+    let mut last_seq = loop_seq.load(Ordering::Acquire);
 
-    while !stop.load(Ordering::Acquire) {
-        let cur_seq = loop_seq.load(Ordering::Acquire);
-        if cur_seq != last_seq {
-            last_seq = cur_seq;
-            let pts = loop_pts.load(Ordering::Relaxed).max(0);
-            seek_audio_reader(&reader, pts);
-            pcm_queue.clear();
-            eos = false;
+    for attempt in 0u32..8 {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) })
+        else {
+            continue;
+        };
+        let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+            continue;
+        };
+        let Ok(mix_ptr) = (unsafe { client.GetMixFormat() }) else {
+            continue;
+        };
+        let mix = unsafe { *mix_ptr };
+        unsafe {
+            CoTaskMemFree(Some(mix_ptr as *const _));
         }
 
-        let st = shared.lock().unwrap().clone();
-        if st.settings.auto_mute_other_audio && last_other_check.elapsed() >= Duration::from_millis(500)
-        {
-            last_other_check = Instant::now();
-            other_active = other_app_audio_active();
+        // Clamp to stereo so 5.1/7.1 devices receive stereo PCM cleanly via AUTOCONVERTPCM.
+        let channels = u32::from(mix.nChannels).clamp(1, 2);
+        let sample_rate = mix.nSamplesPerSec.max(8000);
+        let Ok(reader) = open_audio_reader(&path, channels, sample_rate) else {
+            atomics.no_audio_stream.store(true, Ordering::Release);
+            return;
+        };
+        let cur_pts = loop_pts.load(Ordering::Relaxed);
+        if attempt > 0 && cur_pts > 0 {
+            seek_audio_reader(&reader, cur_pts);
         }
-        let muted = !st.playback_active
-            || st.settings.muted
-            || st.settings.volume <= 0
-            || (st.settings.auto_mute_fullscreen && st.fullscreen_active)
-            || (st.settings.auto_mute_other_audio && other_active);
-        let gain = if muted {
-            0.0f32
-        } else {
-            (st.settings.volume as f32 / 100.0).clamp(0.0, 1.0).powf(1.5)
+
+        let Ok(audio_event) = Event::new(false, false) else {
+            return;
+        };
+        let block_align = channels * 4;
+        let avg_bytes = sample_rate * block_align;
+        let target_fmt = WAVEFORMATEX {
+            wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
+            nChannels: channels as u16,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: avg_bytes,
+            nBlockAlign: block_align as u16,
+            wBitsPerSample: 32,
+            cbSize: 0,
         };
 
-        let padding = unsafe { client.GetCurrentPadding() }.unwrap_or(buffer_frames);
-        let available = buffer_frames.saturating_sub(padding);
-        if available > 0 {
-            let needed_floats = (available as usize) * (channels as usize);
-            while pcm_queue.len() < needed_floats && !eos {
-                if !read_next_audio_floats(&reader, &mut pcm_queue) {
-                    eos = true;
-                }
-            }
-            if let Ok(buf_ptr) = unsafe { render.GetBuffer(available) } {
-                if muted || pcm_queue.is_empty() {
-                    let consume = needed_floats.min(pcm_queue.len());
-                    pcm_queue.drain(..consume);
-                    unsafe {
-                        let _ = render.ReleaseBuffer(available, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
-                    }
-                } else {
-                    let out = unsafe {
-                        std::slice::from_raw_parts_mut(buf_ptr as *mut f32, needed_floats)
-                    };
-                    for slot in out.iter_mut() {
-                        *slot = pcm_queue.pop_front().unwrap_or(0.0) * gain;
-                    }
-                    unsafe {
-                        let _ = render.ReleaseBuffer(available, 0);
-                    }
-                }
-            }
+        let stream_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags,
+                1_000_000, // 100 ms buffer
+                0,
+                &target_fmt,
+                None,
+            )
         }
-
-        let wait_res = unsafe { WaitForMultipleObjects(&handles, false, 100) };
-        if wait_res != WAIT_OBJECT_0 && wait_res.0 != WAIT_OBJECT_0.0 + 1 {
+        .is_err()
+        {
             continue;
         }
-    }
+        if unsafe { client.SetEventHandle(audio_event.get()) }.is_err() {
+            continue;
+        }
+        let Ok(buffer_frames) = (unsafe { client.GetBufferSize() }) else {
+            continue;
+        };
+        let Ok(render) = (unsafe { client.GetService::<IAudioRenderClient>() }) else {
+            continue;
+        };
 
-    unsafe {
-        let _ = client.Stop();
+        let max_queue_floats = ((sample_rate / 5) * channels).max(1024) as usize;
+        let mut pcm_queue: VecDeque<f32> = VecDeque::with_capacity(max_queue_floats);
+        let mut eos = false;
+
+        if unsafe { client.Start() }.is_err() {
+            continue;
+        }
+
+        let handles = [audio_event.get(), wake_handle.get()];
+        let mut device_invalidated = false;
+
+        while !stop.load(Ordering::Acquire) {
+            let cur_seq = loop_seq.load(Ordering::Acquire);
+            if cur_seq != last_seq {
+                last_seq = cur_seq;
+                let pts = loop_pts.load(Ordering::Relaxed).max(0);
+                seek_audio_reader(&reader, pts);
+                pcm_queue.clear();
+                eos = false;
+            }
+
+            let auto_other = atomics.auto_mute_other_audio.load(Ordering::Acquire);
+            if auto_other && last_other_check.elapsed() >= Duration::from_millis(500) {
+                last_other_check = Instant::now();
+                other_active = other_app_audio_active_with(&enumerator, own_pid);
+                atomics
+                    .other_audio_active
+                    .store(other_active, Ordering::Release);
+            }
+            let vol = atomics.volume.load(Ordering::Acquire);
+            let muted = !atomics.playback_active.load(Ordering::Acquire)
+                || atomics.muted.load(Ordering::Acquire)
+                || vol <= 0
+                || (atomics.auto_mute_fullscreen.load(Ordering::Acquire)
+                    && atomics.fullscreen_active.load(Ordering::Acquire))
+                || (auto_other && other_active);
+            let gain = if muted {
+                0.0f32
+            } else {
+                (vol as f32 / 100.0).clamp(0.0, 1.0).powf(1.5)
+            };
+
+            let padding = match unsafe { client.GetCurrentPadding() } {
+                Ok(p) => p,
+                Err(err) if err.code().0 == AUDCLNT_E_DEVICE_INVALIDATED_HR => {
+                    device_invalidated = true;
+                    break;
+                }
+                Err(_) => buffer_frames,
+            };
+            let available = buffer_frames.saturating_sub(padding);
+            if available > 0 {
+                let needed_floats = (available as usize) * (channels as usize);
+                while pcm_queue.len() < needed_floats && pcm_queue.len() < max_queue_floats && !eos {
+                    if !read_next_audio_floats(&reader, &mut pcm_queue) {
+                        eos = true;
+                    }
+                }
+                match unsafe { render.GetBuffer(available) } {
+                    Ok(buf_ptr) => {
+                        if muted || pcm_queue.is_empty() {
+                            let consume = needed_floats.min(pcm_queue.len());
+                            pcm_queue.drain(..consume);
+                            if let Err(err) = unsafe {
+                                render.ReleaseBuffer(available, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                            } {
+                                if err.code().0 == AUDCLNT_E_DEVICE_INVALIDATED_HR {
+                                    device_invalidated = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let out = unsafe {
+                                std::slice::from_raw_parts_mut(buf_ptr as *mut f32, needed_floats)
+                            };
+                            for slot in out.iter_mut() {
+                                *slot = pcm_queue.pop_front().unwrap_or(0.0) * gain;
+                            }
+                            if let Err(err) = unsafe { render.ReleaseBuffer(available, 0) } {
+                                if err.code().0 == AUDCLNT_E_DEVICE_INVALIDATED_HR {
+                                    device_invalidated = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err.code().0 == AUDCLNT_E_DEVICE_INVALIDATED_HR => {
+                        device_invalidated = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            let wait_res = unsafe { WaitForMultipleObjects(&handles, false, 100) };
+            if wait_res != WAIT_OBJECT_0 && wait_res.0 != WAIT_OBJECT_0.0 + 1 {
+                continue;
+            }
+        }
+
+        unsafe {
+            let _ = client.Stop();
+        }
+        if !device_invalidated {
+            break;
+        }
     }
 }
 
@@ -555,6 +652,10 @@ pub fn other_app_audio_active() -> bool {
     }) else {
         return false;
     };
+    other_app_audio_active_with(&enumerator, own_pid)
+}
+
+fn other_app_audio_active_with(enumerator: &IMMDeviceEnumerator, own_pid: u32) -> bool {
     let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
         return false;
     };
@@ -572,7 +673,7 @@ pub fn other_app_audio_active() -> bool {
         let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
             continue;
         };
-        if unsafe { ctrl2.IsSystemSoundsSession() }.is_ok() {
+        if is_system_sounds_hr(unsafe { ctrl2.IsSystemSoundsSession() }) {
             continue;
         }
         let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
@@ -590,6 +691,7 @@ pub fn other_app_audio_active() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{E_FAIL, S_FALSE};
 
     #[test]
     fn audio_controller_stays_inert_when_muted() {
@@ -604,5 +706,12 @@ mod tests {
         audio.set_settings(&s, 1000);
         assert!(audio.worker.is_none());
         assert!(audio.effective_muted());
+    }
+
+    #[test]
+    fn system_sounds_check_requires_exact_s_ok() {
+        assert!(is_system_sounds_hr(S_OK));
+        assert!(!is_system_sounds_hr(S_FALSE));
+        assert!(!is_system_sounds_hr(E_FAIL));
     }
 }

@@ -145,11 +145,15 @@ if ($owners.Count) {
 }
 
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
+$copied = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($file in $manifest.files) {
     Copy-Item -LiteralPath (Join-Path $source $file.name) -Destination (Join-Path $destination $file.name) -Force
+    [void]$copied.Add($file.name)
 }
 foreach ($name in @('package.json', 'Install.ps1', 'Install.cmd', 'Uninstall.ps1', 'Uninstall.cmd', 'StartupTask.ps1', 'README.txt', 'build-identity.json')) {
-    Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $destination $name) -Force
+    if (-not $copied.Contains($name) -and (Test-Path -LiteralPath (Join-Path $source $name))) {
+        Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $destination $name) -Force
+    }
 }
 
 $destFull = [IO.Path]::GetFullPath($destination)
@@ -225,10 +229,13 @@ if ($startupEnabled) {
 
 if ($wasActive -and (Test-Path $configFile)) {
     $saved = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
-    $saved.active = $true
+    $saved | Add-Member -NotePropertyName active -NotePropertyValue $true -Force
     $tmpConfig = "$configFile.$PID.pending"
     [IO.File]::WriteAllText($tmpConfig, ($saved | ConvertTo-Json -Depth 16 -Compress), [Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $tmpConfig -Destination $configFile -Force
+    if (Test-Path -LiteralPath $old) {
+        Start-Process -FilePath $old -ArgumentList '--autostart' -WindowStyle Hidden
+    }
 }
 Write-Host 'Installation complete. Your library, settings and playlists were preserved.'
 if (-not $NoLaunch) { Start-Process -FilePath $installedUi }

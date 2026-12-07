@@ -4,7 +4,7 @@ use litewall_core::speed::speed_fraction;
 use litewall_win::imaging::Still;
 use std::sync::Arc;
 
-use crate::social_links::{SocialLink, SocialPlatform};
+use crate::social_links::{SocialLink, SocialPlatform, WallpaperSource};
 
 pub struct View {
     pub page: i32,
@@ -32,6 +32,8 @@ pub struct View {
     pub codec: String,
     pub compatibility: String,
     pub has_meta: bool,
+    pub telemetry: String,
+    pub automation_summary: String,
 }
 
 impl Default for View {
@@ -62,6 +64,8 @@ impl Default for View {
             codec: String::new(),
             compatibility: String::new(),
             has_meta: false,
+            telemetry: String::new(),
+            automation_summary: String::new(),
         }
     }
 }
@@ -584,14 +588,52 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
     } else {
         "Preferences"
     };
+    let header_right = s.right.right();
+    let pill_w = if v.telemetry.is_empty() {
+        0.0
+    } else {
+        (v.telemetry.len() as f32 * 5.6 + 28.0).clamp(
+            180.0,
+            (header_right - s.center.x - 160.0).max(180.0),
+        )
+    };
     c.label(
         title,
-        Rect::new(s.center.x, 14.0, s.right.right() - s.center.x, 34.0),
+        Rect::new(
+            s.center.x,
+            14.0,
+            (header_right - s.center.x - pill_w - 12.0).max(100.0),
+            34.0,
+        ),
         21.0,
         TEXT,
         true,
         false,
     );
+    if !v.telemetry.is_empty() {
+        let pill = Rect::new(header_right - pill_w, 17.0, pill_w, 26.0);
+        recessed_well(c, pill, 7.0);
+        c.dot(
+            pill.x + 12.0,
+            pill.y + pill.h * 0.5,
+            2.6,
+            if v.playing {
+                WHITE
+            } else if v.running {
+                TEXT2
+            } else {
+                FAINT
+            },
+        );
+        c.label(
+            &v.telemetry,
+            Rect::new(pill.x + 21.0, pill.y + 1.0, pill.w - 30.0, pill.h - 2.0),
+            9.5,
+            if v.running { TEXT } else { MUTED },
+            false,
+            false,
+        );
+    }
 }
 
 pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
@@ -684,14 +726,21 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 false,
                 true,
             );
-            eyebrow(c, "FRAME RATE CAP", Rect::new(pad, 414.0, iw, 12.0));
+            eyebrow(c, "FRAME RATE CAP", Rect::new(pad, 412.0, iw, 12.0));
+            c.line(pad, 464.0, pad + iw, 464.0, LINE_SOFT, 1.0);
+            eyebrow(c, "DOWNLOAD LIVE WALLPAPERS", Rect::new(pad, 470.0, iw, 12.0));
         }
     } else if right && v.page == 2 {
-        sunlit_card(c, Rect::new(0.0, 0.0, card_w, 248.0), "Offline Optimizer");
+        sunlit_card(c, Rect::new(0.0, 0.0, card_w, 218.0), "Offline Optimizer");
         let pad = 18.0;
         let iw = card_w - 2.0 * pad;
-        eyebrow(c, "QUALITY PROFILE", Rect::new(pad, 46.0, iw, 12.0));
-        sunlit_card(c, Rect::new(0.0, 264.0, card_w, 216.0), "Links");
+        eyebrow(c, "QUALITY PROFILE", Rect::new(pad, 40.0, iw, 12.0));
+        sunlit_card(c, Rect::new(0.0, 230.0, card_w, 182.0), "Creator Links");
+        sunlit_card(
+            c,
+            Rect::new(0.0, 422.0, card_w, 88.0),
+            "Download Live Wallpapers",
+        );
     } else if right {
         sunlit_card(c, Rect::new(0.0, 0.0, card_w, panel_h), "Playback & Rotation");
         let pad = 18.0;
@@ -774,11 +823,11 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
         );
         recessed_well(c, image, 7.0);
         if let Some(preview) = &v.preview {
-            let fill = v.fit == "fill";
-            let stretch = v.fit == "stretch";
-            c.image(preview, image, fill, stretch);
+            c.image_fit(preview, image, &v.fit);
         } else {
-            let no_selection = (v.filename == "No file selected" || v.filename.is_empty())
+            let no_selection = (v.filename == "No file selected"
+                || v.filename == "No wallpaper selected"
+                || v.filename.is_empty())
                 && v.error.is_empty();
             film_icon(
                 c,
@@ -899,17 +948,77 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             );
         }
     } else {
-        sunlit_card(c, Rect::new(0.0, 0.0, card_w, 480.0), "Behavior & Startup");
         let pad = 18.0;
         let iw = card_w - 2.0 * pad;
-        eyebrow(c, "PRESET", Rect::new(pad, 46.0, iw, 12.0));
-        c.line(pad, 110.0, pad + iw, 110.0, LINE_SOFT, 1.0);
-        eyebrow(c, "FULLSCREEN APP", Rect::new(pad, 124.0, iw, 12.0));
-        eyebrow(c, "FOCUSED APP", Rect::new(pad, 188.0, iw, 12.0));
-        eyebrow(c, "COVERED DESKTOP", Rect::new(pad, 252.0, iw, 12.0));
-        eyebrow(c, "ENERGY SAVER", Rect::new(pad, 316.0, iw, 12.0));
-        c.line(pad, 384.0, pad + iw, 384.0, LINE_SOFT, 1.0);
-        eyebrow(c, "WINDOWS STARTUP", Rect::new(pad, 398.0, iw, 12.0));
+        let chalf = (iw - 10.0) / 2.0;
+        sunlit_card(c, Rect::new(0.0, 0.0, card_w, 240.0), "Behavior & Startup");
+        eyebrow(c, "PRESET", Rect::new(pad, 36.0, chalf, 12.0));
+        eyebrow(
+            c,
+            "WINDOWS STARTUP",
+            Rect::new(pad + chalf + 10.0, 36.0, chalf, 12.0),
+        );
+        eyebrow(c, "FULLSCREEN APP", Rect::new(pad, 84.0, chalf, 12.0));
+        eyebrow(
+            c,
+            "FOCUSED APP",
+            Rect::new(pad + chalf + 10.0, 84.0, chalf, 12.0),
+        );
+        eyebrow(c, "COVERED DESKTOP", Rect::new(pad, 132.0, chalf, 12.0));
+        eyebrow(
+            c,
+            "ENERGY SAVER",
+            Rect::new(pad + chalf + 10.0, 132.0, chalf, 12.0),
+        );
+        c.line(pad, 180.0, pad + iw, 180.0, LINE_SOFT, 1.0);
+        let hk_w = ((iw - 8.0) * 0.58).round();
+        let scheme_w = iw - 8.0 - hk_w;
+        eyebrow(c, "GLOBAL HOTKEYS (P / M / ← / →)", Rect::new(pad, 188.0, hk_w, 12.0));
+        eyebrow(
+            c,
+            "SHORTCUT MODIFIERS",
+            Rect::new(pad + hk_w + 8.0, 188.0, scheme_w, 12.0),
+        );
+
+        sunlit_card(c, Rect::new(0.0, 250.0, card_w, 264.0), "Smart Automation");
+        eyebrow(
+            c,
+            "PER-APP PAUSE RULES (COMMA-SEPARATED EXE)",
+            Rect::new(pad, 287.0, iw, 12.0),
+        );
+        let mode_w = ((iw - 16.0) * 0.46).round();
+        let hour_w = (iw - mode_w - 16.0) / 2.0;
+        eyebrow(c, "AUTO-SWITCH MODE", Rect::new(pad, 338.0, mode_w, 12.0));
+        eyebrow(
+            c,
+            "DAY START",
+            Rect::new(pad + mode_w + 8.0, 338.0, hour_w, 12.0),
+        );
+        eyebrow(
+            c,
+            "NIGHT START",
+            Rect::new(pad + mode_w + 16.0 + hour_w, 338.0, hour_w, 12.0),
+        );
+        eyebrow(
+            c,
+            "DAY / LIGHT WALLPAPER",
+            Rect::new(pad, 389.0, chalf, 12.0),
+        );
+        eyebrow(
+            c,
+            "NIGHT / DARK WALLPAPER",
+            Rect::new(pad + chalf + 10.0, 389.0, chalf, 12.0),
+        );
+        if !v.automation_summary.is_empty() {
+            c.label(
+                &v.automation_summary,
+                Rect::new(pad, 440.0, iw, 64.0),
+                10.0,
+                TEXT2,
+                false,
+                false,
+            );
+        }
     }
 }
 
@@ -961,9 +1070,10 @@ pub fn social_row(c: &mut Canvas, r: Rect, v: &Component, link: &SocialLink) {
         Rect::new(r.x + 10.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0),
         if hover { WHITE } else { TEXT2 },
     );
+    let y_top = r.y + ((r.h - 32.0) * 0.5).max(3.0);
     c.label(
         link.name,
-        Rect::new(r.x + 42.0, r.y + 6.0, r.w - 60.0, 18.0),
+        Rect::new(r.x + 42.0, y_top, r.w - 60.0, 17.0),
         11.0,
         if v.enabled { TEXT } else { MUTED },
         true,
@@ -971,7 +1081,7 @@ pub fn social_row(c: &mut Canvas, r: Rect, v: &Component, link: &SocialLink) {
     );
     c.label(
         link.subtitle,
-        Rect::new(r.x + 42.0, r.y + 23.0, r.w - 60.0, 16.0),
+        Rect::new(r.x + 42.0, y_top + 16.0, r.w - 60.0, 15.0),
         9.5,
         MUTED,
         false,
@@ -985,6 +1095,70 @@ pub fn social_row(c: &mut Canvas, r: Rect, v: &Component, link: &SocialLink) {
         false,
         true,
     );
+}
+
+pub fn source_row(c: &mut Canvas, r: Rect, v: &Component, source: &WallpaperSource) {
+    let hover = v.hover || v.pressed;
+    c.fill_linear(
+        r,
+        7.0,
+        (if hover { SURFACE_ACTIVE } else { SURFACE_TOP }, 1.0),
+        (if hover { SURFACE } else { SURFACE_LO }, 1.0),
+    );
+    c.border_sunlit(
+        r,
+        7.0,
+        if v.focus { 1.6 } else { 1.0 },
+        (WHITE, if v.focus { 0.85 } else if hover { 0.35 } else { 0.14 }),
+        (WHITE, if v.focus { 0.65 } else if hover { 0.18 } else { 0.06 }),
+        (WHITE, 0.03),
+    );
+    if r.h <= 30.0 {
+        c.label(
+            &format!("{} ↗", source.name),
+            Rect::new(r.x + 8.0, r.y, r.w - 16.0, r.h),
+            10.5,
+            if hover { WHITE } else { TEXT },
+            true,
+            true,
+        );
+    } else {
+        let tile = Rect::new(r.x + 10.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0);
+        recessed_well(c, tile, 6.0);
+        c.label(
+            "↓",
+            tile,
+            11.0,
+            if hover { WHITE } else { TEXT2 },
+            true,
+            true,
+        );
+        let y_top = r.y + ((r.h - 32.0) * 0.5).max(3.0);
+        c.label(
+            source.name,
+            Rect::new(r.x + 42.0, y_top, r.w - 60.0, 17.0),
+            11.0,
+            if v.enabled { TEXT } else { MUTED },
+            true,
+            false,
+        );
+        c.label(
+            source.subtitle,
+            Rect::new(r.x + 42.0, y_top + 16.0, r.w - 60.0, 15.0),
+            9.5,
+            MUTED,
+            false,
+            false,
+        );
+        c.label(
+            "↗",
+            Rect::new(r.x + r.w - 22.0, r.y + (r.h - 18.0) / 2.0, 14.0, 18.0),
+            10.0,
+            if hover { WHITE } else { MUTED },
+            false,
+            true,
+        );
+    }
 }
 
 pub fn button(c: &mut Canvas, r: Rect, v: &Component) {

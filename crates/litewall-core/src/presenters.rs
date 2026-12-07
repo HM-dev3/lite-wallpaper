@@ -225,6 +225,7 @@ impl PresenterDispatcher {
             return false;
         }
         record.capacity_ready = true;
+        record.capacity_waiting = false;
         true
     }
 
@@ -232,7 +233,14 @@ impl PresenterDispatcher {
         let Some(record) = self.find_mut(identity) else {
             return false;
         };
-        if record.retiring || !record.eligible || !record.capacity_waiting {
+        if record.retiring {
+            return false;
+        }
+        if !record.eligible {
+            record.capacity_waiting = false;
+            return false;
+        }
+        if !record.capacity_waiting {
             return false;
         }
         record.capacity_ready = true;
@@ -323,6 +331,7 @@ impl PresenterDispatcher {
             return false;
         };
         record.gpu_pending = false;
+        record.busy_returned = false;
         true
     }
 

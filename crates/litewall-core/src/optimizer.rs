@@ -80,7 +80,11 @@ pub fn optimizer_target(
     preset: &str,
     fit: &str,
 ) -> OptimizerTarget {
-    let divisor = gcd(n, d);
+    if n == 0 || d == 0 {
+        n = 30;
+        d = 1;
+    }
+    let divisor = gcd(n, d).max(1);
     n /= divisor;
     d /= divisor;
     let quality = preset == "quality";
@@ -95,10 +99,10 @@ pub fn optimizer_target(
         if known && fit == "stretch" {
             horizontal = display_ratio(w, mw);
             vertical = display_ratio(h, mh);
-        } else if known {
+        } else if known && fit != "center" {
             let across = display_ratio(w, mw);
             let down = display_ratio(h, mh);
-            let uniform = if fit == "fit" || fit == "center" {
+            let uniform = if fit == "fit" {
                 ratio_min(across, down)
             } else {
                 ratio_max(across, down)
@@ -107,7 +111,8 @@ pub fn optimizer_target(
             vertical = uniform;
         }
         if efficient {
-            let source_cap = ratio_min(display_ratio(w, 1920), display_ratio(h, 1080));
+            let (cap_w, cap_h) = if h > w { (1080, 1920) } else { (1920, 1080) };
+            let source_cap = ratio_min(display_ratio(w, cap_w), display_ratio(h, cap_h));
             horizontal = ratio_min(horizontal, source_cap);
             vertical = ratio_min(vertical, source_cap);
         }

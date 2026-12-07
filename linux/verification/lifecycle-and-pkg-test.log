@@ -1,0 +1,352 @@
+=== LITE WALLPAPER LINUX LIFECYCLE & PACKAGING VERIFICATION ===
+Timestamp: 2026-12-08T03:19:52+05:00
+
+--- 1. Multi-Format Media Tests (.mp4, .mkv, .webm, .gif, .png) ---
+ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+  built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)
+  configuration: --prefix=/usr --extra-version=3ubuntu2 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --disable-pocketsphinx --disable-libcaca --disable-libmfx --disable-omx --enable-gnutls --enable-libaom --enable-libass --enable-libbs2b --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libglslang --enable-libgme --enable-libgsm --enable-libharfbuzz --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-openal --enable-opencl --enable-opengl --disable-sndio --enable-libvpl --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-ladspa --enable-libbluray --enable-libdvdnav --enable-libdvdread --enable-libjack --enable-libjxl --enable-libpulse --enable-librabbitmq --enable-librist --enable-libsrt --enable-libssh --enable-libsvtav1 --enable-libx264 --enable-libzmq --enable-libzvbi --enable-lv2 --enable-sdl2 --enable-libplacebo --enable-librav1e --enable-librsvg --enable-shared
+  libavutil      60.  8.100 / 60.  8.100
+  libavcodec     62. 11.100 / 62. 11.100
+  libavformat    62.  3.100 / 62.  3.100
+  libavdevice    62.  1.100 / 62.  1.100
+  libavfilter    11.  4.100 / 11.  4.100
+  libswscale      9.  1.100 /  9.  1.100
+  libswresample   6.  1.100 /  6.  1.100
+Input #0, lavfi, from 'testsrc2=size=1280x720:rate=30':
+  Duration: N/A, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: wrapped_avframe, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 30 fps, 30 tbr, 30 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> h264 (libx264))
+Press [q] to stop, [?] for help
+[libx264 @ 0x5edad996a440] using SAR=1/1
+[libx264 @ 0x5edad996a440] using cpu capabilities: MMX2 SSE2Fast SSSE3 SSE4.2 AVX FMA3 BMI2 AVX2
+[libx264 @ 0x5edad996a440] profile High, level 3.1, 4:2:0, 8-bit
+[libx264 @ 0x5edad996a440] 264 - core 165 - H.264/MPEG-4 AVC codec - Copyleft 2003-2025 - http://www.videolan.org/x264.html - options: cabac=1 ref=3 deblock=1:0:0 analyse=0x3:0x113 me=hex subme=7 psy=1 psy_rd=1.00:0.00 mixed_ref=1 me_range=16 chroma_me=1 trellis=1 8x8dct=1 cqm=0 deadzone=21,11 fast_pskip=1 chroma_qp_offset=-2 threads=22 lookahead_threads=3 sliced_threads=0 nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0 bframes=3 b_pyramid=2 b_adapt=1 b_bias=0 direct=1 weightb=1 open_gop=0 weightp=2 keyint=250 keyint_min=25 scenecut=40 intra_refresh=0 rc_lookahead=40 rc=crf mbtree=1 crf=23.0 qcomp=0.60 qpmin=0 qpmax=69 qpstep=4 ip_ratio=1.40 aq=1:1.00
+Output #0, mp4, to '/tmp/tmp.6lZf0BKXmv/media/sample.mp4':
+  Metadata:
+    encoder         : Lavf62.3.100
+  Stream #0:0: Video: h264 (avc1 / 0x31637661), yuv420p(tv, progressive), 1280x720 [SAR 1:1 DAR 16:9], q=2-31, 30 fps, 15360 tbn
+    Metadata:
+      encoder         : Lavc62.11.100 libx264
+    Side data:
+      cpb: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+[out#0/mp4 @ 0x5edad9969a00] video:368KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.321473%
+frame=   30 fps=0.0 q=-1.0 Lsize=     369KiB time=00:00:00.93 bitrate=3241.9kbits/s speed=4.44x elapsed=0:00:00.21    
+[libx264 @ 0x5edad996a440] frame I:1     Avg QP:11.54  size: 23545
+[libx264 @ 0x5edad996a440] frame P:12    Avg QP:27.05  size: 13767
+[libx264 @ 0x5edad996a440] frame B:17    Avg QP:30.13  size: 11034
+[libx264 @ 0x5edad996a440] consecutive B-frames: 13.3% 26.7% 20.0% 40.0%
+[libx264 @ 0x5edad996a440] mb I  I16..4: 87.4%  3.8%  8.8%
+[libx264 @ 0x5edad996a440] mb P  I16..4:  0.8%  4.1%  0.3%  P16..4:  7.3%  4.4%  2.5%  0.0%  0.0%    skip:80.5%
+[libx264 @ 0x5edad996a440] mb B  I16..4:  0.1%  0.6%  0.6%  B16..8:  8.9%  2.8%  0.8%  direct: 1.1%  skip:85.1%  L0:44.0% L1:46.6% BI: 9.4%
+[libx264 @ 0x5edad996a440] 8x8 transform intra:34.4% inter:31.7%
+[libx264 @ 0x5edad996a440] coded y,uvDC,uvAC intra: 15.9% 20.8% 20.1% inter: 3.5% 6.5% 5.6%
+[libx264 @ 0x5edad996a440] i16 v,h,dc,p: 92%  5%  2%  0%
+[libx264 @ 0x5edad996a440] i8 v,h,dc,ddl,ddr,vr,hd,vl,hu:  7%  9% 76%  2%  1%  1%  1%  2%  1%
+[libx264 @ 0x5edad996a440] i4 v,h,dc,ddl,ddr,vr,hd,vl,hu: 24% 21% 24%  8%  4%  4%  6%  5%  4%
+[libx264 @ 0x5edad996a440] i8c dc,h,v,p: 82%  7% 11%  0%
+[libx264 @ 0x5edad996a440] Weighted P-Frames: Y:0.0% UV:0.0%
+[libx264 @ 0x5edad996a440] ref P L0: 54.4%  7.1% 23.1% 15.3%
+[libx264 @ 0x5edad996a440] ref B L0: 70.2% 23.4%  6.3%
+[libx264 @ 0x5edad996a440] ref B L1: 96.4%  3.6%
+[libx264 @ 0x5edad996a440] kb/s:3010.70
+ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+  built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)
+  configuration: --prefix=/usr --extra-version=3ubuntu2 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --disable-pocketsphinx --disable-libcaca --disable-libmfx --disable-omx --enable-gnutls --enable-libaom --enable-libass --enable-libbs2b --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libglslang --enable-libgme --enable-libgsm --enable-libharfbuzz --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-openal --enable-opencl --enable-opengl --disable-sndio --enable-libvpl --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-ladspa --enable-libbluray --enable-libdvdnav --enable-libdvdread --enable-libjack --enable-libjxl --enable-libpulse --enable-librabbitmq --enable-librist --enable-libsrt --enable-libssh --enable-libsvtav1 --enable-libx264 --enable-libzmq --enable-libzvbi --enable-lv2 --enable-sdl2 --enable-libplacebo --enable-librav1e --enable-librsvg --enable-shared
+  libavutil      60.  8.100 / 60.  8.100
+  libavcodec     62. 11.100 / 62. 11.100
+  libavformat    62.  3.100 / 62.  3.100
+  libavdevice    62.  1.100 / 62.  1.100
+  libavfilter    11.  4.100 / 11.  4.100
+  libswscale      9.  1.100 /  9.  1.100
+  libswresample   6.  1.100 /  6.  1.100
+Input #0, lavfi, from 'testsrc2=size=1280x720:rate=30':
+  Duration: N/A, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: wrapped_avframe, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 30 fps, 30 tbr, 30 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> png (native))
+Press [q] to stop, [?] for help
+Output #0, image2, to '/tmp/tmp.6lZf0BKXmv/media/poster.png':
+  Metadata:
+    encoder         : Lavf62.3.100
+  Stream #0:0: Video: png, rgb24(pc, gbr/unknown/unknown, progressive), 1280x720 [SAR 1:1 DAR 16:9], q=2-31, 200 kb/s, 30 fps, 30 tbn
+    Metadata:
+      encoder         : Lavc62.11.100 png
+[out#0/image2 @ 0x6468f4158a40] video:93KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown
+frame=    1 fps=0.0 q=-0.0 Lsize=N/A time=00:00:00.03 bitrate=N/A speed=0.958x elapsed=0:00:00.03    
+ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+  built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)
+  configuration: --prefix=/usr --extra-version=3ubuntu2 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --disable-pocketsphinx --disable-libcaca --disable-libmfx --disable-omx --enable-gnutls --enable-libaom --enable-libass --enable-libbs2b --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libglslang --enable-libgme --enable-libgsm --enable-libharfbuzz --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-openal --enable-opencl --enable-opengl --disable-sndio --enable-libvpl --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-ladspa --enable-libbluray --enable-libdvdnav --enable-libdvdread --enable-libjack --enable-libjxl --enable-libpulse --enable-librabbitmq --enable-librist --enable-libsrt --enable-libssh --enable-libsvtav1 --enable-libx264 --enable-libzmq --enable-libzvbi --enable-lv2 --enable-sdl2 --enable-libplacebo --enable-librav1e --enable-librsvg --enable-shared
+  libavutil      60.  8.100 / 60.  8.100
+  libavcodec     62. 11.100 / 62. 11.100
+  libavformat    62.  3.100 / 62.  3.100
+  libavdevice    62.  1.100 / 62.  1.100
+  libavfilter    11.  4.100 / 11.  4.100
+  libswscale      9.  1.100 /  9.  1.100
+  libswresample   6.  1.100 /  6.  1.100
+Input #0, lavfi, from 'testsrc2=size=1280x720:rate=30':
+  Duration: N/A, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: wrapped_avframe, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 30 fps, 30 tbr, 30 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> h264 (libx264))
+Press [q] to stop, [?] for help
+[libx264 @ 0x63f6aad66440] using SAR=1/1
+[libx264 @ 0x63f6aad66440] using cpu capabilities: MMX2 SSE2Fast SSSE3 SSE4.2 AVX FMA3 BMI2 AVX2
+[libx264 @ 0x63f6aad66440] profile High, level 3.1, 4:2:0, 8-bit
+[libx264 @ 0x63f6aad66440] 264 - core 165 - H.264/MPEG-4 AVC codec - Copyleft 2003-2025 - http://www.videolan.org/x264.html - options: cabac=1 ref=3 deblock=1:0:0 analyse=0x3:0x113 me=hex subme=7 psy=1 psy_rd=1.00:0.00 mixed_ref=1 me_range=16 chroma_me=1 trellis=1 8x8dct=1 cqm=0 deadzone=21,11 fast_pskip=1 chroma_qp_offset=-2 threads=22 lookahead_threads=3 sliced_threads=0 nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0 bframes=3 b_pyramid=2 b_adapt=1 b_bias=0 direct=1 weightb=1 open_gop=0 weightp=2 keyint=250 keyint_min=25 scenecut=40 intra_refresh=0 rc_lookahead=40 rc=crf mbtree=1 crf=23.0 qcomp=0.60 qpmin=0 qpmax=69 qpstep=4 ip_ratio=1.40 aq=1:1.00
+Output #0, matroska, to '/tmp/tmp.6lZf0BKXmv/media/sample.mkv':
+  Metadata:
+    encoder         : Lavf62.3.100
+  Stream #0:0: Video: h264 (H264 / 0x34363248), yuv420p(tv, progressive), 1280x720 [SAR 1:1 DAR 16:9], q=2-31, 30 fps, 1k tbn
+    Metadata:
+      encoder         : Lavc62.11.100 libx264
+    Side data:
+      cpb: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+[out#0/matroska @ 0x63f6aad65a00] video:368KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.223864%
+frame=   30 fps=0.0 q=-1.0 Lsize=     369KiB time=00:00:00.93 bitrate=3238.8kbits/s speed=5.28x elapsed=0:00:00.17    
+[libx264 @ 0x63f6aad66440] frame I:1     Avg QP:11.54  size: 23545
+[libx264 @ 0x63f6aad66440] frame P:12    Avg QP:27.05  size: 13767
+[libx264 @ 0x63f6aad66440] frame B:17    Avg QP:30.13  size: 11034
+[libx264 @ 0x63f6aad66440] consecutive B-frames: 13.3% 26.7% 20.0% 40.0%
+[libx264 @ 0x63f6aad66440] mb I  I16..4: 87.4%  3.8%  8.8%
+[libx264 @ 0x63f6aad66440] mb P  I16..4:  0.8%  4.1%  0.3%  P16..4:  7.3%  4.4%  2.5%  0.0%  0.0%    skip:80.5%
+[libx264 @ 0x63f6aad66440] mb B  I16..4:  0.1%  0.6%  0.6%  B16..8:  8.9%  2.8%  0.8%  direct: 1.1%  skip:85.1%  L0:44.0% L1:46.6% BI: 9.4%
+[libx264 @ 0x63f6aad66440] 8x8 transform intra:34.4% inter:31.7%
+[libx264 @ 0x63f6aad66440] coded y,uvDC,uvAC intra: 15.9% 20.8% 20.1% inter: 3.5% 6.5% 5.6%
+[libx264 @ 0x63f6aad66440] i16 v,h,dc,p: 92%  5%  2%  0%
+[libx264 @ 0x63f6aad66440] i8 v,h,dc,ddl,ddr,vr,hd,vl,hu:  7%  9% 76%  2%  1%  1%  1%  2%  1%
+[libx264 @ 0x63f6aad66440] i4 v,h,dc,ddl,ddr,vr,hd,vl,hu: 24% 21% 24%  8%  4%  4%  6%  5%  4%
+[libx264 @ 0x63f6aad66440] i8c dc,h,v,p: 82%  7% 11%  0%
+[libx264 @ 0x63f6aad66440] Weighted P-Frames: Y:0.0% UV:0.0%
+[libx264 @ 0x63f6aad66440] ref P L0: 54.4%  7.1% 23.1% 15.3%
+[libx264 @ 0x63f6aad66440] ref B L0: 70.2% 23.4%  6.3%
+[libx264 @ 0x63f6aad66440] ref B L1: 96.4%  3.6%
+[libx264 @ 0x63f6aad66440] kb/s:3010.70
+ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+  built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)
+  configuration: --prefix=/usr --extra-version=3ubuntu2 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --disable-pocketsphinx --disable-libcaca --disable-libmfx --disable-omx --enable-gnutls --enable-libaom --enable-libass --enable-libbs2b --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libglslang --enable-libgme --enable-libgsm --enable-libharfbuzz --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-openal --enable-opencl --enable-opengl --disable-sndio --enable-libvpl --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-ladspa --enable-libbluray --enable-libdvdnav --enable-libdvdread --enable-libjack --enable-libjxl --enable-libpulse --enable-librabbitmq --enable-librist --enable-libsrt --enable-libssh --enable-libsvtav1 --enable-libx264 --enable-libzmq --enable-libzvbi --enable-lv2 --enable-sdl2 --enable-libplacebo --enable-librav1e --enable-librsvg --enable-shared
+  libavutil      60.  8.100 / 60.  8.100
+  libavcodec     62. 11.100 / 62. 11.100
+  libavformat    62.  3.100 / 62.  3.100
+  libavdevice    62.  1.100 / 62.  1.100
+  libavfilter    11.  4.100 / 11.  4.100
+  libswscale      9.  1.100 /  9.  1.100
+  libswresample   6.  1.100 /  6.  1.100
+Input #0, lavfi, from 'testsrc2=size=640x360:rate=24':
+  Duration: N/A, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: wrapped_avframe, yuv420p, 640x360 [SAR 1:1 DAR 16:9], 24 fps, 24 tbr, 24 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> vp8 (libvpx))
+Press [q] to stop, [?] for help
+[libvpx @ 0x6256cad55780] v1.16.0
+[libvpx @ 0x6256cad55780] Neither bitrate nor constrained quality specified, using default CRF of 32 and bitrate of 256kbit/sec
+Output #0, webm, to '/tmp/tmp.6lZf0BKXmv/media/sample.webm':
+  Metadata:
+    encoder         : Lavf62.3.100
+  Stream #0:0: Video: vp8, yuv420p(tv, progressive), 640x360 [SAR 1:1 DAR 16:9], q=2-31, 256 kb/s, 24 fps, 1k tbn
+    Metadata:
+      encoder         : Lavc62.11.100 libvpx
+    Side data:
+      cpb: bitrate max/min/avg: 0/0/0 buffer size: 0 vbv_delay: N/A
+[out#0/webm @ 0x6256cad54d40] video:38KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 1.730292%
+frame=   24 fps=0.0 q=57.0 Lsize=      38KiB time=00:00:01.00 bitrate= 314.7kbits/s speed=7.03x elapsed=0:00:00.14    
+ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+  built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)
+  configuration: --prefix=/usr --extra-version=3ubuntu2 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --disable-pocketsphinx --disable-libcaca --disable-libmfx --disable-omx --enable-gnutls --enable-libaom --enable-libass --enable-libbs2b --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libglslang --enable-libgme --enable-libgsm --enable-libharfbuzz --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-openal --enable-opencl --enable-opengl --disable-sndio --enable-libvpl --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-ladspa --enable-libbluray --enable-libdvdnav --enable-libdvdread --enable-libjack --enable-libjxl --enable-libpulse --enable-librabbitmq --enable-librist --enable-libsrt --enable-libssh --enable-libsvtav1 --enable-libx264 --enable-libzmq --enable-libzvbi --enable-lv2 --enable-sdl2 --enable-libplacebo --enable-librav1e --enable-librsvg --enable-shared
+  libavutil      60.  8.100 / 60.  8.100
+  libavcodec     62. 11.100 / 62. 11.100
+  libavformat    62.  3.100 / 62.  3.100
+  libavdevice    62.  1.100 / 62.  1.100
+  libavfilter    11.  4.100 / 11.  4.100
+  libswscale      9.  1.100 /  9.  1.100
+  libswresample   6.  1.100 /  6.  1.100
+Input #0, lavfi, from 'testsrc2=size=320x240:rate=10':
+  Duration: N/A, start: 0.000000, bitrate: N/A
+  Stream #0:0: Video: wrapped_avframe, yuv420p, 320x240 [SAR 1:1 DAR 4:3], 10 fps, 10 tbr, 10 tbn
+Stream mapping:
+  Stream #0:0 -> #0:0 (wrapped_avframe (native) -> gif (native))
+Press [q] to stop, [?] for help
+[swscaler @ 0x75446c02a480] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c039840] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0486c0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c057540] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0663c0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c075240] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0840c0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c092f40] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0a1dc0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0b0c40] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0bfac0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0ce940] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0dd7c0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0ec640] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c0fb4c0] No accelerated colorspace conversion found from yuv420p to bgr8.
+[swscaler @ 0x75446c02a480] [swscaler @ 0x75446c10a340] No accelerated colorspace conversion found from yuv420p to bgr8.
+Output #0, gif, to '/tmp/tmp.6lZf0BKXmv/media/sample.gif':
+  Metadata:
+    encoder         : Lavf62.3.100
+  Stream #0:0: Video: gif, bgr8(pc, gbr/unknown/unknown, progressive), 320x240 [SAR 1:1 DAR 4:3], q=2-31, 200 kb/s, 10 fps, 100 tbn
+    Metadata:
+      encoder         : Lavc62.11.100 gif
+[out#0/gif @ 0x5f1efac97d80] video:60KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.032410%
+frame=   10 fps=0.0 q=-0.0 Lsize=      60KiB time=00:00:01.00 bitrate= 493.8kbits/s speed=34.4x elapsed=0:00:00.02    
+-rw-r--r-- 1 dev dev 378226 Dec  8 03:19 /tmp/tmp.6lZf0BKXmv/media/sample.mp4
+-rw-r--r-- 1 dev dev 377858 Dec  8 03:19 /tmp/tmp.6lZf0BKXmv/media/sample.mkv
+-rw-r--r-- 1 dev dev 39333 Dec  8 03:19 /tmp/tmp.6lZf0BKXmv/media/sample.webm
+-rw-r--r-- 1 dev dev 61730 Dec  8 03:19 /tmp/tmp.6lZf0BKXmv/media/sample.gif
+-rw-r--r-- 1 dev dev 94789 Dec  8 03:19 /tmp/tmp.6lZf0BKXmv/media/sample.png
+Testing --set-video on .mp4, .mkv, .webm, --set-gif on .gif, --set-image on .png...
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7132968,"mem_total_kb":7749508,"memory_load_pct":7,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":319488,"rss_anon_bytes":319488,"threads":1,"voluntary_ctxt_switches":21,"working_set_bytes":4268032},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7072676,"mem_total_kb":7749508,"memory_load_pct":8,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":339968,"rss_anon_bytes":339968,"threads":2,"voluntary_ctxt_switches":28,"working_set_bytes":4550656},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7050808,"mem_total_kb":7749508,"memory_load_pct":9,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":344064,"rss_anon_bytes":344064,"threads":2,"voluntary_ctxt_switches":35,"working_set_bytes":4554752},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.webm","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.webm","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.webm","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7032756,"mem_total_kb":7749508,"memory_load_pct":9,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":352256,"rss_anon_bytes":352256,"threads":2,"voluntary_ctxt_switches":42,"working_set_bytes":4562944},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.gif","playlist":"","playlist_index":0,"poster":"","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.gif","poster":"","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"gif"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"gif","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.gif","paused_mask":0,"policy_released":false,"poster":"","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7028392,"mem_total_kb":7749508,"memory_load_pct":9,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":356352,"rss_anon_bytes":356352,"threads":2,"voluntary_ctxt_switches":49,"working_set_bytes":4567040},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.png","playlist":"","playlist_index":0,"poster":"","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.png","poster":"","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"image"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":false,"fit":"fill","height":1440,"kind":"image","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.png","paused_mask":0,"policy_released":false,"poster":"","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7042084,"mem_total_kb":7749508,"memory_load_pct":9,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":356352,"rss_anon_bytes":356352,"threads":2,"voluntary_ctxt_switches":56,"working_set_bytes":4567040},"tray":{},"user_paused":false,"version":"2.0.0"}
+MULTI_FORMAT_PLAYBACK_OK
+
+--- 2. Error Handling & Recovery ---
+Missing file exit_code=1 output={"error":"Choose an existing local media file","ok":false,"startup_ms":77.7}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":50},"behavior":{"covered":"pause","focus":"keep","fullscreen":"pause","hotkeys":true,"power":"reduce"},"fps_cap":0,"speed":1,"visual":{"brightness":0,"contrast":0,"hue":0,"saturation":0,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7021828,"mem_total_kb":7749508,"memory_load_pct":9,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":360448,"rss_anon_bytes":360448,"threads":2,"voluntary_ctxt_switches":64,"working_set_bytes":4571136},"tray":{},"user_paused":false,"version":"2.0.0"}
+ERROR_RECOVERY_OK
+
+--- 3. Settings Persistence, Day/Night Schedule, Pause Apps & Boot Fast-Path ---
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":35},"behavior":{"auto_switch_mode":"schedule","covered":"pause","day_hour":7,"day_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","day_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","focus":"keep","fullscreen":"release","hotkey_mute":"Ctrl+Alt+M","hotkey_next":"Ctrl+Alt+Right","hotkey_pause":"Ctrl+Alt+P","hotkey_prev":"Ctrl+Alt+Left","hotkeys":true,"night_hour":19,"night_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","night_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","pause_apps":["obs.exe","kdenlive.exe","vlc.exe"],"power":"pause"},"fps_cap":60,"speed":1,"visual":{"brightness":5,"contrast":10,"hue":0,"saturation":-5,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":35},"behavior":{"auto_switch_mode":"schedule","covered":"pause","day_hour":7,"day_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","day_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","focus":"keep","fullscreen":"release","hotkey_mute":"Ctrl+Alt+M","hotkey_next":"Ctrl+Alt+Right","hotkey_pause":"Ctrl+Alt+P","hotkey_prev":"Ctrl+Alt+Left","hotkeys":true,"night_hour":19,"night_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","night_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","pause_apps":["obs.exe","kdenlive.exe","vlc.exe"],"power":"pause"},"fps_cap":60,"speed":1,"visual":{"brightness":5,"contrast":10,"hue":0,"saturation":-5,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1075,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":77.7,"state":"settings-updated","system_is_light":true,"telemetry":{"cpu_stime_ticks":1,"cpu_utime_ticks":0,"mem_available_kb":6999424,"mem_total_kb":7749508,"memory_load_pct":9,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":684032,"rss_anon_bytes":684032,"threads":19,"voluntary_ctxt_switches":84,"working_set_bytes":5943296},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":35},"behavior":{"auto_switch_mode":"schedule","covered":"pause","day_hour":7,"day_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","day_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","focus":"keep","fullscreen":"release","hotkey_mute":"Ctrl+Alt+M","hotkey_next":"Ctrl+Alt+Right","hotkey_pause":"Ctrl+Alt+P","hotkey_prev":"Ctrl+Alt+Left","hotkeys":true,"night_hour":19,"night_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","night_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","pause_apps":["obs.exe","kdenlive.exe","vlc.exe"],"power":"pause"},"fps_cap":60,"speed":1,"visual":{"brightness":5,"contrast":10,"hue":0,"saturation":-5,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":35},"behavior":{"auto_switch_mode":"schedule","covered":"pause","day_hour":7,"day_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","day_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","focus":"keep","fullscreen":"release","hotkey_mute":"Ctrl+Alt+M","hotkey_next":"Ctrl+Alt+Right","hotkey_pause":"Ctrl+Alt+P","hotkey_prev":"Ctrl+Alt+Left","hotkeys":true,"night_hour":19,"night_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","night_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","pause_apps":["obs.exe","kdenlive.exe","vlc.exe"],"power":"pause"},"fps_cap":60,"speed":1,"visual":{"brightness":5,"contrast":10,"hue":0,"saturation":-5,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1313,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":50.2,"state":"started","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":6956396,"mem_total_kb":7749508,"memory_load_pct":10,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":618496,"rss_anon_bytes":618496,"threads":18,"voluntary_ctxt_switches":31,"working_set_bytes":5771264},"tray":{},"user_paused":false,"version":"2.0.0"}
+{"active":true,"backend":"x11-player","build":{"author":"Hasib (@HM-dev3)","channel":"Release","commit":"c7638ec04535f977aefae9d1b84212fd0b734202","copyright":"Copyright (c) 2026 Hasib (HM-dev3)","repository":"https://github.com/HM-dev3/lite-wallpaper","support_url":"https://github.com/HM-dev3/lite-wallpaper/issues","version":"2.0.0"},"configuration":{"active":true,"assignments":[{"fit":"fill","monitor":"rdp-0","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","playlist":"","playlist_index":0,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":35},"behavior":{"auto_switch_mode":"schedule","covered":"pause","day_hour":7,"day_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","day_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","focus":"keep","fullscreen":"release","hotkey_mute":"Ctrl+Alt+M","hotkey_next":"Ctrl+Alt+Right","hotkey_pause":"Ctrl+Alt+P","hotkey_prev":"Ctrl+Alt+Left","hotkeys":true,"night_hour":19,"night_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","night_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","pause_apps":["obs.exe","kdenlive.exe","vlc.exe"],"power":"pause"},"fps_cap":60,"speed":1,"visual":{"brightness":5,"contrast":10,"hue":0,"saturation":-5,"sharpness":0}}}],"fit":"fill","monitor_mode":"per-monitor","path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","schema":1,"settings":{"audio":{"auto_mute_fullscreen":true,"auto_mute_other_audio":true,"muted":true,"volume":35},"behavior":{"auto_switch_mode":"schedule","covered":"pause","day_hour":7,"day_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mp4","day_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","focus":"keep","fullscreen":"release","hotkey_mute":"Ctrl+Alt+M","hotkey_next":"Ctrl+Alt+Right","hotkey_pause":"Ctrl+Alt+P","hotkey_prev":"Ctrl+Alt+Left","hotkeys":true,"night_hour":19,"night_path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","night_poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","pause_apps":["obs.exe","kdenlive.exe","vlc.exe"],"power":"pause"},"fps_cap":60,"speed":1,"visual":{"brightness":5,"contrast":10,"hue":0,"saturation":-5,"sharpness":0}},"type":"video"},"conserving":false,"fit":"fill","hotkeys":{"active":0,"bindings":{"mute_toggle":"Ctrl+Alt+M","next":"Ctrl+Alt+Right","pause_resume":"Ctrl+Alt+P","previous":"Ctrl+Alt+Left"},"mute_toggle":false,"next":false,"pause_resume":false,"previous":false},"kwin_watcher_active":false,"monitor_mode":"per-monitor","ok":true,"other_audio_active":false,"outputs":[{"app_rule":false,"covered_pause":false,"dynamic":true,"fit":"fill","height":1440,"kind":"video","monitor":"rdp-0","muted":true,"path":"/tmp/tmp.6lZf0BKXmv/media/sample.mkv","paused_mask":0,"policy_released":false,"poster":"/tmp/tmp.6lZf0BKXmv/media/poster.png","power_reduced":false,"presenting":true,"primary":true,"ready":true,"speed":1,"width":2560}],"paused":false,"pid":1313,"plasma":{"attached":false,"dbus_available":false,"major_version":0,"plugin_installed":false,"session_type":"unknown"},"platform":"linux","playing":true,"product":"Lite Wallpaper","startup_ms":50.2,"state":"playing","system_is_light":true,"telemetry":{"cpu_stime_ticks":0,"cpu_utime_ticks":0,"mem_available_kb":7105264,"mem_total_kb":7749508,"memory_load_pct":8,"nonvoluntary_ctxt_switches":0,"private_working_set_bytes":684032,"rss_anon_bytes":684032,"threads":19,"voluntary_ctxt_switches":41,"working_set_bytes":5951488},"tray":{},"user_paused":false,"version":"2.0.0"}
+PERSISTENCE_AND_AUTOSTART_OK
+
+--- 4. Debian .deb Lifecycle (Inspect -> Install -> Preview -> Reinstall -> Remove) ---
+ new Debian package, version 2.0.
+ size 4208074 bytes: control archive=776 bytes.
+     800 bytes,    15 lines      control
+     301 bytes,     9 lines   *  postinst             #!/bin/sh
+     301 bytes,     9 lines   *  postrm               #!/bin/sh
+ Package: lite-wallpaper
+ Version: 2.0.0
+ Section: video
+ Priority: optional
+ Architecture: amd64
+ Maintainer: Hasib <contact@hasibm.com>
+ Homepage: https://github.com/HM-dev3/lite-wallpaper
+ Installed-Size: 14724
+ Depends: libc6 (>= 2.34), libmpv2 | libmpv1, libqt6quick6, libqt6qml6, libqt6opengl6, libqt6gui6, libqt6core6t64 | libqt6core6, libqt6dbus6
+ Recommends: plasma-workspace, kwin-wayland | kwin-x11, ffmpeg, kdialog | zenity, mpv
+ Description: Native pure-Rust live wallpaper studio and engine for KDE Plasma
+  Lite Wallpaper renders hardware-accelerated videos, animated GIFs, and
+  static images natively behind KDE Plasma icons via a lightweight Qt6 +
+  libmpv wallpaper plugin, coupled with a sub-5 MB background policy engine
+  and a Pure Monochrome Sunlit studio UI that exits to 0 MB when closed.
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/bin/
+-rwxr-xr-x root/root   9174432 2026-12-08 03:18 ./usr/bin/litewallpaper
+-rwxr-xr-x root/root    683896 2026-12-08 03:18 ./usr/bin/litewallpaper-player
+-rwxr-xr-x root/root   4634792 2026-12-08 03:18 ./usr/bin/litewallpaper-runtime
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/qml/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/qml/com/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/
+-rwxr-xr-x root/root    131936 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/liblitewallqml.so
+-rw-r--r-- root/root        50 2026-12-08 03:18 ./usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/qmldir
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/applications/
+-rw-r--r-- root/root       376 2026-12-08 03:18 ./usr/share/applications/com.hasib.LiteWallpaper.desktop
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/128x128/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/128x128/apps/
+-rw-r--r-- root/root     11508 2026-12-08 03:18 ./usr/share/icons/hicolor/128x128/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/16x16/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/16x16/apps/
+-rw-r--r-- root/root       783 2026-12-08 03:18 ./usr/share/icons/hicolor/16x16/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/24x24/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/24x24/apps/
+-rw-r--r-- root/root      1366 2026-12-08 03:18 ./usr/share/icons/hicolor/24x24/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/256x256/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/256x256/apps/
+-rw-r--r-- root/root     33803 2026-12-08 03:18 ./usr/share/icons/hicolor/256x256/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/32x32/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/32x32/apps/
+-rw-r--r-- root/root      1859 2026-12-08 03:18 ./usr/share/icons/hicolor/32x32/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/48x48/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/48x48/apps/
+-rw-r--r-- root/root      3125 2026-12-08 03:18 ./usr/share/icons/hicolor/48x48/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/512x512/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/512x512/apps/
+-rw-r--r-- root/root    111583 2026-12-08 03:18 ./usr/share/icons/hicolor/512x512/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/64x64/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/icons/hicolor/64x64/apps/
+-rw-r--r-- root/root      4463 2026-12-08 03:18 ./usr/share/icons/hicolor/64x64/apps/com.hasib.LiteWallpaper.png
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/kwin/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/kwin/scripts/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/kwin/scripts/com.hasib.litewallpaper.watcher/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/kwin/scripts/com.hasib.litewallpaper.watcher/contents/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/kwin/scripts/com.hasib.litewallpaper.watcher/contents/code/
+-rwxrwxrwx root/root      7235 2026-12-08 02:41 ./usr/share/kwin/scripts/com.hasib.litewallpaper.watcher/contents/code/main.js
+-rwxrwxrwx root/root       553 2026-12-08 02:41 ./usr/share/kwin/scripts/com.hasib.litewallpaper.watcher/metadata.json
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/lite-wallpaper/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/lite-wallpaper/plasma5/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/contents/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/contents/config/
+-rwxrwxrwx root/root       455 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/contents/config/main.xml
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/contents/ui/
+-rwxrwxrwx root/root       653 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/contents/ui/config.qml
+-rwxrwxrwx root/root      4478 2026-12-08 03:04 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/contents/ui/main.qml
+-rwxrwxrwx root/root       627 2026-12-08 02:41 ./usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper/metadata.json
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/metainfo/
+-rw-r--r-- root/root      1489 2026-12-08 03:18 ./usr/share/metainfo/com.hasib.LiteWallpaper.metainfo.xml
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/plasma/
+drwxr-xr-x root/root         0 2026-12-08 03:18 ./usr/share/plasma/wallpapers/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/contents/
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/contents/config/
+-rwxrwxrwx root/root       455 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/contents/config/main.xml
+drwxrwxrwx root/root         0 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/contents/ui/
+-rwxrwxrwx root/root       638 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/contents/ui/config.qml
+-rwxrwxrwx root/root      4508 2026-12-08 03:04 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/contents/ui/main.qml
+-rwxrwxrwx root/root       605 2026-12-08 02:41 ./usr/share/plasma/wallpapers/com.hasib.litewallpaper/metadata.json
+Selecting previously unselected package lite-wallpaper.
+(Reading database ... 126720 files and directories currently installed.)
+Preparing to unpack .../lite-wallpaper_2.0.0_amd64.deb ...
+Unpacking lite-wallpaper (2.0.0) ...
+Setting up lite-wallpaper (2.0.0) ...
+Processing triggers for desktop-file-utils (0.28-1build1) ...
+Processing triggers for hicolor-icon-theme (0.18-2build1) ...
+
+✔ Validation was successful: pedantic: 1
+preview_rendered_ms=18.9 path=/tmp/tmp.6lZf0BKXmv/deb-preview.png
+(Reading database ... 126763 files and directories currently installed.)
+Preparing to unpack .../lite-wallpaper_2.0.0_amd64.deb ...
+Unpacking lite-wallpaper (2.0.0) over (2.0.0) ...
+Setting up lite-wallpaper (2.0.0) ...
+Processing triggers for desktop-file-utils (0.28-1build1) ...
+Processing triggers for hicolor-icon-theme (0.18-2build1) ...
+(Reading database ... 126761 files and directories currently installed.)
+Removing lite-wallpaper (2.0.0) ...
+Processing triggers for hicolor-icon-theme (0.18-2build1) ...
+Processing triggers for desktop-file-utils (0.28-1build1) ...
+DEB_LIFECYCLE_OK
+
+--- 5. Portable .tar.gz User Install & Uninstall Lifecycle ---
+Installing Lite Wallpaper (user mode, Plasma 6)
+  Binaries: /tmp/tmp.6lZf0BKXmv/tar-home/.local/bin
+  Data:     /tmp/tmp.6lZf0BKXmv/tar-home/.local/share
+  Qt6 QML:  /tmp/tmp.6lZf0BKXmv/tar-home/.local/lib/qt6/qml/com/hasib/litewallpaper
+Lite Wallpaper installed cleanly.
+Note: For --user installs on Plasma, log out and log back in (or restart plasmashell) once so QML_IMPORT_PATH takes effect.
+preview_rendered_ms=16.6 path=/tmp/tmp.6lZf0BKXmv/tar-preview.png
+Lite Wallpaper uninstalled (user mode).
+TARBALL_USER_INSTALL_UNINSTALL_OK
+
+--- 6. AppImage Execution Smoke Test ---
+Lite Wallpaper Linux Studio
+Usage: litewallpaper [--page wallpaper|playlists|preferences] [--render-preview OUT.png] [--width W] [--height H] [--run-for SECS]
+preview_rendered_ms=16.0 path=/tmp/tmp.6lZf0BKXmv/appimage-preview.png
+Installed Plasma 6 KPackage, KWin watcher, and QML plugin into ~/.local.
+APPIMAGE_SMOKE_OK
+
+ALL_BATCH3_VERIFICATIONS_PASSED

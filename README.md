@@ -13,10 +13,14 @@
     <img src="https://img.shields.io/badge/Release-v2.0.0-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v2.0.0" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/Stack-Pure%20Rust%20%2B%20D3D11-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Pure Rust + Direct3D 11" />
+  <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
+  <img src="https://img.shields.io/badge/Stack-Pure%20Rust%20%2B%20D3D11%20%2F%20Qt6%20libmpv-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Pure Rust + Direct3D 11 / Qt6 libmpv" />
   <img src="https://img.shields.io/badge/CRT-Static%20MSVC%20(No%20DLLs)-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Static MSVC CRT" />
   <a href="https://github.com/HM-dev3/lite-wallpaper/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/HM-dev3/lite-wallpaper/ci.yml?branch=main&style=for-the-badge&label=Windows%20CI&labelColor=0b0b0b&color=262626" alt="Windows CI" />
+  </a>
+  <a href="https://github.com/HM-dev3/lite-wallpaper/actions/workflows/linux.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/HM-dev3/lite-wallpaper/linux.yml?branch=main&style=for-the-badge&label=Linux%20CI&labelColor=0b0b0b&color=262626" alt="Linux CI" />
   </a>
 </p>
 
@@ -26,6 +30,7 @@
   <a href="#core-engineering-capabilities">Capabilities</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#performance--footprint">Performance</a> ·
+  <a href="#linux-kde-plasma-6--5">Linux (KDE)</a> ·
   <a href="#install-upgrade--cli-reference">Install &amp; CLI</a> ·
   <a href="#build-from-source">Build from Source</a>
 </p>
@@ -58,7 +63,7 @@
 Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemons that stay resident even when you aren't looking at your desktop. **Lite Wallpaper 2.0.0** is engineered from the ground up in pure Rust to give you native GPU video behind your icons with **zero bloat**:
 
 - **Zero Browser / Electron Overhead:** Pure Win32 + Direct3D 11 + Media Foundation + Direct2D — zero WebView processes, zero node runtimes, zero polling loops.
-- **Zero-Copy Hardware Pipeline:** Hardware DXVA `NV12` decode (`H.264`, `HEVC`, `AV1`) and `D3D11_USAGE_DEFAULT` `BGRA` surfaces (animated `GIF`s and up to `8K` static images) render directly through the Direct3D 11 Video Processor into DXGI flip swapchains (`0` CPU frame readbacks).
+- **Zero-Copy Hardware Pipeline:** Hardware DXVA `NV12` decode (`H.264`, `HEVC`, `AV1`, `VP8`, `VP9`), hardware `0/90/180/270°` rotation, and `D3D11_USAGE_DEFAULT` `BGRA` surfaces (animated `GIF`s and up to `8K` static images with zero-copy GPU retention) render directly through the Direct3D 11 Video Processor into `FLIP_DISCARD` swapchains (`0` CPU frame readbacks).
 - **Decoupled Dual-Process Design:** Opening **Lite Wallpaper** launches `LiteWallpaper.exe` on demand. Close the window when you finish configuring and it exits cleanly (`0 MB` UI memory), leaving only the lightweight headless `LiteWallpaper.Runtime.exe` driving your desktop.
 - **Static-CRT Portability:** Compiled with `+crt-static` into two self-contained Windows x64 executables requiring zero VC++ redistributable downloads or admin rights.
 
@@ -158,8 +163,9 @@ Every screen inside **Lite Wallpaper 2.0.0** is crafted in a restrained **Pure M
 
 ### Displays, Audio & Library Workflow
 - **Multi-Display Control:** Up to two unambiguous SDR displays with independent per-screen assignments (**Per-Monitor**), **Duplicate**, or **Span**, plus **Fill**, **Fit**, **Stretch**, and **Center** framing.
-- **Intelligent WASAPI Audio:** Per-wallpaper volume slider and mute toggle paired with automatic **Auto-mute in fullscreen** and **Auto-mute on other audio** triggers.
-- **Library & Playlists:** Up to `64` items with cached stills (browsing never launches decoders), instant search, **All / Favorites / Pinned** tabs, drag-and-drop import, missing-file relinking, and timed playlist rotation.
+- **Intelligent WASAPI Audio:** Per-wallpaper volume slider and mute toggle with surround-compatible `AUTOCONVERTPCM`, audio endpoint hot-switch recovery, **Auto-mute in fullscreen**, and exact `IsSystemSoundsSession() == S_OK` **Auto-mute on other audio**.
+- **Global Hotkeys, App Rules & Auto-Switch:** System-wide `RegisterHotKey` shortcuts (`Ctrl+Alt+P/M/Left/Right`), **Per-App Smart Pause Rules** (executable rules + exclusive D3D fullscreen detection), and **Smart Auto-Switch** (Windows Light/Dark theme or Day/Night schedule).
+- **Library, Playlists & Web Portals:** Up to `64` items with fast frame-0 stills, file & folder drag-and-drop import, **Live Telemetry** in the header, mixed-media playlists, and direct quick-links to **[WallpaperWaves](https://wallpaperwaves.com/)** and **[MotionBGs](https://motionbgs.com/)**.
 - **Non-Destructive Offline Optimizer:** Generates an optional lightweight H.264 copy sized strictly for your display resolution, refresh rate, and active fit mode while keeping originals untouched.
 
 ### Self-Healing Runtime Reliability
@@ -260,6 +266,18 @@ $commit = (git rev-parse HEAD).Trim()
 ./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-2.0.0-windows-x64.zip -OutputExe dist\LiteWallpaper-2.0.0-Setup.exe
 ./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-2.0.0-windows-x64.zip -SetupExe dist\LiteWallpaper-2.0.0-Setup.exe -ExpectCommit $commit -ExpectVersion '2.0.0'
 ```
+
+---
+
+## Linux (KDE Plasma 6 & 5)
+
+A native Linux desktop port targeting **KDE Plasma 6 / 5** on Wayland and X11 lives in [`linux/`](linux/README.md):
+
+- **Native Plasma Wallpaper + Studio:** Qt6 `QQuickFramebufferObject` + `libmpv` QML plugin (`liblitewallqml.so`), KDE KWin Scripting D-Bus window watcher, `KGlobalAccel` customizable global shortcuts, PipeWire/PulseAudio auto-mute, and `ksni` tray icon paired with the Pure Monochrome Sunlit studio UI (`litewallpaper`).
+- **Measured Performance:** `37.44 ms` cold runtime autostart median, `27.4 ms` live X11 first frame median (`37.7 ms` Wayland), `4.58 MB` daemon `VmRSS`, `0.0%` paused daemon CPU, and `0 MB` UI RAM once closed.
+- **Distribution Formats:** Debian/Ubuntu `.deb`, portable `.tar.gz` (with `--user` / `--system` installers), `.AppImage`, and Flatpak manifest (`packaging/flatpak/com.hasib.LiteWallpaper.yml`).
+
+Read the full architecture, verified KDE benchmarks, screenshots, compatibility matrix, and build instructions in **[linux/README.md](linux/README.md)**.
 
 ---
 

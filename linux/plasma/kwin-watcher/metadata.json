@@ -1,0 +1,18 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "hasib@litewallpaper.local",
+                "Name": "Hasib"
+            }
+        ],
+        "Description": "Event-driven window occlusion and fullscreen detector for Lite Wallpaper",
+        "Icon": "com.hasib.LiteWallpaper",
+        "Id": "com.hasib.litewallpaper.watcher",
+        "License": "MIT",
+        "Name": "Lite Wallpaper KWin Watcher"
+    },
+    "KPackageStructure": "KWin/Script",
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

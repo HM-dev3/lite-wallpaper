@@ -1019,3 +1019,413 @@ fn v2_audio_fps_cap_center_gif_and_monitor_modes() {
     assert_eq!(cmd.fit, "center");
     assert!(cmd.fix_fit);
 }
+
+#[test]
+fn deep_audit_core_fixes_and_automation_logic() {
+    use litewall_core::blocker::{playback_blocker, BlockerInput};
+    use litewall_core::coverage::Certificate;
+    use litewall_core::host::backdrop_is_uncertain;
+    use litewall_core::output_topology::{
+        OutputMapping, OutputOperations, OutputTopology, OutputView,
+    };
+    use litewall_core::policy::{Policy, Timeline, APP_RULE, INVALID_HOST};
+    use litewall_core::presenters::{Busy, PresenterDispatcher, PresenterIdentity};
+    use litewall_core::resource_gate::ResourceGate;
+    use litewall_core::settings::{
+        evaluate_auto_switch, format_pause_apps_csv, matches_pause_app, matches_pause_app_linux,
+        normalize_pause_app_linux, parse_pause_apps_csv, BehaviorSettings,
+    };
+    use litewall_core::status::{format_control_error, output_status};
+    use litewall_core::traits::ResourceIdentity;
+
+    // 1. JSON 64KB + UTF-8 BOM + escaped quotes/unicode roundtrip
+    let mut big = String::from("\u{feff}{\"big\":\"");
+    for i in 0..64000 {
+        big.push((b'a' + (i % 26) as u8) as char);
+    }
+    big.push_str("\",\"utf\":\"\\u2603\"}");
+    let parsed_big = Json::parse(&big).unwrap();
+    assert_eq!(parsed_big.str_field("big").unwrap().len(), 64000);
+    assert_eq!(parsed_big.str_field("utf").unwrap(), "☃");
+
+    // 2. DWMSBT_NONE (1) is explicitly opaque, 2/3/4 are uncertain
+    assert!(!backdrop_is_uncertain(0, 0));
+    assert!(!backdrop_is_uncertain(0, 1));
+    assert!(backdrop_is_uncertain(0, 2));
+    assert!(backdrop_is_uncertain(0, 3));
+    assert!(backdrop_is_uncertain(0, 4));
+
+    // 3. OutputTopology keeps INVALID_HOST on unsupported/failed outputs
+    struct NoopOps;
+    impl OutputOperations for NoopOps {
+        fn retire(&mut self, _view: &OutputView) {}
+        fn poster(&mut self, _mapping: &OutputMapping) -> bool {
+            false
+        }
+        fn build(&mut self, _view: &OutputView) -> u64 {
+            0
+        }
+    }
+    let topo = OutputTopology::new();
+    let ticket = topo.begin(&[], true, Some(100));
+    let unsupported = OutputMapping {
+        monitor: "M1".into(),
+        bounds: litewall_core::coverage::Rect::new(0, 0, 1920, 1080),
+        refresh_numerator: 60,
+        refresh_denominator: 1,
+        supported: false,
+        ..Default::default()
+    };
+    let mut ops = NoopOps;
+    assert!(topo.commit(ticket, &[unsupported], &mut ops, Some(101)));
+    let outputs = topo.outputs();
+    let out0 = outputs[0].borrow();
+    assert_ne!(
+        out0.media.admission.read(false, Some(102)).gates & INVALID_HOST,
+        0
+    );
+
+    // 4. PresenterDispatcher available(!eligible) + completed() busy reset
+    let mut disp = PresenterDispatcher::new();
+    let pid = PresenterIdentity {
+        output: litewall_core::presenters::OutputIdentity {
+            id: 1,
+            incarnation: 1,
+        },
+        presenter: 1,
+        adapter: ResourceIdentity {
+            id: 1,
+            generation: 1,
+        },
+        producer: ResourceIdentity {
+            id: 1,
+            generation: 1,
+        },
+    };
+    let st = disp.add(pid);
+    st.pending = true;
+    st.eligible = true;
+    st.capacity_ready = true;
+    assert_eq!(disp.busy(pid), Busy::Waiting);
+    disp.find_mut(pid).unwrap().eligible = false;
+    assert!(!disp.available(pid));
+    assert!(!disp.find(pid).unwrap().capacity_waiting);
+    disp.find_mut(pid).unwrap().eligible = true;
+    assert!(disp.completed(pid));
+    assert_eq!(disp.busy(pid), Busy::Waiting);
+
+    // 5. Timeline::default().rate() does not panic
+    let mut tl = Timeline::default();
+    assert_eq!(tl.rate_milli, 1000);
+    tl.rate(500, None).unwrap();
+
+    // 6. ResourceGate sustained low memory refreshes dwell anchor
+    let mut rg = ResourceGate::default();
+    assert!(rg.observe(true, true, 0, false));
+    assert!(!rg.observe(true, true, 2_900_000, false));
+    assert!(!rg.observe(true, false, 3_500_000, false) && rg.active());
+    assert!(rg.observe(true, false, 6_000_000, false) && !rg.active());
+
+    // 7. Optimizer gcd(0,0) guard and portrait cap
+    let degenerate = optimizer_target(1920, 1080, 0, 0, 0, 1920, 1080, 60.0, "balanced", "fill");
+    assert!(degenerate.denominator > 0 && degenerate.numerator > 0);
+    let portrait = optimizer_target(1080, 1920, 60, 1, 20_000_000, 1080, 1920, 60.0, "efficient", "fill");
+    assert_eq!((portrait.width, portrait.height), (1080, 1920));
+
+    // 8. safe_link accepts wallpaperwaves & motionbgs and blocks obfuscated local targets
+    assert!(litewall_core::build::safe_link("https://wallpaperwaves.com/"));
+    assert!(litewall_core::build::safe_link("https://motionbgs.com/"));
+    assert!(!litewall_core::build::safe_link("https://localhost./"));
+    assert!(!litewall_core::build::safe_link("https://sub.localhost/"));
+    assert!(!litewall_core::build::safe_link("https://192.168.1.1/"));
+    assert!(!litewall_core::build::safe_link("https://example.com/\x07bad"));
+
+    // 9. Command::json preserves settings for set-gif/set-image & --fix-fit order independent
+    let mut gif_cmd = Command::default();
+    gif_cmd.verb = "set-gif".into();
+    gif_cmd.path = "D:/loop.gif".into();
+    gif_cmd.settings.fps_cap = 30;
+    let parsed_gif = Command::parse(&gif_cmd.json().dump()).unwrap();
+    assert_eq!(parsed_gif.settings.fps_cap, 30);
+
+    let mut read_none = |_: &str| Err(litewall_core::Error::new("nope"));
+    let fix_first = litewall_core::config::command_from_args(
+        &[
+            "--fix-fit".into(),
+            "--set-image".into(),
+            "D:/wall.png".into(),
+        ],
+        &mut read_none,
+    )
+    .unwrap();
+    assert_eq!(fix_first.verb, "set-image");
+    assert!(fix_first.fix_fit);
+
+    let fix_only =
+        litewall_core::config::command_from_args(&["--fix-fit".into()], &mut read_none).unwrap();
+    assert_eq!(fix_only.verb, "fix-fit");
+
+    // 10. Status, bare HRESULT stripping, APP_RULE, pause apps & auto-switch helpers
+    assert_eq!(output_status(&Json::object(), APP_RULE, false), "Suspended: app rule");
+    assert_eq!(
+        playback_blocker(&BlockerInput {
+            gates: APP_RULE,
+            dynamic: true,
+            ..Default::default()
+        })
+        .code,
+        "app-rule"
+    );
+    assert_eq!(
+        format_control_error("HRESULT=2147942405".into()),
+        "Try again or choose another video."
+    );
+    let _ = (Policy::default(), Certificate::default());
+
+    let parsed_apps = parse_pause_apps_csv("C:\\Games\\valorant.exe, obs64, \"discord.exe\", obs64");
+    assert_eq!(parsed_apps, vec!["valorant.exe", "obs64.exe", "discord.exe"]);
+    assert_eq!(
+        format_pause_apps_csv(&parsed_apps),
+        "valorant.exe, obs64.exe, discord.exe"
+    );
+    assert!(matches_pause_app(&parsed_apps, "C:\\OBS\\OBS64.EXE"));
+    assert!(!matches_pause_app(&parsed_apps, "notepad.exe"));
+
+    assert_eq!(
+        normalize_pause_app_linux("C:\\OBS\\obs64.exe").as_deref(),
+        Some("obs")
+    );
+    assert_eq!(
+        normalize_pause_app_linux("/usr/bin/blender").as_deref(),
+        Some("blender")
+    );
+    assert!(matches_pause_app_linux(
+        &parsed_apps,
+        "/usr/bin/obs"
+    ));
+    assert!(matches_pause_app_linux(
+        &["blender.exe".into()],
+        "blender-bin"
+    ));
+    assert!(!matches_pause_app_linux(&parsed_apps, "kate"));
+
+    let mut auto = BehaviorSettings::default();
+    auto.auto_switch_mode = "theme".into();
+    auto.day_path = "D:/day.mp4".into();
+    auto.night_path = "D:/night.mp4".into();
+    assert_eq!(evaluate_auto_switch(&auto, true, 12), Some(("D:/day.mp4", "")));
+    assert_eq!(evaluate_auto_switch(&auto, false, 12), Some(("D:/night.mp4", "")));
+    auto.auto_switch_mode = "schedule".into();
+    auto.day_hour = 7;
+    auto.night_hour = 19;
+    assert_eq!(evaluate_auto_switch(&auto, false, 7), Some(("D:/day.mp4", "")));
+    assert_eq!(evaluate_auto_switch(&auto, true, 19), Some(("D:/night.mp4", "")));
+    assert_eq!(evaluate_auto_switch(&auto, true, 3), Some(("D:/night.mp4", "")));
+}
+
+#[test]
+fn heal_config_assignments_recovers_poisoned_primary_duplicate() {
+    use litewall_core::output_selection::heal_config_assignments;
+    let attached = vec![OutputMapping {
+        monitor: "\\\\?\\display#tmx1400#5&2b4d4553&0&uid4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),
+        stable_identity: "\\\\?\\pci#ven_10de&dev_24a0:47185:5120:0".into(),
+        primary: true,
+        supported: true,
+        bounds: Rect::new(0, 0, 2560, 1440),
+        ..Default::default()
+    }];
+
+    let mut stale = OutputAssignment::default();
+    stale.monitor = attached[0].monitor.clone();
+    stale.path = "C:\\Users\\test\\celestial-veil.mp4".into();
+    stale.poster = "C:\\Users\\test\\celestial.png".into();
+    stale.settings.behavior.auto_switch_mode = "theme".into();
+    stale.settings.visual.values = [-29, 58, 43, 0, 0];
+
+    let mut latest = OutputAssignment::default();
+    latest.monitor = PRIMARY_TARGET.into();
+    latest.identity = attached[0].stable_identity.clone();
+    latest.path = "C:\\Users\\test\\crown-of-midnight.mp4".into();
+    latest.poster = "C:\\Users\\test\\crown.png".into();
+    latest.fit = "fit".into();
+    latest.settings.behavior.auto_switch_mode = "off".into();
+    latest.settings.behavior.pause_apps = vec!["code.exe".into(), "obs64.exe".into()];
+    latest.settings.visual.values = [0, 0, -3, 0, 15];
+
+    let mut config = Config {
+        kind: "video".into(),
+        path: stale.path.clone(),
+        poster: stale.poster.clone(),
+        output: PRIMARY_TARGET.into(),
+        settings: stale.settings.clone(),
+        assignments: vec![stale, latest.clone()],
+        active: true,
+        ..Default::default()
+    };
+
+    assert!(heal_config_assignments(&mut config, &attached));
+    assert_eq!(config.assignments.len(), 1);
+    assert_eq!(config.assignments[0].monitor, attached[0].monitor);
+    assert_eq!(config.assignments[0].identity, attached[0].stable_identity);
+    assert_eq!(config.assignments[0].path, latest.path);
+    assert_eq!(config.assignments[0].settings.behavior.auto_switch_mode, "off");
+    assert_eq!(config.path, latest.path);
+    assert_eq!(config.poster, latest.poster);
+    assert_eq!(config.fit, "fit");
+    assert_eq!(config.settings, latest.settings);
+    assert!(config.output.is_empty());
+
+    let resolution = resolve_outputs(&config, &attached);
+    assert!(resolution.unresolved.is_empty());
+    assert_eq!(resolution.concrete.assignments.len(), 1);
+    assert_eq!(resolution.concrete.assignments[0].path, latest.path);
+
+    // Calling again is a no-op
+    assert!(!heal_config_assignments(&mut config, &attached));
+}
+
+#[test]
+fn heal_config_assignments_preserves_disconnected_secondary_monitor() {
+    use litewall_core::output_selection::heal_config_assignments;
+    let attached = vec![OutputMapping {
+        monitor: "DISPLAY-1".into(),
+        stable_identity: "gpu:1:1:0".into(),
+        primary: true,
+        supported: true,
+        bounds: Rect::new(0, 0, 1920, 1080),
+        ..Default::default()
+    }];
+
+    let mut d1 = OutputAssignment::default();
+    d1.monitor = "DISPLAY-1".into();
+    d1.identity = "gpu:1:1:0".into();
+    d1.path = "D:/one.mp4".into();
+    d1.poster = "D:/one.png".into();
+
+    let mut d2 = OutputAssignment::default();
+    d2.monitor = "DISPLAY-2-UNPLUGGED".into();
+    d2.identity = "gpu:2:2:0".into();
+    d2.path = "D:/two.mp4".into();
+    d2.poster = "D:/two.png".into();
+
+    let mut config = Config {
+        kind: "video".into(),
+        path: d1.path.clone(),
+        poster: d1.poster.clone(),
+        assignments: vec![d1, d2],
+        active: true,
+        ..Default::default()
+    };
+
+    assert!(!heal_config_assignments(&mut config, &attached));
+    assert_eq!(config.assignments.len(), 2);
+    assert_eq!(config.assignments[1].monitor, "DISPLAY-2-UNPLUGGED");
+    assert_eq!(config.assignments[1].path, "D:/two.mp4");
+}
+
+#[test]
+fn merge_assignment_resolved_prevents_primary_duplicates() {
+    use litewall_core::output_selection::merge_assignment_resolved;
+    let attached = vec![OutputMapping {
+        monitor: "\\\\?\\display#primary".into(),
+        stable_identity: "gpu:primary:0".into(),
+        primary: true,
+        supported: true,
+        bounds: Rect::new(0, 0, 2560, 1440),
+        ..Default::default()
+    }];
+
+    let mut initial = OutputAssignment::default();
+    initial.monitor = attached[0].monitor.clone();
+    initial.path = "D:/first.mp4".into();
+    initial.poster = "D:/first.png".into();
+
+    let mut list = vec![initial];
+    let mut incoming = OutputAssignment::default();
+    incoming.monitor = PRIMARY_TARGET.into();
+    incoming.identity = attached[0].stable_identity.clone();
+    incoming.path = "D:/second.mp4".into();
+    incoming.poster = "D:/second.png".into();
+
+    merge_assignment_resolved(&mut list, incoming, &attached);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].monitor, attached[0].monitor);
+    assert_eq!(list[0].identity, attached[0].stable_identity);
+    assert_eq!(list[0].path, "D:/second.mp4");
+}
+
+#[test]
+fn custom_hotkey_bindings_parse_roundtrip_and_default_omission() {
+    use litewall_core::settings::parse_hotkey_binding;
+    let defaults = PlaybackSettings::default();
+    let default_json = defaults.json();
+    let behavior_obj = default_json.get("behavior").unwrap();
+    for k in ["hotkey_pause", "hotkey_mute", "hotkey_next", "hotkey_prev"] {
+        assert!(behavior_obj.get(k).is_none());
+    }
+
+    let b1 = parse_hotkey_binding("ctrl + shift + f9").unwrap();
+    assert_eq!(b1.canonical(), "Ctrl+Shift+F9");
+    let b2 = parse_hotkey_binding("Win + Alt + ArrowLeft").unwrap();
+    assert_eq!(b2.canonical(), "Win+Alt+Left");
+    assert!(parse_hotkey_binding("P").is_none()); // missing modifier
+    assert!(parse_hotkey_binding("Ctrl++P").is_none());
+    assert!(parse_hotkey_binding("Ctrl+F13").is_none());
+
+    let mut custom = PlaybackSettings::default();
+    custom.behavior.hotkey_pause = "ctrl+shift+p".into();
+    custom.behavior.hotkey_next = "win+alt+right".into();
+    let round = PlaybackSettings::parse(&custom.json()).unwrap();
+    assert_eq!(round.behavior.hotkey_pause, "Ctrl+Shift+P");
+    assert_eq!(round.behavior.hotkey_next, "Win+Alt+Right");
+    assert!(round.behavior.hotkey_mute.is_empty());
+
+    assert!(PlaybackSettings::parse(
+        &Json::parse(r#"{"behavior":{"hotkey_pause":"P"}}"#).unwrap()
+    )
+    .is_err());
+
+    let v1_json = Json::parse(r#"{"behavior":{"fullscreen":"pause","hotkeys":true}}"#).unwrap();
+    let v1_parsed = PlaybackSettings::parse(&v1_json).unwrap();
+    assert!(v1_parsed.behavior.hotkey_pause.is_empty());
+}
+
+#[test]
+fn sync_global_behavior_and_auto_switch_signature_work_consistently() {
+    use litewall_core::settings::{
+        auto_switch_signature, sync_global_behavior, BehaviorSettings,
+    };
+    let mut src = BehaviorSettings::default();
+    src.fullscreen = "keep".into();
+    src.hotkeys = false;
+    src.hotkey_pause = "Ctrl+Shift+P".into();
+    src.pause_apps = vec!["obs64.exe".into()];
+    src.auto_switch_mode = "schedule".into();
+    src.day_path = "D:/day.mp4".into();
+    src.night_path = "D:/night.mp4".into();
+    src.day_hour = 6;
+    src.night_hour = 20;
+
+    let mut dst = BehaviorSettings::default();
+    dst.fullscreen = "release".into();
+    sync_global_behavior(&mut dst, &src);
+    assert_eq!(dst.fullscreen, "release"); // per-display gate stays independent
+    assert!(!dst.hotkeys);
+    assert_eq!(dst.hotkey_pause, "Ctrl+Shift+P");
+    assert_eq!(dst.pause_apps, vec!["obs64.exe".to_string()]);
+    assert_eq!(dst.auto_switch_mode, "schedule");
+    assert_eq!(dst.day_hour, 6);
+    assert_eq!(dst.night_hour, 20);
+
+    let sig1 = (
+        auto_switch_signature(&dst).0.to_string(),
+        auto_switch_signature(&dst).5,
+    );
+    dst.hotkeys = true;
+    dst.pause_apps.push("code.exe".into());
+    let sig2 = (
+        auto_switch_signature(&dst).0.to_string(),
+        auto_switch_signature(&dst).5,
+    );
+    assert_eq!(sig1, sig2);
+}

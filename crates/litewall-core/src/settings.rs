@@ -20,6 +20,19 @@ pub struct BehaviorSettings {
     pub focus: String,
     pub covered: String,
     pub power: String,
+    pub hotkeys: bool,
+    pub hotkey_pause: String,
+    pub hotkey_mute: String,
+    pub hotkey_next: String,
+    pub hotkey_prev: String,
+    pub pause_apps: Vec<String>,
+    pub auto_switch_mode: String,
+    pub day_path: String,
+    pub day_poster: String,
+    pub night_path: String,
+    pub night_poster: String,
+    pub day_hour: u8,
+    pub night_hour: u8,
 }
 
 impl Default for BehaviorSettings {
@@ -29,7 +42,298 @@ impl Default for BehaviorSettings {
             focus: "keep".into(),
             covered: "pause".into(),
             power: "reduce".into(),
+            hotkeys: true,
+            hotkey_pause: String::new(),
+            hotkey_mute: String::new(),
+            hotkey_next: String::new(),
+            hotkey_prev: String::new(),
+            pause_apps: Vec::new(),
+            auto_switch_mode: "off".into(),
+            day_path: String::new(),
+            day_poster: String::new(),
+            night_path: String::new(),
+            night_poster: String::new(),
+            day_hour: 7,
+            night_hour: 19,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: String,
+}
+
+impl HotkeyBinding {
+    pub fn canonical(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.win {
+            parts.push("Win");
+        }
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
+}
+
+fn normalize_hotkey_key(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let b = upper.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return Some(upper);
+        }
+        return None;
+    }
+    if let Some(rest) = upper.strip_prefix('F') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (1..=12).contains(&num) {
+                return Some(format!("F{num}"));
+            }
+        }
+    }
+    match upper.as_str() {
+        "LEFT" | "ARROWLEFT" => Some("Left".into()),
+        "RIGHT" | "ARROWRIGHT" => Some("Right".into()),
+        "UP" | "ARROWUP" => Some("Up".into()),
+        "DOWN" | "ARROWDOWN" => Some("Down".into()),
+        "SPACE" => Some("Space".into()),
+        "PAUSE" => Some("Pause".into()),
+        "HOME" => Some("Home".into()),
+        "END" => Some("End".into()),
+        "PAGEUP" | "PGUP" => Some("PageUp".into()),
+        "PAGEDOWN" | "PGDN" => Some("PageDown".into()),
+        _ => None,
+    }
+}
+
+pub fn parse_hotkey_binding(raw: &str) -> Option<HotkeyBinding> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let mut binding = HotkeyBinding {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        win: false,
+        key: String::new(),
+    };
+    for part in trimmed.split('+') {
+        let token = part.trim();
+        if token.is_empty() {
+            return None;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => {
+                if !binding.key.is_empty() || binding.ctrl {
+                    return None;
+                }
+                binding.ctrl = true;
+            }
+            "alt" => {
+                if !binding.key.is_empty() || binding.alt {
+                    return None;
+                }
+                binding.alt = true;
+            }
+            "shift" => {
+                if !binding.key.is_empty() || binding.shift {
+                    return None;
+                }
+                binding.shift = true;
+            }
+            "win" | "super" | "meta" => {
+                if !binding.key.is_empty() || binding.win {
+                    return None;
+                }
+                binding.win = true;
+            }
+            _ => {
+                if !binding.key.is_empty() {
+                    return None;
+                }
+                binding.key = normalize_hotkey_key(token)?;
+            }
+        }
+    }
+    if !(binding.ctrl || binding.alt || binding.shift || binding.win) || binding.key.is_empty() {
+        return None;
+    }
+    Some(binding)
+}
+
+pub fn sync_global_behavior(dst: &mut BehaviorSettings, src: &BehaviorSettings) {
+    dst.hotkeys = src.hotkeys;
+    dst.hotkey_pause = src.hotkey_pause.clone();
+    dst.hotkey_mute = src.hotkey_mute.clone();
+    dst.hotkey_next = src.hotkey_next.clone();
+    dst.hotkey_prev = src.hotkey_prev.clone();
+    dst.pause_apps = src.pause_apps.clone();
+    dst.auto_switch_mode = src.auto_switch_mode.clone();
+    dst.day_path = src.day_path.clone();
+    dst.day_poster = src.day_poster.clone();
+    dst.night_path = src.night_path.clone();
+    dst.night_poster = src.night_poster.clone();
+    dst.day_hour = src.day_hour;
+    dst.night_hour = src.night_hour;
+}
+
+pub fn auto_switch_signature(
+    behavior: &BehaviorSettings,
+) -> (&str, &str, &str, &str, &str, u8, u8) {
+    (
+        behavior.auto_switch_mode.as_str(),
+        behavior.day_path.as_str(),
+        behavior.day_poster.as_str(),
+        behavior.night_path.as_str(),
+        behavior.night_poster.as_str(),
+        behavior.day_hour,
+        behavior.night_hour,
+    )
+}
+
+pub fn normalize_pause_app(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if base.is_empty() || base.len() > 128 {
+        return None;
+    }
+    let mut lower = base.to_ascii_lowercase();
+    if !lower.ends_with(".exe") && !lower.contains('.') {
+        lower.push_str(".exe");
+    }
+    Some(lower)
+}
+
+pub fn parse_pause_apps_csv(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in text.split([',', ';', '\n', '\r']) {
+        if let Some(norm) = normalize_pause_app(part) {
+            if !out.contains(&norm) {
+                out.push(norm);
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn format_pause_apps_csv(apps: &[String]) -> String {
+    apps.join(", ")
+}
+
+pub fn matches_pause_app(apps: &[String], exe_name: &str) -> bool {
+    let Some(norm) = normalize_pause_app(exe_name) else {
+        return false;
+    };
+    apps.iter().any(|entry| {
+        normalize_pause_app(entry).is_some_and(|rule| rule.eq_ignore_ascii_case(&norm))
+    })
+}
+
+/// Normalizes a Linux process/app rule name (strips directories, lowercases,
+/// removes any Windows `.exe` suffix, and maps cross-platform names such as
+/// `obs64` -> `obs` so shared pause-rule presets work natively on Linux).
+pub fn normalize_pause_app_linux(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if base.is_empty() || base.len() > 128 {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stripped.is_empty() {
+        return None;
+    }
+    let mapped = match stripped {
+        "obs64" => "obs",
+        other => other,
+    };
+    Some(mapped.to_string())
+}
+
+pub fn matches_pause_app_linux(apps: &[String], proc_name: &str) -> bool {
+    let Some(norm) = normalize_pause_app_linux(proc_name) else {
+        return false;
+    };
+    apps.iter().any(|entry| {
+        normalize_pause_app_linux(entry).is_some_and(|rule| {
+            rule == norm
+                || (rule.len() >= 4 && norm.starts_with(&rule))
+                || (norm.len() >= 4 && rule.starts_with(&norm))
+        })
+    })
+}
+
+pub fn evaluate_auto_switch(
+    behavior: &BehaviorSettings,
+    system_is_light: bool,
+    local_hour: u8,
+) -> Option<(&str, &str)> {
+    let use_day = match behavior.auto_switch_mode.as_str() {
+        "theme" => system_is_light,
+        "schedule" => {
+            let hour = local_hour % 24;
+            let day = behavior.day_hour.min(23);
+            let night = behavior.night_hour.min(23);
+            if day == night {
+                true
+            } else if day < night {
+                hour >= day && hour < night
+            } else {
+                hour >= day || hour < night
+            }
+        }
+        _ => return None,
+    };
+    let (path, poster) = if use_day {
+        (behavior.day_path.as_str(), behavior.day_poster.as_str())
+    } else {
+        (behavior.night_path.as_str(), behavior.night_poster.as_str())
+    };
+    if path.is_empty() {
+        None
+    } else {
+        Some((path, poster))
     }
 }
 
@@ -97,7 +401,42 @@ impl PlaybackSettings {
             .set("fullscreen", self.behavior.fullscreen.clone())
             .set("focus", self.behavior.focus.clone())
             .set("covered", self.behavior.covered.clone())
-            .set("power", self.behavior.power.clone());
+            .set("power", self.behavior.power.clone())
+            .set("hotkeys", self.behavior.hotkeys);
+        if !self.behavior.hotkey_pause.is_empty() {
+            behavior.set("hotkey_pause", self.behavior.hotkey_pause.clone());
+        }
+        if !self.behavior.hotkey_mute.is_empty() {
+            behavior.set("hotkey_mute", self.behavior.hotkey_mute.clone());
+        }
+        if !self.behavior.hotkey_next.is_empty() {
+            behavior.set("hotkey_next", self.behavior.hotkey_next.clone());
+        }
+        if !self.behavior.hotkey_prev.is_empty() {
+            behavior.set("hotkey_prev", self.behavior.hotkey_prev.clone());
+        }
+        if !self.behavior.pause_apps.is_empty() {
+            let mut arr = Json::array();
+            for app in &self.behavior.pause_apps {
+                arr.push(app.clone());
+            }
+            behavior.set("pause_apps", arr);
+        }
+        if self.behavior.auto_switch_mode != "off"
+            || !self.behavior.day_path.is_empty()
+            || !self.behavior.night_path.is_empty()
+            || self.behavior.day_hour != 7
+            || self.behavior.night_hour != 19
+        {
+            behavior
+                .set("auto_switch_mode", self.behavior.auto_switch_mode.clone())
+                .set("day_path", self.behavior.day_path.clone())
+                .set("day_poster", self.behavior.day_poster.clone())
+                .set("night_path", self.behavior.night_path.clone())
+                .set("night_poster", self.behavior.night_poster.clone())
+                .set("day_hour", f64::from(self.behavior.day_hour))
+                .set("night_hour", f64::from(self.behavior.night_hour));
+        }
         let mut audio = Json::object();
         audio
             .set("muted", self.audio.muted)
@@ -166,11 +505,89 @@ impl PlaybackSettings {
             }
         }
         if let Some(behavior) = value.get("behavior") {
-            keys(behavior, &["fullscreen", "focus", "covered", "power"])?;
+            keys(
+                behavior,
+                &[
+                    "fullscreen",
+                    "focus",
+                    "covered",
+                    "power",
+                    "hotkeys",
+                    "hotkey_pause",
+                    "hotkey_mute",
+                    "hotkey_next",
+                    "hotkey_prev",
+                    "pause_apps",
+                    "auto_switch_mode",
+                    "day_path",
+                    "day_poster",
+                    "night_path",
+                    "night_poster",
+                    "day_hour",
+                    "night_hour",
+                ],
+            )?;
             settings.behavior.fullscreen = field(behavior, "fullscreen", "pause")?;
             settings.behavior.focus = field(behavior, "focus", "keep")?;
             settings.behavior.covered = field(behavior, "covered", "pause")?;
             settings.behavior.power = field(behavior, "power", "reduce")?;
+            if let Some(hotkeys) = behavior.get("hotkeys") {
+                settings.behavior.hotkeys = hotkeys
+                    .as_bool()
+                    .ok_or_else(|| crate::Error::new("invalid hotkeys setting"))?;
+            }
+            for (key_name, target) in [
+                ("hotkey_pause", &mut settings.behavior.hotkey_pause),
+                ("hotkey_mute", &mut settings.behavior.hotkey_mute),
+                ("hotkey_next", &mut settings.behavior.hotkey_next),
+                ("hotkey_prev", &mut settings.behavior.hotkey_prev),
+            ] {
+                let raw = field(behavior, key_name, "")?;
+                if !raw.is_empty() {
+                    let parsed = parse_hotkey_binding(&raw)
+                        .ok_or_else(|| crate::Error::new("invalid hotkey binding"))?;
+                    *target = parsed.canonical();
+                }
+            }
+            if let Some(apps) = behavior.get("pause_apps") {
+                let array = apps
+                    .as_array()
+                    .ok_or_else(|| crate::Error::new("invalid pause_apps setting"))?;
+                for item in array.iter().take(32) {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| crate::Error::new("invalid pause_apps entry"))?;
+                    if let Some(norm) = normalize_pause_app(s) {
+                        if !settings.behavior.pause_apps.contains(&norm) {
+                            settings.behavior.pause_apps.push(norm);
+                        }
+                    }
+                }
+            }
+            settings.behavior.auto_switch_mode =
+                field(behavior, "auto_switch_mode", "off")?;
+            settings.behavior.day_path = field(behavior, "day_path", "")?;
+            settings.behavior.day_poster = field(behavior, "day_poster", "")?;
+            settings.behavior.night_path = field(behavior, "night_path", "")?;
+            settings.behavior.night_poster = field(behavior, "night_poster", "")?;
+            if let Some(h) = behavior.get("day_hour") {
+                let x = h
+                    .as_f64()
+                    .ok_or_else(|| crate::Error::new("invalid day_hour"))?;
+                if !x.is_finite() || x != x.round() || !(0.0..=23.0).contains(&x) {
+                    return Err(crate::Error::new("invalid day_hour"));
+                }
+                settings.behavior.day_hour = x as u8;
+            }
+            if let Some(h) = behavior.get("night_hour") {
+                let x = h
+                    .as_f64()
+                    .ok_or_else(|| crate::Error::new("invalid night_hour"))?;
+                if !x.is_finite() || x != x.round() || !(0.0..=23.0).contains(&x) {
+                    return Err(crate::Error::new("invalid night_hour"));
+                }
+                settings.behavior.night_hour = x as u8;
+            }
             if !matches!(
                 settings.behavior.fullscreen.as_str(),
                 "pause" | "keep" | "release"
@@ -179,6 +596,10 @@ impl PlaybackSettings {
                 || !matches!(
                     settings.behavior.power.as_str(),
                     "normal" | "reduce" | "pause"
+                )
+                || !matches!(
+                    settings.behavior.auto_switch_mode.as_str(),
+                    "off" | "theme" | "schedule"
                 )
             {
                 return Err(crate::Error::new("invalid behavior setting"));
@@ -239,6 +660,7 @@ pub fn performance_preset(name: &str) -> Result<PlaybackSettings> {
                 focus: "keep".into(),
                 covered: "keep".into(),
                 power: "normal".into(),
+                ..BehaviorSettings::default()
             };
         }
         _ => return Err(crate::Error::new("Unknown performance preset")),

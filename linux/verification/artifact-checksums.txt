@@ -1,0 +1,10 @@
+# Lite Wallpaper Linux 2.0.0 Artifact Identities & SHA-256 Checksums
+# Generated: 2026-12-08T03:18:40+05:00
+
+0cb2169cb30a1777d73999f4cfc6f72d5c9ca93c0894c3cb8edaef257088039f  LiteWallpaper-2.0.0-linux-x86_64.tar.gz
+6dad44a76c7819ce896831ed9c7d8021801053b2e1d91ad79d0c0a1e2030b3bc  lite-wallpaper_2.0.0_amd64.deb
+a7d82b3ce2e2ccef4014ede4ab3e172a1be2e55066a7ad226628201c6e6afd74  LiteWallpaper-2.0.0-x86_64.AppImage
+
+-rwxrwxrwx 1 dev dev 6466633 Dec  8 03:18 /mnt/d/aaaaaa/live wallpaper/linux/dist/LiteWallpaper-2.0.0-linux-x86_64.tar.gz
+-rwxrwxrwx 1 dev dev 6871544 Dec  8 03:18 /mnt/d/aaaaaa/live wallpaper/linux/dist/LiteWallpaper-2.0.0-x86_64.AppImage
+-rwxrwxrwx 1 dev dev 4208074 Dec  8 03:18 /mnt/d/aaaaaa/live wallpaper/linux/dist/lite-wallpaper_2.0.0_amd64.deb

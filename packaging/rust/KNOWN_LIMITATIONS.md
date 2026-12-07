@@ -10,9 +10,9 @@
 - If Windows "Choose a fit" is set to **Span**, static poster placement fails (`wallpaper-position`). The control app detects this on **Apply** and offers to switch Windows wallpaper fit to **Fill**.
 
 ## Media
-- Native Media Foundation hardware decode with NV12 surfaces is used for video (`H.264`, `HEVC Main`, `AV1 Profile 0`, progressive, square pixels, SDR/BT.709 up to `4K 60 FPS`), alongside WIC + `D3D11_USAGE_DEFAULT` BGRA upload for animated GIFs and still images up to 8K.
+- Native Media Foundation hardware decode with NV12 surfaces is used for video (`H.264`, `HEVC Main`, `AV1 Profile 0`, `VP8`, `VP9`, progressive, square pixels, SDR/BT.709 up to `4K 60 FPS`, with software `RGB32` fallback), alongside WIC + `D3D11_USAGE_DEFAULT` BGRA upload for animated GIFs and still images up to 8K.
 - Windows N editions require the optional Microsoft Media Feature Pack.
-- Videos containing mobile rotation metadata play at raw decoded orientation unless re-exported upright.
+- Standard `0° / 90° / 180° / 270°` video rotation metadata is handled on GPU by the D3D11 Video Processor when supported; non-orthogonal rotation angles remain unsupported.
 - Paused, covered, and occluded states keep decoder allocations warm for instant resume (with zero active frame pumping); display topology changes, suspend, and **Restore** release them cleanly.
 
 ## Behavior & Offline Optimizer

@@ -6,11 +6,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Threading::{
-    GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
+    GetCurrentProcess, GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -209,7 +209,14 @@ pub fn process_sample_json(sample: &ProcessSample) -> Json {
 }
 
 pub fn sample_current() -> Option<ProcessSample> {
-    sample_process(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
+    sample_process(unsafe { GetCurrentProcess() })
+}
+
+/// Hints Windows to trim clean pages when entering an idle/paused state.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 #[allow(dead_code)]

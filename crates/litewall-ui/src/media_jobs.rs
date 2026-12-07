@@ -203,7 +203,9 @@ fn decode_frame(
     let (decoded_width, decoded_height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
     if decoded_width == 0
         || decoded_height == 0
-        || u64::from(decoded_width) * u64::from(decoded_height) > 3840 * 2160
+        || decoded_width > 7680
+        || decoded_height > 7680
+        || u64::from(decoded_width) * u64::from(decoded_height) > 7680 * 4320
     {
         return Err(Error::new("preview pixel budget"));
     }
@@ -327,20 +329,22 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
     if kind == "gif" {
         let _com = ComInit::new()?;
         let facts = file_facts(video)?;
-        let gif = imaging::decode_gif(video)?;
-        let first = gif
-            .frames
-            .first()
-            .ok_or_else(|| Error::new("GIF contains no frames"))?;
-        imaging::save_png_from_bgra(&first.pixels, gif.width, gif.height, image, 1280, 720)?;
+        let gif = imaging::inspect_gif_first_frame(video)?;
+        imaging::save_png_from_bgra(
+            &gif.still.pixels,
+            gif.still.width,
+            gif.still.height,
+            image,
+            1280,
+            720,
+        )?;
         let facts_after = file_facts(video)?;
         if facts_after.size != facts.size || facts_after.modified != facts.modified {
             return Err(Error::new("Media changed during preview; choose it again"));
         }
-        let total_ms: u64 = gif.frames.iter().map(|frame| u64::from(frame.delay_ms)).sum();
-        let seconds = total_ms as f64 / 1000.0;
+        let seconds = f64::from(gif.total_delay_ms) / 1000.0;
         let fps = if seconds > 0.0 {
-            gif.frames.len() as f64 / seconds
+            f64::from(gif.frame_count) / seconds
         } else {
             10.0
         };
@@ -372,8 +376,15 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
     if kind == "image" {
         let _com = ComInit::new()?;
         let facts = file_facts(video)?;
-        let still = imaging::read_still(video, 7680, 4320)?;
-        imaging::save_png_from_bgra(&still.pixels, still.width, still.height, image, 1280, 720)?;
+        let preview = imaging::read_image_metadata_and_preview(video, 1280, 720)?;
+        imaging::save_png_from_bgra(
+            &preview.still.pixels,
+            preview.still.width,
+            preview.still.height,
+            image,
+            1280,
+            720,
+        )?;
         let facts_after = file_facts(video)?;
         if facts_after.size != facts.size || facts_after.modified != facts.modified {
             return Err(Error::new("Image changed during preview; choose it again"));
@@ -383,8 +394,8 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
             .set("path", video.to_string_lossy().to_string())
             .set("poster", image.to_string_lossy().to_string())
             .set("kind", "image")
-            .set("width", f64::from(still.width))
-            .set("height", f64::from(still.height))
+            .set("width", f64::from(preview.native_width))
+            .set("height", f64::from(preview.native_height))
             .set("fps", 0.0)
             .set("seconds", 0.0)
             .set("bytes", facts.size as f64)
@@ -396,8 +407,8 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
             .set("compatibility", "Native")
             .set("compatibility_reason", "")
             .set("preview_available", true)
-            .set("coded_width", f64::from(still.width))
-            .set("coded_height", f64::from(still.height))
+            .set("coded_width", f64::from(preview.native_width))
+            .set("coded_height", f64::from(preview.native_height))
             .set("rate_numerator", 0.0)
             .set("rate_denominator", 1.0)
             .set("compatibility_version", 7);
@@ -495,9 +506,9 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
             // Some HEVC/AV1 codecs only register hardware MFTs; retry once through
             // the hardware reader path before falling back to a placeholder still.
             let mut retried = None;
-            if let Ok((hardware_reader, _)) = {
+            if let Ok((hardware_reader, _)) = (|| -> Result<(IMFSourceReader, ())> {
                 let mut attributes: Option<IMFAttributes> = None;
-                unsafe { MFCreateAttributes(&mut attributes, 3) }.ok();
+                unsafe { MFCreateAttributes(&mut attributes, 3)? };
                 let attributes = attributes.ok_or_else(|| Error::new("preview attributes"))?;
                 unsafe {
                     attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
@@ -512,8 +523,8 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
                     let _ = created
                         .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true);
                 }
-                Ok::<_, Error>((created, ()))
-            } {
+                Ok((created, ()))
+            })() {
                 if let Ok(frame) = decode_frame(&hardware_reader, native_width, native_height) {
                     retried = Some(frame);
                 }
@@ -572,7 +583,7 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
             "compatibility",
             if reason.is_empty() {
                 "Native"
-            } else if !installed && capability::rejection(&native).is_err() {
+            } else if !installed && capability::rejection(&native).is_ok() {
                 "Missing codec"
             } else {
                 "Unsupported"

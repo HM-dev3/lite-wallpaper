@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/litewall-linux",
+    "crates/litewall-linux-runtime",
+    "crates/litewall-linux-ui",
+    "crates/litewall-linux-player",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Hasib (@HM-dev3)"]
+
+[workspace.dependencies]
+litewall-core = { path = "../crates/litewall-core" }
+litewall-linux = { path = "crates/litewall-linux" }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "process", "macros", "io-util"] }
+ksni = { version = "0.3", features = ["blocking"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+x11rb = { version = "0.13", features = ["randr"] }
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.11"
+cosmic-text = "0.12"
+dirs-next = "2"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"

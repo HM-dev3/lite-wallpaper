@@ -47,7 +47,7 @@ function Set-LiteStartupTask([string]$RuntimePath) {
  $settings=$definition.Settings;$settings.Enabled=$true;$settings.StartWhenAvailable=$true
  $settings.DisallowStartIfOnBatteries=$false;$settings.StopIfGoingOnBatteries=$false
  $settings.RunOnlyIfIdle=$false;$settings.RunOnlyIfNetworkAvailable=$false
- $settings.ExecutionTimeLimit='PT0S';$settings.AllowHardTerminate=$false;$settings.MultipleInstances=2;$settings.Priority=5
+ $settings.ExecutionTimeLimit='PT0S';$settings.AllowHardTerminate=$false;$settings.MultipleInstances=2;$settings.Priority=4
  $trigger=$definition.Triggers.Create(9);$trigger.UserId=$store.sid;$trigger.Delay='PT0S'
  $action=$definition.Actions.Create(0);$action.Path=$path;$action.Arguments='--autostart';$action.WorkingDirectory=Split-Path $path
  $registered=$store.folder.RegisterTaskDefinition($liteTaskName,$definition,6,$store.sid,$null,3,$null)

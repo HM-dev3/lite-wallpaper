@@ -51,6 +51,9 @@ impl Accessible {
     }
 
     fn app(&self) -> Option<&'static mut App> {
+        if super::ui_active() {
+            return None;
+        }
         let pointer = self.state.app.load(std::sync::atomic::Ordering::Acquire);
         (!pointer.is_null()).then(|| unsafe { &mut *pointer })
     }

@@ -1,5 +1,5 @@
 use crate::policy::{
-    DESKTOP_COVERED, DISPLAY_OFF, FOCUSED_APP, FULLSCREEN, LOCKED, PAUSED, REMOTE,
+    APP_RULE, DESKTOP_COVERED, DISPLAY_OFF, FOCUSED_APP, FULLSCREEN, LOCKED, PAUSED, REMOTE,
     RESOURCE_PRESSURE, SAVER, STOPPING, SUSPENDING,
 };
 
@@ -60,6 +60,12 @@ pub fn playback_blocker(input: &BlockerInput) -> Blocker {
         return Blocker {
             code: "fullscreen",
             text: "A full-screen or maximized app is in front (Preferences \u{2192} Fullscreen policy).".into(),
+        };
+    }
+    if g & APP_RULE != 0 {
+        return Blocker {
+            code: "app-rule",
+            text: "Paused while a configured app is in front (Preferences \u{2192} Pause on apps).".into(),
         };
     }
     if g & FOCUSED_APP != 0 {

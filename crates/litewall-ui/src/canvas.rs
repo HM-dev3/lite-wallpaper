@@ -11,13 +11,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1GradientStopCollection,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -36,6 +37,7 @@ pub struct Canvas {
     target: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     formats: HashMap<(i32, bool, bool), IDWriteTextFormat>,
+    stops: HashMap<[(u32, u16); 3], ID2D1GradientStopCollection>,
     images: HashMap<u64, ID2D1Bitmap>,
     scale: f32,
     pub failures: u32,
@@ -55,10 +57,68 @@ impl Canvas {
             target: None,
             brush: None,
             formats: HashMap::new(),
+            stops: HashMap::new(),
             images: HashMap::new(),
             scale: 1.0,
             failures: 0,
         }
+    }
+
+    fn cached_stops(
+        &mut self,
+        s0: (u32, f32),
+        s1: (u32, f32),
+        s2: Option<(u32, f32)>,
+    ) -> Option<ID2D1GradientStopCollection> {
+        let q = |a: f32| (a.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        let key = [
+            (s0.0, q(s0.1)),
+            (s1.0, q(s1.1)),
+            s2.map_or((u32::MAX, 0), |v| (v.0, q(v.1))),
+        ];
+        if let Some(existing) = self.stops.get(&key) {
+            return Some(existing.clone());
+        }
+        let target = self.target.as_ref()?;
+        let collection = if let Some(s2) = s2 {
+            let arr = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: self.rgba(s0.0, s0.1),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.45,
+                    color: self.rgba(s1.0, s1.1),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: self.rgba(s2.0, s2.1),
+                },
+            ];
+            unsafe {
+                target.CreateGradientStopCollection(&arr, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            }
+            .ok()?
+        } else {
+            let arr = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: self.rgba(s0.0, s0.1),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: self.rgba(s1.0, s1.1),
+                },
+            ];
+            unsafe {
+                target.CreateGradientStopCollection(&arr, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            }
+            .ok()?
+        };
+        if self.stops.len() < 128 {
+            self.stops.insert(key, collection.clone());
+        }
+        Some(collection)
     }
 
     fn color(&self, rgb: u32) -> D2D1_COLOR_F {
@@ -156,7 +216,7 @@ impl Canvas {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
             target.BeginDraw();
         }
-        self.color(0);
+        self.set_color(0);
         if let Some(brush) = &self.brush {
             let rect = D2D_RECT_F {
                 left: 0.0,
@@ -178,6 +238,7 @@ impl Canvas {
         if unsafe { target.EndDraw(None, None) }.is_err() {
             self.failures += 1;
             self.images.clear();
+            self.stops.clear();
             self.brush = None;
             self.target = None;
         }
@@ -262,23 +323,11 @@ impl Canvas {
         top_left: (u32, f32),
         bottom_right: (u32, f32),
     ) {
-        let Some(target) = &self.target else {
+        let Some(collection) = self.cached_stops(top_left, bottom_right, None) else {
+            self.fill_rgba(rect, top_left.0, top_left.1, radius);
             return;
         };
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: self.rgba(top_left.0, top_left.1),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: self.rgba(bottom_right.0, bottom_right.1),
-            },
-        ];
-        let Ok(collection) =
-            (unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) })
-        else {
-            self.fill_rgba(rect, top_left.0, top_left.1, radius);
+        let Some(target) = &self.target else {
             return;
         };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -348,27 +397,11 @@ impl Canvas {
         mid: (u32, f32),
         bottom_right: (u32, f32),
     ) {
-        let Some(target) = &self.target else {
+        let Some(collection) = self.cached_stops(top_left, mid, Some(bottom_right)) else {
+            self.border(rect, mid.0, width, radius);
             return;
         };
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: self.rgba(top_left.0, top_left.1),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.45,
-                color: self.rgba(mid.0, mid.1),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: self.rgba(bottom_right.0, bottom_right.1),
-            },
-        ];
-        let Ok(collection) =
-            (unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) })
-        else {
-            self.border(rect, mid.0, width, radius);
+        let Some(target) = &self.target else {
             return;
         };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -410,6 +443,11 @@ impl Canvas {
         if rect.w <= radius * 2.0 + 4.0 {
             return;
         }
+        let Some(collection) =
+            self.cached_stops((0xFFFFFF, alpha), (0xFFFFFF, alpha * 0.35), Some((0xFFFFFF, 0.0)))
+        else {
+            return;
+        };
         let Some(target) = &self.target else {
             return;
         };
@@ -417,25 +455,6 @@ impl Canvas {
         let x1 = rect.x + inset;
         let x2 = rect.right() - inset;
         let y = rect.y + 0.5;
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: self.rgba(0xFFFFFF, alpha),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: self.rgba(0xFFFFFF, alpha * 0.35),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: self.rgba(0xFFFFFF, 0.0),
-            },
-        ];
-        let Ok(collection) =
-            (unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) })
-        else {
-            return;
-        };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
             startPoint: Vector2 { X: x1, Y: y },
             endPoint: Vector2 { X: x2, Y: y },
@@ -467,26 +486,10 @@ impl Canvas {
         mid: (u32, f32),
         edge: (u32, f32),
     ) {
-        let Some(target) = &self.target else {
+        let Some(collection) = self.cached_stops(center, mid, Some(edge)) else {
             return;
         };
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: self.rgba(center.0, center.1),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.45,
-                color: self.rgba(mid.0, mid.1),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: self.rgba(edge.0, edge.1),
-            },
-        ];
-        let Ok(collection) =
-            (unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) })
-        else {
+        let Some(target) = &self.target else {
             return;
         };
         let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
@@ -674,6 +677,17 @@ impl Canvas {
     }
 
     pub fn image(&mut self, still: &Still, destination: Rect, fill: bool, stretch: bool) {
+        let mode = if stretch {
+            "stretch"
+        } else if fill {
+            "fill"
+        } else {
+            "fit"
+        };
+        self.image_fit(still, destination, mode);
+    }
+
+    pub fn image_fit(&mut self, still: &Still, destination: Rect, fit: &str) {
         if still.width == 0 || still.height == 0 {
             return;
         }
@@ -717,8 +731,17 @@ impl Canvas {
         let source_w = still.width as f32;
         let source_h = still.height as f32;
         let mut draw = destination;
-        if !stretch {
-            let ratio = if fill {
+        if fit == "center" {
+            let width = source_w;
+            let height = source_h;
+            draw = Rect::new(
+                destination.x + (destination.w - width) / 2.0,
+                destination.y + (destination.h - height) / 2.0,
+                width,
+                height,
+            );
+        } else if fit != "stretch" {
+            let ratio = if fit == "fill" {
                 (destination.w / source_w).max(destination.h / source_h)
             } else {
                 (destination.w / source_w).min(destination.h / source_h)

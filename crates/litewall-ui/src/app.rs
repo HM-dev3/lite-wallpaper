@@ -1,12 +1,12 @@
 use crate::canvas::Canvas;
 use crate::layout::{
     self, Pane, Rect, Scene, INSPECTOR_TAB_PLAYBACK, LIBRARY_ROW_HEIGHT, PLAYLIST_ROW_HEIGHT,
-    SOCIAL_BUTTON_BASE,
+    SOCIAL_BUTTON_BASE, WALLPAPER_SOURCE_BASE,
 };
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
 use crate::render::{self, Component, View};
-use crate::social_links::SocialLinks;
+use crate::social_links::{SocialLinks, WallpaperSources};
 use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
@@ -14,7 +14,10 @@ use litewall_core::optimizer::{optimizer_actions as compute_optimizer_actions, O
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::Playlist;
-use litewall_core::settings::{performance_preset, PlaybackSettings};
+use litewall_core::settings::{
+    format_pause_apps_csv, parse_hotkey_binding, parse_pause_apps_csv, performance_preset,
+    sync_global_behavior, PlaybackSettings,
+};
 use litewall_core::status::{format_control_error, output_status};
 use litewall_core::{Error, Result};
 use litewall_win::fileio;
@@ -149,6 +152,18 @@ const AUDIO_AUTO_FS: i32 = 264;
 const INSPECTOR_PLAYBACK: i32 = 270;
 const INSPECTOR_ADJUST: i32 = 271;
 const SPEED_RESET: i32 = 272;
+const HOTKEYS_TOGGLE: i32 = 280;
+const PAUSE_APPS_CYCLE: i32 = 281;
+const AUTO_SWITCH_MODE: i32 = 282;
+const SET_DAY_WALLPAPER: i32 = 283;
+const SET_NIGHT_WALLPAPER: i32 = 284;
+const AUTO_SWITCH_HOURS: i32 = 285;
+const HOTKEY_SCHEME_COMBO: i32 = 286;
+const PAUSE_APPS_EDIT: i32 = 287;
+const PAUSE_APPS_SAVE: i32 = 288;
+const AUTO_SWITCH_NIGHT_HOUR: i32 = 289;
+const CLEAR_DAY_WALLPAPER: i32 = 290;
+const CLEAR_NIGHT_WALLPAPER: i32 = 291;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -346,10 +361,15 @@ struct App {
 static OBSERVED: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
 static LAYOUT_PENDING: AtomicBool = AtomicBool::new(false);
 static CLOSE_PENDING: AtomicBool = AtomicBool::new(false);
+static PAINT_DEFERRED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_MESSAGES: RefCell<Vec<(u32, WPARAM, LPARAM)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn ui_active() -> bool {
+    UI_ACTIVE.with(|active| active.get())
 }
 
 struct UiCom {
@@ -883,6 +903,18 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Playback", INSPECTOR_PLAYBACK),
         (Kind::Button, "Adjust", INSPECTOR_ADJUST),
         (Kind::Button, "1×", SPEED_RESET),
+        (Kind::Button, "[x] Global hotkeys", HOTKEYS_TOGGLE),
+        (Kind::Combo, "", HOTKEY_SCHEME_COMBO),
+        (Kind::Edit, "", PAUSE_APPS_EDIT),
+        (Kind::Button, "Apply", PAUSE_APPS_SAVE),
+        (Kind::Button, "Presets", PAUSE_APPS_CYCLE),
+        (Kind::Combo, "", AUTO_SWITCH_MODE),
+        (Kind::Combo, "", AUTO_SWITCH_HOURS),
+        (Kind::Combo, "", AUTO_SWITCH_NIGHT_HOUR),
+        (Kind::Button, "Set Day", SET_DAY_WALLPAPER),
+        (Kind::Button, "×", CLEAR_DAY_WALLPAPER),
+        (Kind::Button, "Set Night", SET_NIGHT_WALLPAPER),
+        (Kind::Button, "×", CLEAR_NIGHT_WALLPAPER),
     ]
 }
 
@@ -900,6 +932,11 @@ impl App {
             let widget = self.add(Kind::Button, link.name, SOCIAL_BUTTON_BASE + index as i32);
             widget.name = link.name.into();
             widget.hint = link.subtitle.into();
+        }
+        for (index, source) in WallpaperSources::all.iter().enumerate() {
+            let widget = self.add(Kind::Button, source.name, WALLPAPER_SOURCE_BASE + index as i32);
+            widget.name = source.name.into();
+            widget.hint = source.subtitle.into();
         }
         if let Some(widget) = self.control_mut(FULLSCREEN_COMBO) {
             widget.items = vec![
@@ -993,6 +1030,36 @@ impl App {
         if let Some(widget) = self.control_mut(SPEED_VALUE) {
             widget.limit = 5;
         }
+        if let Some(widget) = self.control_mut(HOTKEY_SCHEME_COMBO) {
+            widget.items = vec![
+                "Ctrl + Alt".into(),
+                "Ctrl + Shift".into(),
+                "Alt + Shift".into(),
+                "Win + Alt".into(),
+            ];
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(PAUSE_APPS_EDIT) {
+            widget.limit = 512;
+            widget.hint = "e.g. obs64.exe, blender.exe, game.exe".into();
+        }
+        if let Some(widget) = self.control_mut(AUTO_SWITCH_MODE) {
+            widget.items = vec![
+                "Off".into(),
+                "Windows Theme".into(),
+                "Day/Night Schedule".into(),
+            ];
+            widget.selected = 0;
+        }
+        let hour_labels: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
+        if let Some(widget) = self.control_mut(AUTO_SWITCH_HOURS) {
+            widget.items = hour_labels.clone();
+            widget.selected = 7;
+        }
+        if let Some(widget) = self.control_mut(AUTO_SWITCH_NIGHT_HOUR) {
+            widget.items = hour_labels;
+            widget.selected = 19;
+        }
         for (id, name) in [
             (OUTPUT_COMBO, "Display"),
             (MONITOR_MODE_COMBO, "Multi-monitor mode"),
@@ -1026,6 +1093,18 @@ impl App {
             (LIBRARY_UP, "Move wallpaper up"),
             (LIBRARY_DOWN, "Move wallpaper down"),
             (REMOVE_ITEM, "Remove wallpaper"),
+            (HOTKEYS_TOGGLE, "Toggle global hotkeys"),
+            (HOTKEY_SCHEME_COMBO, "Hotkey modifier scheme"),
+            (PAUSE_APPS_EDIT, "Processes that pause wallpaper"),
+            (PAUSE_APPS_SAVE, "Apply pause app rules"),
+            (PAUSE_APPS_CYCLE, "Cycle pause app presets"),
+            (AUTO_SWITCH_MODE, "Auto-switch mode"),
+            (AUTO_SWITCH_HOURS, "Day auto-switch start hour"),
+            (AUTO_SWITCH_NIGHT_HOUR, "Night auto-switch start hour"),
+            (SET_DAY_WALLPAPER, "Assign current wallpaper to Day or Light slot"),
+            (CLEAR_DAY_WALLPAPER, "Clear Day or Light wallpaper slot"),
+            (SET_NIGHT_WALLPAPER, "Assign current wallpaper to Night or Dark slot"),
+            (CLEAR_NIGHT_WALLPAPER, "Clear Night or Dark wallpaper slot"),
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.name = name.into();
@@ -1164,6 +1243,46 @@ impl App {
         self.library_view.get(widget.selected as usize).copied()
     }
 
+    fn canonical_output_key(&self, raw: &str) -> String {
+        if raw.is_empty() {
+            return "*".into();
+        }
+        if raw == PRIMARY_TARGET {
+            if let Some(mapping) = resolve_target(PRIMARY_TARGET, "", &self.outputs, true) {
+                return mapping.monitor.clone();
+            }
+        }
+        raw.to_string()
+    }
+
+    fn reconcile_drafts(&mut self) {
+        if self.outputs.is_empty() {
+            return;
+        }
+        if let Some(primary) = resolve_target(PRIMARY_TARGET, "", &self.outputs, true).cloned() {
+            if let Some(primary_draft) = self.drafts.remove(PRIMARY_TARGET) {
+                let replace_existing = self.selected_output == PRIMARY_TARGET
+                    || !self.drafts.contains_key(&primary.monitor);
+                if replace_existing {
+                    let mut migrated = primary_draft;
+                    migrated.monitor = primary.monitor.clone();
+                    migrated.identity = primary.stable_identity.clone();
+                    self.drafts.insert(primary.monitor.clone(), migrated);
+                }
+            }
+        }
+        for draft in self.drafts.values_mut() {
+            if draft.monitor != "*" {
+                if let Some(mapping) =
+                    resolve_target(&draft.monitor, &draft.identity, &self.outputs, false)
+                {
+                    draft.identity = mapping.stable_identity.clone();
+                }
+            }
+            sync_global_behavior(&mut draft.settings.behavior, &self.settings.behavior);
+        }
+    }
+
     fn save(&mut self) {
         let mut value = Json::object();
         value
@@ -1175,21 +1294,24 @@ impl App {
             .set("fit", self.fit.clone())
             .set("monitor_mode", self.monitor_mode.clone())
             .set("settings", self.settings.json());
+        for other in self.drafts.values_mut() {
+            sync_global_behavior(&mut other.settings.behavior, &self.settings.behavior);
+        }
         if !self.path.is_empty() && self.preview.is_object() {
+            let key = self.canonical_output_key(&self.selected_output);
             let mut draft = OutputAssignment::default();
-            draft.monitor = if self.selected_output.is_empty() {
-                "*".into()
-            } else {
-                self.selected_output.clone()
-            };
+            draft.monitor = key.clone();
             draft.path = self.path.clone();
             draft.poster = text(&self.preview, "poster", "");
             draft.fit = self.fit.clone();
             draft.settings = self.settings.clone();
-            if let Some(mapping) = resolve_target(&draft.monitor, "", &self.outputs, true) {
-                draft.identity = mapping.stable_identity.clone();
+            if key != "*" {
+                if let Some(mapping) = resolve_target(&key, "", &self.outputs, key == PRIMARY_TARGET)
+                {
+                    draft.identity = mapping.stable_identity.clone();
+                }
             }
-            self.drafts.insert(draft.monitor.clone(), draft);
+            self.drafts.insert(key, draft);
         }
         let mut drafts = Json::array();
         for draft in self.drafts.values() {
@@ -1200,42 +1322,70 @@ impl App {
     }
 
     fn read_selection(&mut self) -> Result<()> {
-        let result = (|| -> Result<()> {
-            let selection_path = self.directory.join("selection.json");
-            let config_path = self.directory.join("config.json");
-            let has_selection = selection_path.is_file();
-            let has_config = config_path.is_file();
-            let selection = if has_selection {
-                fileio::read_json(&selection_path, fileio::MESSAGE_LIMIT)?
-            } else {
-                Json::object()
-            };
-            if has_selection {
-                let choice = text(&selection, "optimizer_preset", "efficient");
-                self.optimizer_choice =
-                    if matches!(choice.as_str(), "efficient" | "quality" | "balanced") {
-                        choice
-                    } else {
-                        "efficient".into()
-                    };
-                self.path = text(&selection, "path", "");
-                self.selected_output = text(&selection, "output", "");
-                self.fit = text(&selection, "fit", "fill");
-                let mode = text(&selection, "monitor_mode", "per-monitor");
-                self.monitor_mode = if matches!(mode.as_str(), "per-monitor" | "duplicate" | "span")
-                {
-                    mode
-                } else {
-                    "per-monitor".into()
-                };
-                if let Some(settings) = selection.get("settings") {
-                    self.settings = PlaybackSettings::parse(settings)?;
+        let selection_path = self.directory.join("selection.json");
+        let config_path = self.directory.join("config.json");
+        let has_selection = selection_path.is_file();
+        let has_config = config_path.is_file();
+        let mut selection_broken = false;
+        let selection = if has_selection {
+            match fileio::read_json(&selection_path, fileio::MESSAGE_LIMIT) {
+                Ok(val) => Some(val),
+                Err(_) => {
+                    selection_broken = true;
+                    None
                 }
             }
-            if has_config {
-                let config =
-                    Config::parse(&fileio::read_json(&config_path, fileio::MESSAGE_LIMIT)?)?;
-                if !has_selection {
+        } else {
+            None
+        };
+        if let Some(ref selection) = selection {
+            let choice = text(selection, "optimizer_preset", "efficient");
+            self.optimizer_choice = if matches!(choice.as_str(), "efficient" | "quality" | "balanced")
+            {
+                choice
+            } else {
+                "efficient".into()
+            };
+            self.path = text(selection, "path", "");
+            self.selected_output = text(selection, "output", "");
+            self.fit = text(selection, "fit", "fill");
+            let mode = text(selection, "monitor_mode", "per-monitor");
+            self.monitor_mode = if matches!(mode.as_str(), "per-monitor" | "duplicate" | "span") {
+                mode
+            } else {
+                "per-monitor".into()
+            };
+            if let Some(settings) = selection.get("settings") {
+                match PlaybackSettings::parse(settings) {
+                    Ok(parsed) => self.settings = parsed,
+                    Err(_) => selection_broken = true,
+                }
+            }
+            if let Some(drafts) = selection.get("drafts").and_then(Json::as_array) {
+                for item in drafts {
+                    if let Ok(assignment) = OutputAssignment::parse(item) {
+                        self.drafts.insert(assignment.monitor.clone(), assignment);
+                    }
+                }
+            }
+            if selection.get("settings").is_none() {
+                let key = if self.selected_output.is_empty() {
+                    "*".to_string()
+                } else {
+                    self.selected_output.clone()
+                };
+                if let Some(active) = self.drafts.get(&key) {
+                    if active.path == self.path {
+                        self.settings = active.settings.clone();
+                    }
+                }
+            }
+        }
+        if has_config {
+            if let Ok(config) =
+                fileio::read_json(&config_path, fileio::MESSAGE_LIMIT).and_then(|v| Config::parse(&v))
+            {
+                if selection.is_none() {
                     self.path = config.path.clone();
                     self.selected_output = config.output.clone();
                     self.fit = config.fit.clone();
@@ -1249,67 +1399,54 @@ impl App {
                     };
                     self.settings = config.settings.clone();
                 }
-                if config.assignments.is_empty() && !config.path.is_empty() {
-                    let assignment = config.assignment(if self.selected_output.is_empty() {
-                        "*"
-                    } else {
-                        &self.selected_output
-                    });
-                    self.drafts.insert(assignment.monitor.clone(), assignment);
-                } else {
-                    for assignment in &config.assignments {
-                        self.drafts
-                            .insert(assignment.monitor.clone(), assignment.clone());
-                    }
-                }
-            }
-            if let Some(drafts) = selection.get("drafts").and_then(Json::as_array) {
-                for item in drafts {
-                    if let Ok(assignment) = OutputAssignment::parse(item) {
+                if selection.is_none() || self.drafts.is_empty() {
+                    if config.assignments.is_empty() && !config.path.is_empty() {
+                        let assignment = config.assignment(if self.selected_output.is_empty() {
+                            "*"
+                        } else {
+                            &self.selected_output
+                        });
                         self.drafts.insert(assignment.monitor.clone(), assignment);
+                    } else {
+                        for assignment in &config.assignments {
+                            self.drafts
+                                .insert(assignment.monitor.clone(), assignment.clone());
+                        }
                     }
                 }
+            } else {
+                selection_broken = true;
             }
-            if has_selection && selection.get("settings").is_none() {
-                let key = if self.selected_output.is_empty() {
-                    "*".to_string()
-                } else {
-                    self.selected_output.clone()
-                };
-                if let Some(active) = self.drafts.get(&key) {
-                    if active.path == self.path {
-                        self.settings = active.settings.clone();
-                    }
-                }
+        }
+        let lib_err = self.library.load().is_err();
+        let pl_err = match load_playlists() {
+            Ok(lists) => {
+                self.playlists = lists;
+                false
             }
-            self.library.load().inspect_err(|_| {
-                self.selection_error =
-                    "Saved settings could not be read. Choose a video to continue.".into();
-            })?;
-            self.playlists = load_playlists()?;
-            let fresh_store = !has_selection
-                && !has_config
-                && !self
-                    .directory
-                    .join("Library")
-                    .join("library.json")
-                    .is_file()
-                && !self.directory.join("playlists.json").is_file();
-            if fresh_store && !startup_task::task_startup_enabled() {
-                if let Ok(runtime) = runtime_executable() {
-                    let _ = startup_task::configure_startup_task(true, &runtime);
-                    self.startup_enabled = true;
-                }
-                self.save();
+            Err(_) => true,
+        };
+        let fresh_store = !has_selection
+            && !has_config
+            && !self
+                .directory
+                .join("Library")
+                .join("library.json")
+                .is_file()
+            && !self.directory.join("playlists.json").is_file();
+        if fresh_store && !startup_task::task_startup_enabled() {
+            if let Ok(runtime) = runtime_executable() {
+                let _ = startup_task::configure_startup_task(true, &runtime);
+                self.startup_enabled = true;
             }
-            if !matches!(self.fit.as_str(), "fill" | "fit" | "stretch" | "center") {
-                self.fit = "fill".into();
-            }
-            Ok(())
-        })();
-        if result.is_err() {
+            self.save();
+        }
+        if !matches!(self.fit.as_str(), "fill" | "fit" | "stretch" | "center") {
+            self.fit = "fill".into();
+        }
+        if selection_broken || lib_err || pl_err {
             self.selection_error =
-                "Saved settings could not be read. Choose a video to continue.".into();
+                "Some saved settings could not be read cleanly; library was preserved.".into();
         }
         Ok(())
     }
@@ -1520,6 +1657,14 @@ impl App {
         if let Some(widget) = self.control_mut(AUDIO_VOLUME) {
             widget.enabled = available && !audio_muted;
         }
+        let has_day = !self.settings.behavior.day_path.is_empty();
+        if let Some(widget) = self.control_mut(CLEAR_DAY_WALLPAPER) {
+            widget.enabled = available && has_day;
+        }
+        let has_night = !self.settings.behavior.night_path.is_empty();
+        if let Some(widget) = self.control_mut(CLEAR_NIGHT_WALLPAPER) {
+            widget.enabled = available && has_night;
+        }
         self.repaint();
     }
 
@@ -1660,8 +1805,9 @@ impl App {
             if let Some(still) = self.library_bitmaps.get(&poster) {
                 self.preview_bitmap = Some(still.clone());
                 self.thumbnail = Some(still.clone());
-                self.preview_path = poster;
-            } else {
+            }
+            if self.preview_path != poster {
+                self.still_dirty = true;
                 self.job("preview-still", false);
             }
         }
@@ -1836,6 +1982,72 @@ impl App {
         if let Some(widget) = self.control_mut(POWER_COMBO) {
             widget.selected = power;
         }
+        let hotkeys_on = self.settings.behavior.hotkeys;
+        if let Some(widget) = self.control_mut(HOTKEYS_TOGGLE) {
+            widget.text = if hotkeys_on {
+                "[x] Global hotkeys".into()
+            } else {
+                "[ ] Global hotkeys".into()
+            };
+        }
+        let scheme_idx = self.detected_hotkey_scheme();
+        if let Some(widget) = self.control_mut(HOTKEY_SCHEME_COMBO) {
+            let mut items = vec![
+                "Ctrl + Alt".into(),
+                "Ctrl + Shift".into(),
+                "Alt + Shift".into(),
+                "Win + Alt".into(),
+            ];
+            if scheme_idx == 4 {
+                items.push("Custom".into());
+            }
+            widget.items = items;
+            widget.selected = scheme_idx;
+        }
+        let pause_csv = format_pause_apps_csv(&self.settings.behavior.pause_apps);
+        if self.focused != PAUSE_APPS_EDIT {
+            if let Some(widget) = self.control_mut(PAUSE_APPS_EDIT) {
+                widget.text = pause_csv;
+            }
+        }
+        if let Some(widget) = self.control_mut(PAUSE_APPS_CYCLE) {
+            widget.text = "Presets".into();
+        }
+        let mode_sel = match self.settings.behavior.auto_switch_mode.as_str() {
+            "theme" => 1,
+            "schedule" => 2,
+            _ => 0,
+        };
+        if let Some(widget) = self.control_mut(AUTO_SWITCH_MODE) {
+            widget.selected = mode_sel;
+        }
+        let day_h = self.settings.behavior.day_hour.min(23);
+        let night_h = self.settings.behavior.night_hour.min(23);
+        if let Some(widget) = self.control_mut(AUTO_SWITCH_HOURS) {
+            widget.selected = i32::from(day_h);
+        }
+        if let Some(widget) = self.control_mut(AUTO_SWITCH_NIGHT_HOUR) {
+            widget.selected = i32::from(night_h);
+        }
+        let day_name = if self.settings.behavior.day_path.is_empty() {
+            "Set Day Wallpaper".into()
+        } else {
+            format!("Day: {}", paths::file_name(&self.settings.behavior.day_path))
+        };
+        if let Some(widget) = self.control_mut(SET_DAY_WALLPAPER) {
+            widget.text = day_name;
+        }
+        let night_name = if self.settings.behavior.night_path.is_empty() {
+            "Set Night Wallpaper".into()
+        } else {
+            format!(
+                "Night: {}",
+                paths::file_name(&self.settings.behavior.night_path)
+            )
+        };
+        if let Some(widget) = self.control_mut(SET_NIGHT_WALLPAPER) {
+            widget.text = night_name;
+        }
     }
 
     fn read_controls(&mut self, persist: bool) {
@@ -1885,9 +2097,15 @@ impl App {
 
     fn sync_preset(&mut self) {
         let mut selected = 3;
+        let cur = &self.settings.behavior;
         for (index, name) in ["efficiency", "balanced", "always"].iter().enumerate() {
             if let Ok(preset) = performance_preset(name) {
-                if preset.behavior == self.settings.behavior {
+                let p = &preset.behavior;
+                if p.fullscreen == cur.fullscreen
+                    && p.focus == cur.focus
+                    && p.covered == cur.covered
+                    && p.power == cur.power
+                {
                     selected = index as i32;
                 }
             }
@@ -1900,12 +2118,14 @@ impl App {
     fn switch_output(&mut self, monitor: &str) {
         self.save();
         self.selected_output = monitor.to_string();
-        let key = if monitor.is_empty() {
-            "*".to_string()
-        } else {
-            monitor.to_string()
-        };
-        if let Some(draft) = self.drafts.get(&key).cloned() {
+        let canonical = self.canonical_output_key(monitor);
+        let raw_key = if monitor.is_empty() { "*" } else { monitor };
+        if let Some(draft) = self
+            .drafts
+            .get(&canonical)
+            .or_else(|| self.drafts.get(raw_key))
+            .cloned()
+        {
             self.path = draft.path;
             self.fit = draft.fit;
             self.settings = draft.settings;
@@ -1937,6 +2157,7 @@ impl App {
 
     fn map_outputs(&mut self, outputs: Vec<OutputMapping>) {
         self.outputs = outputs;
+        self.reconcile_drafts();
         let mut items = Vec::new();
         let primary = resolve_target(PRIMARY_TARGET, "", &self.outputs, true);
         let mut primary_label = "Primary display".to_string();
@@ -2074,6 +2295,74 @@ impl App {
                 "Unavailable".into()
             };
         }
+        let priv_ws_mb = self
+            .last_status
+            .get("process_memory")
+            .and_then(|m| m.num_field("private_working_set_bytes"))
+            .unwrap_or(0.0)
+            / 1_048_576.0;
+        let app_rule_paused = self.last_status.bool_field("paused_by_app_rule") == Some(true);
+        let fg_app = text(&self.last_status, "foreground_app", "");
+        let slot = text(&self.last_status, "auto_switch_active_slot", "");
+        if self.running {
+            let mut badge = if app_rule_paused && !fg_app.is_empty() {
+                format!("App Rule ({fg_app})")
+            } else if self.paused_now {
+                "Paused".into()
+            } else if self.playback_active {
+                "Live".into()
+            } else {
+                "Suspended".into()
+            };
+            if self.settings.behavior.hotkeys {
+                badge.push_str("  ·  HK");
+            }
+            if !slot.is_empty() {
+                badge.push_str(&format!("  ·  {slot}"));
+            }
+            view.telemetry = format!("{badge}  ·  RAM {priv_ws_mb:.1} MB");
+        } else {
+            view.telemetry = if self.settings.behavior.hotkeys {
+                "Engine Idle  ·  Hotkeys Ready".into()
+            } else {
+                "Engine Idle  ·  RAM 0.0 MB".into()
+            };
+        }
+        let rules_str = if self.settings.behavior.pause_apps.is_empty() {
+            "None".into()
+        } else {
+            format_pause_apps_csv(&self.settings.behavior.pause_apps)
+        };
+        let day_str = if self.settings.behavior.day_path.is_empty() {
+            "Unassigned".into()
+        } else {
+            paths::file_name(&self.settings.behavior.day_path)
+        };
+        let night_str = if self.settings.behavior.night_path.is_empty() {
+            "Unassigned".into()
+        } else {
+            paths::file_name(&self.settings.behavior.night_path)
+        };
+        let hk_summary = if !self.settings.behavior.hotkeys {
+            "Hotkeys: Disabled".into()
+        } else {
+            let (p, m, n, prev) = self.effective_hotkey_tuple();
+            let reg_info = if self.running {
+                let count = self.last_status.num_field("hotkeys_registered").unwrap_or(0.0) as u32;
+                format!(" ({count}/4 active)")
+            } else {
+                String::new()
+            };
+            format!("Hotkeys: {p}, {m}, {n}, {prev}{reg_info}")
+        };
+        view.automation_summary = format!(
+            "{hk_summary}\nPause apps: {rules_str}\nDay: {day_str}   ·   Night: {night_str}{}",
+            if slot.is_empty() {
+                String::new()
+            } else {
+                format!("   ·   Active: {slot}")
+            }
+        );
         view
     }
 
@@ -2095,6 +2384,15 @@ impl App {
         if (SOCIAL_BUTTON_BASE..social_end).contains(&widget.id) {
             if let Some(link) = SocialLinks::all.get((widget.id - SOCIAL_BUTTON_BASE) as usize) {
                 render::social_row(&mut self.canvas, rect, &component, link);
+                return;
+            }
+        }
+        let source_end = WALLPAPER_SOURCE_BASE + WallpaperSources::all.len() as i32;
+        if (WALLPAPER_SOURCE_BASE..source_end).contains(&widget.id) {
+            if let Some(source) =
+                WallpaperSources::all.get((widget.id - WALLPAPER_SOURCE_BASE) as usize)
+            {
+                render::source_row(&mut self.canvas, rect, &component, source);
                 return;
             }
         }
@@ -2482,8 +2780,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
     }
     if UI_ACTIVE.with(|active| active.get()) {
         if message == WM_PAINT {
-            // Leave the update region unvalidated; it is repainted after the
-            // outer handler releases the mutable application borrow.
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut paint);
+                let _ = EndPaint(hwnd, &paint);
+            }
+            PAINT_DEFERRED.store(true, Ordering::Release);
             return LRESULT(0);
         }
         if message == LAYOUT_MESSAGE {
@@ -2541,6 +2843,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         if LAYOUT_PENDING.load(Ordering::Acquire) {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), LAYOUT_MESSAGE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if PAINT_DEFERRED.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
     }
@@ -2649,8 +2956,29 @@ impl App {
         match message {
             WM_GETMINMAXINFO => {
                 let limits = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
-                limits.ptMinTrackSize.x = self.px(1100);
-                limits.ptMinTrackSize.y = self.px(660);
+                let mut bounds = RECT {
+                    left: 0,
+                    top: 0,
+                    right: self.px(1100),
+                    bottom: self.px(660),
+                };
+                let style = unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) } as u32;
+                let ok = unsafe {
+                    AdjustWindowRectExForDpi(
+                        &mut bounds,
+                        WINDOW_STYLE(style),
+                        false,
+                        WINDOW_EX_STYLE(0),
+                        self.dpi.max(96),
+                    )
+                };
+                if ok.is_ok() {
+                    limits.ptMinTrackSize.x = bounds.right - bounds.left;
+                    limits.ptMinTrackSize.y = bounds.bottom - bounds.top;
+                } else {
+                    limits.ptMinTrackSize.x = self.px(1100) + 16;
+                    limits.ptMinTrackSize.y = self.px(660) + 39;
+                }
                 LRESULT(0)
             }
             WM_SIZE => {
@@ -2908,9 +3236,121 @@ impl App {
                     }
                 }
             }
+            PAUSE_APPS_EDIT => self.commit_pause_apps(),
             PLAYLIST_NAME => {}
             _ => {}
         }
+    }
+
+    fn effective_hotkey_tuple(&self) -> (String, String, String, String) {
+        let b = &self.settings.behavior;
+        let norm = |raw: &str, def: &str| {
+            if raw.trim().is_empty() {
+                def.to_string()
+            } else {
+                parse_hotkey_binding(raw)
+                    .map(|h| h.canonical())
+                    .unwrap_or_else(|| def.to_string())
+            }
+        };
+        (
+            norm(&b.hotkey_pause, "Ctrl+Alt+P"),
+            norm(&b.hotkey_mute, "Ctrl+Alt+M"),
+            norm(&b.hotkey_next, "Ctrl+Alt+Right"),
+            norm(&b.hotkey_prev, "Ctrl+Alt+Left"),
+        )
+    }
+
+    fn detected_hotkey_scheme(&self) -> i32 {
+        let cur = self.effective_hotkey_tuple();
+        if cur
+            == (
+                "Ctrl+Alt+P".into(),
+                "Ctrl+Alt+M".into(),
+                "Ctrl+Alt+Right".into(),
+                "Ctrl+Alt+Left".into(),
+            )
+        {
+            0
+        } else if cur
+            == (
+                "Ctrl+Shift+P".into(),
+                "Ctrl+Shift+M".into(),
+                "Ctrl+Shift+Right".into(),
+                "Ctrl+Shift+Left".into(),
+            )
+        {
+            1
+        } else if cur
+            == (
+                "Alt+Shift+P".into(),
+                "Alt+Shift+M".into(),
+                "Alt+Shift+Right".into(),
+                "Alt+Shift+Left".into(),
+            )
+        {
+            2
+        } else if cur
+            == (
+                "Win+Alt+P".into(),
+                "Win+Alt+M".into(),
+                "Win+Alt+Right".into(),
+                "Win+Alt+Left".into(),
+            )
+        {
+            3
+        } else {
+            4
+        }
+    }
+
+    fn apply_hotkey_scheme(&mut self, index: i32) {
+        let scheme = match index {
+            0 => ("", "", "", ""),
+            1 => (
+                "Ctrl+Shift+P",
+                "Ctrl+Shift+M",
+                "Ctrl+Shift+Right",
+                "Ctrl+Shift+Left",
+            ),
+            2 => (
+                "Alt+Shift+P",
+                "Alt+Shift+M",
+                "Alt+Shift+Right",
+                "Alt+Shift+Left",
+            ),
+            3 => (
+                "Win+Alt+P",
+                "Win+Alt+M",
+                "Win+Alt+Right",
+                "Win+Alt+Left",
+            ),
+            _ => return,
+        };
+        self.settings.behavior.hotkey_pause = scheme.0.into();
+        self.settings.behavior.hotkey_mute = scheme.1.into();
+        self.settings.behavior.hotkey_next = scheme.2.into();
+        self.settings.behavior.hotkey_prev = scheme.3.into();
+    }
+
+    fn commit_pause_apps(&mut self) {
+        let raw = self
+            .control(PAUSE_APPS_EDIT)
+            .map(|w| w.text.clone())
+            .unwrap_or_default();
+        self.settings.behavior.pause_apps = parse_pause_apps_csv(&raw);
+        let formatted = format_pause_apps_csv(&self.settings.behavior.pause_apps);
+        if let Some(widget) = self.control_mut(PAUSE_APPS_EDIT) {
+            widget.text = formatted;
+            widget.select_all = false;
+        }
+        self.set_controls();
+        self.enabled();
+        self.save();
+        if self.running {
+            self.job("settings", false);
+        }
+        self.repaint();
     }
 
     fn sync_preset_values(&mut self) {
@@ -2923,6 +3363,19 @@ impl App {
             let rate = self.settings.rate_milli;
             let fps_cap = self.settings.fps_cap;
             let audio = self.settings.audio.clone();
+            let hotkeys = self.settings.behavior.hotkeys;
+            let hk_pause = self.settings.behavior.hotkey_pause.clone();
+            let hk_mute = self.settings.behavior.hotkey_mute.clone();
+            let hk_next = self.settings.behavior.hotkey_next.clone();
+            let hk_prev = self.settings.behavior.hotkey_prev.clone();
+            let pause_apps = self.settings.behavior.pause_apps.clone();
+            let auto_mode = self.settings.behavior.auto_switch_mode.clone();
+            let day_path = self.settings.behavior.day_path.clone();
+            let day_poster = self.settings.behavior.day_poster.clone();
+            let night_path = self.settings.behavior.night_path.clone();
+            let night_poster = self.settings.behavior.night_poster.clone();
+            let day_hour = self.settings.behavior.day_hour;
+            let night_hour = self.settings.behavior.night_hour;
             let name = if selected == 0 {
                 "efficiency"
             } else if selected == 1 {
@@ -2935,6 +3388,19 @@ impl App {
                 preset.rate_milli = rate;
                 preset.fps_cap = fps_cap;
                 preset.audio = audio;
+                preset.behavior.hotkeys = hotkeys;
+                preset.behavior.hotkey_pause = hk_pause;
+                preset.behavior.hotkey_mute = hk_mute;
+                preset.behavior.hotkey_next = hk_next;
+                preset.behavior.hotkey_prev = hk_prev;
+                preset.behavior.pause_apps = pause_apps;
+                preset.behavior.auto_switch_mode = auto_mode;
+                preset.behavior.day_path = day_path;
+                preset.behavior.day_poster = day_poster;
+                preset.behavior.night_path = night_path;
+                preset.behavior.night_poster = night_poster;
+                preset.behavior.day_hour = day_hour;
+                preset.behavior.night_hour = night_hour;
                 self.settings = preset;
             }
         }
@@ -3041,6 +3507,43 @@ impl App {
                         widget.selected = 3;
                     }
                     self.job("settings", false);
+                }
+                HOTKEY_SCHEME_COMBO if (0..=3).contains(&index) => {
+                    self.apply_hotkey_scheme(index);
+                    self.set_controls();
+                    self.save();
+                    if self.running {
+                        self.job("settings", false);
+                    }
+                }
+                AUTO_SWITCH_MODE => {
+                    self.settings.behavior.auto_switch_mode = match index {
+                        1 => "theme",
+                        2 => "schedule",
+                        _ => "off",
+                    }
+                    .into();
+                    self.set_controls();
+                    self.save();
+                    if self.running {
+                        self.job("settings", false);
+                    }
+                }
+                AUTO_SWITCH_HOURS if (0..24).contains(&index) => {
+                    self.settings.behavior.day_hour = index as u8;
+                    self.set_controls();
+                    self.save();
+                    if self.running {
+                        self.job("settings", false);
+                    }
+                }
+                AUTO_SWITCH_NIGHT_HOUR if (0..24).contains(&index) => {
+                    self.settings.behavior.night_hour = index as u8;
+                    self.set_controls();
+                    self.save();
+                    if self.running {
+                        self.job("settings", false);
+                    }
                 }
                 _ => {}
             }
@@ -3762,6 +4265,105 @@ impl App {
             }
             return true;
         }
+        let source_end = WALLPAPER_SOURCE_BASE + WallpaperSources::all.len() as i32;
+        if (WALLPAPER_SOURCE_BASE..source_end).contains(&id) {
+            if let Some(source) = WallpaperSources::all.get((id - WALLPAPER_SOURCE_BASE) as usize)
+            {
+                let url = source.url.to_string();
+                self.open_external(&url);
+            }
+            return true;
+        }
+        if id == HOTKEYS_TOGGLE {
+            self.settings.behavior.hotkeys = !self.settings.behavior.hotkeys;
+            self.set_controls();
+            self.save();
+            if self.running {
+                self.job("settings", false);
+            }
+            self.repaint();
+            return true;
+        }
+        if id == PAUSE_APPS_SAVE {
+            self.commit_pause_apps();
+            return true;
+        }
+        if id == PAUSE_APPS_CYCLE {
+            const PRESETS: [&str; 4] = [
+                "",
+                "obs64.exe, blender.exe, premiere.exe",
+                "obs64.exe, blender.exe, premiere.exe, davinciresolve.exe, afterfx.exe",
+                "code.exe, devenv.exe, obs64.exe",
+            ];
+            let current = format_pause_apps_csv(&self.settings.behavior.pause_apps);
+            let idx = PRESETS
+                .iter()
+                .position(|&p| p.eq_ignore_ascii_case(&current))
+                .map(|i| (i + 1) % PRESETS.len())
+                .unwrap_or(1);
+            self.settings.behavior.pause_apps = parse_pause_apps_csv(PRESETS[idx]);
+            let next_csv = format_pause_apps_csv(&self.settings.behavior.pause_apps);
+            if let Some(widget) = self.control_mut(PAUSE_APPS_EDIT) {
+                widget.text = next_csv;
+                widget.select_all = false;
+            }
+            self.set_controls();
+            self.save();
+            if self.running {
+                self.job("settings", false);
+            }
+            self.repaint();
+            return true;
+        }
+        if id == SET_DAY_WALLPAPER || id == SET_NIGHT_WALLPAPER {
+            if self.path.is_empty() || !Path::new(&self.path).is_file() {
+                self.selection_error = "Select a wallpaper from the library first.".into();
+                self.repaint();
+                return true;
+            }
+            let mut poster = text(&self.preview, "poster", "");
+            if poster.is_empty() {
+                poster = self
+                    .selected_library()
+                    .map(|idx| text(&self.library.entries[idx], "poster", ""))
+                    .unwrap_or_default();
+            }
+            if poster.is_empty() && litewall_core::config::infer_media_kind(&self.path) != "video" {
+                poster = self.path.clone();
+            }
+            if id == SET_DAY_WALLPAPER {
+                self.settings.behavior.day_path = self.path.clone();
+                self.settings.behavior.day_poster = poster;
+            } else {
+                self.settings.behavior.night_path = self.path.clone();
+                self.settings.behavior.night_poster = poster;
+            }
+            self.set_controls();
+            self.enabled();
+            self.save();
+            if self.running {
+                self.job("settings", false);
+            }
+            self.repaint();
+            return true;
+        }
+        if id == CLEAR_DAY_WALLPAPER || id == CLEAR_NIGHT_WALLPAPER {
+            if id == CLEAR_DAY_WALLPAPER {
+                self.settings.behavior.day_path.clear();
+                self.settings.behavior.day_poster.clear();
+            } else {
+                self.settings.behavior.night_path.clear();
+                self.settings.behavior.night_poster.clear();
+            }
+            self.set_controls();
+            self.enabled();
+            self.save();
+            if self.running {
+                self.job("settings", false);
+            }
+            self.repaint();
+            return true;
+        }
         if id == REFRESH_STATUS {
             self.job("status", true);
             return true;
@@ -4089,29 +4691,13 @@ impl App {
     }
 
     fn handle_drop_files(&mut self, hdrop: HDROP) {
-        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-        let mut paths = Vec::new();
-        for index in 0..count {
-            let len = unsafe { DragQueryFileW(hdrop, index, None) };
-            if len == 0 {
-                continue;
-            }
-            let mut buffer = vec![0u16; len as usize + 1];
-            let copied = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
-            if copied == 0 {
-                continue;
-            }
-            let raw = String::from_utf16_lossy(&buffer[..copied as usize]);
-            let candidate = Path::new(&raw);
-            if !candidate.is_file() {
-                continue;
-            }
+        let supported = |candidate: &Path| {
             let ext = candidate
                 .extension()
                 .and_then(|value| value.to_str())
                 .map(|value| value.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(
+            matches!(
                 ext.as_str(),
                 "mp4"
                     | "m4v"
@@ -4128,8 +4714,41 @@ impl App {
                     | "webp"
                     | "tif"
                     | "tiff"
-            ) {
+            )
+        };
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        let mut paths = Vec::new();
+        for index in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, index, None) };
+            if len == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u16; len as usize + 1];
+            let copied = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+            if copied == 0 {
+                continue;
+            }
+            let raw = String::from_utf16_lossy(&buffer[..copied as usize]);
+            let candidate = Path::new(&raw);
+            if candidate.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(candidate) {
+                    for entry in entries.flatten().take(LIMIT) {
+                        let child = entry.path();
+                        if child.is_file() && supported(&child) {
+                            paths.push(child.to_string_lossy().to_string());
+                            if paths.len() >= LIMIT {
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if candidate.is_file() && supported(candidate) {
                 paths.push(raw);
+                if paths.len() >= LIMIT {
+                    break;
+                }
             }
         }
         unsafe {
@@ -4190,9 +4809,16 @@ impl App {
             }
             if action == "status" && self.pending_action.is_empty() {
                 self.pending_action = "status".into();
-            } else if action == "settings"
+            } else if matches!(action, "apply" | "apply-playlist")
+                || action == "settings"
                 || (self.pending_action != "settings"
-                    && (action == "live" || (action != "status" && self.active_job == "status")))
+                    && !matches!(self.pending_action.as_str(), "apply" | "apply-playlist")
+                    && (action == "live"
+                        || (action != "status"
+                            && matches!(
+                                self.active_job.as_str(),
+                                "status" | "preview-still" | "live"
+                            ))))
             {
                 self.pending_action = action.to_string();
             }
@@ -4840,8 +5466,8 @@ fn run_job(
                         .map_err(|error| {
                             Error::new(format!("Launch Lite Wallpaper runtime: {error}"))
                         })?;
-                    for _ in 0..160 {
-                        std::thread::sleep(Duration::from_millis(25));
+                    for _ in 0..400 {
+                        std::thread::sleep(Duration::from_millis(10));
                         let current = status_value(identity);
                         if text(&current, "state", "not-running") != "not-running" {
                             break;
@@ -4851,12 +5477,12 @@ fn run_job(
                     if text(&current, "product", "") != "Lite Wallpaper" {
                         return Err(Error::new("Packaged runtime did not become ready"));
                     }
-                    for _ in 0..80 {
+                    for _ in 0..200 {
                         let polled = status_value(identity);
                         if text(&polled, "state", "not-running") != "video-starting" {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     result.reply = status_value(identity);
                 } else {
@@ -4897,6 +5523,7 @@ fn run_job(
                     command.verb = "fit".into();
                     command.fit = context.fit.clone();
                     command.output = context.output.clone();
+                    command.identity = context.identity.clone();
                     let reply = send_command(identity, &command)?;
                     if reply.bool_field("ok") == Some(false) {
                         return Err(Error::new(text(
@@ -4935,6 +5562,7 @@ fn run_job(
                     let mut command = Command::default();
                     command.verb = "settings".into();
                     command.output = context.output.clone();
+                    command.identity = context.identity.clone();
                     command.settings = context.settings.clone();
                     let reply = send_command(identity, &command)?;
                     if reply.bool_field("ok") == Some(false) {
@@ -4977,6 +5605,7 @@ fn run_job(
                     let mut command = Command::default();
                     command.verb = action.into();
                     command.output = context.output.clone();
+                    command.identity = context.identity.clone();
                     if action == "playlist" {
                         command.playlist = context.playlist_id.clone();
                     }
@@ -5236,6 +5865,9 @@ mod wiring_tests {
         for index in 0..SocialLinks::all.len() as i32 {
             by_id.insert(SOCIAL_BUTTON_BASE + index, Kind::Button);
         }
+        for index in 0..WallpaperSources::all.len() as i32 {
+            by_id.insert(WALLPAPER_SOURCE_BASE + index, Kind::Button);
+        }
 
         let handled_buttons: HashSet<i32> = [
             TAB_WALLPAPER,
@@ -5270,6 +5902,13 @@ mod wiring_tests {
             AUDIO_AUTO_FS,
             VISUAL_RESET,
             STARTUP_BUTTON,
+            HOTKEYS_TOGGLE,
+            PAUSE_APPS_SAVE,
+            PAUSE_APPS_CYCLE,
+            SET_DAY_WALLPAPER,
+            CLEAR_DAY_WALLPAPER,
+            SET_NIGHT_WALLPAPER,
+            CLEAR_NIGHT_WALLPAPER,
             PLAYLIST_CREATE,
             PLAYLIST_RENAME,
             PLAYLIST_DELETE,
@@ -5293,6 +5932,7 @@ mod wiring_tests {
         ]
         .into_iter()
         .chain((0..SocialLinks::all.len() as i32).map(|i| SOCIAL_BUTTON_BASE + i))
+        .chain((0..WallpaperSources::all.len() as i32).map(|i| WALLPAPER_SOURCE_BASE + i))
         .collect();
 
         let handled_combos: HashSet<i32> = [
@@ -5306,14 +5946,23 @@ mod wiring_tests {
             COVERED_COMBO,
             POWER_COMBO,
             OPTIMIZER_PRESET,
+            HOTKEY_SCHEME_COMBO,
+            AUTO_SWITCH_MODE,
+            AUTO_SWITCH_HOURS,
+            AUTO_SWITCH_NIGHT_HOUR,
         ]
         .into_iter()
         .collect();
 
-        let handled_edits: HashSet<i32> =
-            [SEARCH_BOX, SPEED_VALUE, PLAYLIST_NAME, PLAYLIST_INTERVAL]
-                .into_iter()
-                .collect();
+        let handled_edits: HashSet<i32> = [
+            SEARCH_BOX,
+            SPEED_VALUE,
+            PLAYLIST_NAME,
+            PLAYLIST_INTERVAL,
+            PAUSE_APPS_EDIT,
+        ]
+        .into_iter()
+        .collect();
 
         let handled_sliders: HashSet<i32> = [
             SPEED_SLIDER,

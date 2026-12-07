@@ -265,7 +265,6 @@ impl Certificate {
         count: usize,
         proved: bool,
     ) -> bool {
-        self.revoke();
         if !proved
             || captured != current
             || count == 0
@@ -277,6 +276,7 @@ impl Certificate {
         {
             return false;
         }
+        self.revoke();
         self.token = current;
         self.observed_at = observed;
         self.expires_at = observed + CERTIFICATE_AGE_US;
@@ -310,6 +310,8 @@ pub fn sufficient(input: &[Rect], target: Rect) -> Vec<usize> {
         if next > covered {
             selected.push(index);
             covered = next;
+        } else {
+            proof.pop();
         }
         if covered == area(target) {
             break;

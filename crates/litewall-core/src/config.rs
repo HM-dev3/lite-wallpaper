@@ -37,6 +37,19 @@ pub fn keys(object: &Json, allowed: &[&str]) -> Result<()> {
 
 pub const MAX_ASSIGNMENTS: usize = 8;
 
+pub fn infer_media_kind(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "gif" => "gif",
+        "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" => "image",
+        _ => "video",
+    }
+}
+
 pub fn fit_valid(fit: &str) -> Result<()> {
     if !matches!(fit, "fill" | "fit" | "stretch" | "center") {
         return Err(Error::new("fit must be fill, fit, stretch or center"));
@@ -137,9 +150,10 @@ impl OutputAssignment {
             }
             assignment.playlist_index = number as usize;
         }
+        let is_video = infer_media_kind(&assignment.path) == "video";
         if assignment.monitor.is_empty()
             || assignment.path.is_empty()
-            || assignment.poster.is_empty()
+            || (is_video && assignment.poster.is_empty())
         {
             return Err(Error::new("Output assignment identity/source/poster"));
         }
@@ -347,8 +361,14 @@ impl Command {
         if !self.identity.is_empty() {
             value.set("identity", self.identity.clone());
         }
-        if self.verb == "settings" || self.verb == "set-video" {
+        if matches!(
+            self.verb.as_str(),
+            "settings" | "set-video" | "set-gif" | "set-image"
+        ) {
             value.set("settings", self.settings.json());
+        }
+        if self.direction != 1 || self.verb == "hotkey" {
+            value.set("direction", f64::from(self.direction));
         }
         if self.verb == "assign" {
             let mut assignments = Json::array();
@@ -387,6 +407,7 @@ impl Command {
                 "settings",
                 "assignments",
                 "playlist",
+                "direction",
                 "fix_fit",
             ],
         )?;
@@ -402,6 +423,13 @@ impl Command {
             playlist: field(&value, "playlist", "")?,
             ..Default::default()
         };
+        if let Some(dir) = value.get("direction") {
+            let n = dir.as_f64().ok_or_else(|| Error::new("invalid direction"))?;
+            if !n.is_finite() || n != n.round() || !(-16.0..=16.0).contains(&n) {
+                return Err(Error::new("invalid direction"));
+            }
+            command.direction = n as i32;
+        }
         fit_valid(&command.fit)?;
         if !command.monitor_mode.is_empty() {
             monitor_mode_valid(&command.monitor_mode)?;
@@ -433,12 +461,13 @@ impl Command {
         if command.verb == "assign" && command.assignments.is_empty() {
             return Err(Error::new("Assignments required"));
         }
-        const VERBS: [&str; 19] = [
+        const VERBS: [&str; 20] = [
             "assign",
             "autostart",
             "playlist",
             "next",
             "previous",
+            "hotkey",
             "set-video",
             "set-image",
             "set-gif",
@@ -495,6 +524,7 @@ pub fn command_from_args(
     let mut command = Command::default();
     let mut verb_seen = false;
     let mut fit_seen = false;
+    let mut fix_fit_flag = false;
     let mut index = 0;
     while index < args.len() {
         let key = args[index].clone();
@@ -528,12 +558,8 @@ pub fn command_from_args(
         } else if key == "--monitor-mode" {
             command.monitor_mode = value(&mut index)?;
         } else if key == "--fix-fit" {
-            if !verb_seen {
-                command.verb = "fix-fit".into();
-                verb_seen = true;
-            } else {
-                command.fix_fit = true;
-            }
+            fix_fit_flag = true;
+            command.fix_fit = true;
         } else if key == "--inject" {
             command.inject = value(&mut index)?;
         } else if key == "--output" {
@@ -570,6 +596,9 @@ pub fn command_from_args(
             command.verb = "monitor-mode".into();
         } else if fit_seen {
             command.verb = "fit".into();
+        } else if fix_fit_flag {
+            command.verb = "fix-fit".into();
+            command.fix_fit = false;
         }
     }
     Command::parse(&command.json().dump())

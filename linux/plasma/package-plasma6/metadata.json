@@ -1,0 +1,19 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "hasib@litewallpaper.local",
+                "Name": "Hasib"
+            }
+        ],
+        "Category": "Wallpaper",
+        "Description": "Hardware-accelerated video and image live wallpaper renderer for Lite Wallpaper",
+        "Icon": "com.hasib.LiteWallpaper",
+        "Id": "com.hasib.litewallpaper",
+        "License": "MIT",
+        "Name": "Lite Wallpaper",
+        "Website": "https://github.com/hasib/lite-wallpaper"
+    },
+    "KPackageStructure": "Plasma/Wallpaper",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

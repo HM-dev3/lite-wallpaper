@@ -18,8 +18,8 @@
 
 ## Media
 
-- Uses native Windows Media Foundation hardware decode with `NV12` surfaces for video (`H.264 Baseline/Main/High`, `HEVC Main`, compatible `AV1 Profile 0`, progressive, square pixels, SDR/BT.709 up to `4K 60 FPS`) and Windows Imaging Component (WIC) + `D3D11_USAGE_DEFAULT` BGRA upload for animated `GIF`s and static images up to `8K`. Windows N editions require the official Microsoft Media Feature Pack.
-- Videos carrying mobile rotation metadata tags are presented at raw decoded pixel orientation; re-export upright before applying if a phone clip appears rotated.
+- Uses native Windows Media Foundation hardware decode with `NV12` surfaces for video (`H.264 Baseline/Main/High`, `HEVC Main`, compatible `AV1 Profile 0`, `VP8`, `VP9`, progressive, square pixels, SDR/BT.709 up to `4K 60 FPS`, with software `RGB32` `IMF2DBuffer::Lock2D` fallback when hardware decode is unavailable) and Windows Imaging Component (WIC) + `D3D11_USAGE_DEFAULT` BGRA upload for animated `GIF`s and static images up to `8K`. Windows N editions require the official Microsoft Media Feature Pack.
+- Videos carrying standard orthogonal mobile rotation metadata (`0°`, `90°`, `180°`, `270°`) are rotated on GPU by the Direct3D 11 Video Processor when supported by the adapter; arbitrary non-orthogonal rotation angles remain unsupported.
 - **Zero-copy runtime design:** Decoded frames stay on GPU surfaces (`0` CPU frame readbacks, `0` `CopyResource` readback calls; runtime retained decoded frame cap is `3`). Paused, covered, and occluded states hold the decoder warm for instant wake, whereas system suspend, remote sessions, display topology changes, and **Restore** release hardware allocations cleanly.
 
 ## Behavior & Offline Optimizer

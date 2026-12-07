@@ -7,6 +7,7 @@ pub mod error;
 pub mod event_hooks;
 pub mod fileio;
 pub mod handles;
+pub mod hotkeys;
 pub mod icon;
 pub mod imaging;
 pub mod ipc;

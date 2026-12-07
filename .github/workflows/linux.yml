@@ -1,0 +1,53 @@
+name: Linux KDE CI
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Qt6, libmpv, and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config qt6-base-dev qt6-declarative-dev \
+            libmpv-dev libgl-dev desktop-file-utils appstream fakeroot
+      - name: Build Qt6 libmpv QML plugin
+        run: |
+          cmake -S linux/plasma/plugin -B build-qml -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-qml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy lint check (Linux workspace)
+        run: cargo clippy --manifest-path linux/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Workspace tests (Linux workspace)
+        run: cargo test --manifest-path linux/Cargo.toml --workspace
+      - name: Build Release binaries
+        run: cargo build --manifest-path linux/Cargo.toml --release --workspace
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate linux/assets/com.hasib.LiteWallpaper.desktop
+          appstreamcli validate --no-net linux/assets/com.hasib.LiteWallpaper.metainfo.xml
+      - name: Build Linux distribution packages (.tar.gz and .deb)
+        run: |
+          BIN_DIR="$PWD/linux/target/release" QML_DIR="$PWD/build-qml/qml/com/hasib/litewallpaper" bash linux/packaging/build-tarball.sh
+          BIN_DIR="$PWD/linux/target/release" QML_DIR="$PWD/build-qml/qml/com/hasib/litewallpaper" bash linux/packaging/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-kde-packages
+          if-no-files-found: warn
+          path: |
+            linux/dist/*.tar.gz
+            linux/dist/*.deb

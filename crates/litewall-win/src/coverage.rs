@@ -3,13 +3,13 @@
 
 use crate::desktop::Topology;
 use crate::handles::OwnedHandle;
-use crate::strings::to_utf8_lossy;
 use litewall_core::coverage::{
     area, classify, clip, event_action as classify_event, filter, sufficient, Candidate,
     CoverageResult, EventAction, EventFacts, Filter, Rect, State, RECTANGLE_LIMIT, WINDOW_LIMIT,
 };
 use litewall_core::host::backdrop_is_uncertain;
 use litewall_core::{Error, Result};
+use std::collections::HashSet;
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{
@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, HRGN};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetDesktopWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
@@ -61,6 +62,7 @@ struct Pin {
     handle: OwnedHandle,
     pid: u32,
     birth: u64,
+    has_synchronize: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -76,6 +78,7 @@ pub struct CoverageClassifier {
     helpers: [Helper; 256],
     helper_next: usize,
     visited: Vec<HWND>,
+    visited_set: HashSet<isize>,
     candidates: Vec<Identity>,
     rectangles: Vec<Rect>,
     region: HRGN,
@@ -104,6 +107,7 @@ impl CoverageClassifier {
             helpers: [Helper::default(); 256],
             helper_next: 0,
             visited: Vec::with_capacity(WINDOW_LIMIT),
+            visited_set: HashSet::with_capacity(128),
             candidates: Vec::with_capacity(RECTANGLE_LIMIT),
             rectangles: Vec::with_capacity(RECTANGLE_LIMIT),
             region,
@@ -133,14 +137,28 @@ impl CoverageClassifier {
             + RECTANGLE_LIMIT * std::mem::size_of::<Rect>()
     }
 
-    fn class_name(hwnd: HWND) -> String {
+    fn class_is_shell_or_empty(hwnd: HWND) -> (bool, bool) {
         let mut buffer = [0u16; 128];
         let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
         if length <= 0 {
-            String::new()
-        } else {
-            to_utf8_lossy(&buffer[..length as usize])
+            return (false, true);
         }
+        let slice = &buffer[..length as usize];
+        let eq_ascii = |target: &str| {
+            slice.len() == target.len()
+                && slice
+                    .iter()
+                    .zip(target.bytes())
+                    .all(|(&w, b)| w == u16::from(b))
+        };
+        let is_shell = eq_ascii("Progman")
+            || eq_ascii("WorkerW")
+            || eq_ascii("SHELLDLL_DefView")
+            || eq_ascii("Shell_TrayWnd")
+            || eq_ascii("Shell_SecondaryTrayWnd")
+            || eq_ascii("tooltips_class32")
+            || eq_ascii("#32768");
+        (is_shell, false)
     }
 
     fn styles(hwnd: HWND) -> Option<(isize, isize)> {
@@ -157,19 +175,6 @@ impl CoverageClassifier {
             }
             Some((style, extended))
         }
-    }
-
-    fn shell_class(name: &str) -> bool {
-        matches!(
-            name,
-            "Progman"
-                | "WorkerW"
-                | "SHELLDLL_DefView"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "tooltips_class32"
-                | "#32768"
-        )
     }
 
     fn backdrop_uncertain(hwnd: HWND) -> bool {
@@ -265,9 +270,17 @@ impl CoverageClassifier {
             return false;
         }
         // Pins prevent PID recycling. A public HWND incarnation token does not exist.
+        const STILL_ACTIVE_CODE: u32 = 259;
         for pin in &self.pins {
             if pin.pid == pid {
-                if unsafe { WaitForSingleObject(pin.handle.get(), 0) } != WAIT_TIMEOUT {
+                let alive = if pin.has_synchronize {
+                    (unsafe { WaitForSingleObject(pin.handle.get(), 0) }) == WAIT_TIMEOUT
+                } else {
+                    let mut exit_code = 0u32;
+                    unsafe { GetExitCodeProcess(pin.handle.get(), &mut exit_code) }.is_ok()
+                        && exit_code == STILL_ACTIVE_CODE
+                };
+                if !alive {
                     return false;
                 }
                 let mut birth = windows::Win32::Foundation::FILETIME::default();
@@ -305,11 +318,12 @@ impl CoverageClassifier {
             }
         }
         self.visited.clear();
+        self.visited_set.clear();
         let mut found_anchor = false;
         let mut found = vec![false; self.witnesses.len()];
         let mut current = unsafe { GetTopWindow(None) }.ok();
         while let Some(hwnd) = current.filter(|value| !value.0.is_null()) {
-            if self.visited.len() == WINDOW_LIMIT || self.visited.contains(&hwnd) {
+            if self.visited.len() == WINDOW_LIMIT || !self.visited_set.insert(hwnd.0 as isize) {
                 return false;
             }
             self.visited.push(hwnd);
@@ -436,6 +450,7 @@ impl CoverageClassifier {
     ) -> CoverageSnapshot {
         self.clear_witnesses();
         self.visited.clear();
+        self.visited_set.clear();
         let start = Instant::now();
         let mut out = CoverageSnapshot::uninitialized();
         let target = target_bounds;
@@ -459,7 +474,7 @@ impl CoverageClassifier {
         let mut count = 0usize;
         let mut current = unsafe { GetTopWindow(None) }.ok();
         while let Some(hwnd) = current.filter(|value| !value.0.is_null()) {
-            if self.visited.len() == WINDOW_LIMIT || self.visited.contains(&hwnd) {
+            if self.visited.len() == WINDOW_LIMIT || !self.visited_set.insert(hwnd.0 as isize) {
                 incomplete = true;
                 out.reason = "traversal-limit-or-cycle".into();
                 break;
@@ -486,18 +501,18 @@ impl CoverageClassifier {
                 current = next;
                 continue;
             }
-            let name = Self::class_name(hwnd);
+            let (is_shell, empty_class) = Self::class_is_shell_or_empty(hwnd);
             let Some((style, extended)) = Self::styles(hwnd) else {
                 incomplete = true;
                 current = next;
                 continue;
             };
-            if name.is_empty() {
+            if empty_class {
                 incomplete = true;
                 current = next;
                 continue;
             }
-            candidate.shell = Self::shell_class(&name);
+            candidate.shell = is_shell;
             if candidate.shell {
                 current = next;
                 continue;
@@ -670,10 +685,23 @@ impl CoverageClassifier {
                 for index in &selected {
                     let witness = self.candidates[*index];
                     if !self.pins.iter().any(|pin| pin.pid == witness.pid) {
-                        let access = windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
+                        let sync_access = windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(
                             0x0010_0000 | PROCESS_QUERY_LIMITED_INFORMATION.0,
                         );
-                        let opened = unsafe { OpenProcess(access, false, witness.pid) };
+                        let (opened, has_synchronize) =
+                            match unsafe { OpenProcess(sync_access, false, witness.pid) } {
+                                Ok(h) => (Ok(h), true),
+                                Err(_) => (
+                                    unsafe {
+                                        OpenProcess(
+                                            PROCESS_QUERY_LIMITED_INFORMATION,
+                                            false,
+                                            witness.pid,
+                                        )
+                                    },
+                                    false,
+                                ),
+                            };
                         let Ok(handle) = opened else {
                             valid = false;
                             break;
@@ -706,6 +734,7 @@ impl CoverageClassifier {
                             handle,
                             pid: witness.pid,
                             birth: stamp,
+                            has_synchronize,
                         });
                     }
                     self.witnesses.push(witness);

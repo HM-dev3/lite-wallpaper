@@ -17,35 +17,77 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 pub fn windows_build() -> u32 {
-    #[allow(non_camel_case_types)]
-    type RtlGetVersionFn = unsafe extern "system" fn(
-        *mut windows::Win32::System::SystemInformation::OSVERSIONINFOW,
-    ) -> i32;
-    unsafe {
-        let Ok(module) =
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("ntdll.dll"))
-        else {
-            return 0;
+    use std::sync::OnceLock;
+    static BUILD: OnceLock<u32> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        #[allow(non_camel_case_types)]
+        type RtlGetVersionFn = unsafe extern "system" fn(
+            *mut windows::Win32::System::SystemInformation::OSVERSIONINFOW,
+        ) -> i32;
+        unsafe {
+            let Ok(module) = windows::Win32::System::LibraryLoader::GetModuleHandleW(
+                windows::core::w!("ntdll.dll"),
+            ) else {
+                return 0;
+            };
+            let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                module,
+                windows::core::s!("RtlGetVersion"),
+            ) else {
+                return 0;
+            };
+            let function: RtlGetVersionFn = std::mem::transmute(proc);
+            let mut info = windows::Win32::System::SystemInformation::OSVERSIONINFOW {
+                dwOSVersionInfoSize: std::mem::size_of::<
+                    windows::Win32::System::SystemInformation::OSVERSIONINFOW,
+                >() as u32,
+                ..Default::default()
+            };
+            if function(&mut info) == 0 {
+                info.dwBuildNumber
+            } else {
+                0
+            }
+        }
+    })
+}
+
+/// Returns true when Windows Personalize registry specifies light mode.
+pub fn system_uses_light_theme() -> bool {
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        let value_name = to_wide(name);
+        let mut data: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows::core::PCWSTR(subkey.as_ptr()),
+                windows::core::PCWSTR(value_name.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
         };
-        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
-            module,
-            windows::core::s!("RtlGetVersion"),
-        ) else {
-            return 0;
-        };
-        let function: RtlGetVersionFn = std::mem::transmute(proc);
-        let mut info = windows::Win32::System::SystemInformation::OSVERSIONINFOW {
-            dwOSVersionInfoSize: std::mem::size_of::<
-                windows::Win32::System::SystemInformation::OSVERSIONINFOW,
-            >() as u32,
-            ..Default::default()
-        };
-        if function(&mut info) == 0 {
-            info.dwBuildNumber
-        } else {
-            0
+        if status.0 == 0 {
+            return data != 0;
         }
     }
+    true
+}
+
+/// Returns current local `(hour, minute, second)`.
+pub fn local_hour_minute() -> (u8, u8, u8) {
+    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (
+        (time.wHour % 24) as u8,
+        (time.wMinute % 60) as u8,
+        (time.wSecond % 60) as u8,
+    )
 }
 
 pub fn now_filetime() -> u64 {
@@ -67,15 +109,17 @@ pub fn read_session() -> SessionObservation {
             &mut bytes,
         )
     };
-    if query.is_ok() && !buffer.0.is_null() && bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
-        let data = unsafe { (buffer.0 as *const WTSINFOEXW).read() };
-        if data.Level == 1 {
-            let level = unsafe { data.Data.WTSInfoExLevel1 };
-            observation.info_valid = true;
-            observation.active = level.SessionState == WTSActive;
-            observation.flags_unlock = level.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32;
-            if level.LogonTime > 0 {
-                startup_trace().logon_time(level.LogonTime as u64);
+    if query.is_ok() && !buffer.0.is_null() {
+        if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let data = unsafe { (buffer.0 as *const WTSINFOEXW).read_unaligned() };
+            if data.Level == 1 {
+                let level = unsafe { data.Data.WTSInfoExLevel1 };
+                observation.info_valid = true;
+                observation.active = level.SessionState == WTSActive;
+                observation.flags_unlock = level.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32;
+                if level.LogonTime > 0 {
+                    startup_trace().logon_time(level.LogonTime as u64);
+                }
             }
         }
         unsafe {
@@ -106,20 +150,19 @@ pub fn read_session() -> SessionObservation {
             );
         }
         if let Ok(process) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-            let mut image = vec![0u16; 32768];
-            let mut chars = image.len() as u32;
+            let mut stack_buf = [0u16; 512];
+            let mut chars = stack_buf.len() as u32;
             if unsafe {
                 QueryFullProcessImageNameW(
                     process,
                     PROCESS_NAME_WIN32,
-                    PWSTR(image.as_mut_ptr()),
+                    PWSTR(stack_buf.as_mut_ptr()),
                     &mut chars,
                 )
             }
             .is_ok()
             {
-                image.truncate(chars as usize);
-                let name = String::from_utf16_lossy(&image);
+                let name = String::from_utf16_lossy(&stack_buf[..chars as usize]);
                 observation.lock_screen_foreground = basename_ignore_case(&name, "LockApp.exe");
             }
             unsafe {
@@ -322,5 +365,12 @@ mod tests {
             ..Default::default()
         };
         assert!(!failed_query.is_critical());
+    }
+
+    #[test]
+    fn theme_and_local_time_queries_succeed() {
+        let _ = super::system_uses_light_theme();
+        let (h, m, s) = super::local_hour_minute();
+        assert!(h < 24 && m < 60 && s < 60);
     }
 }

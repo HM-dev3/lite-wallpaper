@@ -200,8 +200,11 @@ impl Library {
                 "original_path",
             ] {
                 if let Some(value) = old.get(key) {
-                    let empty = value.as_str().is_some_and(str::is_empty);
-                    if item.get(key).is_none() || empty {
+                    let item_empty = item
+                        .get(key)
+                        .is_none_or(|cur| cur.as_str().is_some_and(str::is_empty));
+                    let old_nonempty = !value.as_str().is_some_and(str::is_empty);
+                    if item_empty && old_nonempty {
                         item.set(key, value.clone());
                     }
                 }
@@ -240,5 +243,40 @@ impl Library {
         self.save()?;
         self.prune();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Library;
+    use litewall_core::Json;
+
+    #[test]
+    fn upsert_preserves_existing_flags_when_new_entry_leaves_them_empty() {
+        let dir = std::env::temp_dir().join(format!("litewall-lib-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = Library {
+            entries: Vec::new(),
+            last_used: String::new(),
+            directory: dir.clone(),
+        };
+        let mut old = Json::object();
+        old.set("path", r"C:\wall\demo.mp4")
+            .set("favorite", true)
+            .set("prepared_path", r"C:\wall\prep.mp4");
+        lib.upsert(old).unwrap();
+
+        let mut replacement = Json::object();
+        replacement
+            .set("path", r"C:\wall\demo.mp4")
+            .set("prepared_path", "");
+        lib.upsert(replacement).unwrap();
+        assert_eq!(lib.entries[0].bool_field("favorite"), Some(true));
+        assert_eq!(
+            lib.entries[0].str_field("prepared_path"),
+            Some(r"C:\wall\prep.mp4")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,17 +23,17 @@ impl ResourceGate {
         self.last_us = now_us;
         let pressure = !query_ok || low;
         if pressure {
+            self.entered_us = now_us;
             if self.active {
                 return false;
             }
             self.active = true;
-            self.entered_us = now_us;
             return true;
         }
         if !self.active {
             return false;
         }
-        if !force && now_us - self.entered_us < Self::DWELL_US {
+        if !force && now_us.saturating_sub(self.entered_us) < Self::DWELL_US {
             return false;
         }
         self.active = false;
@@ -42,13 +42,15 @@ impl ResourceGate {
 
     pub fn next_check_us(&self) -> i64 {
         if self.active {
-            self.last_us + Self::IDLE_RECHECK_US
+            self.entered_us
+                .saturating_add(Self::DWELL_US)
+                .min(self.last_us.saturating_add(Self::IDLE_RECHECK_US))
         } else {
             i64::MAX
         }
     }
 
     pub fn due(&self, now_us: i64) -> bool {
-        self.active && now_us - self.last_us >= Self::RECHECK_US
+        self.active && now_us.saturating_sub(self.last_us) >= Self::RECHECK_US
     }
 }

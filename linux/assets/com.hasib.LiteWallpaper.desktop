@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lite Wallpaper
+GenericName=Live Wallpaper Engine
+Comment=Lightweight native live wallpaper studio and engine for KDE Plasma
+Exec=litewallpaper
+Icon=com.hasib.LiteWallpaper
+Terminal=false
+Categories=Utility;Qt;KDE;
+Keywords=wallpaper;video;live;kde;plasma;background;
+StartupNotify=true
+StartupWMClass=litewallpaper
+X-KDE-Uses-Plasma=true

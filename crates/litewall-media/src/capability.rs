@@ -40,6 +40,9 @@ pub fn decoder_profile(codec: &GUID) -> GUID {
     if *codec == MFVideoFormat_HEVC {
         return GUID::from_u128(0x5b11d51b_2f4c_4452_bcc3_09f2a1160cc0);
     }
+    if *codec == MF_VIDEO_FORMAT_VP80 {
+        return GUID::from_u128(0x90b899ea_3a62_4705_88b3_8df04b2744e7);
+    }
     if *codec == MF_VIDEO_FORMAT_VP90 {
         return GUID::from_u128(0x463707f8_a1d0_4585_876d_83aa6d60b89e);
     }
@@ -201,6 +204,17 @@ pub fn progressive_interlace(value: Option<u32>) -> bool {
     value.is_none_or(|value| matches!(value, 0 | 2 | 7))
 }
 
+/// Validates explicit nominal frame rates within 1..=240 FPS. Missing frame rate
+/// metadata is allowed at validation time and normalized to 30 FPS at decode.
+pub fn valid_frame_rate(numerator: u32, denominator: u32) -> bool {
+    denominator != 0 && numerator != 0 && u64::from(numerator) <= 240 * u64::from(denominator)
+}
+
+/// Accepts orthogonal container rotations handled by the D3D video processor.
+pub fn rotation_supported(value: Option<u32>) -> bool {
+    value.is_none_or(|value| matches!(value, 0 | 90 | 180 | 270))
+}
+
 pub fn rejection(media_type: &windows::Win32::Media::MediaFoundation::IMFMediaType) -> Result<()> {
     use windows::Win32::Media::MediaFoundation::*;
     let codec = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }
@@ -224,32 +238,20 @@ pub fn rejection(media_type: &windows::Win32::Media::MediaFoundation::IMFMediaTy
     {
         return Err(Error::new("Video exceeds maximum pixel budget"));
     }
-    let mut numerator = 0u32;
-    let mut denominator = 0u32;
-    if mf_ratio(media_type, &MF_MT_FRAME_RATE)
-        .map(|(n, d)| {
-            numerator = n;
-            denominator = d;
-        })
-        .is_err()
-        || denominator == 0
-        || numerator == 0
-        || u64::from(numerator) > 240 * u64::from(denominator)
-    {
-        return Err(Error::new(
-            "Missing/invalid timing or nominal frame rate outside 1..240 FPS",
-        ));
+    if let Ok((numerator, denominator)) = mf_ratio(media_type, &MF_MT_FRAME_RATE) {
+        if !valid_frame_rate(numerator, denominator) {
+            return Err(Error::new(
+                "Invalid timing or nominal frame rate outside 1..240 FPS",
+            ));
+        }
     }
     let _profile = unsafe { media_type.GetUINT32(&MF_MT_MPEG2_PROFILE) }.unwrap_or(0);
     if !progressive_interlace(unsafe { media_type.GetUINT32(&MF_MT_INTERLACE_MODE) }.ok()) {
         return Err(Error::new("Interlaced video is unsupported"));
     }
-    if unsafe { media_type.GetUINT32(&MF_MT_VIDEO_ROTATION) }
-        .map(|value| value != 0)
-        .unwrap_or(false)
-    {
+    if !rotation_supported(unsafe { media_type.GetUINT32(&MF_MT_VIDEO_ROTATION) }.ok()) {
         return Err(Error::new(
-            "Rotated video is not supported; re-export it upright",
+            "Unsupported video rotation angle (only 0/90/180/270 supported)",
         ));
     }
     if mf_ratio(media_type, &MF_MT_PIXEL_ASPECT_RATIO)
@@ -377,5 +379,29 @@ mod tests {
         assert!(super::is_supported_codec(&super::MF_VIDEO_FORMAT_VP80));
         assert!(super::is_supported_codec(&super::MF_VIDEO_FORMAT_VP90));
         assert!(!super::is_supported_codec(&MFVideoFormat_WMV3));
+    }
+
+    #[test]
+    fn decoder_profile_maps_vp8_distinctly_and_checks_rotation_and_fps() {
+        let vp8 = super::decoder_profile(&super::MF_VIDEO_FORMAT_VP80);
+        assert_eq!(
+            vp8,
+            windows::core::GUID::from_u128(0x90b899ea_3a62_4705_88b3_8df04b2744e7)
+        );
+        assert_ne!(
+            vp8,
+            super::decoder_profile(&windows::Win32::Media::MediaFoundation::MFVideoFormat_AV1)
+        );
+        for angle in [None, Some(0), Some(90), Some(180), Some(270)] {
+            assert!(super::rotation_supported(angle), "{angle:?}");
+        }
+        for bad in [Some(45), Some(135), Some(360)] {
+            assert!(!super::rotation_supported(bad), "{bad:?}");
+        }
+        assert!(super::valid_frame_rate(24000, 1001));
+        assert!(super::valid_frame_rate(240, 1));
+        assert!(!super::valid_frame_rate(0, 1));
+        assert!(!super::valid_frame_rate(30, 0));
+        assert!(!super::valid_frame_rate(241, 1));
     }
 }

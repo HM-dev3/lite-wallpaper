@@ -9,3 +9,5 @@ LiteWallpaper-*-Setup.rar
 LiteWallpaper-*-windows-x64.zip
 LiteWallpaper-*-Launch-Promo-*.mp4
 !docs/media/*.mp4
+/linux/target/
+/linux/dist/

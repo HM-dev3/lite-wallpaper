@@ -69,6 +69,98 @@ pub fn merge_assignment(list: &mut Vec<OutputAssignment>, next: OutputAssignment
     }
 }
 
+/// Canonicalize `next` against live `outputs` and replace all existing entries in
+/// `list` that resolve to the same physical monitor (eliminating `"primary"` vs
+/// concrete monitor path duplicates).
+pub fn merge_assignment_resolved(
+    list: &mut Vec<OutputAssignment>,
+    mut next: OutputAssignment,
+    outputs: &[OutputMapping],
+) {
+    if !outputs.is_empty() {
+        let sole = next.monitor == PRIMARY_TARGET;
+        if let Some(mapping) = resolve_target(&next.monitor, &next.identity, outputs, sole) {
+            next.monitor = mapping.monitor.clone();
+            next.identity = mapping.stable_identity.clone();
+        }
+    }
+    let matches_next = |old: &OutputAssignment| -> bool {
+        if old.monitor == next.monitor {
+            return true;
+        }
+        if !next.identity.is_empty() && !old.identity.is_empty() && old.identity == next.identity {
+            return true;
+        }
+        if !outputs.is_empty() {
+            let old_sole = old.monitor == PRIMARY_TARGET;
+            if let Some(mapping) = resolve_target(&old.monitor, &old.identity, outputs, old_sole) {
+                return mapping.monitor == next.monitor;
+            }
+        }
+        false
+    };
+    let mut out = Vec::with_capacity(list.len() + 1);
+    let mut replaced = false;
+    for old in list.drain(..) {
+        if matches_next(&old) {
+            if !replaced {
+                out.push(next.clone());
+                replaced = true;
+            }
+        } else {
+            out.push(old);
+        }
+    }
+    if !replaced {
+        out.push(next);
+    }
+    *list = out;
+}
+
+/// Canonicalize and deduplicate `config.assignments` against currently attached `outputs`.
+/// When multiple entries (e.g. a stale concrete path and `"primary"`) resolve to the
+/// same physical monitor, keeps the latest entry while leaving unresolved disconnected
+/// multi-monitor assignments untouched.
+pub fn heal_config_assignments(config: &mut Config, outputs: &[OutputMapping]) -> bool {
+    if config.assignments.is_empty() || outputs.is_empty() {
+        return false;
+    }
+    let before = config.clone();
+    let mut deduped: Vec<OutputAssignment> = Vec::with_capacity(config.assignments.len());
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for mut assignment in config.assignments.drain(..) {
+        let is_primary_alias = assignment.monitor == PRIMARY_TARGET;
+        if let Some(mapping) = resolve_target(
+            &assignment.monitor,
+            &assignment.identity,
+            outputs,
+            is_primary_alias,
+        ) {
+            assignment.monitor = mapping.monitor.clone();
+            assignment.identity = mapping.stable_identity.clone();
+        }
+        let key = assignment.monitor.clone();
+        if let Some(&idx) = seen.get(&key) {
+            deduped[idx] = assignment;
+        } else {
+            let idx = deduped.len();
+            seen.insert(key, idx);
+            deduped.push(assignment);
+        }
+    }
+    config.assignments = deduped;
+    if config.assignments.len() == 1 {
+        let only = config.assignments[0].clone();
+        config.kind = crate::config::infer_media_kind(&only.path).into();
+        config.path = only.path;
+        config.poster = only.poster;
+        config.fit = only.fit;
+        config.settings = only.settings;
+        config.output.clear();
+    }
+    *config != before
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OutputResolution {
     pub concrete: Config,

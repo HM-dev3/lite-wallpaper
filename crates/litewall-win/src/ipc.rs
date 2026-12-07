@@ -17,8 +17,9 @@ use windows::Win32::Security::{
     GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -98,6 +99,12 @@ pub fn local_identity() -> Result<Identity> {
     })
 }
 
+fn reset_overlapped(overlapped: &mut OVERLAPPED, event: HANDLE) {
+    *overlapped = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+}
 fn finish_overlapped(
     pipe: HANDLE,
     event: HANDLE,
@@ -151,9 +158,37 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
     let payload = command.json().dump();
     require(payload.len() <= MESSAGE_LIMIT, "IPC size")?;
     let availability_end = Instant::now() + Duration::from_secs(5);
-    loop {
+    let pipe = loop {
         if unsafe { WaitNamedPipeW(windows::core::PCWSTR(identity.pipe.as_ptr()), 100) }.as_bool() {
-            break;
+            let opened = unsafe {
+                CreateFileW(
+                    windows::core::PCWSTR(identity.pipe.as_ptr()),
+                    0x8000_0000 | 0x4000_0000,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(
+                        FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
+                    ),
+                    None,
+                )
+            };
+            match opened {
+                Ok(handle) => {
+                    if let Some(pipe) = OwnedHandle::new(handle) {
+                        break pipe;
+                    }
+                }
+                Err(error) => {
+                    let code = error_win32(&error);
+                    require(
+                        code == 231 && Instant::now() < availability_end,
+                        "IPC client",
+                    )?;
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+            }
         }
         let code = crate::error::last_error();
         let transient = matches!(code, 2 | 121 | 231);
@@ -163,25 +198,10 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
         )?;
         // Only the bounded startup/client path retries while the owner's pipe
         // is being created. There is no runtime IPC polling thread.
-        if code == 2 {
-            std::thread::sleep(Duration::from_millis(20));
+        if code == 2 || code == 231 {
+            std::thread::sleep(Duration::from_millis(15));
         }
-    }
-    let pipe = hr(
-        unsafe {
-            CreateFileW(
-                windows::core::PCWSTR(identity.pipe.as_ptr()),
-                0x8000_0000 | 0x4000_0000,
-                FILE_SHARE_MODE(0),
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                None,
-            )
-        },
-        "IPC client",
-    )?;
-    let pipe = OwnedHandle::new(pipe).ok_or_else(|| Error::new("IPC client"))?;
+    };
     let mode = PIPE_READMODE_MESSAGE;
     hr(
         unsafe { SetNamedPipeHandleState(pipe.get(), Some(&mode), None, None) },
@@ -208,6 +228,7 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
         "IPC completion",
     )?;
     event.reset();
+    reset_overlapped(&mut overlapped, event.get());
     let mut response = vec![0u8; MESSAGE_LIMIT];
     let read = unsafe { ReadFile(pipe.get(), Some(&mut response), None, Some(&mut overlapped)) };
     let size = finish_io(
@@ -332,11 +353,12 @@ impl PipeServer {
                 Some(&security),
             )
         };
+        let create_err = crate::error::last_error();
         unsafe {
             LocalFree(Some(windows::Win32::Foundation::HLOCAL(descriptor.0)));
         }
         let pipe = OwnedHandle::new(handle)
-            .ok_or_else(|| win32_error("single local pipe", crate::error::last_error()))?;
+            .ok_or_else(|| win32_error("single local pipe", create_err))?;
         let mut overlapped = Box::new(OVERLAPPED {
             hEvent: event.get(),
             ..Default::default()
@@ -371,6 +393,7 @@ impl PipeServer {
     fn connect(&mut self) {
         self.deadline = None;
         self.event.reset();
+        reset_overlapped(&mut self.overlapped, self.event.get());
         self.step = Step::Connect;
         self.pending = false;
         match unsafe { ConnectNamedPipe(self.pipe.get(), Some(&mut *self.overlapped)) } {
@@ -382,7 +405,16 @@ impl PipeServer {
                 } else if code == 535 {
                     self.event.set();
                 } else {
-                    // A failed connect leaves the server waiting for a native event.
+                    let _ = unsafe { DisconnectNamedPipe(self.pipe.get()) };
+                    reset_overlapped(&mut self.overlapped, self.event.get());
+                    if matches!(
+                        unsafe { ConnectNamedPipe(self.pipe.get(), Some(&mut *self.overlapped)) },
+                        Err(e) if error_win32(&e) == 997
+                    ) {
+                        self.pending = true;
+                    } else {
+                        self.event.set();
+                    }
                 }
             }
         }
@@ -391,6 +423,7 @@ impl PipeServer {
     fn read(&mut self, drain: bool) {
         self.deadline = Some(Instant::now() + Duration::from_secs(5));
         self.event.reset();
+        reset_overlapped(&mut self.overlapped, self.event.get());
         self.step = if drain { Step::Drain } else { Step::Read };
         self.pending = true;
         match unsafe {
@@ -490,6 +523,7 @@ impl PipeServer {
             self.output = text.into_bytes();
         }
         self.event.reset();
+        reset_overlapped(&mut self.overlapped, self.event.get());
         self.step = Step::Write;
         self.pending = true;
         match unsafe {

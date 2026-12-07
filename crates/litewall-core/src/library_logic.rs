@@ -29,15 +29,18 @@ pub fn relink_library_entries(entries: &mut Json, missing: &str, replacement: &m
     let Some(array) = entries.as_array_mut() else {
         return false;
     };
+    if !replacement.is_object() {
+        return false;
+    }
     let destination = text(replacement, "path");
     let mut old = array.len();
     let mut duplicate = array.len();
     for (index, item) in array.iter().enumerate() {
         let path = text(item, "path");
-        if path == missing {
+        if path.eq_ignore_ascii_case(missing) {
             old = index;
         }
-        if path == destination {
+        if path.eq_ignore_ascii_case(&destination) {
             duplicate = index;
         }
     }
@@ -67,8 +70,11 @@ pub fn relink_library_entries(entries: &mut Json, missing: &str, replacement: &m
         replacement.set(key, value);
     }
     for item in array.iter_mut() {
+        if !item.is_object() {
+            continue;
+        }
         for key in ["prepared_path", "original_path"] {
-            if text(item, key) == missing {
+            if text(item, key).eq_ignore_ascii_case(missing) {
                 set_string(item, key, if same { &destination } else { "" });
                 if !same && key == "prepared_path" {
                     set_string(item, "prepared_revision", "");

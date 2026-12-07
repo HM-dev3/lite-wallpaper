@@ -20,7 +20,7 @@ use litewall_core::settings::PlaybackSettings;
 use litewall_core::trace::{OwnerKind, OwnerTrace};
 use litewall_core::traits::ResourceIdentity;
 use litewall_core::{Error, Json, Result};
-use litewall_win::error::{check_hr, hr};
+use litewall_win::error::{check_hr, hr, require};
 use litewall_win::handles::{Event, OwnedHandle};
 use litewall_win::qos::{QosMode, ThreadQos};
 use litewall_win::strings::to_wide;
@@ -432,7 +432,7 @@ enum DomainMedia {
         loop_index: usize,
     },
     Image {
-        pixels: Arc<Vec<u8>>,
+        pixels: Option<Arc<Vec<u8>>>,
         width: u32,
         height: u32,
         sent: bool,
@@ -520,6 +520,9 @@ struct MediaShared {
     fullscreen_active: AtomicBool,
     audio_muted_effective: AtomicBool,
     ignore_dxgi_occlusion: AtomicBool,
+    force_software_decode: AtomicBool,
+    settings_dirty: AtomicBool,
+    live_dirty: AtomicBool,
     bindings: Mutex<Vec<Arc<BindingControl>>>,
     last_outputs: Mutex<HashMap<u64, OutputIdentity>>,
     settings: Mutex<SettingsRequest>,
@@ -634,6 +637,9 @@ impl VideoSession {
             fullscreen_active: AtomicBool::new(false),
             audio_muted_effective: AtomicBool::new(config.settings.audio.muted),
             ignore_dxgi_occlusion: AtomicBool::new(false),
+            force_software_decode: AtomicBool::new(false),
+            settings_dirty: AtomicBool::new(false),
+            live_dirty: AtomicBool::new(false),
             bindings: Mutex::new(controls),
             last_outputs: Mutex::new(last_outputs),
             settings: Mutex::new(SettingsRequest {
@@ -908,11 +914,13 @@ impl VideoSession {
             .lock()
             .unwrap()
             .push((output, fit.to_string()));
+        self.shared.live_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
     }
 
     pub fn set_span_crops(&self, crops: Vec<(OutputIdentity, Option<windows::Win32::Foundation::RECT>)>) {
         *self.shared.span_crops.lock().unwrap() = crops;
+        self.shared.live_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
     }
 
@@ -922,6 +930,7 @@ impl VideoSession {
             .lock()
             .unwrap()
             .push((output, width, height));
+        self.shared.live_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
     }
 
@@ -944,6 +953,12 @@ impl VideoSession {
         self.shared
             .ignore_dxgi_occlusion
             .store(ignore, Ordering::Relaxed);
+    }
+
+    pub fn set_force_software_decode_for_harness(&self, enabled: bool) {
+        self.shared
+            .force_software_decode
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn trim_memory(&self) {
@@ -1043,6 +1058,7 @@ impl VideoSession {
         request.rate = rate;
         request.changed = true;
         drop(request);
+        self.shared.settings_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
     }
 
@@ -1075,6 +1091,7 @@ impl VideoSession {
         }
         request.changed = true;
         drop(request);
+        self.shared.settings_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
     }
 
@@ -1116,9 +1133,14 @@ struct OwnerWaitSet {
 impl OwnerWaitSet {
     fn new() -> Self {
         Self {
-            handles: Vec::new(),
-            entries: Vec::new(),
+            handles: Vec::with_capacity(16),
+            entries: Vec::with_capacity(16),
         }
+    }
+
+    fn clear(&mut self) {
+        self.handles.clear();
+        self.entries.clear();
     }
 
     fn add(
@@ -1191,6 +1213,7 @@ struct MediaOwner {
     fps_cap: u32,
     initial_info: bool,
     was_active: bool,
+    waits: OwnerWaitSet,
 }
 
 impl MediaOwner {
@@ -1214,6 +1237,7 @@ impl MediaOwner {
             fps_cap,
             initial_info: true,
             was_active: false,
+            waits: OwnerWaitSet::new(),
         }
     }
 
@@ -1349,6 +1373,7 @@ impl MediaOwner {
             self.schedule_presenters(&mut content_deadline);
             self.probe_capacity();
             let mut active = false;
+            let mut motion_active = false;
             let mut blocked = false;
             let mut due = false;
             for index in 0..self.presenters.len() {
@@ -1356,6 +1381,7 @@ impl MediaOwner {
                     continue;
                 }
                 let identity = self.presenters[index].identity;
+                let domain_idx = self.presenters[index].domain;
                 let (eligible, waiting, has_due) = match self.dispatch.find(identity) {
                     Some(state) => (
                         state.eligible,
@@ -1370,7 +1396,20 @@ impl MediaOwner {
                         state.pending = false;
                     }
                 }
-                active |= eligible && !waiting;
+                let is_active = eligible && !waiting;
+                active |= is_active;
+                let settled_image = matches!(
+                    self.domains[domain_idx].producer.media,
+                    DomainMedia::Image {
+                        pixels: None,
+                        sent: true,
+                        ..
+                    }
+                ) && self.presenters[index].presents > 0
+                    && self.presenters[index].current.is_none();
+                if is_active && !settled_image {
+                    motion_active = true;
+                }
                 blocked |= waiting;
                 due |= has_due;
             }
@@ -1385,7 +1424,7 @@ impl MediaOwner {
                 .store(blocked, Ordering::Relaxed);
             self.shared.counters.active.store(active, Ordering::Relaxed);
             self.shared.counters.due.store(due, Ordering::Relaxed);
-            let any_video_active = active
+            let any_video_active = motion_active
                 && self
                     .domains
                     .iter()
@@ -1395,6 +1434,32 @@ impl MediaOwner {
                 .audio_muted_effective
                 .store(self.audio.effective_muted(), Ordering::Relaxed);
             self.present_next()?;
+            self.settle_static_images();
+            motion_active = false;
+            for p in &self.presenters {
+                if p.retired {
+                    continue;
+                }
+                let Some(state) = self.dispatch.find(p.identity) else {
+                    continue;
+                };
+                if !state.eligible || (state.capacity_waiting && !state.capacity_ready) {
+                    continue;
+                }
+                let settled_image = matches!(
+                    self.domains[p.domain].producer.media,
+                    DomainMedia::Image {
+                        pixels: None,
+                        sent: true,
+                        ..
+                    }
+                ) && p.presents > 0
+                    && p.current.is_none();
+                if !settled_image {
+                    motion_active = true;
+                    break;
+                }
+            }
             self.request_reads();
             let domain_count = self.domains.len();
             for index in 0..domain_count {
@@ -1403,21 +1468,48 @@ impl MediaOwner {
             }
             self.notify_retirements();
             self.set_timer_deadline(content_deadline)?;
-            let (waits, wake_at) = self.build_wait_set(expiry_deadline)?;
+            let mut any_image_settling = false;
+            for domain_idx in 0..self.domains.len() {
+                if !self.domains[domain_idx].retiring
+                    && !self.domains[domain_idx].closed
+                    && matches!(
+                        self.domains[domain_idx].producer.media,
+                        DomainMedia::Image {
+                            sent: true,
+                            pixels: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    any_image_settling = true;
+                    break;
+                }
+            }
+            if any_image_settling {
+                expiry_deadline = expiry_deadline.min(now_ticks() + 200_000);
+            }
+            let wake_at = self.build_wait_set(expiry_deadline)?;
             let mut timeout = u32::MAX;
             if wake_at != i64::MAX {
                 let ticks = wake_at - now_ticks();
                 timeout =
                     u32::try_from(((ticks.max(0) + 9_999) / 10_000).max(0)).unwrap_or(u32::MAX);
             }
-            let quiescent = !active
+            let quiescent = !motion_active
                 && !blocked
                 && !self.shared.counters.read_pending.load(Ordering::Relaxed)
                 && self.armed_due.is_none();
-            if active {
+            if motion_active {
                 self.was_active = true;
             } else if quiescent && self.was_active {
                 self.was_active = false;
+                for presenter in &mut self.presenters {
+                    if !presenter.retired {
+                        if let Some(native) = &mut presenter.native {
+                            native.release_input_views();
+                        }
+                    }
+                }
                 for domain in &mut self.domains {
                     if !domain.retiring && !domain.closed {
                         if let Some(native) = &domain.native {
@@ -1425,13 +1517,16 @@ impl MediaOwner {
                         }
                     }
                 }
+                litewall_win::process::trim_working_set();
             }
-            self.qos.set(if quiescent {
+            if self.qos.set(if quiescent {
                 QosMode::Eco
             } else {
                 QosMode::Deadline
-            });
-            let wake = waits.wait(timeout)?;
+            }) {
+                self.update_info();
+            }
+            let wake = self.waits.wait(timeout)?;
             if let Some(wake) = &wake {
                 match wake.kind {
                     OwnerWake::Capacity => {
@@ -1764,13 +1859,14 @@ impl MediaOwner {
             litewall_win::fileio::file_facts(std::path::Path::new(&asset.path)).unwrap_or_default();
         let format = if asset.kind == "gif" {
             let anim = litewall_win::imaging::decode_gif(std::path::Path::new(&asset.path))?;
-            let frames: Vec<Arc<Vec<u8>>> =
-                anim.frames.iter().map(|f| Arc::new(f.pixels.clone())).collect();
+            let frame_count = anim.frames.len();
             let delays_100ns: Vec<i64> = anim
                 .frames
                 .iter()
                 .map(|f| i64::from(f.delay_ms.max(20)) * 10_000)
                 .collect();
+            let frames: Vec<Arc<Vec<u8>>> =
+                anim.frames.into_iter().map(|f| Arc::new(f.pixels)).collect();
             producer.media = DomainMedia::Gif {
                 frames,
                 delays_100ns,
@@ -1796,13 +1892,13 @@ impl MediaOwner {
                 .set("codec", "GIF")
                 .set("width", f64::from(anim.width))
                 .set("height", f64::from(anim.height))
-                .set("frames", anim.frames.len() as f64);
+                .set("frames", frame_count as f64);
             fmt
         } else if asset.kind == "image" {
             let still =
                 litewall_win::imaging::read_still(std::path::Path::new(&asset.path), 7680, 4320)?;
             producer.media = DomainMedia::Image {
-                pixels: Arc::new(still.pixels),
+                pixels: Some(Arc::new(still.pixels)),
                 width: still.width,
                 height: still.height,
                 sent: false,
@@ -1827,6 +1923,10 @@ impl MediaOwner {
                 .set("height", f64::from(still.height));
             fmt
         } else {
+            require(
+                std::path::Path::new(&asset.path).is_file(),
+                "local media file",
+            )?;
             let open_with = |hw: bool| -> Result<(Reader, VideoFormat)> {
                 let callback_shared = CallbackShared::new()?;
                 let callback_interface: IMFSourceReaderCallback = ReaderCallback {
@@ -1865,7 +1965,12 @@ impl MediaOwner {
                     )?;
                 }
                 hr(
-                    unsafe { attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1) },
+                    unsafe {
+                        attributes.SetUINT32(
+                            &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                            if hw { 1 } else { 0 },
+                        )
+                    },
                     "hardware transforms",
                 )?;
                 hr(
@@ -1886,10 +1991,7 @@ impl MediaOwner {
                     },
                     "open local video",
                 )?;
-                let mut format = crate::d3d::configure_reader(&reader, &native)?;
-                if !hw {
-                    format.is_bgra = true;
-                }
+                let format = crate::d3d::configure_reader(&reader, &native, hw)?;
                 Ok((
                     Reader {
                         reader: Some(reader),
@@ -1902,9 +2004,14 @@ impl MediaOwner {
                     format,
                 ))
             };
-            let (source_reader, format) = match open_with(true) {
-                Ok(pair) => pair,
-                Err(_) => open_with(false)?,
+            let (source_reader, format) = if self.shared.force_software_decode.load(Ordering::Relaxed)
+            {
+                open_with(false)?
+            } else {
+                match open_with(true) {
+                    Ok(pair) => pair,
+                    Err(_) => open_with(false)?,
+                }
             };
             producer.source = source_reader;
             format
@@ -2028,6 +2135,9 @@ impl MediaOwner {
     }
 
     fn service_settings(&mut self) {
+        if !self.shared.settings_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let (requests, common, common_rate) = {
             let mut settings = self.shared.settings.lock().unwrap();
             if !settings.changed {
@@ -2040,6 +2150,7 @@ impl MediaOwner {
                 settings.rate,
             )
         };
+        let mut reblit_presenters = Vec::new();
         for index in 0..self.domains.len() {
             if self.domains[index].retiring {
                 continue;
@@ -2088,7 +2199,11 @@ impl MediaOwner {
                 changed
             };
             let _ = changed;
-            for presenter in &mut self.presenters {
+            let is_settled_image = matches!(
+                self.domains[index].producer.media,
+                DomainMedia::Image { sent: true, .. }
+            );
+            for (p_idx, presenter) in self.presenters.iter_mut().enumerate() {
                 if presenter.domain != index || presenter.retired {
                     continue;
                 }
@@ -2105,14 +2220,175 @@ impl MediaOwner {
                 if let Some(native) = presenter.native.as_mut() {
                     native.visual(&visual);
                 }
+                if is_settled_image {
+                    reblit_presenters.push(p_idx);
+                }
             }
+        }
+        for p_idx in reblit_presenters {
+            self.reblit_image_presenter(p_idx);
         }
         self.fps_cap = common.fps_cap;
         self.audio.set_settings(&common.audio, common_rate);
         self.update_info();
     }
 
+    fn reblit_image_presenter(&mut self, p_idx: usize) {
+        if p_idx >= self.presenters.len()
+            || self.presenters[p_idx].retired
+            || self.presenters[p_idx].presents == 0
+        {
+            return;
+        }
+        let domain_idx = self.presenters[p_idx].domain;
+        let presents = self.presenters[p_idx].presents as u32;
+        let ignore_occ = self.shared.ignore_dxgi_occlusion.load(Ordering::Relaxed);
+        let submit_after_blt = |native: &crate::d3d::VideoPresenter| -> i32 {
+            let mut hr = native.submit(true);
+            if hr == DXGI_ERROR_WAS_STILL_DRAWING_HR {
+                hr = native.submit(false);
+            }
+            hr
+        };
+        let mut hr_out: Option<i32> = None;
+        if let Some(native) = self.presenters[p_idx].native.as_mut() {
+            if native.reblit_staging(presents).is_ok() {
+                hr_out = Some(submit_after_blt(native));
+            }
+        }
+        if hr_out.is_none() {
+            let fallback = {
+                let domain = &self.domains[domain_idx];
+                match domain.producer.media {
+                    DomainMedia::Image {
+                        ref pixels,
+                        width,
+                        height,
+                        ..
+                    } => pixels
+                        .clone()
+                        .or_else(|| {
+                            litewall_win::imaging::read_still(
+                                std::path::Path::new(&domain.assignment.path),
+                                7680,
+                                4320,
+                            )
+                            .ok()
+                            .map(|still| Arc::new(still.pixels))
+                        })
+                        .map(|buf| (buf, width, height)),
+                    _ => None,
+                }
+            };
+            if let Some((buf, width, height)) = fallback {
+                if let Some(native) = self.presenters[p_idx].native.as_mut() {
+                    if native
+                        .render_bgra(&buf, width, height, (width as usize) * 4, presents)
+                        .is_ok()
+                    {
+                        hr_out = Some(submit_after_blt(native));
+                    }
+                }
+            }
+        }
+        if let Some(hr_val) = hr_out {
+            if hr_val >= 0 && (hr_val != DXGI_STATUS_OCCLUDED_HR || ignore_occ) {
+                self.presenters[p_idx].presents += 1;
+                self.shared
+                    .counters
+                    .presents
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn settle_static_images(&mut self) {
+        for domain_idx in 0..self.domains.len() {
+            if self.domains[domain_idx].retiring || self.domains[domain_idx].closed {
+                continue;
+            }
+            if !matches!(
+                self.domains[domain_idx].producer.media,
+                DomainMedia::Image { sent: true, .. }
+            ) {
+                continue;
+            }
+            let mut missing_eligible = false;
+            let mut all_settled = true;
+            let mut any_presented = false;
+            for p_idx in 0..self.presenters.len() {
+                if self.presenters[p_idx].retired || self.presenters[p_idx].domain != domain_idx {
+                    continue;
+                }
+                if self.presenters[p_idx].presents > 0 && self.presenters[p_idx].current.is_some()
+                {
+                    let _ = self.release_gpu(p_idx);
+                }
+                if self.presenters[p_idx].presents > 0 {
+                    any_presented = true;
+                }
+                let identity = self.presenters[p_idx].identity;
+                let eligible = self
+                    .dispatch
+                    .find(identity)
+                    .is_some_and(|state| state.eligible);
+                let pending = self.domains[domain_idx]
+                    .fanout
+                    .as_mut()
+                    .and_then(|f| f.pending(identity))
+                    .is_some();
+                if eligible && self.presenters[p_idx].presents == 0 && !pending {
+                    missing_eligible = true;
+                }
+                if self.presenters[p_idx].current.is_some()
+                    || pending
+                    || (eligible && self.presenters[p_idx].presents == 0)
+                {
+                    all_settled = false;
+                }
+            }
+            if missing_eligible {
+                if let DomainMedia::Image { sent, .. } = &mut self.domains[domain_idx].producer.media
+                {
+                    *sent = false;
+                }
+                self.domains[domain_idx].producer.eos = false;
+                continue;
+            }
+            if all_settled && any_presented {
+                if let Some(f) = self.domains[domain_idx].fanout.as_mut() {
+                    f.release_latest();
+                }
+                let surfaces = self.domains[domain_idx]
+                    .fanout
+                    .as_mut()
+                    .map(|f| f.surfaces())
+                    .unwrap_or(0);
+                if surfaces == 0 {
+                    let mut released_cpu = false;
+                    if let DomainMedia::Image { pixels, .. } =
+                        &mut self.domains[domain_idx].producer.media
+                    {
+                        if pixels.is_some() {
+                            *pixels = None;
+                            released_cpu = true;
+                        }
+                    }
+                    if released_cpu {
+                        if let Some(native) = &self.domains[domain_idx].native {
+                            native.trim();
+                        }
+                        litewall_win::process::trim_working_set();
+                    }
+                }
+            }
+        }
+    }
+
     fn service_live_controls(&mut self) {
+        if !self.shared.live_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let fit_updates = std::mem::take(&mut *self.shared.fit_updates.lock().unwrap());
         let span_crops = std::mem::take(&mut *self.shared.span_crops.lock().unwrap());
         let resizes = std::mem::take(&mut *self.shared.resizes.lock().unwrap());
@@ -2140,32 +2416,35 @@ impl MediaOwner {
                 }
             }
         }
+        let mut failed_resizes = Vec::new();
         for (target, w, h) in resizes {
             for (p_idx, presenter) in self.presenters.iter_mut().enumerate() {
                 if !presenter.retired && presenter.output.identity == target {
                     if let Some(native) = presenter.native.as_mut() {
-                        let _ = native.resize(w, h);
+                        if let Err(err) = native.resize(w, h) {
+                            failed_resizes.push((presenter.domain, capability::describe(&err)));
+                            continue;
+                        }
+                        presenter.width = w.max(1);
+                        presenter.height = h.max(1);
                     }
                     changed_static.push(p_idx);
                 }
             }
         }
+        for (domain_idx, reason) in failed_resizes {
+            self.fail_domain(domain_idx, &reason, false);
+        }
         changed_static.sort_unstable();
         changed_static.dedup();
         for p_idx in changed_static {
-            let domain_idx = self.presenters[p_idx].domain;
-            if let DomainMedia::Image {
-                ref pixels,
-                width,
-                height,
-                ..
-            } = self.domains[domain_idx].producer.media
-            {
-                let presents = self.presenters[p_idx].presents as u32;
-                if let Some(native) = self.presenters[p_idx].native.as_mut() {
-                    if native.render_bgra(pixels, width, height, (width as usize) * 4, presents).is_ok() {
-                        let _ = native.submit(true);
-                    }
+            if p_idx < self.presenters.len() {
+                let domain_idx = self.presenters[p_idx].domain;
+                if matches!(
+                    self.domains[domain_idx].producer.media,
+                    DomainMedia::Image { .. }
+                ) {
+                    self.reblit_image_presenter(p_idx);
                 }
             }
         }
@@ -2635,7 +2914,9 @@ impl MediaOwner {
             && self.presenters[index].last_submit_ticks != 0
             && !self.presenters[index].rendered
         {
-            let min_gap = 10_000_000i64 / i64::from(self.fps_cap) - 5_000;
+            let period_cap = 10_000_000i64 / i64::from(self.fps_cap);
+            let tol = (period_cap / 10).clamp(15_000, 40_000);
+            let min_gap = period_cap - tol;
             if now - self.presenters[index].last_submit_ticks < min_gap {
                 if let Some(fanout) = self.domains[domain_index].fanout.as_mut() {
                     let _ = fanout.drop(identity);
@@ -2663,13 +2944,18 @@ impl MediaOwner {
             }
             self.shared.counters.demand.fetch_add(1, Ordering::Relaxed);
             let presents = self.presenters[index].presents as u32;
-            let format = self.domains[domain_index].producer.format.clone();
+            let (is_bgra, fmt_w, fmt_h) = {
+                let format = &self.domains[domain_index].producer.format;
+                (format.is_bgra, format.width, format.height)
+            };
             let (query, decoder_array) = {
                 let Some(native) = self.presenters[index].native.as_mut() else {
                     return Ok(());
                 };
                 let query = match &future.payload {
-                    SamplePayload::Media(sample) => native.render(sample, presents, &format)?,
+                    SamplePayload::Media(sample) => {
+                        native.render_sample(sample, presents, is_bgra, fmt_w, fmt_h)?
+                    }
                     SamplePayload::Bgra {
                         pixels,
                         width,
@@ -3175,16 +3461,17 @@ impl MediaOwner {
         Ok(())
     }
 
-    fn build_wait_set(&mut self, expiry_deadline: i64) -> Result<(OwnerWaitSet, i64)> {
-        let mut waits = OwnerWaitSet::new();
-        waits.add(
+    fn build_wait_set(&mut self, expiry_deadline: i64) -> Result<i64> {
+        self.waits.clear();
+        self.waits.add(
             self.shared.changed.get(),
             OwnerWake::Control,
             PresenterIdentity::default(),
         )?;
         if self.armed_due.is_some() {
             if let Some(timer) = &self.timer {
-                waits.add(timer.get(), OwnerWake::Timer, PresenterIdentity::default())?;
+                self.waits
+                    .add(timer.get(), OwnerWake::Timer, PresenterIdentity::default())?;
             }
         }
         let mut wake_at = expiry_deadline;
@@ -3200,7 +3487,8 @@ impl MediaOwner {
             if domain.retiring {
                 if domain.producer.source.flushing {
                     if let Some(callback) = &domain.producer.source.callback {
-                        waits.add(callback.flushed.get(), OwnerWake::Flushed, key)?;
+                        self.waits
+                            .add(callback.flushed.get(), OwnerWake::Flushed, key)?;
                     }
                 }
                 wake_at = wake_at.min(domain.retirement_end.min(now_ticks() + 333_333));
@@ -3208,12 +3496,14 @@ impl MediaOwner {
             }
             if devices.insert(domain.lease.device.id) {
                 if let Some(native) = &domain.native {
-                    waits.add(native.budget_event.get(), OwnerWake::Budget, key)?;
+                    self.waits
+                        .add(native.budget_event.get(), OwnerWake::Budget, key)?;
                 }
             }
             if domain.producer.source.pending {
                 if let Some(callback) = &domain.producer.source.callback {
-                    waits.add(callback.available.get(), OwnerWake::Decoded, key)?;
+                    self.waits
+                        .add(callback.available.get(), OwnerWake::Decoded, key)?;
                 }
                 pending = true;
                 if domain.fanout.as_ref().is_some_and(|fanout| fanout.useful()) {
@@ -3235,11 +3525,12 @@ impl MediaOwner {
             });
             if waiting {
                 if let Some(native) = &self.presenters[index].native {
-                    waits.add(native.capacity.get(), OwnerWake::Capacity, identity)?;
+                    self.waits
+                        .add(native.capacity.get(), OwnerWake::Capacity, identity)?;
                 }
             }
         }
-        Ok((waits, wake_at))
+        Ok(wake_at)
     }
 
     fn process_samples(&mut self) {
@@ -3524,32 +3815,47 @@ impl MediaOwner {
                                 sent,
                             } => {
                                 if !*sent {
-                                    *sent = true;
-                                    domain.producer.eos = true;
-                                    let fanout_ok = domain
-                                        .fanout
-                                        .as_mut()
-                                        .is_some_and(|f| f.callback(token));
-                                    if fanout_ok {
-                                        let due = now_ticks();
-                                        let _ = domain.producer.timeline.observe(0, 10_000_000);
-                                        if let Some(f) = domain.fanout.as_mut() {
-                                            let _ = f.publish(
-                                                token,
-                                                SamplePayload::Bgra {
-                                                    pixels: pixels.clone(),
-                                                    width: *width,
-                                                    height: *height,
-                                                },
-                                                0,
-                                                10_000_000,
-                                                due,
-                                            );
+                                    let buf = match pixels.clone() {
+                                        Some(existing) => Some(existing),
+                                        None => litewall_win::imaging::read_still(
+                                            std::path::Path::new(&domain.assignment.path),
+                                            7680,
+                                            4320,
+                                        )
+                                        .ok()
+                                        .map(|still| Arc::new(still.pixels)),
+                                    };
+                                    if let Some(buf) = buf {
+                                        *sent = true;
+                                        domain.producer.eos = true;
+                                        let fanout_ok = domain
+                                            .fanout
+                                            .as_mut()
+                                            .is_some_and(|f| f.callback(token));
+                                        if fanout_ok {
+                                            let due = now_ticks();
+                                            let _ =
+                                                domain.producer.timeline.observe(0, 10_000_000);
+                                            if let Some(f) = domain.fanout.as_mut() {
+                                                let _ = f.publish(
+                                                    token,
+                                                    SamplePayload::Bgra {
+                                                        pixels: buf,
+                                                        width: *width,
+                                                        height: *height,
+                                                    },
+                                                    0,
+                                                    10_000_000,
+                                                    due,
+                                                );
+                                            }
+                                            self.shared
+                                                .counters
+                                                .decoded
+                                                .fetch_add(1, Ordering::Relaxed);
                                         }
-                                        self.shared
-                                            .counters
-                                            .decoded
-                                            .fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        domain.producer.eos = true;
                                     }
                                 } else {
                                     domain.producer.eos = true;

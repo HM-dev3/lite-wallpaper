@@ -1,0 +1,91 @@
+=== TIMESTAMP ===
+2026-12-08T02:41:56+05:00
+=== UNAME ===
+Linux DESKTOP-D2TSWJ 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 GNU/Linux
+=== OS-RELEASE ===
+PRETTY_NAME="Ubuntu 26.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="26.04"
+VERSION="26.04.1 LTS (Resolute Raccoon)"
+VERSION_CODENAME=resolute
+ID=ubuntu
+ID_LIKE=debian
+HOME_URL="https://www.ubuntu.com/"
+SUPPORT_URL="https://help.ubuntu.com/"
+BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"
+PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"
+UBUNTU_CODENAME=resolute
+LOGO=ubuntu-logo
+=== RUST ===
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+=== BUILD TOOLS ===
+cmake version 4.2.3
+QMake version 3.1
+Using Qt version 6.10.2 in /usr/lib/x86_64-linux-gnu
+2.5.0
+6.10.2
+6.10.2
+6.10.2
+6.10.2
+=== KDE PLASMA ===
+OutputOrderWatcher may not work as expected. Reason: kde_output_order_v1 protocol is not available
+QThreadStorage: entry 6 destroyed before end of thread 0x5bde78586080
+QThreadStorage: entry 2 destroyed before end of thread 0x5bde78586080
+QThreadStorage: entry 1 destroyed before end of thread 0x5bde78586080
+plasmashell 6.6.7
+QThreadStorage: entry 1 destroyed before end of thread 0x5e9b3f9f2dc0
+QThreadStorage: entry 0 destroyed before end of thread 0x5e9b3f9f2dc0
+kwin 6.6.7
+QThreadStorage: entry 1 destroyed before end of thread 0x5e9859b76dc0
+QThreadStorage: entry 0 destroyed before end of thread 0x5e9859b76dc0
+kwin 6.6.4
+kscreen-doctor: Unknown option 'version'.
+=== MEDIA ===
+mpv v0.41.0 Copyright © 2000-2025 mpv/MPlayer/mplayer2 projects
+libplacebo version: v7.360.0
+ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)
+=== GPU / DISPLAY DEVICES ===
+crw-rw-rw- 1 root root 10, 258 Dec  8 02:32 /dev/dxg
+
+/dev/dri:
+total 0
+drwxr-xr-x  2 root root         80 Dec  8 02:32 .
+drwxr-xr-x 15 root root       3820 Dec  8 02:32 ..
+crw-rw----  1 root video  226,   0 Dec  8 02:32 card0
+crw-rw----  1 root render 226, 128 Dec  8 02:32 renderD128
+Error: unable to open display 
+libva info: VA-API version 1.23.0
+libva error: vaGetDriverNames() failed with unknown libva error
+vaInitialize failed with error code -1 (unknown libva error),exit
+Trying display: wayland
+Trying display: x11
+=== QT QML INSTALL DIR ===
+/usr/lib/x86_64-linux-gnu/qt6/qml
+=== PLASMA WALLPAPER EXAMPLE ===
+/*
+    SPDX-FileCopyrightText: 2013 Marco Martin <mart@kde.org>
+    SPDX-FileCopyrightText: 2014 Sebastian Kügler <sebas@kde.org>
+    SPDX-FileCopyrightText: 2014 Kai Uwe Broulik <kde@privat.broulik.de>
+
+    SPDX-License-Identifier: GPL-2.0-or-later
+*/
+
+import QtQuick
+import org.kde.plasma.core as PlasmaCore
+import org.kde.plasma.wallpapers.image as Wallpaper
+import org.kde.plasma.plasmoid
+
+WallpaperItem {
+    id: root
+
+    // used by WallpaperInterface for drag and drop
+    onOpenUrlRequested: (url) => {
+        if (root.pluginName === "org.kde.image") {
+            const result = imageWallpaper.addUsersWallpaper(url);
+            if (result.length > 0) {
+                // Can be a file or a folder (KPackage)
+                root.configuration.Image = result;
+            }
+        } else {

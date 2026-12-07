@@ -155,11 +155,7 @@ impl OutputTopology {
             let output = output.borrow();
             (output.local_mask, output.media.clone())
         };
-        let current = media.admission.read(true, now);
-        let desired = global | local_mask | (current.gates & DESKTOP_COVERED);
-        if current.gates != desired {
-            media.admission.mask(desired, now);
-        }
+        media.admission.set_policy_gates(global | local_mask, now);
     }
 
     fn revoke(&self, output: &MappedCell, now: Option<i64>) {
@@ -451,12 +447,12 @@ impl OutputTopology {
         }
         let mut next: Vec<MappedCell> = Vec::new();
         for output in &existing {
-            let (mapping, rebuild) = {
+            let (mapping, rebuild, already_retired) = {
                 let output = output.borrow();
-                (output.mapping.clone(), output.rebuild_host)
+                (output.mapping.clone(), output.rebuild_host, output.retired)
             };
             let exact = snapshot.iter().any(|candidate| candidate == &mapping);
-            if !exact || rebuild {
+            if !already_retired && (!exact || rebuild) {
                 {
                     let mut record = output.borrow_mut();
                     record.retired = true;
@@ -533,7 +529,7 @@ impl OutputTopology {
                 media,
                 topology: ticket,
                 host_handle: 0,
-                local_mask: 0,
+                local_mask: INVALID_HOST,
                 dynamic: false,
                 poster_verified: false,
                 retired: false,
@@ -664,5 +660,5 @@ pub fn targeted_poster(
     if !api.set(&mapping.monitor, image)? {
         return Ok(false);
     }
-    Ok(api.get(&mapping.monitor)? == image)
+    Ok(api.get(&mapping.monitor)?.eq_ignore_ascii_case(image))
 }

@@ -1,6 +1,6 @@
 //! Pure DIP geometry: no HWND, settings, IPC or library operations.
 
-use crate::social_links::SocialLinks;
+use crate::social_links::{SocialLinks, WallpaperSources};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
@@ -76,6 +76,7 @@ pub const PAGE_PREFERENCES: i32 = 2;
 pub const INSPECTOR_TAB_PLAYBACK: i32 = 0;
 pub const INSPECTOR_TAB_ADJUST: i32 = 1;
 pub const SOCIAL_BUTTON_BASE: i32 = 300;
+pub const WALLPAPER_SOURCE_BASE: i32 = 320;
 pub const LIBRARY_ROW_HEIGHT: f32 = 68.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 
@@ -257,9 +258,20 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     256 + index,
                     Pane::Right,
                     pad + index as f32 * (fps_w + 6.0),
-                    430.0,
+                    426.0,
                     fps_w,
-                    32.0,
+                    30.0,
+                );
+            }
+            let dl_w = (iw - 8.0) / 2.0;
+            for index in 0..WallpaperSources::all.len() as i32 {
+                put(
+                    WALLPAPER_SOURCE_BASE + index,
+                    Pane::Right,
+                    pad + index as f32 * (dl_w + 8.0),
+                    484.0,
+                    dl_w,
+                    26.0,
                 );
             }
         }
@@ -328,30 +340,68 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         scene.right_height = content_h;
     } else {
         let _ = PAGE_PREFERENCES;
-        // Symmetrical 50/50 Preferences grid (zero Diagnostics / About clutter)
         let pad = 18.0;
         let iw = (cw - 2.0) - 2.0 * pad;
-        put(146, Pane::Center, pad, 62.0, iw, 34.0);
-        put(114, Pane::Center, pad, 140.0, iw, 34.0);
-        put(115, Pane::Center, pad, 204.0, iw, 34.0);
-        put(116, Pane::Center, pad, 268.0, iw, 34.0);
-        put(117, Pane::Center, pad, 332.0, iw, 34.0);
-        put(147, Pane::Center, pad, 416.0, iw, 40.0);
-        scene.center_height = 484.0;
+        let chalf = (iw - 10.0) / 2.0;
+        // Card 1: Behavior, Hotkeys & Startup (0..240)
+        put(146, Pane::Center, pad, 50.0, chalf, 28.0);
+        put(147, Pane::Center, pad + chalf + 10.0, 50.0, chalf, 28.0);
+        put(114, Pane::Center, pad, 98.0, chalf, 28.0);
+        put(115, Pane::Center, pad + chalf + 10.0, 98.0, chalf, 28.0);
+        put(116, Pane::Center, pad, 146.0, chalf, 28.0);
+        put(117, Pane::Center, pad + chalf + 10.0, 146.0, chalf, 28.0);
+        let hk_w = ((iw - 8.0) * 0.58).round();
+        let scheme_w = iw - 8.0 - hk_w;
+        put(280, Pane::Center, pad, 203.0, hk_w, 28.0);
+        put(286, Pane::Center, pad + hk_w + 8.0, 203.0, scheme_w, 28.0);
+
+        // Card 2: Smart Automation (250..514)
+        let edit_w = (iw - 144.0).max(120.0);
+        put(287, Pane::Center, pad, 302.0, edit_w, 28.0);
+        put(288, Pane::Center, pad + edit_w + 6.0, 302.0, 64.0, 28.0);
+        put(281, Pane::Center, pad + edit_w + 76.0, 302.0, 68.0, 28.0);
+
+        let mode_w = ((iw - 16.0) * 0.46).round();
+        let hour_w = (iw - mode_w - 16.0) / 2.0;
+        put(282, Pane::Center, pad, 353.0, mode_w, 28.0);
+        put(285, Pane::Center, pad + mode_w + 8.0, 353.0, hour_w, 28.0);
+        put(
+            289,
+            Pane::Center,
+            pad + mode_w + 16.0 + hour_w,
+            353.0,
+            hour_w,
+            28.0,
+        );
+
+        let slot_btn_w = (chalf - 34.0).max(80.0);
+        put(283, Pane::Center, pad, 404.0, slot_btn_w, 28.0);
+        put(290, Pane::Center, pad + slot_btn_w + 6.0, 404.0, 28.0, 28.0);
+        let night_x = pad + chalf + 10.0;
+        put(284, Pane::Center, night_x, 404.0, slot_btn_w, 28.0);
+        put(
+            291,
+            Pane::Center,
+            night_x + slot_btn_w + 6.0,
+            404.0,
+            28.0,
+            28.0,
+        );
+        scene.center_height = 514.0;
 
         let rpad = 18.0;
         let riw = (rw - 2.0) - 2.0 * rpad;
-        put(190, Pane::Right, rpad, 62.0, riw, 34.0);
-        put(168, Pane::Right, rpad, 104.0, riw, 40.0);
+        put(190, Pane::Right, rpad, 56.0, riw, 30.0);
+        put(168, Pane::Right, rpad, 92.0, riw, 36.0);
         let third = (riw - 16.0) / 3.0;
         for (idx, id) in [165, 166, 170].into_iter().enumerate() {
             put(
                 id,
                 Pane::Right,
                 rpad + idx as f32 * (third + 8.0),
-                152.0,
+                136.0,
                 third,
-                34.0,
+                30.0,
             );
         }
         let quarter = (riw - 18.0) / 4.0;
@@ -360,9 +410,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 id,
                 Pane::Right,
                 rpad + idx as f32 * (quarter + 6.0),
-                194.0,
+                174.0,
                 quarter,
-                34.0,
+                30.0,
             );
         }
 
@@ -374,12 +424,23 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 SOCIAL_BUTTON_BASE + index as i32,
                 Pane::Right,
                 rpad + col * (item_w + 10.0),
-                306.0 + row * 54.0,
+                274.0 + row * 44.0,
                 item_w,
-                46.0,
+                38.0,
             );
         }
-        scene.right_height = 484.0;
+        for (index, _) in WallpaperSources::all.iter().enumerate() {
+            let col = (index % 2) as f32;
+            put(
+                WALLPAPER_SOURCE_BASE + index as i32,
+                Pane::Right,
+                rpad + col * (item_w + 10.0),
+                460.0,
+                item_w,
+                40.0,
+            );
+        }
+        scene.right_height = 510.0;
     }
 
     // Footer transport bar (aligned cleanly right-to-left)

@@ -161,11 +161,18 @@ impl PlaylistCursor {
     }
 
     pub fn move_(&mut self, playlist: &Playlist, direction: i32) -> Option<usize> {
-        if self.order.is_empty() {
+        if self.order.is_empty() || direction == 0 {
             return None;
         }
+        let max_len = self.order.len().min(playlist.items.len());
+        if max_len == 0 {
+            return None;
+        }
+        if self.position >= max_len {
+            self.position = 0;
+        }
         if direction > 0 {
-            if self.position + 1 < self.order.len() {
+            if self.position + 1 < max_len {
                 self.position += 1;
             } else if playlist.looped {
                 self.position = 0;
@@ -175,7 +182,7 @@ impl PlaylistCursor {
         } else if self.position > 0 {
             self.position -= 1;
         } else if playlist.looped {
-            self.position = self.order.len() - 1;
+            self.position = max_len - 1;
         } else {
             return None;
         }

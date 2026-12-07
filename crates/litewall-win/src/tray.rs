@@ -56,6 +56,12 @@ impl RuntimeTray {
     }
 
     pub fn attach(&mut self, window: HWND, instance: HINSTANCE) {
+        if self.registered && self.icon.hWnd != window && !self.icon.hWnd.0.is_null() {
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &self.icon);
+            }
+            self.registered = false;
+        }
         self.instance = Some(instance);
         self.icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         self.icon.hWnd = window;
@@ -123,6 +129,16 @@ impl RuntimeTray {
     }
 
     pub fn menu(&mut self, paused: bool, muted: bool, playlist: bool) -> u32 {
+        self.menu_with_hotkeys(paused, muted, playlist, false)
+    }
+
+    pub fn menu_with_hotkeys(
+        &mut self,
+        paused: bool,
+        muted: bool,
+        playlist: bool,
+        hotkeys: bool,
+    ) -> u32 {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return 0;
         };
@@ -145,17 +161,45 @@ impl RuntimeTray {
         add("Open Lite Wallpaper", Action::Open, true);
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null()) };
         add(
-            if paused { "Resume" } else { "Pause" },
+            if paused {
+                if hotkeys { "Resume\tCtrl+Alt+P" } else { "Resume" }
+            } else if hotkeys {
+                "Pause\tCtrl+Alt+P"
+            } else {
+                "Pause"
+            },
             Action::PauseResume,
             true,
         );
         add(
-            if muted { "Unmute audio" } else { "Mute audio" },
+            if muted {
+                if hotkeys { "Unmute audio\tCtrl+Alt+M" } else { "Unmute audio" }
+            } else if hotkeys {
+                "Mute audio\tCtrl+Alt+M"
+            } else {
+                "Mute audio"
+            },
             Action::MuteToggle,
             true,
         );
-        add("Next wallpaper", Action::Next, playlist);
-        add("Previous wallpaper", Action::Previous, playlist);
+        add(
+            if hotkeys {
+                "Next wallpaper\tCtrl+Alt+Right"
+            } else {
+                "Next wallpaper"
+            },
+            Action::Next,
+            playlist,
+        );
+        add(
+            if hotkeys {
+                "Previous wallpaper\tCtrl+Alt+Left"
+            } else {
+                "Previous wallpaper"
+            },
+            Action::Previous,
+            playlist,
+        );
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null()) };
         add("Stop && restore", Action::Restore, true);
         add("Exit Lite Wallpaper", Action::Exit, true);
@@ -206,14 +250,34 @@ impl Drop for RuntimeTray {
 
 pub fn is_open_event(lparam: LPARAM) -> bool {
     let event = (lparam.0 as u32) & 0xFFFF;
-    event == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
-        || event == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK
-        || event == NIN_SELECT
+    // Under NOTIFYICON_VERSION_4, Windows sends NIN_SELECT alongside WM_LBUTTONUP;
+    // handling both would double-open the control window.
+    event == NIN_SELECT
         || event == 1025 // NIN_KEYSELECT
+        || event == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK
 }
 
 pub fn is_menu_event(lparam: LPARAM) -> bool {
     let event = (lparam.0 as u32) & 0xFFFF;
+    // Under NOTIFYICON_VERSION_4, Windows sends WM_CONTEXTMENU after WM_RBUTTONUP.
     event == windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
-        || event == windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version4_tray_events_do_not_double_fire() {
+        assert!(!is_open_event(LPARAM(
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize
+        )));
+        assert!(is_open_event(LPARAM(NIN_SELECT as isize)));
+        assert!(!is_menu_event(LPARAM(
+            windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP as isize
+        )));
+        assert!(is_menu_event(LPARAM(
+            windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU as isize
+        )));
+    }
 }

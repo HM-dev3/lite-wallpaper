@@ -3,11 +3,16 @@
 
 use litewall_core::config::Config;
 use litewall_core::coverage::{Certificate, Token};
-use litewall_core::policy::{Generations, DESKTOP_COVERED, INVALID_HOST};
+use litewall_core::output_policy::{output_policy, PolicyObservation};
+use litewall_core::policy::{Generations, APP_RULE, DESKTOP_COVERED, INVALID_HOST};
 use litewall_core::presenters::{OutputIdentity, OutputRecord};
-use litewall_core::settings::PlaybackSettings;
+use litewall_core::settings::{
+    evaluate_auto_switch, matches_pause_app, parse_pause_apps_csv, BehaviorSettings,
+    PlaybackSettings,
+};
 use litewall_core::{now_us, Error, Json, Result};
 use litewall_media::session::{Binding, VideoSession};
+use litewall_win::hotkeys::GlobalHotkeys;
 use litewall_win::process::sample_current;
 use litewall_win::strings::to_wide;
 use std::path::{Path, PathBuf};
@@ -608,8 +613,8 @@ fn main() -> Result<()> {
     let s_res = collect_sample(&occ_session)?;
     let resumed_presents = s_res.presents.saturating_sub(s_occ1.presents);
     println!(
-        "[OCCLUSION] 52 cycles ok; sustained 3s presents_delta={} occ_cpu={:.3}% resumed_1.2s_presents={}",
-        occ_presents, occ_cpu_pct, resumed_presents
+        "[OCCLUSION] 52 cycles ok; sustained 3s presents_delta={} occ_cpu={:.3}% occ_ws={:.2}MB resumed_1.2s_presents={}",
+        occ_presents, occ_cpu_pct, s_occ1.ws_mb, resumed_presents
     );
     if occ_presents > 2 || resumed_presents < 15 {
         return Err(Error::new(format!(
@@ -792,6 +797,326 @@ fn main() -> Result<()> {
     if !err.is_empty() || snap_counter(&final_snap, "presents") < 10 || !fs_muted_ok {
         return Err(Error::new("Dual-output/live features check failed"));
     }
+
+    println!("=== TEST 5: V2 ROTATED VIDEO / STATIC 4K ECO+REBLIT / FPS CAP / CORRUPT / UNICODE / AUTOMATION ===");
+    let rotated90 = assets.join("rotated90.mp4");
+    if rotated90.is_file() {
+        epoch += 1;
+        let rot_out = build_output(1, epoch);
+        let rot_cfg = make_config("video", &rotated90, "fill", PlaybackSettings::default());
+        let rot_b = Binding {
+            window: host1.0,
+            output: rot_out.record.clone(),
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: rot_cfg.clone(),
+            effective_rate: 1000,
+        };
+        let mut rot_vec = vec![rot_out];
+        let mut rot_sess = VideoSession::new(control.0, rot_cfg, vec![rot_b])?;
+        rot_sess.set_ignore_dxgi_occlusion_for_harness(true);
+        admit_all(&rot_sess, &mut rot_vec)?;
+        sleep_pumping(Duration::from_millis(1200));
+        let rot_snap = rot_sess.snapshot(true);
+        let rot_err = rot_sess.error();
+        let rot_pres = snap_counter(&rot_snap, "presents");
+        let rot_deg = rot_snap
+            .get("format")
+            .and_then(|f| f.num_field("rotation"))
+            .unwrap_or(-1.0);
+        rot_sess.stop();
+        drop(rot_sess);
+        println!("[ROTATED90] presents={rot_pres} rotation={rot_deg} err='{rot_err}'");
+        if !rot_err.is_empty() || rot_pres < 15 || (rot_deg - 90.0).abs() > 0.1 {
+            return Err(Error::new("Rotated 90 video verification failed"));
+        }
+    }
+
+    // Static 4K image: settle to EcoQoS, free CPU pixels, and re-blit visual filters/fit
+    if static4k.is_file() {
+        sleep_pumping(Duration::from_millis(150));
+        let before_static = sample_current().ok_or_else(|| Error::new("before_static"))?;
+        epoch += 1;
+        let st_out = build_output(1, epoch);
+        let st_cfg = make_config("image", &static4k, "fill", PlaybackSettings::default());
+        let st_b = Binding {
+            window: host1.0,
+            output: st_out.record.clone(),
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: st_cfg.clone(),
+            effective_rate: 1000,
+        };
+        let mut st_vec = vec![st_out];
+        let mut st_sess = VideoSession::new(control.0, st_cfg, vec![st_b])?;
+        st_sess.set_ignore_dxgi_occlusion_for_harness(true);
+        admit_all(&st_sess, &mut st_vec)?;
+        sleep_pumping(Duration::from_millis(700));
+        let mut vis_s = PlaybackSettings::default();
+        vis_s.visual.values = [20, 15, 25, 0, 15];
+        st_sess.settings(&vis_s, 1000);
+        st_sess.set_fit(None, "center");
+        sleep_pumping(Duration::from_millis(300));
+        let st_snap = st_sess.snapshot(true);
+        let after_static = sample_current().ok_or_else(|| Error::new("after_static"))?;
+        let st_qos = st_snap
+            .get("qos")
+            .and_then(|q| q.str_field("applied"))
+            .unwrap_or("unknown");
+        let st_ws_mb =
+            (after_static.private_working_set_bytes as f64) / (1024.0 * 1024.0);
+        let st_delta_commit_mb =
+            (after_static.private_bytes as f64 - before_static.private_bytes as f64)
+                / (1024.0 * 1024.0);
+        let st_err = st_sess.error();
+        let st_pres = snap_counter(&st_snap, "presents");
+        st_sess.stop();
+        drop(st_sess);
+        println!(
+            "[STATIC4K] presents={st_pres} qos={st_qos} ws={st_ws_mb:.2}MB delta_commit={st_delta_commit_mb:+.2}MB err='{st_err}'"
+        );
+        if !st_err.is_empty() || st_pres < 2 || st_qos != "EcoQoS" {
+            return Err(Error::new(format!(
+                "Static 4K verification failed: err='{st_err}' presents={st_pres} qos={st_qos}"
+            )));
+        }
+    }
+
+    // fps_cap = 30 verification
+    {
+        epoch += 1;
+        let cap_out = build_output(1, epoch);
+        let mut cap_s = PlaybackSettings::default();
+        cap_s.fps_cap = 30;
+        let cap_cfg = make_config("video", &loop2s, "fill", cap_s);
+        let cap_b = Binding {
+            window: host1.0,
+            output: cap_out.record.clone(),
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: cap_cfg.clone(),
+            effective_rate: 1000,
+        };
+        let mut cap_vec = vec![cap_out];
+        let mut cap_sess = VideoSession::new(control.0, cap_cfg, vec![cap_b])?;
+        cap_sess.set_ignore_dxgi_occlusion_for_harness(true);
+        admit_all(&cap_sess, &mut cap_vec)?;
+        sleep_pumping(Duration::from_millis(400));
+        let p0 = snap_counter(&cap_sess.snapshot(false), "presents");
+        sleep_pumping(Duration::from_millis(2000));
+        let p1 = snap_counter(&cap_sess.snapshot(false), "presents");
+        let cap_err = cap_sess.error();
+        cap_sess.stop();
+        drop(cap_sess);
+        let cap_delta = p1.saturating_sub(p0);
+        println!("[FPS_CAP_30] 2s_presents={cap_delta} err='{cap_err}'");
+        if !cap_err.is_empty() || !(45..=72).contains(&cap_delta) {
+            return Err(Error::new(format!(
+                "fps_cap=30 verification failed: 2s_presents={cap_delta} err='{cap_err}'"
+            )));
+        }
+    }
+
+    // Corrupt rejection & Unicode playback verification
+    {
+        epoch += 1;
+        let bad_out = build_output(1, epoch);
+        let bad_cfg = make_config("video", &corrupt_mp4, "fill", PlaybackSettings::default());
+        let bad_b = Binding {
+            window: host1.0,
+            output: bad_out.record.clone(),
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: bad_cfg.clone(),
+            effective_rate: 1000,
+        };
+        let mut bad_vec = vec![bad_out];
+        let mut bad_sess = VideoSession::new(control.0, bad_cfg, vec![bad_b])?;
+        bad_sess.set_ignore_dxgi_occlusion_for_harness(true);
+        admit_all(&bad_sess, &mut bad_vec)?;
+        sleep_pumping(Duration::from_millis(600));
+        let bad_err = bad_sess.error();
+        bad_sess.stop();
+        drop(bad_sess);
+        if bad_err.is_empty() {
+            return Err(Error::new("Corrupt media should report non-empty error"));
+        }
+
+        epoch += 1;
+        let uni_out = build_output(1, epoch);
+        let uni_cfg = make_config("video", &unicode_mp4, "fill", PlaybackSettings::default());
+        let uni_b = Binding {
+            window: host1.0,
+            output: uni_out.record.clone(),
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: uni_cfg.clone(),
+            effective_rate: 1000,
+        };
+        let mut uni_vec = vec![uni_out];
+        let mut uni_sess = VideoSession::new(control.0, uni_cfg, vec![uni_b])?;
+        uni_sess.set_ignore_dxgi_occlusion_for_harness(true);
+        admit_all(&uni_sess, &mut uni_vec)?;
+        sleep_pumping(Duration::from_millis(800));
+        let uni_snap = uni_sess.snapshot(false);
+        let uni_err = uni_sess.error();
+        let uni_pres = snap_counter(&uni_snap, "presents");
+        uni_sess.stop();
+        drop(uni_sess);
+        println!("[CORRUPT+UNICODE] corrupt_rejected=true unicode_presents={uni_pres} err='{uni_err}'");
+        if !uni_err.is_empty() || uni_pres < 10 {
+            return Err(Error::new("Unicode asset verification failed"));
+        }
+    }
+
+    // Software decode RGB32 fallback verification
+    {
+        epoch += 1;
+        let sw_out = build_output(1, epoch);
+        let sw_cfg = make_config("video", &loop2s, "fill", PlaybackSettings::default());
+        let sw_b = Binding {
+            window: host1.0,
+            output: sw_out.record.clone(),
+            fit: "fill".into(),
+            expected_adapter: 0,
+            assignment: sw_cfg.clone(),
+            effective_rate: 1000,
+        };
+        let mut sw_vec = vec![sw_out];
+        let mut sw_sess = VideoSession::new(control.0, sw_cfg, vec![sw_b])?;
+        sw_sess.set_ignore_dxgi_occlusion_for_harness(true);
+        sw_sess.set_force_software_decode_for_harness(true);
+        admit_all(&sw_sess, &mut sw_vec)?;
+        sleep_pumping(Duration::from_millis(800));
+        let sw_snap = sw_sess.snapshot(false);
+        let sw_err = sw_sess.error();
+        let sw_pres = snap_counter(&sw_snap, "presents");
+        sw_sess.stop();
+        drop(sw_sess);
+        println!("[SW_FALLBACK] presents={sw_pres} err='{sw_err}'");
+        if !sw_err.is_empty() || sw_pres < 10 {
+            return Err(Error::new(format!(
+                "Software decode RGB32 fallback verification failed: presents={sw_pres} err='{sw_err}'"
+            )));
+        }
+    }
+
+    // Feature checks: GlobalHotkeys, APP_RULE, Auto-Switch
+    {
+        let mut hk = GlobalHotkeys::new();
+        hk.register(control.0);
+        let registered = hk.active_count();
+        let hk_json = hk.json().dump();
+        assert!(
+            registered >= 1,
+            "expected at least 1 global hotkey registered, got {registered} ({hk_json})"
+        );
+
+        let mut hk_conflict = GlobalHotkeys::new();
+        hk_conflict.register(host1.0);
+        assert_eq!(
+            hk_conflict.active_count(),
+            0,
+            "already-registered global hotkeys must not double-register"
+        );
+
+        hk.unregister();
+        assert_eq!(hk.active_count(), 0);
+
+        hk_conflict.register(host1.0);
+        assert_eq!(
+            hk_conflict.active_count(),
+            registered,
+            "unregistering must release every OS hotkey slot cleanly"
+        );
+        hk_conflict.unregister();
+        assert_eq!(hk_conflict.active_count(), 0);
+
+        let rules = parse_pause_apps_csv("obs64.exe, blender.exe");
+        assert!(matches_pause_app(&rules, "obs64.exe"));
+        assert!(!matches_pause_app(&rules, "notepad.exe"));
+        let dec = output_policy(
+            &BehaviorSettings::default(),
+            &PolicyObservation {
+                app_rule: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(dec.local & APP_RULE, APP_RULE);
+
+        let mut beh = BehaviorSettings::default();
+        beh.auto_switch_mode = "theme".into();
+        beh.day_path = "C:\\day.mp4".into();
+        beh.night_path = "C:\\night.mp4".into();
+        assert_eq!(evaluate_auto_switch(&beh, true, 12).unwrap().0, "C:\\day.mp4");
+        assert_eq!(evaluate_auto_switch(&beh, false, 12).unwrap().0, "C:\\night.mp4");
+        beh.auto_switch_mode = "schedule".into();
+        beh.day_hour = 7;
+        beh.night_hour = 19;
+        assert_eq!(evaluate_auto_switch(&beh, false, 12).unwrap().0, "C:\\day.mp4");
+        assert_eq!(evaluate_auto_switch(&beh, true, 22).unwrap().0, "C:\\night.mp4");
+        println!(
+            "[AUTOMATION] hotkeys_count={registered} hotkeys={hk_json} app_rule_gate=ok auto_switch_ok=true"
+        );
+    }
+
+    println!("=== TEST 6: MICRO-BENCHMARKS (AFTER) ===");
+    {
+        let mut s = String::from("{\"big\":\"");
+        for i in 0..64000 {
+            s.push((b'a' + (i % 26) as u8) as char);
+        }
+        s.push_str("\",\"arr\":[1,2,3,4,5]}");
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let j = Json::parse(&s)?;
+            std::hint::black_box(j);
+        }
+        let json_64kb_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let out_dir = std::env::temp_dir().join("litewall-after-poster");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let mapping = litewall_core::output_topology::OutputMapping {
+            monitor: "m1".into(),
+            bounds: litewall_core::coverage::Rect::new(0, 0, 1920, 1080),
+            refresh_numerator: 60,
+            refresh_denominator: 1,
+            ..Default::default()
+        };
+        let _ = litewall_win::imaging::compose_output_poster(
+            &static4k,
+            &mapping,
+            "fill",
+            Some(&out_dir),
+        )?;
+        let t1 = Instant::now();
+        for _ in 0..5 {
+            let _ = litewall_win::imaging::compose_output_poster(
+                &static4k,
+                &mapping,
+                "fill",
+                Some(&out_dir),
+            )?;
+        }
+        let poster_repeat_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        let t2 = Instant::now();
+        let gif_summary = litewall_win::imaging::inspect_gif_first_frame(&anim_gif)?;
+        let gif_preview_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let gif_alloc_mb = gif_summary.still.pixels.len() as f64 / 1_048_576.0;
+
+        let t3 = Instant::now();
+        let img_preview =
+            litewall_win::imaging::read_image_metadata_and_preview(&static4k, 1280, 720)?;
+        let img_preview_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        let img_alloc_mb = img_preview.still.pixels.len() as f64 / 1_048_576.0;
+
+        println!(
+            "[AFTER_MICRO] json_64kb_ms={json_64kb_ms:.3} poster_repeat_ms={poster_repeat_ms:.3} gif_preview_ms={gif_preview_ms:.3} gif_alloc_mb={gif_alloc_mb:.2} img_preview_ms={img_preview_ms:.3} img_alloc_mb={img_alloc_mb:.2}"
+        );
+    }
+
     println!("ALL_SOAK_VERIFY_PASSED");
     Ok(())
 }

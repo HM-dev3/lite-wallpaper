@@ -4,21 +4,25 @@
 use crate::playlists;
 use litewall_core::blocker::{playback_blocker, BlockerInput};
 use litewall_core::build;
-use litewall_core::config::{Command, Config, OutputAssignment};
+use litewall_core::config::{infer_media_kind, Command, Config, OutputAssignment};
 use litewall_core::coverage::{
     Certificate, Coalescer, State as CoverageState, Token, CERTIFICATE_AGE_US,
 };
 use litewall_core::output_policy::output_policy;
-use litewall_core::output_selection::resolve_outputs;
+use litewall_core::output_selection::{
+    heal_config_assignments, merge_assignment_resolved, resolve_outputs, resolve_target,
+    PRIMARY_TARGET,
+};
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::{Playlist, PlaylistCursor, Rng};
 use litewall_core::policy::{
-    self, Generations, Policy, DESKTOP_COVERED, FOCUSED_APP, FULLSCREEN, INVALID_HOST, LOCKED,
-    PAUSED, REMOTE, SAVER, STOPPING, SUSPENDING,
+    self, Generations, Policy, APP_RULE, DESKTOP_COVERED, FOCUSED_APP, FULLSCREEN, INVALID_HOST,
+    LOCKED, PAUSED, REMOTE, SAVER, STOPPING, SUSPENDING,
 };
 use litewall_core::presenters::{OutputIdentity, OutputRecord};
 use litewall_core::resource_gate::ResourceGate;
 use litewall_core::session_gate::SessionGate;
+use litewall_core::settings::{auto_switch_signature, sync_global_behavior};
 use litewall_core::startup_trace::{startup_trace, Stage};
 use litewall_core::trace::RENEWAL_LEAD_US;
 use litewall_core::{now_us, Error, Json, Result};
@@ -28,14 +32,17 @@ use litewall_media::{
 };
 use litewall_win::coverage::{CoverageClassifier, CoverageSnapshot};
 use litewall_win::desktop::{
-    inspect_topology, observe_foreground, DesktopHost, Topology, CONTROLLER_CLASS, CONTROL_CLASS,
-    HOST_DESTROYED_MESSAGE,
+    exclusive_d3d_fullscreen_active, foreground_process_name, inspect_topology, observe_foreground,
+    DesktopHost, Topology, CONTROLLER_CLASS, CONTROL_CLASS, HOST_DESTROYED_MESSAGE,
 };
 use litewall_win::error::{hr, require};
 use litewall_win::handles::OwnedHandle;
+use litewall_win::hotkeys::{GlobalHotkeys, HotkeyAction, WM_HOTKEY_MSG};
 use litewall_win::ipc::PipeServer;
 use litewall_win::qos::{QosMode, ThreadQos};
-use litewall_win::session::{is_remote_session, power_snapshot, read_session};
+use litewall_win::session::{
+    is_remote_session, local_hour_minute, power_snapshot, read_session, system_uses_light_theme,
+};
 use litewall_win::strings::to_wide;
 use litewall_win::tray::{Action as TrayAction, RuntimeTray, TRAY_CALLBACK};
 use litewall_win::{fileio, imaging, paths, strings, wallpaper};
@@ -71,8 +78,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
     QS_ALLINPUT, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
     WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const VISIBILITY_MESSAGE: u32 = WM_APP + 7;
@@ -100,6 +107,8 @@ enum QueuedMsg {
     Coverage,
     TrayCallback { lparam: isize },
     TrayCommand { id: u32 },
+    Hotkey { id: i32 },
+    ThemeChanged,
     Power(QueuedPower),
     WtsSessionChange,
     DisplayChange,
@@ -115,6 +124,13 @@ struct QueuedWinEvent {
     child: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AutoSwitchTrigger {
+    Periodic,
+    SystemEvent,
+    UserConfigChanged,
+}
+
 #[derive(Default)]
 struct CallbackInbox {
     hwnd: isize,
@@ -128,10 +144,6 @@ static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 fn inbox() -> &'static Mutex<CallbackInbox> {
     static INSTANCE: OnceLock<Mutex<CallbackInbox>> = OnceLock::new();
     INSTANCE.get_or_init(|| Mutex::new(CallbackInbox::default()))
-}
-
-fn energy_saver_guid() -> windows::core::GUID {
-    windows::core::GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000)
 }
 
 fn base_generations() -> Generations {
@@ -224,6 +236,13 @@ pub struct Controller {
     recovery_attempts: u32,
     recovery_count: u64,
     last_ready_at: Option<Instant>,
+    hotkeys: GlobalHotkeys,
+    foreground_app: String,
+    paused_by_app_rule: bool,
+    auto_switch_slot: String,
+    last_auto_switch_applied_slot: String,
+    last_auto_switch_check: Option<Instant>,
+    in_auto_switch: bool,
 }
 
 impl Controller {
@@ -297,6 +316,13 @@ impl Controller {
             recovery_attempts: 0,
             recovery_count: 0,
             last_ready_at: None,
+            hotkeys: GlobalHotkeys::new(),
+            foreground_app: String::new(),
+            paused_by_app_rule: false,
+            auto_switch_slot: String::new(),
+            last_auto_switch_applied_slot: String::new(),
+            last_auto_switch_check: None,
+            in_auto_switch: false,
         });
         controller.initialize()?;
         Ok(controller)
@@ -372,15 +398,6 @@ impl Controller {
             )?;
             self.power_notifications.push(notification);
         }
-        if let Ok(notification) = unsafe {
-            RegisterPowerSettingNotification(
-                HANDLE(self.window.0),
-                &energy_saver_guid(),
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            )
-        } {
-            self.power_notifications.push(notification);
-        }
         self.memory_low = Some(
             OwnedHandle::new(hr(
                 unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) },
@@ -413,8 +430,355 @@ impl Controller {
             self.hooks.push(hook);
         }
         self.session_snapshot(false);
-        self.attach_tray();
         Ok(())
+    }
+
+    fn sync_hotkeys(&mut self) {
+        if self.config.settings.behavior.hotkeys && !self.window.0.is_null() {
+            let b = &self.config.settings.behavior;
+            self.hotkeys.register_bindings(
+                self.window,
+                [
+                    b.hotkey_pause.as_str(),
+                    b.hotkey_mute.as_str(),
+                    b.hotkey_next.as_str(),
+                    b.hotkey_prev.as_str(),
+                ],
+            );
+        } else {
+            self.hotkeys.unregister();
+        }
+    }
+
+    fn ensure_topology_outputs(&self) -> Vec<OutputMapping> {
+        if !self.topology.outputs.is_empty() {
+            self.topology.outputs.clone()
+        } else {
+            inspect_topology(false).outputs
+        }
+    }
+
+    fn resolve_command_target(
+        &self,
+        outputs: &[OutputMapping],
+        output: &str,
+        identity: &str,
+    ) -> (String, String) {
+        if output.is_empty() {
+            return (String::new(), String::new());
+        }
+        let sole = output == PRIMARY_TARGET;
+        if let Some(mapping) = resolve_target(output, identity, outputs, sole) {
+            return (mapping.monitor.clone(), mapping.stable_identity.clone());
+        }
+        if output == PRIMARY_TARGET {
+            if let Some(target) = self
+                .targets
+                .iter()
+                .find(|t| t.mapping.primary)
+                .or_else(|| (self.targets.len() == 1).then(|| &self.targets[0]))
+            {
+                return (
+                    target.mapping.monitor.clone(),
+                    target.mapping.stable_identity.clone(),
+                );
+            }
+        }
+        (output.to_string(), identity.to_string())
+    }
+
+    fn heal_current_config(&mut self, outputs: &[OutputMapping]) -> bool {
+        heal_config_assignments(&mut self.config, outputs)
+    }
+
+    fn current_auto_switch_slot_key(&self) -> String {
+        let mode = self.config.settings.behavior.auto_switch_mode.as_str();
+        if mode == "off" {
+            return String::new();
+        }
+        let is_light = system_uses_light_theme();
+        let (hour, _m, _s) = local_hour_minute();
+        let slot = Self::auto_switch_slot_name(&self.config.settings.behavior, is_light, hour);
+        if slot.is_empty() {
+            String::new()
+        } else {
+            format!("{mode}:{slot}")
+        }
+    }
+
+    fn record_manual_auto_switch_slot(&mut self) {
+        if !self.in_auto_switch {
+            self.last_auto_switch_applied_slot = self.current_auto_switch_slot_key();
+        }
+    }
+
+    fn resolve_library_poster(&self, target_path: &str) -> String {
+        let Ok(library) = playlists::read_library() else {
+            return String::new();
+        };
+        let Some(items) = library.get("items").and_then(Json::as_array) else {
+            return String::new();
+        };
+        let target_abs = Self::normalized_path_str(target_path);
+        for item in items {
+            let Some(path) = item.get("path").and_then(Json::as_str) else {
+                continue;
+            };
+            if Self::normalized_path_str(path).eq_ignore_ascii_case(&target_abs) {
+                if let Some(poster) = item.get("poster").and_then(Json::as_str) {
+                    if !poster.is_empty() && std::path::Path::new(poster).is_file() {
+                        return poster.to_string();
+                    }
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn handle_hotkey_action(&mut self, action: HotkeyAction) {
+        match action {
+            HotkeyAction::PauseResume => self.tray_action(TrayAction::PauseResume as u32),
+            HotkeyAction::MuteToggle => self.tray_action(TrayAction::MuteToggle as u32),
+            HotkeyAction::NextWallpaper => self.tray_action(TrayAction::Next as u32),
+            HotkeyAction::PrevWallpaper => self.tray_action(TrayAction::Previous as u32),
+        }
+    }
+
+    fn auto_switch_deadline(&self) -> Option<Instant> {
+        if !self.config.active || self.config.settings.behavior.auto_switch_mode != "schedule" {
+            return None;
+        }
+        let (_h, m, s) = local_hour_minute();
+        let elapsed_secs = u64::from(m.min(59)) * 60 + u64::from(s.min(59));
+        let secs_to_next_hour = 3600u64.saturating_sub(elapsed_secs).max(1);
+        Some(Instant::now() + Duration::from_secs(secs_to_next_hour))
+    }
+
+    fn auto_switch_slot_name(
+        behavior: &litewall_core::settings::BehaviorSettings,
+        is_light: bool,
+        hour: u8,
+    ) -> &'static str {
+        match behavior.auto_switch_mode.as_str() {
+            "theme" => {
+                if is_light {
+                    "light"
+                } else {
+                    "dark"
+                }
+            }
+            "schedule" => {
+                let h = hour % 24;
+                let day = behavior.day_hour.min(23);
+                let night = behavior.night_hour.min(23);
+                let is_day = if day == night {
+                    true
+                } else if day < night {
+                    h >= day && h < night
+                } else {
+                    h >= day || h < night
+                };
+                if is_day {
+                    "day"
+                } else {
+                    "night"
+                }
+            }
+            _ => "",
+        }
+    }
+
+    fn normalized_path_str(raw: &str) -> String {
+        paths::absolute(std::path::Path::new(raw))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| raw.to_string())
+    }
+
+    fn apply_startup_auto_switch(&mut self) {
+        if !self.config.active || self.config.settings.behavior.auto_switch_mode == "off" {
+            self.auto_switch_slot.clear();
+            self.last_auto_switch_applied_slot.clear();
+            return;
+        }
+        self.last_auto_switch_check = Some(Instant::now());
+        let is_light = system_uses_light_theme();
+        let (hour, _m, _s) = local_hour_minute();
+        let behavior = &self.config.settings.behavior;
+        let slot_name = Self::auto_switch_slot_name(behavior, is_light, hour);
+        self.auto_switch_slot = slot_name.into();
+        let slot_key = if slot_name.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{slot_name}", behavior.auto_switch_mode)
+        };
+        self.last_auto_switch_applied_slot = slot_key;
+        let Some((target_path, target_poster)) =
+            litewall_core::settings::evaluate_auto_switch(behavior, is_light, hour)
+        else {
+            return;
+        };
+        let target_path = target_path.to_string();
+        let mut target_poster = target_poster.to_string();
+        let target_abs = Self::normalized_path_str(&target_path);
+        let all_already_match = Self::normalized_path_str(&self.config.path)
+            .eq_ignore_ascii_case(&target_abs)
+            && self
+                .config
+                .assignments
+                .iter()
+                .all(|a| Self::normalized_path_str(&a.path).eq_ignore_ascii_case(&target_abs));
+        if all_already_match {
+            return;
+        }
+        let Ok(abs_path) = paths::absolute(std::path::Path::new(&target_path)) else {
+            return;
+        };
+        if abs_path.to_string_lossy().starts_with(r"\\") || !abs_path.is_file() {
+            return;
+        }
+        let kind = infer_media_kind(&target_path);
+        if kind == "video"
+            && (target_poster.is_empty() || !std::path::Path::new(&target_poster).is_file())
+        {
+            target_poster = self.resolve_library_poster(&target_path);
+        }
+        let next_poster = if kind == "video" {
+            if target_poster.is_empty() {
+                return;
+            }
+            let Ok(abs_poster) = paths::absolute(std::path::Path::new(&target_poster)) else {
+                return;
+            };
+            if imaging::validate_image(&abs_poster).is_err() {
+                return;
+            }
+            abs_poster.to_string_lossy().to_string()
+        } else {
+            if imaging::validate_image(&abs_path).is_err() {
+                return;
+            }
+            abs_path.to_string_lossy().to_string()
+        };
+        self.config.kind = kind.into();
+        self.config.path = abs_path.to_string_lossy().to_string();
+        self.config.poster = next_poster.clone();
+        if self.config.monitor_mode == "per-monitor" && self.config.assignments.len() > 1 {
+            for assignment in &mut self.config.assignments {
+                assignment.path = self.config.path.clone();
+                assignment.poster = next_poster.clone();
+                assignment.playlist.clear();
+                assignment.playlist_index = 0;
+            }
+        } else {
+            self.config.assignments.clear();
+        }
+        self.persist_config();
+    }
+
+    fn service_auto_switch(&mut self, trigger: AutoSwitchTrigger) {
+        if self.shutdown || !self.config.active {
+            self.auto_switch_slot.clear();
+            self.last_auto_switch_applied_slot.clear();
+            return;
+        }
+        let mode = self.config.settings.behavior.auto_switch_mode.clone();
+        if mode == "off" {
+            self.auto_switch_slot.clear();
+            self.last_auto_switch_applied_slot.clear();
+            return;
+        }
+        if trigger == AutoSwitchTrigger::Periodic
+            && self
+                .last_auto_switch_check
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        self.last_auto_switch_check = Some(Instant::now());
+        let is_light = system_uses_light_theme();
+        let (hour, _m, _s) = local_hour_minute();
+        let behavior = &self.config.settings.behavior;
+        let slot_name = Self::auto_switch_slot_name(behavior, is_light, hour);
+        self.auto_switch_slot = slot_name.into();
+        let slot_key = if slot_name.is_empty() {
+            String::new()
+        } else {
+            format!("{mode}:{slot_name}")
+        };
+        if trigger != AutoSwitchTrigger::UserConfigChanged
+            && !slot_key.is_empty()
+            && self.last_auto_switch_applied_slot == slot_key
+        {
+            return;
+        }
+        let Some((target_path, target_poster)) =
+            litewall_core::settings::evaluate_auto_switch(behavior, is_light, hour)
+        else {
+            self.last_auto_switch_applied_slot = slot_key;
+            return;
+        };
+        let target_path = target_path.to_string();
+        let mut target_poster = target_poster.to_string();
+        if !std::path::Path::new(&target_path).is_file() {
+            return;
+        }
+        let kind = infer_media_kind(&target_path);
+        if kind == "video"
+            && (target_poster.is_empty() || !std::path::Path::new(&target_poster).is_file())
+        {
+            target_poster = self.resolve_library_poster(&target_path);
+        }
+        if kind == "video"
+            && (target_poster.is_empty() || !std::path::Path::new(&target_poster).is_file())
+        {
+            return;
+        }
+        if kind != "video" && target_poster.is_empty() {
+            target_poster = target_path.clone();
+        }
+        self.last_auto_switch_applied_slot = slot_key;
+        let target_abs = Self::normalized_path_str(&target_path);
+        let already_matches = Self::normalized_path_str(&self.config.path)
+            .eq_ignore_ascii_case(&target_abs)
+            && self
+                .config
+                .assignments
+                .iter()
+                .all(|a| Self::normalized_path_str(&a.path).eq_ignore_ascii_case(&target_abs));
+        if already_matches {
+            return;
+        }
+        self.in_auto_switch = true;
+        if self.config.monitor_mode == "per-monitor" && self.config.assignments.len() > 1 {
+            let mut next_assignments = self.config.assignments.clone();
+            for assignment in &mut next_assignments {
+                assignment.path = target_path.clone();
+                assignment.poster = target_poster.clone();
+                assignment.playlist.clear();
+                assignment.playlist_index = 0;
+            }
+            let mut assign = Command::default();
+            assign.verb = "assign".into();
+            assign.assignments = next_assignments;
+            assign.monitor_mode = self.config.monitor_mode.clone();
+            let _ = self.execute_inner(assign, None);
+        } else {
+            let mut command = Command::default();
+            command.verb = match kind {
+                "gif" => "set-gif",
+                "image" => "set-image",
+                _ => "set-video",
+            }
+            .into();
+            command.path = target_path;
+            command.poster = target_poster;
+            command.fit = self.config.fit.clone();
+            command.monitor_mode = self.config.monitor_mode.clone();
+            command.output = String::new();
+            command.settings = self.config.settings.clone();
+            let _ = self.execute_inner(command, None);
+        }
+        self.in_auto_switch = false;
     }
 
     fn notify_ui(&mut self) {
@@ -455,7 +819,8 @@ impl Controller {
     }
 
     fn global_mask(&self) -> u32 {
-        self.policy.gates & !(FULLSCREEN | DESKTOP_COVERED | INVALID_HOST | FOCUSED_APP | SAVER)
+        self.policy.gates
+            & !(FULLSCREEN | DESKTOP_COVERED | INVALID_HOST | FOCUSED_APP | SAVER | APP_RULE)
     }
 
     fn foreground_app_focused(&self, foreground: HWND) -> bool {
@@ -510,7 +875,12 @@ impl Controller {
         let own_pid = unsafe { GetCurrentProcessId() };
         let app_focused = self.foreground_app_focused(foreground);
         let conserving = self.conserving();
+        let fg_exe = foreground_process_name(foreground).unwrap_or_default();
+        self.foreground_app = fg_exe.clone();
+        let exclusive_fs = exclusive_d3d_fullscreen_active();
+        let multi_target = self.targets.len() > 1;
         let mut any_fullscreen = false;
+        let mut any_app_rule = false;
         let mut unblock_occlusion = false;
         let mut became_visible = false;
         let mut releases = Vec::new();
@@ -521,14 +891,21 @@ impl Controller {
                 continue;
             }
             let observation = observe_foreground(foreground, target.mapping.bounds_rect(), own_pid);
-            let full = observation.inhibits();
+            let full = observation.inhibits() || (exclusive_fs && (!multi_target || observation.valid));
             any_fullscreen |= full;
+            let app_rule = !fg_exe.is_empty()
+                && litewall_core::settings::matches_pause_app(
+                    &target.assignment.settings.behavior.pause_apps,
+                    &fg_exe,
+                );
+            any_app_rule |= app_rule;
             let decision = output_policy(
                 &target.assignment.settings.behavior,
                 &litewall_core::output_policy::PolicyObservation {
                     fullscreen: full,
                     focused: app_focused,
                     conserving,
+                    app_rule,
                 },
             );
             let target = &mut self.targets[index];
@@ -573,6 +950,7 @@ impl Controller {
                 }
             }
         }
+        self.paused_by_app_rule = any_app_rule;
         if let Some(media) = &self.media {
             media.set_fullscreen_active(any_fullscreen);
             if unblock_occlusion {
@@ -956,14 +1334,27 @@ impl Controller {
     }
 
     fn start_domain(&mut self) -> Result<()> {
+        self.start_domain_with_options(None, true)
+    }
+
+    fn start_domain_with_options(
+        &mut self,
+        pre_probed: Option<Topology>,
+        restore_untargeted: bool,
+    ) -> Result<()> {
         self.stop_domain();
         if self.policy.has(policy::RESOURCE_PRESSURE) {
             self.enter_resource_fallback("system low-memory state; static poster required");
+            self.attach_tray();
+            self.sync_hotkeys();
             return Ok(());
         }
         self.assignment_epoch += 1;
         self.topology_id += 1;
-        self.topology = inspect_topology(true);
+        self.topology = match pre_probed {
+            Some(topology) => topology,
+            None => inspect_topology(true),
+        };
         startup_trace().mark(Stage::Mapping);
         if !self.topology.qualified() || self.topology.outputs.is_empty() {
             let reason = if self.topology.reason.is_empty() {
@@ -972,13 +1363,21 @@ impl Controller {
                 self.topology.reason.clone()
             };
             self.fallback_internal(&reason);
-            let _ = self.schedule_auto_recovery("Waiting for desktop host", &reason);
+            self.attach_tray();
+            self.sync_hotkeys();
+            let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
             return Ok(());
         }
-        let _ = wallpaper::restore_managed_wallpapers(
-            &self.config.output,
-            self.config.output.is_empty(),
-        );
+        let outputs_snapshot = self.topology.outputs.clone();
+        if heal_config_assignments(&mut self.config, &outputs_snapshot) {
+            self.persist_config();
+        }
+        if restore_untargeted {
+            let _ = wallpaper::restore_managed_wallpapers(
+                &self.config.output,
+                self.config.output.is_empty(),
+            );
+        }
         let resolved = resolve_outputs(&self.config, &self.topology.outputs);
         self.unresolved_outputs = resolved.unresolved.clone();
         let global = self.global_mask();
@@ -1089,7 +1488,9 @@ impl Controller {
                 format!("targeted poster/host attachment: {}", failures.join("; "))
             };
             self.fallback_internal(&reason);
-            let _ = self.schedule_auto_recovery("Waiting for desktop host", &reason);
+            self.attach_tray();
+            self.sync_hotkeys();
+            let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
             return Ok(());
         }
         let shell = hr(
@@ -1133,6 +1534,7 @@ impl Controller {
                 continue;
             }
             let mut asset = self.config.clone();
+            asset.kind = infer_media_kind(&target.assignment.path).into();
             asset.assignments.clear();
             asset.path = target.assignment.path.clone();
             asset.poster = target.assignment.poster.clone();
@@ -1167,6 +1569,7 @@ impl Controller {
                 self.recovery_reason.clear();
                 self.publish_policy(false);
                 self.attach_tray();
+                self.sync_hotkeys();
                 self.load_rotations();
                 self.notify_ui();
                 Ok(())
@@ -1179,6 +1582,8 @@ impl Controller {
                     self.fallback_internal(&reason);
                     let _ = self.schedule_auto_recovery("Automatic playback recovery", &reason);
                 }
+                self.attach_tray();
+                self.sync_hotkeys();
                 Ok(())
             }
         }
@@ -1293,6 +1698,16 @@ impl Controller {
             || lower.contains("contains no frames")
     }
 
+    fn fast_host_wait_delay(attempt: u32) -> Duration {
+        let ms = match attempt {
+            0 => 50,
+            1 => 100,
+            2 => 200,
+            _ => 500,
+        };
+        Duration::from_millis(ms)
+    }
+
     fn auto_recovery_delay(attempt: u32) -> Duration {
         let ms = match attempt {
             0 => 250,
@@ -1317,7 +1732,20 @@ impl Controller {
                 })
     }
 
+    fn schedule_fast_host_recovery(&mut self, prefix: &str, reason: &str) -> bool {
+        self.schedule_recovery_with(prefix, reason, Self::fast_host_wait_delay)
+    }
+
     fn schedule_auto_recovery(&mut self, prefix: &str, reason: &str) -> bool {
+        self.schedule_recovery_with(prefix, reason, Self::auto_recovery_delay)
+    }
+
+    fn schedule_recovery_with(
+        &mut self,
+        prefix: &str,
+        reason: &str,
+        backoff: fn(u32) -> Duration,
+    ) -> bool {
         if Self::is_resource_pressure_reason(reason) {
             self.enter_resource_fallback(reason);
             return true;
@@ -1334,7 +1762,7 @@ impl Controller {
             let attempt = self.recovery_attempts;
             self.recovery_attempts = self.recovery_attempts.saturating_add(1);
             self.recovery_count += 1;
-            let delay = Self::auto_recovery_delay(attempt);
+            let delay = backoff(attempt);
             self.request_rebuild_after(&format!("{prefix}: {reason}"), delay);
         }
         true
@@ -1562,14 +1990,25 @@ impl Controller {
         }
     }
 
-    fn active_assignments(&self) -> Vec<OutputAssignment> {
+    fn active_assignments(&self, outputs: &[OutputMapping]) -> Vec<OutputAssignment> {
         if !self.config.assignments.is_empty() {
-            return self.config.assignments.clone();
+            let mut copy = self.config.clone();
+            heal_config_assignments(&mut copy, outputs);
+            return copy.assignments;
         }
-        self.targets
-            .iter()
-            .map(|target| self.config.assignment(&target.mapping.monitor))
-            .collect()
+        if !self.targets.is_empty() {
+            return self
+                .targets
+                .iter()
+                .map(|target| {
+                    let mut assignment = target.assignment.clone();
+                    assignment.monitor = target.mapping.monitor.clone();
+                    assignment.identity = target.mapping.stable_identity.clone();
+                    assignment
+                })
+                .collect();
+        }
+        Vec::new()
     }
 
     fn select_playlist_item(
@@ -1620,6 +2059,11 @@ impl Controller {
             "Existing local assignment video",
         )?;
         assignment.path = source.to_string_lossy().to_string();
+        if assignment.poster.is_empty() && infer_media_kind(&assignment.path) != "video" {
+            imaging::validate_image(&source)?;
+            assignment.poster = assignment.path.clone();
+            return Ok(assignment);
+        }
         let poster_source = paths::absolute(std::path::Path::new(&assignment.poster))?;
         imaging::validate_image(&poster_source)?;
         let poster_dir = paths::poster_directory()?;
@@ -1731,8 +2175,10 @@ impl Controller {
         if command.fix_fit {
             let _ = wallpaper::set_wallpaper_fit_fill();
         }
-        if command.verb == "set-video"
-            && !command.output.is_empty()
+        if matches!(
+            command.verb.as_str(),
+            "set-video" | "set-gif" | "set-image"
+        ) && !command.output.is_empty()
             && self.config.kind == "none"
             && self.directory.join("config.json").is_file()
         {
@@ -1749,12 +2195,46 @@ impl Controller {
                     !command.assignments.is_empty() && command.assignments.len() <= 8,
                     "Assignment bound",
                 )?;
+                let previous_poster = self.config.poster.clone();
+                let outputs = self.ensure_topology_outputs();
+                let (resolved_target, _) =
+                    self.resolve_command_target(&outputs, &command.output, &command.identity);
                 let mut next = self.config.clone();
-                next.kind = "video".into();
                 next.output.clear();
                 next.assignments.clear();
                 for assignment in command.assignments {
-                    next.assignments.push(self.validate_assignment(assignment)?);
+                    let mut validated = self.validate_assignment(assignment)?;
+                    let (mon, id) =
+                        self.resolve_command_target(&outputs, &validated.monitor, &validated.identity);
+                    if !mon.is_empty() {
+                        validated.monitor = mon;
+                    }
+                    if !id.is_empty() {
+                        validated.identity = id;
+                    }
+                    merge_assignment_resolved(&mut next.assignments, validated, &outputs);
+                }
+                require(
+                    !next.assignments.is_empty() && next.assignments.len() <= 8,
+                    "Assignment bound",
+                )?;
+                let authoritative_behavior = next
+                    .assignments
+                    .iter()
+                    .find(|a| {
+                        !resolved_target.is_empty() && a.monitor == resolved_target
+                    })
+                    .or_else(|| next.assignments.first())
+                    .map(|a| a.settings.behavior.clone());
+                if let Some(ref auth_b) = authoritative_behavior {
+                    for assignment in &mut next.assignments {
+                        sync_global_behavior(&mut assignment.settings.behavior, auth_b);
+                    }
+                }
+                if next.assignments.len() == 1 {
+                    next.settings = next.assignments[0].settings.clone();
+                } else if let Some(ref auth_b) = authoritative_behavior {
+                    sync_global_behavior(&mut next.settings.behavior, auth_b);
                 }
                 self.rotations.retain(|monitor, rotation| {
                     next.assignments.iter().any(|assignment| {
@@ -1767,6 +2247,7 @@ impl Controller {
                     .first()
                     .cloned()
                     .ok_or_else(|| Error::new("Assignment bound"))?;
+                next.kind = infer_media_kind(&first.path).into();
                 next.path = first.path;
                 next.poster = first.poster;
                 next.fit = first.fit;
@@ -1780,6 +2261,9 @@ impl Controller {
                 self.recovery_attempts = 0;
                 self.config = next;
                 self.persist_config();
+                self.sync_hotkeys();
+                self.record_manual_auto_switch_slot();
+                self.retire_previous_poster(&previous_poster);
                 self.generations.media_changed();
                 self.session_snapshot(true);
                 self.publish_policy(true);
@@ -1788,37 +2272,92 @@ impl Controller {
                 self.persist_status();
                 Ok(self.snapshot(false))
             }
-            "set-video" if !command.output.is_empty() && self.config.kind == "video" => {
-                let mut assignments = self.active_assignments();
-                let mut assignment = OutputAssignment::default();
-                assignment.monitor = command.output.clone();
-                assignment.identity = command.identity.clone();
-                assignment.path = command.path.clone();
-                assignment.poster = command.poster.clone();
-                assignment.fit = command.fit.clone();
-                assignment.settings = command.settings.clone();
-                litewall_core::output_selection::merge_assignment(&mut assignments, assignment);
-                require(assignments.len() <= 8, "Output assignment bound")?;
-                let mut assign = Command::default();
-                assign.verb = "assign".into();
-                assign.output = command.output;
-                assign.assignments = assignments;
-                assign.monitor_mode = command.monitor_mode;
-                self.execute_inner(assign, None)
+            "set-video" | "set-gif" | "set-image" => {
+                let outputs = self.ensure_topology_outputs();
+                self.heal_current_config(&outputs);
+                let monitor_mode = if !command.monitor_mode.is_empty() {
+                    command.monitor_mode.as_str()
+                } else {
+                    self.config.monitor_mode.as_str()
+                };
+                let per_monitor = monitor_mode == "per-monitor";
+                if !command.output.is_empty()
+                    && per_monitor
+                    && matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+                {
+                    let (resolved_monitor, resolved_identity) =
+                        self.resolve_command_target(&outputs, &command.output, &command.identity);
+                    let mut assignments = self.active_assignments(&outputs);
+                    for existing in &mut assignments {
+                        sync_global_behavior(
+                            &mut existing.settings.behavior,
+                            &command.settings.behavior,
+                        );
+                    }
+                    let mut assignment = OutputAssignment::default();
+                    assignment.monitor = if resolved_monitor.is_empty() {
+                        command.output.clone()
+                    } else {
+                        resolved_monitor
+                    };
+                    assignment.identity = if resolved_identity.is_empty() {
+                        command.identity.clone()
+                    } else {
+                        resolved_identity
+                    };
+                    assignment.path = command.path.clone();
+                    assignment.poster = if command.verb != "set-video" && command.poster.is_empty()
+                    {
+                        command.path.clone()
+                    } else {
+                        command.poster.clone()
+                    };
+                    assignment.fit = command.fit.clone();
+                    assignment.settings = command.settings.clone();
+                    merge_assignment_resolved(&mut assignments, assignment, &outputs);
+                    require(assignments.len() <= 8, "Output assignment bound")?;
+                    let mut assign = Command::default();
+                    assign.verb = "assign".into();
+                    assign.output = command.output;
+                    assign.identity = command.identity;
+                    assign.assignments = assignments;
+                    assign.monitor_mode = command.monitor_mode;
+                    return self.execute_inner(assign, None);
+                }
+                let mut cmd = command;
+                if !per_monitor {
+                    cmd.output.clear();
+                    cmd.identity.clear();
+                }
+                self.execute_selection(&cmd, false)?;
+                Ok(self.snapshot(false))
             }
             "fit" => {
-                self.config.fit = command.fit.clone();
+                let outputs = self.ensure_topology_outputs();
+                self.heal_current_config(&outputs);
+                let (resolved_monitor, _) =
+                    self.resolve_command_target(&outputs, &command.output, &command.identity);
+                let broadcast =
+                    command.output.is_empty() || self.config.monitor_mode != "per-monitor";
+                let matches_monitor = |monitor: &str| -> bool {
+                    broadcast
+                        || monitor == command.output
+                        || (!resolved_monitor.is_empty() && monitor == resolved_monitor)
+                };
+                if broadcast || self.config.assignments.len() <= 1 || self.targets.len() <= 1 {
+                    self.config.fit = command.fit.clone();
+                }
                 let mut target_id = None;
                 for t in &mut self.targets {
-                    if command.output.is_empty() || command.output == t.mapping.monitor {
+                    if matches_monitor(&t.mapping.monitor) {
                         t.assignment.fit = command.fit.clone();
-                        if !command.output.is_empty() {
+                        if !broadcast {
                             target_id = Some(t.media.identity);
                         }
                     }
                 }
                 for assignment in &mut self.config.assignments {
-                    if command.output.is_empty() || command.output == assignment.monitor {
+                    if matches_monitor(&assignment.monitor) {
                         assignment.fit = command.fit.clone();
                     }
                 }
@@ -1833,18 +2372,28 @@ impl Controller {
                 self.config.monitor_mode = command.monitor_mode.clone();
                 self.persist_config();
                 if self.config.active && !self.config.path.is_empty() {
-                    if let Some(media) = &self.media {
-                        if self.config.monitor_mode == "span" {
-                            let crops = self.compute_span_crops();
-                            media.set_span_crops(crops);
-                        } else if self.config.monitor_mode == "duplicate" {
-                            let cleared: Vec<_> = self
-                                .targets
-                                .iter()
-                                .filter(|t| t.dynamic)
-                                .map(|t| (t.media.identity, None))
-                                .collect();
-                            media.set_span_crops(cleared);
+                    let all_same_media = self.targets.len() == self.topology.outputs.len().min(8)
+                        && !self.targets.is_empty()
+                        && self
+                            .targets
+                            .iter()
+                            .all(|t| t.dynamic && t.assignment.path == self.config.path);
+                    if matches!(self.config.monitor_mode.as_str(), "span" | "duplicate")
+                        && all_same_media
+                    {
+                        if let Some(media) = &self.media {
+                            if self.config.monitor_mode == "span" {
+                                let crops = self.compute_span_crops();
+                                media.set_span_crops(crops);
+                            } else {
+                                let cleared: Vec<_> = self
+                                    .targets
+                                    .iter()
+                                    .filter(|t| t.dynamic)
+                                    .map(|t| (t.media.identity, None))
+                                    .collect();
+                                media.set_span_crops(cleared);
+                            }
                         } else {
                             self.start_domain()?;
                         }
@@ -1856,24 +2405,94 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "settings" => {
-                if !command.output.is_empty() && self.config.assignments.is_empty() {
-                    self.config.assignments = self.active_assignments();
+                let outputs = self.ensure_topology_outputs();
+                self.heal_current_config(&outputs);
+                let prev_auto = {
+                    let sig = auto_switch_signature(&self.config.settings.behavior);
+                    (
+                        sig.0.to_string(),
+                        sig.1.to_string(),
+                        sig.2.to_string(),
+                        sig.3.to_string(),
+                        sig.4.to_string(),
+                        sig.5,
+                        sig.6,
+                    )
+                };
+                let (resolved_monitor, _) =
+                    self.resolve_command_target(&outputs, &command.output, &command.identity);
+                if !command.output.is_empty()
+                    && self.config.assignments.is_empty()
+                    && self.config.monitor_mode == "per-monitor"
+                    && self.targets.len() > 1
+                {
+                    self.config.assignments = self.active_assignments(&outputs);
                 }
+                let broadcast =
+                    command.output.is_empty() || self.config.monitor_mode != "per-monitor";
+                let matches_monitor = |monitor: &str| -> bool {
+                    broadcast
+                        || monitor == command.output
+                        || (!resolved_monitor.is_empty() && monitor == resolved_monitor)
+                };
                 if !self.config.assignments.is_empty() {
                     for assignment in &mut self.config.assignments {
-                        if command.output.is_empty() || command.output == assignment.monitor {
+                        if matches_monitor(&assignment.monitor) {
                             assignment.settings = command.settings.clone();
+                        } else {
+                            sync_global_behavior(
+                                &mut assignment.settings.behavior,
+                                &command.settings.behavior,
+                            );
                         }
                     }
-                    if command.output.is_empty() || self.config.assignments.len() == 1 {
+                    if broadcast || self.config.assignments.len() <= 1 || self.targets.len() <= 1
+                    {
                         self.config.settings = command.settings.clone();
+                    } else {
+                        sync_global_behavior(
+                            &mut self.config.settings.behavior,
+                            &command.settings.behavior,
+                        );
                     }
                 } else {
                     self.config.settings = command.settings.clone();
                 }
+                for target in &mut self.targets {
+                    if matches_monitor(&target.mapping.monitor) {
+                        target.assignment.settings = command.settings.clone();
+                    } else {
+                        sync_global_behavior(
+                            &mut target.assignment.settings.behavior,
+                            &command.settings.behavior,
+                        );
+                    }
+                }
                 self.persist_config();
+                self.sync_hotkeys();
+                if self.config.settings.behavior.auto_switch_mode == "off" {
+                    self.auto_switch_slot.clear();
+                    self.last_auto_switch_applied_slot.clear();
+                } else {
+                    let next_auto = {
+                        let sig = auto_switch_signature(&self.config.settings.behavior);
+                        (
+                            sig.0.to_string(),
+                            sig.1.to_string(),
+                            sig.2.to_string(),
+                            sig.3.to_string(),
+                            sig.4.to_string(),
+                            sig.5,
+                            sig.6,
+                        )
+                    };
+                    if next_auto != prev_auto {
+                        self.service_auto_switch(AutoSwitchTrigger::UserConfigChanged);
+                    }
+                }
                 self.power_policy();
                 self.publish_policy(true);
+                self.persist_status();
                 Ok(self.snapshot(false))
             }
             "status" => Ok(self.snapshot(false)),
@@ -1949,11 +2568,6 @@ impl Controller {
                 let _ = fileio::write_json(&self.directory.join("last-status.json"), &value);
                 Ok(value)
             }
-            "set-video" | "set-image" | "set-gif" => {
-                let restore = false;
-                self.execute_selection(&command, restore)?;
-                Ok(self.snapshot(false))
-            }
             "start" | "autostart" => {
                 let candidate = match restored {
                     Some(config) => config.clone(),
@@ -1973,14 +2587,32 @@ impl Controller {
                 self.rebuild_at = None;
                 self.recovery_attempts = 0;
                 self.config = candidate;
+                let topology = inspect_topology(true);
+                if self.heal_current_config(&topology.outputs) {
+                    self.persist_config();
+                }
+                self.apply_startup_auto_switch();
                 self.generations.media_changed();
                 self.generations.host += 1;
                 self.generations.graphics += 1;
                 self.session_snapshot(true);
-                self.start_domain()?;
+                self.start_domain_with_options(Some(topology), false)?;
                 self.record_recent();
                 self.persist_status();
                 Ok(self.snapshot(false))
+            }
+            "hotkey" => {
+                let action = HotkeyAction::from_name(&command.path)
+                    .or_else(|| HotkeyAction::from_id(command.direction.max(0) as usize));
+                if let Some(action) = action {
+                    self.handle_hotkey_action(action);
+                    Ok(self.snapshot(false))
+                } else {
+                    Err(Error::new(format!(
+                        "unknown hotkey action (direction={}, path={})",
+                        command.direction, command.path
+                    )))
+                }
             }
             "playlist" | "next" | "previous" => {
                 self.execute_rotation(&command)?;
@@ -2004,7 +2636,16 @@ impl Controller {
         } else {
             command.monitor_mode.clone()
         };
-        candidate.output = command.output.clone();
+        let outputs = self.ensure_topology_outputs();
+        let (resolved_monitor, _) =
+            self.resolve_command_target(&outputs, &command.output, &command.identity);
+        candidate.output = if candidate.monitor_mode != "per-monitor" || command.output.is_empty() {
+            String::new()
+        } else if !resolved_monitor.is_empty() {
+            resolved_monitor
+        } else {
+            command.output.clone()
+        };
         candidate.settings = command.settings.clone();
         let absolute = paths::absolute(std::path::Path::new(&command.path))?;
         require(
@@ -2045,6 +2686,8 @@ impl Controller {
         candidate.active = true;
         self.config = candidate;
         self.persist_config();
+        self.sync_hotkeys();
+        self.record_manual_auto_switch_slot();
         self.retire_previous_poster(&previous_poster);
         self.session_snapshot(true);
         self.publish_policy(false);
@@ -2084,14 +2727,21 @@ impl Controller {
     }
 
     fn execute_rotation(&mut self, command: &Command) -> Result<()> {
-        let mut assignments = self.active_assignments();
+        let outputs = self.ensure_topology_outputs();
+        self.heal_current_config(&outputs);
+        let (resolved_monitor, _) =
+            self.resolve_command_target(&outputs, &command.output, &command.identity);
+        let mut assignments = self.active_assignments(&outputs);
         require(
             !assignments.is_empty(),
             "Apply a wallpaper before starting a playlist",
         )?;
         let lists = playlists::load_playlists()?;
         for assignment in &mut assignments {
-            if !command.output.is_empty() && command.output != assignment.monitor {
+            if !command.output.is_empty()
+                && command.output != assignment.monitor
+                && (resolved_monitor.is_empty() || resolved_monitor != assignment.monitor)
+            {
                 continue;
             }
             if command.verb == "playlist" {
@@ -2437,6 +3087,11 @@ impl Controller {
             .set("fps_cap", f64::from(self.config.settings.fps_cap))
             .set("audio_muted", audio_muted)
             .set("audio_volume", f64::from(self.config.settings.audio.volume))
+            .set("hotkeys_registered", self.hotkeys.active_count() as f64)
+            .set("hotkeys", self.hotkeys.json())
+            .set("foreground_app", self.foreground_app.clone())
+            .set("paused_by_app_rule", self.paused_by_app_rule)
+            .set("auto_switch_active_slot", self.auto_switch_slot.clone())
             .set("shipping_single_monitor_guard", false)
             .set("guarded_multimonitor_beta", true)
             .set("output_limit", 8)
@@ -2622,6 +3277,7 @@ impl Controller {
             }
             self.service_coverage();
             self.service_rotations();
+            self.service_auto_switch(AutoSwitchTrigger::Periodic);
             if self
                 .run_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -2664,6 +3320,9 @@ impl Controller {
             }
             if let Some(rotation) = self.rotation_deadline() {
                 deadline = Some(deadline.map_or(rotation, |value| value.min(rotation)));
+            }
+            if let Some(auto_switch) = self.auto_switch_deadline() {
+                deadline = Some(deadline.map_or(auto_switch, |value| value.min(auto_switch)));
             }
             if let Some(rebuild) = self.rebuild_at {
                 deadline = Some(deadline.map_or(rebuild, |value| value.min(rebuild)));
@@ -2890,10 +3549,11 @@ impl Controller {
                         .as_ref()
                         .map(|m| m.audio_muted_effective())
                         .unwrap_or(self.config.settings.audio.muted);
-                    let action = self.tray.menu(
+                    let action = self.tray.menu_with_hotkeys(
                         self.policy.has(PAUSED),
                         muted,
                         !self.rotations.is_empty(),
+                        self.hotkeys.active_count() > 0,
                     );
                     if action != 0 {
                         self.tray_action(action);
@@ -2902,6 +3562,14 @@ impl Controller {
             }
             QueuedMsg::TrayCommand { id } => {
                 self.tray_action(id);
+            }
+            QueuedMsg::Hotkey { id } => {
+                if let Some(action) = HotkeyAction::from_id(id.max(0) as usize) {
+                    self.handle_hotkey_action(action);
+                }
+            }
+            QueuedMsg::ThemeChanged => {
+                self.service_auto_switch(AutoSwitchTrigger::SystemEvent);
             }
             QueuedMsg::Power(pwr) => match pwr {
                 QueuedPower::Suspend => {
@@ -2919,6 +3587,7 @@ impl Controller {
                         media.presentation_changed();
                     }
                     self.ensure_hosts_attached();
+                    self.service_auto_switch(AutoSwitchTrigger::SystemEvent);
                 }
                 QueuedPower::Setting { guid, value } => {
                     let mut display_restored = false;
@@ -2927,8 +3596,7 @@ impl Controller {
                         display_restored = value != 0;
                     } else if guid == GUID_POWER_SAVING_STATUS {
                         self.saver_active = value != 0;
-                    } else if guid == energy_saver_guid() {
-                        self.energy_saver_active = value != 0;
+                        self.energy_saver_active = self.saver_active;
                     } else if guid == GUID_ACDC_POWER_SOURCE {
                         self.ac_dc = value as u8;
                     }
@@ -3024,6 +3692,7 @@ impl Drop for Controller {
             box_q.msgs.clear();
             box_q.events.clear();
         }
+        self.hotkeys.unregister();
         self.tray.remove();
         self.policy.set(STOPPING, true);
         self.stop_domain();
@@ -3086,6 +3755,28 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         } else {
             None
         }
+    } else if message == WM_HOTKEY_MSG {
+        Some(QueuedMsg::Hotkey { id: w.0 as i32 })
+    } else if message == 0x001E {
+        // WM_TIMECHANGE: re-evaluate schedule slot immediately on clock/timezone changes.
+        Some(QueuedMsg::ThemeChanged)
+    } else if message == WM_SETTINGCHANGE {
+        let is_theme = if l.0 == 0 {
+            true
+        } else if (l.0 as usize) > 0x10000 {
+            let mut len = 0usize;
+            let ptr = l.0 as *const u16;
+            unsafe {
+                while len < 64 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                text.eq_ignore_ascii_case("ImmersiveColorSet")
+            }
+        } else {
+            false
+        };
+        is_theme.then_some(QueuedMsg::ThemeChanged)
     } else if message == WM_POWERBROADCAST {
         let power = match w.0 as u32 {
             PBT_APMSUSPEND => Some(QueuedPower::Suspend),
@@ -3375,5 +4066,53 @@ mod tests {
         assert!(!Controller::is_terminal_media_reason(
             "bounded loop seek HRESULT=3221225477"
         ));
+    }
+
+    #[test]
+    fn auto_switch_slot_name_handles_off_theme_and_wraparound_schedules() {
+        let mut behavior = litewall_core::settings::BehaviorSettings::default();
+        assert_eq!(Controller::auto_switch_slot_name(&behavior, true, 12), "");
+
+        behavior.auto_switch_mode = "theme".into();
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, true, 12),
+            "light"
+        );
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, false, 12),
+            "dark"
+        );
+
+        behavior.auto_switch_mode = "schedule".into();
+        behavior.day_hour = 7;
+        behavior.night_hour = 19;
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, false, 7),
+            "day"
+        );
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, true, 19),
+            "night"
+        );
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, true, 3),
+            "night"
+        );
+
+        // Wrap-around window (e.g. Day starts 20:00, Night starts 06:00)
+        behavior.day_hour = 20;
+        behavior.night_hour = 6;
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, false, 22),
+            "day"
+        );
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, true, 2),
+            "day"
+        );
+        assert_eq!(
+            Controller::auto_switch_slot_name(&behavior, true, 10),
+            "night"
+        );
     }
 }

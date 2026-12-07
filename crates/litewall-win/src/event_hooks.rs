@@ -38,62 +38,30 @@ pub const CONTROLLER_VISIBILITY_HOOKS: [HookRange; 2] = [
     },
 ];
 
-pub const BETA_SESSION_HOOKS: [HookRange; 14] = [
+pub const BETA_SESSION_HOOKS: [HookRange; 6] = [
     HookRange {
         first: EVENT_SYSTEM_FOREGROUND,
         last: EVENT_SYSTEM_FOREGROUND,
     },
     HookRange {
+        first: EVENT_SYSTEM_MOVESIZESTART,
+        last: EVENT_SYSTEM_MOVESIZEEND,
+    },
+    HookRange {
+        first: EVENT_SYSTEM_MINIMIZESTART,
+        last: EVENT_SYSTEM_MINIMIZEEND,
+    },
+    HookRange {
         first: EVENT_OBJECT_CREATE,
-        last: EVENT_OBJECT_CREATE,
-    },
-    HookRange {
-        first: EVENT_OBJECT_DESTROY,
-        last: EVENT_OBJECT_DESTROY,
-    },
-    HookRange {
-        first: EVENT_OBJECT_SHOW,
-        last: EVENT_OBJECT_SHOW,
-    },
-    HookRange {
-        first: EVENT_OBJECT_HIDE,
-        last: EVENT_OBJECT_HIDE,
-    },
-    HookRange {
-        first: EVENT_OBJECT_LOCATIONCHANGE,
-        last: EVENT_OBJECT_LOCATIONCHANGE,
-    },
-    HookRange {
-        first: EVENT_OBJECT_REORDER,
         last: EVENT_OBJECT_REORDER,
     },
     HookRange {
         first: EVENT_OBJECT_STATECHANGE,
-        last: EVENT_OBJECT_STATECHANGE,
+        last: EVENT_OBJECT_LOCATIONCHANGE,
     },
     HookRange {
         first: EVENT_OBJECT_CLOAKED,
-        last: EVENT_OBJECT_CLOAKED,
-    },
-    HookRange {
-        first: EVENT_OBJECT_UNCLOAKED,
         last: EVENT_OBJECT_UNCLOAKED,
-    },
-    HookRange {
-        first: EVENT_SYSTEM_MINIMIZESTART,
-        last: EVENT_SYSTEM_MINIMIZESTART,
-    },
-    HookRange {
-        first: EVENT_SYSTEM_MINIMIZEEND,
-        last: EVENT_SYSTEM_MINIMIZEEND,
-    },
-    HookRange {
-        first: EVENT_SYSTEM_MOVESIZESTART,
-        last: EVENT_SYSTEM_MOVESIZESTART,
-    },
-    HookRange {
-        first: EVENT_SYSTEM_MOVESIZEEND,
-        last: EVENT_SYSTEM_MOVESIZEEND,
     },
 ];
 

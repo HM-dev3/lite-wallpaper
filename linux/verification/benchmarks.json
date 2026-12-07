@@ -1,0 +1,93 @@
+{
+  "target_startup_threshold_ms": 700.0,
+  "runtime_cold_autostart": {
+    "runs_ms": [
+      132.2,
+      37.44,
+      37.52,
+      34.73,
+      35.27
+    ],
+    "min_ms": 34.73,
+    "median_ms": 37.44,
+    "max_ms": 132.2
+  },
+  "runtime_internal_startup": {
+    "runs_ms": [
+      123.0,
+      33.3,
+      33.6,
+      31.2,
+      29.5
+    ],
+    "min_ms": 29.5,
+    "median_ms": 33.3,
+    "max_ms": 123.0
+  },
+  "ipc_status": {
+    "runs_ms": [
+      13.41,
+      40.55,
+      40.37,
+      40.5,
+      40.38
+    ],
+    "min_ms": 13.41,
+    "median_ms": 40.38,
+    "max_ms": 40.55
+  },
+  "ipc_pause": {
+    "runs_ms": [
+      46.67,
+      48.52,
+      51.1,
+      46.21,
+      46.22
+    ],
+    "min_ms": 46.21,
+    "median_ms": 46.67,
+    "max_ms": 51.1
+  },
+  "ipc_resume": {
+    "runs_ms": [
+      86.46,
+      85.99,
+      90.2,
+      85.2,
+      86.04
+    ],
+    "min_ms": 85.2,
+    "median_ms": 86.04,
+    "max_ms": 90.2
+  },
+  "ui_cold_render_preview": {
+    "runs_ms": [
+      88.51,
+      75.91,
+      71.86,
+      75.45,
+      69.45
+    ],
+    "min_ms": 69.45,
+    "median_ms": 75.45,
+    "max_ms": 88.51
+  },
+  "ui_live_x11_first_frame": {
+    "runs_ms": [
+      29.4,
+      27.2,
+      28.0,
+      27.4,
+      27.2
+    ],
+    "min_ms": 27.2,
+    "median_ms": 27.4,
+    "max_ms": 29.4
+  },
+  "memory_rss_mb": {
+    "runtime_active": 4.58,
+    "runtime_paused": 4.67,
+    "ui_live": 39.21
+  },
+  "paused_idle_cpu_pct_3s": 0.0
+}

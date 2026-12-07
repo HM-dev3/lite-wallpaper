@@ -1,6 +1,6 @@
 use crate::json::Json;
 use crate::policy::{
-    DESKTOP_COVERED, DISPLAY_OFF, FOCUSED_APP, FULLSCREEN, LOCKED, PAUSED, REMOTE,
+    APP_RULE, DESKTOP_COVERED, DISPLAY_OFF, FOCUSED_APP, FULLSCREEN, LOCKED, PAUSED, REMOTE,
     RESOURCE_PRESSURE, SAVER, STOPPING, SUSPENDING,
 };
 
@@ -20,6 +20,9 @@ pub fn output_status(row: &Json, mask: u32, restoring: bool) -> &'static str {
     }
     if has(row, "policy_released") || mask & FULLSCREEN != 0 {
         return "Suspended: fullscreen / maximized";
+    }
+    if mask & APP_RULE != 0 {
+        return "Suspended: app rule";
     }
     if mask & FOCUSED_APP != 0 {
         return "Suspended: focused app";
@@ -74,21 +77,19 @@ pub fn format_control_error(mut message: String) -> String {
         let end = message[digits..]
             .find(|c: char| !c.is_ascii_digit())
             .map(|offset| digits + offset);
-        let prefix = message[..pos].to_string();
-        let mut suffix = match end {
-            Some(end) => message[end..].to_string(),
-            None => String::new(),
+        let prefix = message[..pos].trim_end();
+        let suffix = match end {
+            Some(end) => message[end..].trim_start(),
+            None => "",
         };
-        while suffix.starts_with(' ') {
-            suffix.remove(0);
-        }
-        let prefix = prefix.trim_end().to_string();
         *message = if !suffix.is_empty() {
             if prefix.is_empty() {
-                suffix
+                suffix.to_string()
             } else {
                 format!("{prefix}: {suffix}")
             }
+        } else if prefix.is_empty() {
+            generic_suffix.trim_start_matches('.').trim().to_string()
         } else {
             format!("{prefix}{generic_suffix}")
         };
@@ -98,6 +99,12 @@ pub fn format_control_error(mut message: String) -> String {
         " HRESULT=",
         ". Try again or choose another video.",
     );
+    strip(
+        &mut message,
+        "HRESULT=",
+        ". Try again or choose another video.",
+    );
     strip(&mut message, " Win32=", ".");
+    strip(&mut message, "Win32=", ".");
     message
 }

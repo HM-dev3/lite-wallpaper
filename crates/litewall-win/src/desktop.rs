@@ -9,7 +9,7 @@ use litewall_core::host::{choose_host_backend, host_qualified, HostBackend, Host
 use litewall_core::output_topology::{OutputCallback, OutputMapping};
 use litewall_core::startup_trace::{startup_trace, Stage};
 use litewall_core::{Error, Json, Result};
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     SetLastError, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WIN32_ERROR, WPARAM,
@@ -28,7 +28,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetWindowDpiAwarenessContext, PhysicalToLogicalPointForPerMonitorDPI,
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, GetClassNameW,
@@ -196,6 +196,24 @@ fn shell_birth(pid: u32) -> Option<u64> {
     Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
+struct DpiContextGuard(DPI_AWARENESS_CONTEXT);
+
+impl DpiContextGuard {
+    fn push(ctx: DPI_AWARENESS_CONTEXT) -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(ctx) })
+    }
+}
+
+impl Drop for DpiContextGuard {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
+
 fn executable_name(pid: u32) -> Option<String> {
     let process = unsafe {
         OpenProcess(
@@ -208,13 +226,30 @@ fn executable_name(pid: u32) -> Option<String> {
     }
     .ok()?;
     let process = crate::handles::OwnedHandle::new(process)?;
-    let mut image = vec![0u16; 32768];
-    let mut chars = image.len() as u32;
+    let mut stack = [0u16; 512];
+    let mut chars = stack.len() as u32;
     if unsafe {
         QueryFullProcessImageNameW(
             process.get(),
             PROCESS_NAME_WIN32,
-            PWSTR(image.as_mut_ptr()),
+            PWSTR(stack.as_mut_ptr()),
+            &mut chars,
+        )
+    }
+    .is_ok()
+    {
+        return Some(String::from_utf16_lossy(&stack[..chars as usize]));
+    }
+    if crate::error::last_error() != 122 {
+        return None;
+    }
+    let mut heap = vec![0u16; 32768];
+    let mut chars = heap.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(
+            process.get(),
+            PROCESS_NAME_WIN32,
+            PWSTR(heap.as_mut_ptr()),
             &mut chars,
         )
     }
@@ -222,8 +257,34 @@ fn executable_name(pid: u32) -> Option<String> {
     {
         return None;
     }
-    image.truncate(chars as usize);
-    Some(String::from_utf16_lossy(&image))
+    Some(String::from_utf16_lossy(&heap[..chars as usize]))
+}
+
+/// Returns the lowercase executable basename (e.g. "valorant.exe") of a visible window.
+pub fn foreground_process_name(window: HWND) -> Option<String> {
+    if window.0.is_null() || !unsafe { IsWindow(Some(window)) }.as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    let full = executable_name(pid)?;
+    std::path::Path::new(&full)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+/// True when Windows reports an exclusive D3D fullscreen app (e.g. non-native game res).
+pub fn exclusive_d3d_fullscreen_active() -> bool {
+    matches!(
+        unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() },
+        Ok(windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN)
+    )
 }
 
 fn find_worker(shell: &Topology, raised: bool, icon_owner: HWND) -> Option<(HWND, u32, u32)> {
@@ -297,12 +358,14 @@ fn find_worker(shell: &Topology, raised: bool, icon_owner: HWND) -> Option<(HWND
                 && unsafe { GetWindowRect(window, &mut rect) }.is_ok()
                 && cover(shell.bounds, rect);
             if is_worker {
-                worker = window;
+                if worker.0.is_null() {
+                    worker = window;
+                }
                 classic_workers += 1;
             }
             current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
         }
-        if classic_workers != 1 {
+        if classic_workers == 0 {
             worker = HWND::default();
         }
     }
@@ -311,6 +374,7 @@ fn find_worker(shell: &Topology, raised: bool, icon_owner: HWND) -> Option<(HWND
 
 static PREPARED_HWND: AtomicIsize = AtomicIsize::new(0);
 static PREPARED_BIRTH: AtomicU64 = AtomicU64::new(0);
+static PREPARED_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
 pub fn inspect_topology(prepare_host: bool) -> Topology {
     let mut topology = Topology {
@@ -318,7 +382,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
         shell_pending: true,
         ..Default::default()
     };
-    let prior = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let _dpi_guard = DpiContextGuard::push(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut monitors = 0u32;
     unsafe {
         let _ = EnumDisplayMonitors(
@@ -334,11 +398,6 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     topology.bounds = Rect::new(x, y, x.saturating_add(width), y.saturating_add(height));
-    if !prior.0.is_null() {
-        unsafe {
-            SetThreadDpiAwarenessContext(prior);
-        }
-    }
     topology.build = crate::session::windows_build();
     topology.sdr = crate::mapping::all_active_sdr();
     let mut inventory = Inventory {
@@ -372,7 +431,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
         || topology.progman.0.is_null()
         || topology.defview.0.is_null()
     {
-        topology.shell_pending = inventory.progs <= 1 && inventory.views <= 1;
+        topology.shell_pending = inventory.progs <= 2 && inventory.views <= 2;
         topology.reason = "missing or ambiguous shell".into();
         return topology;
     }
@@ -429,6 +488,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     if !worker.0.is_null() {
         PREPARED_HWND.store(0, Ordering::Relaxed);
         PREPARED_BIRTH.store(0, Ordering::Relaxed);
+        PREPARED_ATTEMPTS.store(0, Ordering::Relaxed);
     }
     let can_prepare = if topology.raised {
         raised_workers == 0
@@ -438,14 +498,17 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
                 & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
                 == 0
     };
-    if worker.0.is_null()
-        && can_prepare
-        && prepare_host
-        && (PREPARED_HWND.load(Ordering::Relaxed) != topology.progman.0 as isize
-            || PREPARED_BIRTH.load(Ordering::Relaxed) != topology.birth)
-    {
+    let same_incarnation = PREPARED_HWND.load(Ordering::Relaxed) == topology.progman.0 as isize
+        && PREPARED_BIRTH.load(Ordering::Relaxed) == topology.birth;
+    let attempts = if same_incarnation {
+        PREPARED_ATTEMPTS.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    if worker.0.is_null() && can_prepare && prepare_host && attempts < 3 {
         PREPARED_HWND.store(topology.progman.0 as isize, Ordering::Relaxed);
         PREPARED_BIRTH.store(topology.birth, Ordering::Relaxed);
+        PREPARED_ATTEMPTS.store(attempts + 1, Ordering::Relaxed);
         unsafe {
             let _ = SendMessageTimeoutW(
                 topology.progman,
@@ -577,15 +640,15 @@ impl DesktopHost {
             Ok(p) if !p.0.is_null() => p,
             _ => return false,
         };
-        let prior = unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent)) };
+        let _dpi_guard = DpiContextGuard::push(unsafe { GetWindowDpiAwarenessContext(parent) });
         let physical = [
             POINT {
                 x: bounds.left,
                 y: bounds.top,
             },
             POINT {
-                x: bounds.right,
-                y: bounds.bottom,
+                x: bounds.right - 1,
+                y: bounds.bottom - 1,
             },
         ];
         let mut points = physical;
@@ -593,34 +656,39 @@ impl DesktopHost {
             PhysicalToLogicalPointForPerMonitorDPI(Some(parent), &mut points[0]).as_bool()
                 && PhysicalToLogicalPointForPerMonitorDPI(Some(parent), &mut points[1]).as_bool()
         } && {
+            unsafe { SetLastError(WIN32_ERROR(0)) };
             let result = unsafe {
                 windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut points)
             };
             result != 0 || crate::error::last_error() == 0
         };
-        if !converted {
-            points = physical;
-        }
-        let width = (points[1].x - points[0].x).max(1);
-        let height = (points[1].y - points[0].y).max(1);
-        let ok = unsafe {
+        let (x, y, width, height) = if converted {
+            (
+                points[0].x,
+                points[0].y,
+                (points[1].x - points[0].x + 1).max(1),
+                (points[1].y - points[0].y + 1).max(1),
+            )
+        } else {
+            (
+                bounds.left,
+                bounds.top,
+                (bounds.right - bounds.left).max(1),
+                (bounds.bottom - bounds.top).max(1),
+            )
+        };
+        unsafe {
             SetWindowPos(
                 self.hwnd,
                 None,
-                points[0].x,
-                points[0].y,
+                x,
+                y,
                 width,
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
         }
-        .is_ok();
-        if !prior.0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(prior);
-            }
-        }
-        ok
+        .is_ok()
     }
 
     pub fn release(&mut self) {
@@ -656,7 +724,6 @@ impl DesktopHost {
             topology.outputs.iter().any(|item| item == output),
             "current output mapping",
         )?;
-        self.identity = identity;
         let class = to_wide(HOST_CLASS);
         let window_class = WNDCLASSW {
             lpfnWndProc: Some(host_proc),
@@ -674,110 +741,121 @@ impl DesktopHost {
                 crate::error::last_error(),
             ));
         }
-        let prior = unsafe {
-            SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(topology.host_parent))
-        };
-        let physical = [
-            POINT {
-                x: output.bounds.left,
-                y: output.bounds.top,
-            },
-            POINT {
-                x: output.bounds.right,
-                y: output.bounds.bottom,
-            },
-        ];
-        let mut points = physical;
-        let converted = unsafe {
-            PhysicalToLogicalPointForPerMonitorDPI(Some(topology.host_parent), &mut points[0])
-                .as_bool()
-                && PhysicalToLogicalPointForPerMonitorDPI(
-                    Some(topology.host_parent),
-                    &mut points[1],
+        let window = {
+            let _dpi_guard =
+                DpiContextGuard::push(unsafe { GetWindowDpiAwarenessContext(topology.host_parent) });
+            let physical = [
+                POINT {
+                    x: output.bounds.left,
+                    y: output.bounds.top,
+                },
+                POINT {
+                    x: output.bounds.right - 1,
+                    y: output.bounds.bottom - 1,
+                },
+            ];
+            let mut points = physical;
+            let converted = unsafe {
+                PhysicalToLogicalPointForPerMonitorDPI(Some(topology.host_parent), &mut points[0])
+                    .as_bool()
+                    && PhysicalToLogicalPointForPerMonitorDPI(
+                        Some(topology.host_parent),
+                        &mut points[1],
+                    )
+                    .as_bool()
+            };
+            let mapped = if converted {
+                unsafe { SetLastError(WIN32_ERROR(0)) };
+                let result = unsafe {
+                    windows::Win32::Graphics::Gdi::MapWindowPoints(
+                        None,
+                        Some(topology.host_parent),
+                        &mut points,
+                    )
+                };
+                result != 0 || crate::error::last_error() == 0
+            } else {
+                false
+            };
+            let (wx, wy, ww, wh) = if mapped {
+                (
+                    points[0].x,
+                    points[0].y,
+                    (points[1].x - points[0].x + 1).max(1),
+                    (points[1].y - points[0].y + 1).max(1),
                 )
-                .as_bool()
-        };
-        let converted = if converted {
-            let result = unsafe {
-                windows::Win32::Graphics::Gdi::MapWindowPoints(
-                    None,
-                    Some(topology.host_parent),
-                    &mut points,
+            } else {
+                (
+                    output.bounds.left,
+                    output.bounds.top,
+                    (output.bounds.right - output.bounds.left).max(1),
+                    (output.bounds.bottom - output.bounds.top).max(1),
                 )
             };
-            result != 0 || crate::error::last_error() == 0
-        } else {
-            false
-        };
-        if !converted {
-            // A failed DPI conversion must not turn into a stale Win32 error
-            // from the already-registered host class. Physical coordinates are
-            // still valid for the per-monitor-aware runtime; the geometry
-            // check below rejects them if they are not.
-            points = physical;
-        }
-        let tag = HostTag {
-            controller,
-            identity,
-        };
-        let title = to_wide("Lite Wallpaper wallpaper");
-        let module = unsafe { GetModuleHandleW(None).map_err(|_| Error::new("host class"))? };
-        unsafe { SetLastError(WIN32_ERROR(0)) };
-        let window = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE_TAG,
-                PCWSTR(class.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_CHILD,
-                points[0].x,
-                points[0].y,
-                points[1].x - points[0].x,
-                points[1].y - points[0].y,
-                Some(topology.host_parent),
-                None,
-                Some(HINSTANCE(module.0)),
-                Some(&tag as *const HostTag as *const core::ffi::c_void),
-            )
-        }
-        .unwrap_or_default();
-        if !prior.0.is_null() {
+            let tag = HostTag {
+                controller,
+                identity,
+            };
+            let title = to_wide("Lite Wallpaper wallpaper");
+            let module = unsafe { GetModuleHandleW(None).map_err(|_| Error::new("host class"))? };
+            unsafe { SetLastError(WIN32_ERROR(0)) };
             unsafe {
-                SetThreadDpiAwarenessContext(prior);
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE_TAG,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_CHILD,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    Some(topology.host_parent),
+                    None,
+                    Some(HINSTANCE(module.0)),
+                    Some(&tag as *const HostTag as *const core::ffi::c_void),
+                )
             }
-        }
+            .unwrap_or_default()
+        };
         if window.0.is_null() {
             return Err(crate::error::win32_error(
                 "create mapped output host",
                 crate::error::last_error(),
             ));
         }
-        let physical =
-            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let mut actual = RECT::default();
-        let mut client = RECT::default();
-        let expected_w = (output.bounds.right - output.bounds.left).max(0);
-        let expected_h = (output.bounds.bottom - output.bounds.top).max(0);
-        let geometry = unsafe { GetWindowRect(window, &mut actual) }.is_ok()
-            && unsafe { GetClientRect(window, &mut client) }.is_ok()
-            && (actual.left - output.bounds.left).abs() <= 2
-            && (actual.top - output.bounds.top).abs() <= 2
-            && ((actual.right - actual.left) - expected_w).abs() <= 2
-            && ((actual.bottom - actual.top) - expected_h).abs() <= 2
-            && ((client.right - client.left) - expected_w).abs() <= 2
-            && ((client.bottom - client.top) - expected_h).abs() <= 2;
-        if !physical.0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(physical);
+        let destroy_failed = |hwnd: HWND| unsafe {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut HostTag;
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
             }
-        }
+            let _ = DestroyWindow(hwnd);
+        };
+        let geometry = {
+            let _pmv2 = DpiContextGuard::push(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut actual = RECT::default();
+            let mut client = RECT::default();
+            let expected_w = (output.bounds.right - output.bounds.left).max(0);
+            let expected_h = (output.bounds.bottom - output.bounds.top).max(0);
+            unsafe { GetWindowRect(window, &mut actual) }.is_ok()
+                && unsafe { GetClientRect(window, &mut client) }.is_ok()
+                && (actual.left - output.bounds.left).abs() <= 2
+                && (actual.top - output.bounds.top).abs() <= 2
+                && ((actual.right - actual.left) - expected_w).abs() <= 2
+                && ((actual.bottom - actual.top) - expected_h).abs() <= 2
+                && ((client.right - client.left) - expected_w).abs() <= 2
+                && ((client.bottom - client.top) - expected_h).abs() <= 2
+        };
         if !geometry {
-            let _ = unsafe { DestroyWindow(window) };
+            destroy_failed(window);
             return Err(Error::new("unqualified output DPI/pixel conversion"));
         }
-        hr(
+        if let Err(err) = hr(
             unsafe { SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA) },
             "host alpha",
-        )?;
+        ) {
+            destroy_failed(window);
+            return Err(err);
+        }
         let fresh = inspect_topology(false);
         let mapping_valid = fresh.qualified()
             && fresh.pid == topology.pid
@@ -789,7 +867,7 @@ impl DesktopHost {
             && fresh.backend == topology.backend
             && fresh.outputs.iter().any(|item| item == output);
         if !mapping_valid {
-            let _ = unsafe { DestroyWindow(window) };
+            destroy_failed(window);
             return Err(Error::new("host output mapping before attach"));
         }
         let insert_after = if topology.backend == HostBackend::RaisedProgman {
@@ -809,7 +887,7 @@ impl DesktopHost {
             )
         };
         if position.is_err() {
-            let _ = unsafe { DestroyWindow(window) };
+            destroy_failed(window);
             return Err(crate::error::win32_error(
                 "host z order",
                 crate::error::last_error(),
@@ -820,9 +898,10 @@ impl DesktopHost {
             || is_behind_defview(window, topology.defview);
         let z_ok = parent == Some(topology.host_parent) && z_behind_defview;
         if !z_ok {
-            let _ = unsafe { DestroyWindow(window) };
+            destroy_failed(window);
             return Err(Error::new("mapped host behind icons"));
         }
+        self.identity = identity;
         self.hwnd = window;
         Ok(())
     }
@@ -916,7 +995,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         return result;
     }
     let class = class_name(window);
-    const EXCLUDED: [&str; 10] = [
+    const EXCLUDED: [&str; 14] = [
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
@@ -927,11 +1006,18 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         "QuietWallRuntimeController",
         "#32768",
         "tooltips_class32",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame",
+        "Shell_LightDismissOverlay",
     ];
     if EXCLUDED.contains(&class.as_str()) {
         return result;
     }
     let extended = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+    if extended & (WS_EX_TRANSPARENT.0 as isize) != 0 {
+        return result;
+    }
     if extended & (WS_EX_TOOLWINDOW.0 as isize) != 0
         && extended & (WS_EX_APPWINDOW.0 as isize) == 0
         && unsafe { GetWindow(window, GW_OWNER) }.is_ok()

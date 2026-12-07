@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.hasib.LiteWallpaper</id>
+  <name>Lite Wallpaper</name>
+  <summary>Lightweight native live wallpaper engine for KDE Plasma</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="com.hasibm">
+    <name>Hasib (@HM-dev3)</name>
+  </developer>
+  <url type="homepage">https://github.com/HM-dev3/lite-wallpaper</url>
+  <url type="bugtracker">https://github.com/HM-dev3/lite-wallpaper/issues</url>
+  <description>
+    <p>
+      Lite Wallpaper is a pure-Rust live wallpaper studio and headless engine engineered for KDE Plasma.
+      It renders hardware-accelerated videos, animated GIFs, and high-resolution static images directly
+      onto your Plasma desktop with automatic fullscreen/occlusion pause, power awareness, multi-display
+      management, playlists, live visual filters, audio auto-mute, and zero idle UI footprint.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.hasib.LiteWallpaper.desktop</launchable>
+  <provides>
+    <binary>litewallpaper</binary>
+    <binary>litewallpaper-runtime</binary>
+    <binary>litewallpaper-player</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="2.0.0" date="2026-12-07">
+      <description>
+        <p>Initial native Linux KDE Plasma 6 / 5 release with full feature parity.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -4,10 +4,10 @@ use crate::json::Json;
 /// Every reply must fit the pipe's message size. A larger reply is replaced by
 /// a compact error document that reports the real size.
 pub fn bounded_reply(response: Json) -> Json {
-    if response.dump().len() <= MESSAGE_LIMIT {
+    let actual = response.dump().len();
+    if actual <= MESSAGE_LIMIT {
         return response;
     }
-    let actual = response.dump().len();
     let mut bounded = Json::object();
     bounded
         .set("ok", false)

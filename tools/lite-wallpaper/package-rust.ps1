@@ -1,5 +1,6 @@
 param(
     [string]$BinaryDirectory='target\release',
+    [string]$SignedDirectory='',
     [Parameter(Mandatory=$true)][string]$Destination,
     [string]$Version='2.0.0',
     [string]$ScreenshotDirectory='',
@@ -18,10 +19,21 @@ $dirty=(git status --porcelain | Measure-Object).Count -gt 0
 $rustc=(rustc --version)
 $cargo=(cargo --version)
 
-Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'LiteWallpaper.exe') -Destination (Join-Path $out 'LiteWallpaper.exe')
-Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'LiteWallpaperRuntime.exe') -Destination (Join-Path $out 'LiteWallpaper.Runtime.exe')
-foreach($name in @('Install.ps1','Install.cmd','Uninstall.ps1','Uninstall.cmd','StartupTask.ps1')){
-    Copy-Item -LiteralPath (Join-Path 'packaging\lite-wallpaper' $name) -Destination (Join-Path $out $name)
+if($SignedDirectory){
+    Copy-Item -LiteralPath (Join-Path $SignedDirectory 'LiteWallpaper.exe') -Destination (Join-Path $out 'LiteWallpaper.exe')
+    Copy-Item -LiteralPath (Join-Path $SignedDirectory 'LiteWallpaper.Runtime.exe') -Destination (Join-Path $out 'LiteWallpaper.Runtime.exe')
+    foreach($name in @('Install.ps1','Uninstall.ps1','StartupTask.ps1')){
+        Copy-Item -LiteralPath (Join-Path $SignedDirectory $name) -Destination (Join-Path $out $name)
+    }
+    foreach($name in @('Install.cmd','Uninstall.cmd')){
+        Copy-Item -LiteralPath (Join-Path 'packaging\lite-wallpaper' $name) -Destination (Join-Path $out $name)
+    }
+}else{
+    Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'LiteWallpaper.exe') -Destination (Join-Path $out 'LiteWallpaper.exe')
+    Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'LiteWallpaperRuntime.exe') -Destination (Join-Path $out 'LiteWallpaper.Runtime.exe')
+    foreach($name in @('Install.ps1','Install.cmd','Uninstall.ps1','Uninstall.cmd','StartupTask.ps1')){
+        Copy-Item -LiteralPath (Join-Path 'packaging\lite-wallpaper' $name) -Destination (Join-Path $out $name)
+    }
 }
 foreach($name in @('README.txt','INSTALL.md','KNOWN_LIMITATIONS.md','THIRD_PARTY_NOTICES.md','RUST_THIRD_PARTY_NOTICES.md','RELEASE_NOTES.md')){
     Copy-Item -LiteralPath (Join-Path 'packaging\rust' $name) -Destination (Join-Path $out $name)
@@ -65,7 +77,7 @@ $manifest=[ordered]@{
     archive=$archiveName
     source_flavor='Rust'
     architecture='x64'
-    signing='unsigned'
+    signing=$(if($SignedDirectory){'signed'}else{'unsigned'})
     fault_hooks=$false
     rust_port=$true
     standalone_runtime=$true

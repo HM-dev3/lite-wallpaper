@@ -15,26 +15,47 @@ pub fn safe_link(value: &str) -> bool {
     }
     if value
         .chars()
-        .any(|c| matches!(c, '\\' | '"' | '<' | '>' | ' ' | '\r' | '\n' | '\t'))
+        .any(|c| c.is_control() || matches!(c, '\\' | '"' | '<' | '>' | ' ' | '\'' | '&' | '|' | ';' | '$'))
     {
         return false;
     }
     let host = &value[8..];
     let host = host.split(['/', '?', '#']).next().unwrap_or("");
+    let host_trimmed = host.trim_end_matches('.');
     if host.is_empty()
+        || host_trimmed.is_empty()
         || host.contains('@')
         || host.contains(':')
-        || !host.contains('.')
+        || !host_trimmed.contains('.')
         || !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
     {
         return false;
     }
-    if host == "localhost" || host.starts_with("127.") || host == "0.0.0.0" {
+    let lower = host_trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.starts_with("127.")
+        || lower == "0.0.0.0"
+        || lower.starts_with("10.")
+        || lower.starts_with("169.254.")
+        || is_rfc1918_172(&lower)
+        || lower.starts_with("192.168.")
+    {
         return false;
     }
     true
+}
+
+fn is_rfc1918_172(host: &str) -> bool {
+    let Some(rest) = host.strip_prefix("172.") else {
+        return false;
+    };
+    let Some(octet) = rest.split('.').next().and_then(|p| p.parse::<u8>().ok()) else {
+        return false;
+    };
+    (16..=31).contains(&octet) && rest.split('.').count() == 3
 }
 
 pub fn metadata() -> Json {

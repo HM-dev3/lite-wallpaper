@@ -12,7 +12,9 @@ use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSource,
     IWICFormatConverter, IWICImagingFactory, IWICMetadataQueryReader, WICBitmapCacheOnLoad,
     WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapLockWrite,
-    WICDecodeMetadataCacheOnLoad, WICRect,
+    WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+    WICBitmapTransformRotate0, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
+    WICBitmapTransformRotate90, WICDecodeMetadataCacheOnLoad, WICRect,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -29,6 +31,22 @@ pub struct GifAnimation {
     pub height: u32,
     pub frames: Vec<GifFrame>,
 }
+
+pub struct GifSummary {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub total_delay_ms: u32,
+    pub still: Still,
+}
+
+pub struct ImagePreview {
+    pub native_width: u32,
+    pub native_height: u32,
+    pub still: Still,
+}
+
+static PENDING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Decoded BGRA still retained by the control app. The UI canvas turns this
 /// into a Direct2D bitmap; no GDI DIB is kept resident.
@@ -92,6 +110,81 @@ fn decode_frame(factory: &IWICImagingFactory, path: &Path) -> Result<IWICBitmapF
     hr(unsafe { decoder.GetFrame(0) }, "image frame")
 }
 
+fn convert_source(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    format: &windows::core::GUID,
+) -> Result<IWICFormatConverter> {
+    let converter = hr(
+        unsafe { factory.CreateFormatConverter() },
+        "poster converter",
+    )?;
+    hr(
+        unsafe {
+            converter.Initialize(
+                source,
+                format,
+                windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
+            )
+        },
+        "poster pixels",
+    )?;
+    Ok(converter)
+}
+
+fn orient_frame(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Result<(IWICBitmapSource, u32, u32)> {
+    let (width, height) = frame_size(frame)?;
+    let base: IWICBitmapSource = frame
+        .cast()
+        .map_err(|error| Error::new(format!("image source HRESULT={}", error.code().0 as u32)))?;
+    let orientation = unsafe { frame.GetMetadataQueryReader() }
+        .ok()
+        .and_then(|meta| {
+            read_metadata_u32(&meta, "/app1/ifd/{ushort=274}")
+                .or_else(|| read_metadata_u32(&meta, "/{ushort=274}"))
+        })
+        .unwrap_or(1);
+    let transform = match orientation {
+        2 => WICBitmapTransformFlipHorizontal,
+        3 => WICBitmapTransformRotate180,
+        4 => WICBitmapTransformFlipVertical,
+        5 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        6 => WICBitmapTransformRotate90,
+        7 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        8 => WICBitmapTransformRotate270,
+        _ => WICBitmapTransformRotate0,
+    };
+    if transform == WICBitmapTransformRotate0 {
+        return Ok((base, width, height));
+    }
+    let rotator = hr(
+        unsafe { factory.CreateBitmapFlipRotator() },
+        "orientation rotator",
+    )?;
+    if unsafe { rotator.Initialize(&base, transform) }.is_err() {
+        return Ok((base, width, height));
+    }
+    let mut rw = 0u32;
+    let mut rh = 0u32;
+    if unsafe { rotator.GetSize(&mut rw, &mut rh) }.is_err() || rw == 0 || rh == 0 {
+        return Ok((base, width, height));
+    }
+    let rotated: IWICBitmapSource = rotator
+        .cast()
+        .map_err(|error| Error::new(format!("rotator source HRESULT={}", error.code().0 as u32)))?;
+    Ok((rotated, rw, rh))
+}
+
 fn convert(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
@@ -104,24 +197,10 @@ fn convert_format(
     frame: &IWICBitmapFrameDecode,
     format: &windows::core::GUID,
 ) -> Result<IWICFormatConverter> {
-    let converter = hr(
-        unsafe { factory.CreateFormatConverter() },
-        "poster converter",
-    )?;
-    hr(
-        unsafe {
-            converter.Initialize(
-                frame,
-                format,
-                windows::Win32::Graphics::Imaging::WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                windows::Win32::Graphics::Imaging::WICBitmapPaletteTypeCustom,
-            )
-        },
-        "poster pixels",
-    )?;
-    Ok(converter)
+    let source: IWICBitmapSource = frame
+        .cast()
+        .map_err(|error| Error::new(format!("image source HRESULT={}", error.code().0 as u32)))?;
+    convert_source(factory, &source, format)
 }
 
 fn frame_size(frame: &IWICBitmapFrameDecode) -> Result<(u32, u32)> {
@@ -146,9 +225,17 @@ pub fn validate_image(path: &Path) -> Result<()> {
 }
 
 pub fn read_still(path: &Path, max_width: u32, max_height: u32) -> Result<Still> {
+    Ok(read_image_metadata_and_preview(path, max_width, max_height)?.still)
+}
+
+pub fn read_image_metadata_and_preview(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> Result<ImagePreview> {
     let factory = factory()?;
     let frame = decode_frame(&factory, path)?;
-    let (width, height) = frame_size(&frame)?;
+    let (oriented, width, height) = orient_frame(&factory, &frame)?;
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(Error::new("Cached still limits"));
     }
@@ -157,35 +244,75 @@ pub fn read_still(path: &Path, max_width: u32, max_height: u32) -> Result<Still>
     );
     let scaled_width = ((f64::from(width) * factor) as u32).max(1);
     let scaled_height = ((f64::from(height) * factor) as u32).max(1);
-    let converter = convert(&factory, &frame)?;
     let source: IWICBitmapSource = if scaled_width != width || scaled_height != height {
-        let scaler = hr(unsafe { factory.CreateBitmapScaler() }, "Still scaler")?;
-        hr(
-            unsafe {
-                scaler.Initialize(
-                    &converter,
-                    scaled_width,
-                    scaled_height,
-                    WICBitmapInterpolationModeFant,
-                )
-            },
-            "Still scale",
-        )?;
-        scaler.cast().map_err(|error| {
-            Error::new(format!("Still scaler HRESULT={}", error.code().0 as u32))
-        })?
+        // Scale before converting to 32bpp BGRA so large 4K/8K images don't convert
+        // discarded source pixels (fall back to convert-then-scale for indexed formats).
+        let scaled = (|| -> Result<IWICBitmapSource> {
+            let scaler = hr(unsafe { factory.CreateBitmapScaler() }, "Still scaler")?;
+            hr(
+                unsafe {
+                    scaler.Initialize(
+                        &oriented,
+                        scaled_width,
+                        scaled_height,
+                        WICBitmapInterpolationModeFant,
+                    )
+                },
+                "Still scale",
+            )?;
+            let scaled_src: IWICBitmapSource = scaler.cast().map_err(|error| {
+                Error::new(format!("Still scaler HRESULT={}", error.code().0 as u32))
+            })?;
+            let converter =
+                convert_source(&factory, &scaled_src, &GUID_WICPixelFormat32bppBGRA)?;
+            converter.cast().map_err(|error| {
+                Error::new(format!("Still converter HRESULT={}", error.code().0 as u32))
+            })
+        })();
+        match scaled {
+            Ok(src) => src,
+            Err(_) => {
+                let converter =
+                    convert_source(&factory, &oriented, &GUID_WICPixelFormat32bppBGRA)?;
+                let scaler = hr(unsafe { factory.CreateBitmapScaler() }, "Still scaler")?;
+                hr(
+                    unsafe {
+                        scaler.Initialize(
+                            &converter,
+                            scaled_width,
+                            scaled_height,
+                            WICBitmapInterpolationModeFant,
+                        )
+                    },
+                    "Still scale",
+                )?;
+                scaler.cast().map_err(|error| {
+                    Error::new(format!("Still scaler HRESULT={}", error.code().0 as u32))
+                })?
+            }
+        }
     } else {
+        let converter = convert_source(&factory, &oriented, &GUID_WICPixelFormat32bppBGRA)?;
         converter.cast().map_err(|error| {
             Error::new(format!("Still converter HRESULT={}", error.code().0 as u32))
         })?
     };
-    let stride = scaled_width * 4;
-    let mut pixels = vec![0u8; (stride * scaled_height) as usize];
+    let stride = scaled_width
+        .checked_mul(4)
+        .ok_or_else(|| Error::new("Still stride overflow"))?;
+    let total_bytes = (stride as usize)
+        .checked_mul(scaled_height as usize)
+        .ok_or_else(|| Error::new("Still buffer overflow"))?;
+    let mut pixels = vec![0u8; total_bytes];
     hr(
         unsafe { source.CopyPixels(std::ptr::null(), stride, &mut pixels) },
         "Still pixels",
     )?;
-    Ok(Still::new(scaled_width, scaled_height, pixels))
+    Ok(ImagePreview {
+        native_width: width,
+        native_height: height,
+        still: Still::new(scaled_width, scaled_height, pixels),
+    })
 }
 
 pub fn load_branding_png(bytes: &[u8]) -> Result<Still> {
@@ -200,6 +327,9 @@ pub fn load_branding_png(bytes: &[u8]) -> Result<Still> {
     )?;
     let frame = hr(unsafe { decoder.GetFrame(0) }, "Brand frame")?;
     let (width, height) = frame_size(&frame)?;
+    if width == 0 || height == 0 {
+        return Err(Error::new("Brand dimensions"));
+    }
     let converter = convert_format(&factory, &frame, &GUID_WICPixelFormat32bppPBGRA)?;
     let mut source: IWICBitmapSource = converter
         .cast()
@@ -248,18 +378,21 @@ pub fn load_branding_png(bytes: &[u8]) -> Result<Still> {
 }
 
 fn png_intact(path: &Path) -> bool {
-    let Ok(bytes) = crate::fileio::read_bytes(path, 8) else {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    bytes.len() == 8
-        && bytes[0] == 0x89
-        && bytes[1] == b'P'
-        && bytes[2] == b'N'
-        && bytes[3] == b'G'
-        && bytes[4] == 0x0D
-        && bytes[5] == 0x0A
-        && bytes[6] == 0x1A
-        && bytes[7] == 0x0A
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < 33 {
+        return false;
+    }
+    let mut header = [0u8; 8];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    header == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
 }
 
 pub fn compose_output_poster(
@@ -294,11 +427,11 @@ pub fn compose_output_poster(
     }
     let factory = factory()?;
     let frame = decode_frame(&factory, image)?;
-    let (source_width, source_height) = frame_size(&frame)?;
+    let (oriented, source_width, source_height) = orient_frame(&factory, &frame)?;
     if source_width == 0 || source_height == 0 || source_width > 16384 || source_height > 16384 {
         return Err(Error::new("poster source dimensions"));
     }
-    let converter = convert(&factory, &frame)?;
+    let converter = convert_source(&factory, &oriented, &GUID_WICPixelFormat32bppBGRA)?;
     let mut source: IWICBitmapSource = converter.cast().map_err(|error| {
         Error::new(format!(
             "poster converter HRESULT={}",
@@ -316,10 +449,10 @@ pub fn compose_output_poster(
             Height: source_height as i32,
         };
         if f64::from(source_width) / f64::from(source_height) > ratio {
-            crop.Width = ((f64::from(source_height) * ratio) as i32).max(1);
+            crop.Width = ((f64::from(source_height) * ratio) as i32).clamp(1, source_width as i32);
             crop.X = (source_width as i32 - crop.Width) / 2;
         } else {
-            crop.Height = ((f64::from(source_width) / ratio) as i32).max(1);
+            crop.Height = ((f64::from(source_width) / ratio) as i32).clamp(1, source_height as i32);
             crop.Y = (source_height as i32 - crop.Height) / 2;
         }
         let clipper = hr(unsafe { factory.CreateBitmapClipper() }, "poster clipper")?;
@@ -404,11 +537,14 @@ pub fn compose_output_poster(
     }
     let stride = stride as usize;
     let byte_count = byte_count as usize;
-    unsafe {
-        std::ptr::write_bytes(data, 0, byte_count);
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                *data.add(y * stride + x * 4 + 3) = 255;
+    let full_overwrite = scaled_width == width as u32 && scaled_height == height as u32;
+    if !full_overwrite {
+        unsafe {
+            std::ptr::write_bytes(data, 0, byte_count);
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    *data.add(y * stride + x * 4 + 3) = 255;
+                }
             }
         }
     }
@@ -430,11 +566,21 @@ pub fn compose_output_poster(
         },
         "poster pixel transfer",
     )?;
+    if full_overwrite {
+        for y in 0..height as usize {
+            let row = unsafe { std::slice::from_raw_parts_mut(data.add(y * stride), width as usize * 4) };
+            for px in row.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+    }
     drop(lock);
 
-    let pending_suffix = format!(".pending-{}", unsafe {
-        windows::Win32::System::Threading::GetCurrentProcessId()
-    });
+    let seq = PENDING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let pending_suffix = format!(
+        ".pending-{}-{seq}",
+        unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+    );
     let mut pending = path.as_os_str().to_owned();
     pending.push(&pending_suffix);
     let pending = PathBuf::from(pending);
@@ -528,8 +674,13 @@ pub fn save_png_from_bgra(
     maximum_height: u32,
 ) -> Result<()> {
     let factory = factory()?;
-    let stride = width * 4;
-    if pixels.len() < (stride * height) as usize {
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| Error::new("preview stride overflow"))?;
+    let required = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| Error::new("preview buffer overflow"))?;
+    if width == 0 || height == 0 || pixels.len() < required {
         return Err(Error::new("preview pixels"));
     }
     let bitmap = hr(
@@ -550,69 +701,93 @@ pub fn save_png_from_bgra(
     );
     let cache_width = ((f64::from(width) * scale) as u32).max(1);
     let cache_height = ((f64::from(height) * scale) as u32).max(1);
-    let scaler = hr(
-        unsafe { factory.CreateBitmapScaler() },
-        "preview cache scaler",
-    )?;
-    hr(
-        unsafe {
-            scaler.Initialize(
-                &bitmap,
-                cache_width,
-                cache_height,
-                WICBitmapInterpolationModeFant,
-            )
-        },
-        "bounded preview cache",
-    )?;
-    let stream = hr(unsafe { factory.CreateStream() }, "preview PNG stream")?;
-    let wide = crate::strings::to_wide(&path.to_string_lossy());
-    hr(
-        unsafe { stream.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()), 0x4000_0000) },
-        "preview PNG file",
-    )?;
-    let com_stream: windows::Win32::System::Com::IStream = stream
-        .cast()
-        .map_err(|error| Error::new(format!("preview stream HRESULT={}", error.code().0 as u32)))?;
-    let encoder = hr(
-        unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) },
-        "preview PNG encoder",
-    )?;
-    hr(
-        unsafe { encoder.Initialize(&com_stream, WICBitmapEncoderNoCache) },
-        "preview PNG initialize",
-    )?;
-    let mut frame = None;
-    let mut options = None;
-    hr(
-        unsafe { encoder.CreateNewFrame(&mut frame, &mut options) },
-        "preview PNG frame",
-    )?;
-    let frame = frame.ok_or_else(|| Error::new("preview PNG frame"))?;
-    hr(
-        unsafe {
-            frame.Initialize(None::<&windows::Win32::System::Com::StructuredStorage::IPropertyBag2>)
-        },
-        "preview PNG frame initialize",
-    )?;
-    hr(
-        unsafe { frame.SetSize(cache_width, cache_height) },
-        "preview PNG size",
-    )?;
-    let mut format = GUID_WICPixelFormat32bppBGRA;
-    hr(
-        unsafe { frame.SetPixelFormat(&mut format) },
-        "preview PNG pixels",
-    )?;
-    if format != GUID_WICPixelFormat32bppBGRA {
-        return Err(Error::new("preview PNG format"));
+    let source: IWICBitmapSource = if cache_width == width && cache_height == height {
+        bitmap.cast().map_err(|error| {
+            Error::new(format!("preview source HRESULT={}", error.code().0 as u32))
+        })?
+    } else {
+        let scaler = hr(
+            unsafe { factory.CreateBitmapScaler() },
+            "preview cache scaler",
+        )?;
+        hr(
+            unsafe {
+                scaler.Initialize(
+                    &bitmap,
+                    cache_width,
+                    cache_height,
+                    WICBitmapInterpolationModeFant,
+                )
+            },
+            "bounded preview cache",
+        )?;
+        scaler.cast().map_err(|error| {
+            Error::new(format!("preview scaler HRESULT={}", error.code().0 as u32))
+        })?
+    };
+    let seq = PENDING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = path.as_os_str().to_owned();
+    temp_name.push(format!(
+        ".tmp-{}-{seq}",
+        unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+    ));
+    let temp = PathBuf::from(temp_name);
+    {
+        let stream = hr(unsafe { factory.CreateStream() }, "preview PNG stream")?;
+        let wide = crate::strings::to_wide(&temp.to_string_lossy());
+        hr(
+            unsafe {
+                stream.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()), 0x4000_0000)
+            },
+            "preview PNG file",
+        )?;
+        let com_stream: windows::Win32::System::Com::IStream = stream
+            .cast()
+            .map_err(|error| Error::new(format!("preview stream HRESULT={}", error.code().0 as u32)))?;
+        let encoder = hr(
+            unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) },
+            "preview PNG encoder",
+        )?;
+        hr(
+            unsafe { encoder.Initialize(&com_stream, WICBitmapEncoderNoCache) },
+            "preview PNG initialize",
+        )?;
+        let mut frame = None;
+        let mut options = None;
+        hr(
+            unsafe { encoder.CreateNewFrame(&mut frame, &mut options) },
+            "preview PNG frame",
+        )?;
+        let frame = frame.ok_or_else(|| Error::new("preview PNG frame"))?;
+        hr(
+            unsafe {
+                frame.Initialize(None::<&windows::Win32::System::Com::StructuredStorage::IPropertyBag2>)
+            },
+            "preview PNG frame initialize",
+        )?;
+        hr(
+            unsafe { frame.SetSize(cache_width, cache_height) },
+            "preview PNG size",
+        )?;
+        let mut format = GUID_WICPixelFormat32bppBGRA;
+        hr(
+            unsafe { frame.SetPixelFormat(&mut format) },
+            "preview PNG pixels",
+        )?;
+        if format != GUID_WICPixelFormat32bppBGRA {
+            return Err(Error::new("preview PNG format"));
+        }
+        hr(
+            unsafe { frame.WriteSource(&source, std::ptr::null()) },
+            "preview PNG write",
+        )?;
+        hr(unsafe { frame.Commit() }, "preview PNG commit")?;
+        hr(unsafe { encoder.Commit() }, "preview PNG finish")?;
     }
-    hr(
-        unsafe { frame.WriteSource(&scaler, std::ptr::null()) },
-        "preview PNG write",
-    )?;
-    hr(unsafe { frame.Commit() }, "preview PNG commit")?;
-    hr(unsafe { encoder.Commit() }, "preview PNG finish")?;
+    if let Err(err) = crate::fileio::publish_file(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -645,6 +820,94 @@ fn read_metadata_u32(reader: &IWICMetadataQueryReader, query: &str) -> Option<u3
     result
 }
 
+/// Inspects an animated GIF by decoding ONLY frame 0 pixels (for preview)
+/// and summing frame delays from metadata headers, avoiding allocating all frames.
+pub fn inspect_gif_first_frame(path: &Path) -> Result<GifSummary> {
+    const MAX_FRAMES: u32 = 512;
+    require(path.is_file(), "GIF file")?;
+    let factory = factory()?;
+    let decoder = open_decoder(&factory, path)?;
+    let frame_count = hr(unsafe { decoder.GetFrameCount() }, "GIF frame count")?;
+    require(frame_count > 0, "GIF has no frames")?;
+    let frame0 = hr(unsafe { decoder.GetFrame(0) }, "GIF frame 0")?;
+    let (mut canvas_w, mut canvas_h) = frame_size(&frame0)?;
+    if let Ok(global_meta) = unsafe { decoder.GetMetadataQueryReader() } {
+        if let (Some(lw), Some(lh)) = (
+            read_metadata_u32(&global_meta, "/logscrdesc/Width"),
+            read_metadata_u32(&global_meta, "/logscrdesc/Height"),
+        ) {
+            if lw > 0 && lh > 0 {
+                canvas_w = canvas_w.max(lw);
+                canvas_h = canvas_h.max(lh);
+            }
+        }
+    }
+    if canvas_w == 0 || canvas_h == 0 || u64::from(canvas_w) * u64::from(canvas_h) > 7680 * 4320 {
+        return Err(Error::new("GIF canvas dimensions out of range"));
+    }
+    let (fw, fh) = frame_size(&frame0)?;
+    let mut left = 0usize;
+    let mut top = 0usize;
+    let mut total_delay_ms = 0u32;
+    let read_delay = |f: &IWICBitmapFrameDecode| -> u32 {
+        unsafe { f.GetMetadataQueryReader() }
+            .ok()
+            .and_then(|meta| read_metadata_u32(&meta, "/grctlext/Delay"))
+            .map(|d| if d == 0 { 100 } else { d.saturating_mul(10).max(20) })
+            .unwrap_or(100)
+    };
+    total_delay_ms = total_delay_ms.saturating_add(read_delay(&frame0));
+    if let Ok(meta) = unsafe { frame0.GetMetadataQueryReader() } {
+        left = read_metadata_u32(&meta, "/imgdesc/Left").unwrap_or(0) as usize;
+        top = read_metadata_u32(&meta, "/imgdesc/Top").unwrap_or(0) as usize;
+    }
+    let canvas_stride = (canvas_w as usize) * 4;
+    let mut canvas = vec![0u8; canvas_stride * (canvas_h as usize)];
+    for px in canvas.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    if fw > 0 && fh > 0 && u64::from(fw) * u64::from(fh) <= 7680 * 4320 {
+        let converter = convert(&factory, &frame0)?;
+        let f_stride = (fw as usize) * 4;
+        let mut raw = vec![0u8; f_stride * (fh as usize)];
+        hr(
+            unsafe { converter.CopyPixels(std::ptr::null(), f_stride as u32, &mut raw) },
+            "GIF frame 0 pixels",
+        )?;
+        let max_y = (fh as usize).min((canvas_h as usize).saturating_sub(top));
+        let max_x = (fw as usize).min((canvas_w as usize).saturating_sub(left));
+        for y in 0..max_y {
+            let src_row = &raw[y * f_stride..y * f_stride + max_x * 4];
+            let dst_off = (top + y) * canvas_stride + left * 4;
+            let dst_row = &mut canvas[dst_off..dst_off + max_x * 4];
+            for x in 0..max_x {
+                let s = &src_row[x * 4..x * 4 + 4];
+                let d = &mut dst_row[x * 4..x * 4 + 4];
+                if s[3] > 0 {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
+        }
+    }
+    drop(frame0);
+    let limit = frame_count.min(MAX_FRAMES);
+    for idx in 1..limit {
+        if let Ok(frame) = unsafe { decoder.GetFrame(idx) } {
+            total_delay_ms = total_delay_ms.saturating_add(read_delay(&frame));
+        }
+    }
+    Ok(GifSummary {
+        width: canvas_w,
+        height: canvas_h,
+        frame_count: limit,
+        total_delay_ms: total_delay_ms.max(100),
+        still: Still::new(canvas_w, canvas_h, canvas),
+    })
+}
+
 /// Decodes all frames of an animated GIF (capped at 512 frames / 256 MiB)
 /// into composited opaque 32bpp BGRA frames ready for D3D/UI display.
 pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
@@ -656,8 +919,8 @@ pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
     let frame_count = hr(unsafe { decoder.GetFrameCount() }, "GIF frame count")?;
     require(frame_count > 0, "GIF has no frames")?;
 
-    let frame0 = hr(unsafe { decoder.GetFrame(0) }, "GIF frame 0")?;
-    let (mut canvas_w, mut canvas_h) = frame_size(&frame0)?;
+    let mut frame0 = Some(hr(unsafe { decoder.GetFrame(0) }, "GIF frame 0")?);
+    let (mut canvas_w, mut canvas_h) = frame_size(frame0.as_ref().unwrap())?;
     if let Ok(global_meta) = unsafe { decoder.GetMetadataQueryReader() } {
         if let (Some(lw), Some(lh)) = (
             read_metadata_u32(&global_meta, "/logscrdesc/Width"),
@@ -683,13 +946,14 @@ pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
     let limit = frame_count.min(MAX_FRAMES);
     let mut frames = Vec::with_capacity(limit as usize);
     let mut total_bytes = 0usize;
+    let mut raw: Vec<u8> = Vec::new();
 
     for idx in 0..limit {
         if total_bytes + canvas_bytes > MAX_TOTAL_BYTES && !frames.is_empty() {
             break;
         }
-        let frame = if idx == 0 {
-            frame0.clone()
+        let frame = if let Some(first) = frame0.take() {
+            first
         } else {
             hr(unsafe { decoder.GetFrame(idx) }, "GIF frame")?
         };
@@ -703,7 +967,11 @@ pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
         let mut disposal = 0u32;
         if let Ok(meta) = unsafe { frame.GetMetadataQueryReader() } {
             if let Some(d) = read_metadata_u32(&meta, "/grctlext/Delay") {
-                delay_ms = if d == 0 { 100 } else { (d * 10).max(20) };
+                delay_ms = if d == 0 {
+                    100
+                } else {
+                    d.saturating_mul(10).max(20)
+                };
             }
             disposal = read_metadata_u32(&meta, "/grctlext/Disposal").unwrap_or(0);
             left = read_metadata_u32(&meta, "/imgdesc/Left").unwrap_or(0) as usize;
@@ -711,9 +979,12 @@ pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
         }
         let converter = convert(&factory, &frame)?;
         let f_stride = (fw as usize) * 4;
-        let mut raw = vec![0u8; f_stride * (fh as usize)];
+        let needed = f_stride * (fh as usize);
+        if raw.len() < needed {
+            raw.resize(needed, 0);
+        }
         hr(
-            unsafe { converter.CopyPixels(std::ptr::null(), f_stride as u32, &mut raw) },
+            unsafe { converter.CopyPixels(std::ptr::null(), f_stride as u32, &mut raw[..needed]) },
             "GIF frame pixels",
         )?;
 
@@ -774,4 +1045,44 @@ pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
         height: canvas_h,
         frames,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_output_poster_cache_hit_works_on_valid_png() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "litewall-poster-test-{}",
+            unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.png");
+        let px = vec![200u8; 64 * 64 * 4];
+        save_png_from_bgra(&px, 64, 64, &src, 64, 64).unwrap();
+        assert!(png_intact(&src));
+        let mapping = OutputMapping {
+            monitor: "M1".into(),
+            bounds: litewall_core::coverage::Rect::new(0, 0, 128, 72),
+            refresh_numerator: 60,
+            refresh_denominator: 1,
+            ..Default::default()
+        };
+        let p1 = compose_output_poster(&src, &mapping, "fill", Some(&dir)).unwrap();
+        let m1 = std::fs::metadata(&p1).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p2 = compose_output_poster(&src, &mapping, "fill", Some(&dir)).unwrap();
+        let m2 = std::fs::metadata(&p2).unwrap().modified().unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(m1, m2, "second call must hit cache instead of rewriting PNG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -141,7 +141,7 @@ impl Json {
     }
 
     pub fn dump(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(256);
         self.write(&mut out);
         out
     }
@@ -154,7 +154,7 @@ impl Json {
                 if !value.is_finite() {
                     out.push_str("null");
                 } else {
-                    out.push_str(&format_number(*value));
+                    write_number(*value, out);
                 }
             }
             Json::String(value) => quote(value, out),
@@ -186,7 +186,9 @@ impl Json {
     }
 
     pub fn parse(text: &str) -> Result<Json, String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut parser = Parser {
+            text,
             bytes: text.as_bytes(),
             pos: 0,
         };
@@ -257,21 +259,17 @@ impl fmt::Display for Json {
     }
 }
 
-fn format_number(value: f64) -> String {
+fn write_number(value: f64, out: &mut String) {
+    use std::fmt::Write as _;
     if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0".into()
-        } else {
-            "0".into()
-        };
+        out.push_str(if value.is_sign_negative() { "-0" } else { "0" });
+        return;
     }
-    let text = format!("{value}");
-    // Rust may print integral values without a decimal point; both are valid
-    // JSON and the previous writer did the same.
-    text
+    let _ = write!(out, "{value}");
 }
 
 fn quote(value: &str, out: &mut String) {
+    use std::fmt::Write as _;
     out.push('"');
     for c in value.chars() {
         match c {
@@ -282,7 +280,9 @@ fn quote(value: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -290,6 +290,7 @@ fn quote(value: &str, out: &mut String) {
 }
 
 struct Parser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -402,15 +403,19 @@ impl<'a> Parser<'a> {
                 return self.fail();
             }
             if byte != b'\\' {
-                // Copy the full UTF-8 scalar. Input is &str, so the sequence is valid.
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| format!("invalid JSON at byte {}", self.pos))?;
-                let c = rest
-                    .chars()
-                    .next()
-                    .ok_or_else(|| format!("invalid JSON at byte {}", self.pos))?;
-                out.push(c);
-                self.pos += c.len_utf8();
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if b == b'"' || b == b'\\' {
+                        break;
+                    }
+                    if b < 0x20 {
+                        return self.fail();
+                    }
+                    self.pos += 1;
+                }
+                // `self.text` is valid `&str` and stop bytes (`"`, `\`, `< 0x20`) are all ASCII `< 0x80`.
+                out.push_str(&self.text[start..self.pos]);
                 continue;
             }
             self.pos += 1;
