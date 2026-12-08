@@ -22,11 +22,12 @@ pub struct HostSignals {
 }
 
 pub fn choose_host_backend(s: HostSignals) -> HostBackend {
-    if !s.identity || !s.unique || !s.icons_visible || !s.icons_cover {
+    if !s.identity || !s.unique || !s.icons_cover {
         return HostBackend::Unsupported;
     }
     // Modern shell styles exist even before Explorer separates the wallpaper
-    // from DefView. Require the verified wallpaper WorkerW below the icon view.
+    // from DefView. Require the verified wallpaper WorkerW below the icon view
+    // (or behind a hidden icon view when desktop icons are toggled off).
     if s.direct_icons && s.raised && s.layered_icons && s.worker_behind {
         return HostBackend::RaisedProgman;
     }

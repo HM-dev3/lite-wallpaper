@@ -208,11 +208,6 @@ if ($DesktopShortcut) {
 }
 try {
     [LiteInstallContext]::RefreshShellIcons($refreshTargets.ToArray())
-    $ie4uinit = Join-Path $env:SystemRoot 'System32\ie4uinit.exe'
-    if (Test-Path -LiteralPath $ie4uinit) {
-        $refreshProc = Start-Process -FilePath $ie4uinit -ArgumentList '-show' -WindowStyle Hidden -PassThru
-        if ($refreshProc) { [void]$refreshProc.WaitForExit(5000) }
-    }
 } catch { }
 
 Write-Host "Installed Lite Wallpaper in $destFull"

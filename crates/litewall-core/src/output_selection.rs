@@ -29,7 +29,11 @@ pub fn resolve_target<'a>(
         return None;
     }
     if target == PRIMARY_TARGET {
-        return None; // A primary flag is authoritative.
+        return if sole && outputs.len() == 1 {
+            outputs.first()
+        } else {
+            None
+        };
     }
     if !identity.is_empty() {
         count = 0;

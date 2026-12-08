@@ -20,19 +20,17 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFSourceReader, MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    IMFMediaType, IMFSourceReader, MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PropVariantClear, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForMultipleObjects};
 use windows::Win32::System::Variant::VT_I8;
@@ -55,6 +53,7 @@ struct AudioAtomics {
     has_path: AtomicBool,
     other_audio_active: AtomicBool,
     no_audio_stream: AtomicBool,
+    current_pts_100ns: AtomicI64,
 }
 
 impl AudioAtomics {
@@ -72,6 +71,7 @@ impl AudioAtomics {
             has_path: AtomicBool::new(false),
             other_audio_active: AtomicBool::new(false),
             no_audio_stream: AtomicBool::new(false),
+            current_pts_100ns: AtomicI64::new(0),
         }
     }
 }
@@ -123,6 +123,7 @@ impl AudioController {
             .store(!path.as_os_str().is_empty(), Ordering::Release);
         if path_changed || kind_changed {
             self.atomics.no_audio_stream.store(false, Ordering::Release);
+            self.atomics.current_pts_100ns.store(0, Ordering::Release);
             self.stop_worker();
         }
         self.reconcile_worker();
@@ -177,12 +178,23 @@ impl AudioController {
     }
 
     pub fn notify_loop(&mut self, pts_100ns: i64) {
+        let pts = pts_100ns.max(0);
+        self.atomics.current_pts_100ns.store(pts, Ordering::Release);
         if self.worker.is_some() {
-            self.loop_seek_pts.store(pts_100ns, Ordering::Relaxed);
+            self.loop_seek_pts.store(pts, Ordering::Relaxed);
             self.loop_seek_seq.fetch_add(1, Ordering::Release);
             if let Some(wake) = &self.wake {
                 wake.set();
             }
+        }
+    }
+
+    pub fn sync_position(&self, pts_100ns: i64) {
+        // Only track video position when no audio worker owns its own playback clock.
+        if self.worker.as_ref().is_none_or(|h| h.is_finished()) {
+            self.atomics
+                .current_pts_100ns
+                .store(pts_100ns.max(0), Ordering::Release);
         }
     }
 
@@ -238,11 +250,11 @@ impl AudioController {
         }
     }
 
-    fn wants_worker(&self) -> bool {
+    fn wants_worker(&self, allow_pause_grace: bool) -> bool {
         self.atomics.is_video.load(Ordering::Acquire)
             && self.atomics.has_path.load(Ordering::Acquire)
             && !self.atomics.no_audio_stream.load(Ordering::Acquire)
-            && self.atomics.playback_active.load(Ordering::Acquire)
+            && (allow_pause_grace || self.atomics.playback_active.load(Ordering::Acquire))
             && !self.atomics.muted.load(Ordering::Acquire)
             && self.atomics.volume.load(Ordering::Acquire) > 0
             && !(self.atomics.auto_mute_fullscreen.load(Ordering::Acquire)
@@ -250,13 +262,15 @@ impl AudioController {
     }
 
     fn reconcile_worker(&mut self) {
-        if self.wants_worker() {
-            if let Some(handle) = &self.worker {
-                if handle.is_finished() {
-                    let _ = self.worker.take().unwrap().join();
-                } else {
-                    return;
-                }
+        if let Some(handle) = &self.worker {
+            if handle.is_finished() {
+                let _ = self.worker.take().unwrap().join();
+            }
+        }
+        let has_worker = self.worker.is_some();
+        if self.wants_worker(has_worker) {
+            if has_worker {
+                return;
             }
             let Some(wake) = self.wake.as_ref().map(|e| e.get()) else {
                 return;
@@ -377,35 +391,26 @@ fn audio_thread_main(
         let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
             continue;
         };
-        let Ok(mix_ptr) = (unsafe { client.GetMixFormat() }) else {
-            continue;
-        };
-        let mix = unsafe { *mix_ptr };
-        unsafe {
-            CoTaskMemFree(Some(mix_ptr as *const _));
-        }
-
-        // Clamp to stereo so 5.1/7.1 devices receive stereo PCM cleanly via AUTOCONVERTPCM.
-        let channels = u32::from(mix.nChannels).clamp(1, 2);
-        let sample_rate = mix.nSamplesPerSec.max(8000);
-        let Ok(reader) = open_audio_reader(&path, channels, sample_rate) else {
+        let Ok((reader, mut src_channels, mut src_sample_rate)) = open_audio_reader(&path) else {
             atomics.no_audio_stream.store(true, Ordering::Release);
             return;
         };
-        let cur_pts = loop_pts.load(Ordering::Relaxed);
-        if attempt > 0 && cur_pts > 0 {
-            seek_audio_reader(&reader, cur_pts);
+        let out_channels = src_channels.clamp(1, 2);
+        let wasapi_sample_rate = src_sample_rate.max(8000);
+        let resume_pts = atomics.current_pts_100ns.load(Ordering::Acquire);
+        if resume_pts > 0 {
+            seek_audio_reader(&reader, resume_pts);
         }
 
         let Ok(audio_event) = Event::new(false, false) else {
             return;
         };
-        let block_align = channels * 4;
-        let avg_bytes = sample_rate * block_align;
+        let block_align = out_channels * 4;
+        let avg_bytes = wasapi_sample_rate * block_align;
         let target_fmt = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-            nChannels: channels as u16,
-            nSamplesPerSec: sample_rate,
+            nChannels: out_channels as u16,
+            nSamplesPerSec: wasapi_sample_rate,
             nAvgBytesPerSec: avg_bytes,
             nBlockAlign: block_align as u16,
             wBitsPerSample: 32,
@@ -439,9 +444,13 @@ fn audio_thread_main(
             continue;
         };
 
-        let max_queue_floats = ((sample_rate / 5) * channels).max(1024) as usize;
+        let max_queue_floats = ((wasapi_sample_rate as usize) * (out_channels as usize)).max(4096);
         let mut pcm_queue: VecDeque<f32> = VecDeque::with_capacity(max_queue_floats);
+        let mut silence_scratch = vec![0.0f32; (buffer_frames as usize) * (out_channels as usize)];
         let mut eos = false;
+        let mut resample_phase = 0.0f64;
+        let mut paused_since: Option<Instant> = None;
+        let pause_grace = Duration::from_millis(2500);
 
         if unsafe { client.Start() }.is_err() {
             continue;
@@ -456,20 +465,25 @@ fn audio_thread_main(
                 last_seq = cur_seq;
                 let pts = loop_pts.load(Ordering::Relaxed).max(0);
                 seek_audio_reader(&reader, pts);
+                atomics.current_pts_100ns.store(pts, Ordering::Release);
                 pcm_queue.clear();
+                resample_phase = 0.0;
                 eos = false;
             }
 
-            let auto_other = atomics.auto_mute_other_audio.load(Ordering::Acquire);
-            if auto_other && last_other_check.elapsed() >= Duration::from_millis(500) {
-                last_other_check = Instant::now();
-                other_active = other_app_audio_active_with(&enumerator, own_pid);
-                atomics
-                    .other_audio_active
-                    .store(other_active, Ordering::Release);
+            let playback_active = atomics.playback_active.load(Ordering::Acquire);
+            if playback_active {
+                paused_since = None;
+            } else {
+                let since = *paused_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= pause_grace {
+                    break;
+                }
             }
+
+            let auto_other = atomics.auto_mute_other_audio.load(Ordering::Acquire);
             let vol = atomics.volume.load(Ordering::Acquire);
-            let muted = !atomics.playback_active.load(Ordering::Acquire)
+            let muted = !playback_active
                 || atomics.muted.load(Ordering::Acquire)
                 || vol <= 0
                 || (atomics.auto_mute_fullscreen.load(Ordering::Acquire)
@@ -491,17 +505,44 @@ fn audio_thread_main(
             };
             let available = buffer_frames.saturating_sub(padding);
             if available > 0 {
-                let needed_floats = (available as usize) * (channels as usize);
+                let raw_rate = atomics.rate_milli.load(Ordering::Acquire).clamp(100, 4000);
+                let effective_rate = ((f64::from(raw_rate) * f64::from(src_sample_rate))
+                    / f64::from(wasapi_sample_rate))
+                .round()
+                .clamp(100.0, 8000.0) as i32;
+                let speed = f64::from(effective_rate) / 1000.0;
+                let needed_frames = ((f64::from(available) * speed).ceil() as usize + 2).max(1);
+                let needed_floats = needed_frames * (out_channels as usize);
                 while pcm_queue.len() < needed_floats && pcm_queue.len() < max_queue_floats && !eos {
-                    if !read_next_audio_floats(&reader, &mut pcm_queue) {
+                    if !read_next_audio_floats(
+                        &reader,
+                        &mut src_channels,
+                        &mut src_sample_rate,
+                        &mut pcm_queue,
+                    ) {
                         eos = true;
                     }
                 }
                 match unsafe { render.GetBuffer(available) } {
                     Ok(buf_ptr) => {
+                        let out_len = (available as usize) * (out_channels as usize);
                         if muted || pcm_queue.is_empty() {
-                            let consume = needed_floats.min(pcm_queue.len());
-                            pcm_queue.drain(..consume);
+                            if playback_active && !pcm_queue.is_empty() {
+                                let scratch_len = out_len.min(silence_scratch.len());
+                                let consumed = consume_resampled_frames(
+                                    &mut pcm_queue,
+                                    out_channels as usize,
+                                    &mut silence_scratch[..scratch_len],
+                                    &mut resample_phase,
+                                    effective_rate,
+                                    0.0,
+                                );
+                                if consumed > 0 {
+                                    let delta =
+                                        (consumed as i64 * 10_000_000) / i64::from(src_sample_rate.max(1));
+                                    atomics.current_pts_100ns.fetch_add(delta, Ordering::AcqRel);
+                                }
+                            }
                             if let Err(err) = unsafe {
                                 render.ReleaseBuffer(available, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
                             } {
@@ -512,10 +553,20 @@ fn audio_thread_main(
                             }
                         } else {
                             let out = unsafe {
-                                std::slice::from_raw_parts_mut(buf_ptr as *mut f32, needed_floats)
+                                std::slice::from_raw_parts_mut(buf_ptr as *mut f32, out_len)
                             };
-                            for slot in out.iter_mut() {
-                                *slot = pcm_queue.pop_front().unwrap_or(0.0) * gain;
+                            let consumed = consume_resampled_frames(
+                                &mut pcm_queue,
+                                out_channels as usize,
+                                out,
+                                &mut resample_phase,
+                                effective_rate,
+                                gain,
+                            );
+                            if consumed > 0 {
+                                let delta =
+                                    (consumed as i64 * 10_000_000) / i64::from(src_sample_rate.max(1));
+                                atomics.current_pts_100ns.fetch_add(delta, Ordering::AcqRel);
                             }
                             if let Err(err) = unsafe { render.ReleaseBuffer(available, 0) } {
                                 if err.code().0 == AUDCLNT_E_DEVICE_INVALIDATED_HR {
@@ -533,6 +584,14 @@ fn audio_thread_main(
                 }
             }
 
+            if auto_other && last_other_check.elapsed() >= Duration::from_millis(500) {
+                last_other_check = Instant::now();
+                other_active = other_app_audio_active_with(&enumerator, own_pid);
+                atomics
+                    .other_audio_active
+                    .store(other_active, Ordering::Release);
+            }
+
             let wait_res = unsafe { WaitForMultipleObjects(&handles, false, 100) };
             if wait_res != WAIT_OBJECT_0 && wait_res.0 != WAIT_OBJECT_0.0 + 1 {
                 continue;
@@ -548,7 +607,107 @@ fn audio_thread_main(
     }
 }
 
-fn open_audio_reader(path: &Path, channels: u32, sample_rate: u32) -> litewall_core::Result<IMFSourceReader> {
+fn downmix_to_stereo(samples: &[f32], src_channels: usize, queue: &mut VecDeque<f32>) {
+    if src_channels == 0 {
+        return;
+    }
+    if src_channels <= 2 {
+        queue.extend(samples.iter().copied());
+        return;
+    }
+    for frame in samples.chunks_exact(src_channels) {
+        let mut left = frame[0];
+        let mut right = frame[1];
+        if src_channels >= 6 {
+            // Standard 5.1 / 7.1 layout: FL, FR, FC, LFE, BL/SL, BR/SR ...
+            let center = frame[2] * 0.707;
+            left += center;
+            right += center;
+            let mut ch = 4usize;
+            while ch + 1 < src_channels {
+                left += frame[ch] * 0.5;
+                right += frame[ch + 1] * 0.5;
+                ch += 2;
+            }
+        } else {
+            for (idx, &s) in frame.iter().enumerate().skip(2) {
+                if idx % 2 == 0 {
+                    left += s * 0.5;
+                    right += s * 0.5;
+                } else {
+                    right += s * 0.5;
+                }
+            }
+        }
+        queue.push_back(left.clamp(-1.0, 1.0));
+        queue.push_back(right.clamp(-1.0, 1.0));
+    }
+}
+
+fn consume_resampled_frames(
+    queue: &mut VecDeque<f32>,
+    channels: usize,
+    out: &mut [f32],
+    phase: &mut f64,
+    rate_milli: i32,
+    gain: f32,
+) -> usize {
+    if channels == 0 || out.is_empty() || queue.is_empty() {
+        out.fill(0.0);
+        return 0;
+    }
+    let out_frames = out.len() / channels;
+    let avail_frames = queue.len() / channels;
+    if avail_frames == 0 {
+        out.fill(0.0);
+        return 0;
+    }
+    if rate_milli == 1000 && phase.abs() < 1e-6 {
+        let copy_frames = out_frames.min(avail_frames);
+        let copy_floats = copy_frames * channels;
+        for (idx, slot) in out[..copy_floats].iter_mut().enumerate() {
+            *slot = queue[idx] * gain;
+        }
+        out[copy_floats..].fill(0.0);
+        queue.drain(..copy_floats);
+        *phase = 0.0;
+        return copy_frames;
+    }
+
+    let speed = (f64::from(rate_milli.clamp(100, 8000))) / 1000.0;
+    let mut cur_phase = (*phase).max(0.0);
+    for frame_idx in 0..out_frames {
+        let i0 = cur_phase.floor() as usize;
+        if i0 >= avail_frames {
+            out[frame_idx * channels..].fill(0.0);
+            break;
+        }
+        let frac = (cur_phase - i0 as f64) as f32;
+        let i1 = (i0 + 1).min(avail_frames - 1);
+        for ch in 0..channels {
+            let s0 = queue[i0 * channels + ch];
+            let s1 = queue[i1 * channels + ch];
+            out[frame_idx * channels + ch] = (s0 + (s1 - s0) * frac) * gain;
+        }
+        cur_phase += speed;
+    }
+    let drop_frames = (cur_phase.floor() as usize).min(avail_frames);
+    queue.drain(..(drop_frames * channels));
+    *phase = (cur_phase - drop_frames as f64).max(0.0);
+    drop_frames
+}
+
+fn read_audio_type_params(media_type: &IMFMediaType) -> (u32, u32) {
+    let ch = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
+        .unwrap_or(2)
+        .clamp(1, 16);
+    let rate = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
+        .unwrap_or(48_000)
+        .clamp(8_000, 384_000);
+    (ch, rate)
+}
+
+fn open_audio_reader(path: &Path) -> litewall_core::Result<(IMFSourceReader, u32, u32)> {
     let wide = to_wide(&path.to_string_lossy());
     let mut attrs = None;
     let _ = unsafe { MFCreateAttributes(&mut attrs, 1) };
@@ -567,61 +726,72 @@ fn open_audio_reader(path: &Path, channels: u32, sample_rate: u32) -> litewall_c
         media_type
             .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)
             .map_err(|_| litewall_core::Error::new("audio float subtype"))?;
-        media_type
-            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)
-            .map_err(|_| litewall_core::Error::new("audio channels"))?;
-        media_type
-            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)
-            .map_err(|_| litewall_core::Error::new("audio sample rate"))?;
-        media_type
-            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)
-            .map_err(|_| litewall_core::Error::new("audio bits"))?;
-        let align = channels * 4;
-        let _ = media_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, align);
-        let _ = media_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * align);
         reader
             .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &media_type)
             .map_err(|_| litewall_core::Error::new("audio negotiate float"))?;
+        let actual = reader
+            .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+            .map_err(|_| litewall_core::Error::new("audio read negotiated type"))?;
+        let (channels, sample_rate) = read_audio_type_params(&actual);
+        Ok((reader, channels, sample_rate))
     }
-    Ok(reader)
 }
 
-fn read_next_audio_floats(reader: &IMFSourceReader, queue: &mut VecDeque<f32>) -> bool {
-    let mut flags = 0u32;
-    let mut sample = None;
-    if unsafe {
-        reader.ReadSample(
-            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-            0,
-            None,
-            Some(&mut flags),
-            None,
-            Some(&mut sample),
-        )
-    }
-    .is_err()
-    {
-        return false;
-    }
-    if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-        return false;
-    }
-    let Some(sample) = sample else {
-        return true;
-    };
-    let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
-        return false;
-    };
-    let mut ptr: *mut u8 = std::ptr::null_mut();
-    let mut len = 0u32;
-    if unsafe { buffer.Lock(&mut ptr, None, Some(&mut len)) }.is_err() || ptr.is_null() {
-        return false;
-    }
-    let count = (len as usize) / 4;
-    let floats = unsafe { std::slice::from_raw_parts(ptr as *const f32, count) };
-    queue.extend(floats.iter().copied());
-    unsafe {
-        let _ = buffer.Unlock();
+fn read_next_audio_floats(
+    reader: &IMFSourceReader,
+    src_channels: &mut u32,
+    src_sample_rate: &mut u32,
+    queue: &mut VecDeque<f32>,
+) -> bool {
+    for _ in 0..8 {
+        let mut flags = 0u32;
+        let mut sample = None;
+        if unsafe {
+            reader.ReadSample(
+                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                0,
+                None,
+                Some(&mut flags),
+                None,
+                Some(&mut sample),
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        if flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+            if let Ok(actual) =
+                unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32) }
+            {
+                let (ch, rate) = read_audio_type_params(&actual);
+                *src_channels = ch;
+                *src_sample_rate = rate;
+            }
+        }
+        if let Some(sample) = sample {
+            let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+                return false;
+            };
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len = 0u32;
+            if unsafe { buffer.Lock(&mut ptr, None, Some(&mut len)) }.is_err() || ptr.is_null() {
+                return false;
+            }
+            let count = (len as usize) / 4;
+            let floats = unsafe { std::slice::from_raw_parts(ptr as *const f32, count) };
+            downmix_to_stereo(floats, *src_channels as usize, queue);
+            unsafe {
+                let _ = buffer.Unlock();
+            }
+            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                // Keep queued floats intact; EOF will signal cleanly on the next read if needed.
+            }
+            return true;
+        }
+        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            return false;
+        }
     }
     true
 }
@@ -656,7 +826,9 @@ pub fn other_app_audio_active() -> bool {
 }
 
 fn other_app_audio_active_with(enumerator: &IMMDeviceEnumerator, own_pid: u32) -> bool {
-    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+        .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) });
+    let Ok(device) = device else {
         return false;
     };
     let Ok(mgr) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
@@ -713,5 +885,47 @@ mod tests {
         assert!(is_system_sounds_hr(S_OK));
         assert!(!is_system_sounds_hr(S_FALSE));
         assert!(!is_system_sounds_hr(E_FAIL));
+    }
+
+    #[test]
+    fn downmix_and_resampling_preserve_audio_across_speeds() {
+        let mut q = VecDeque::new();
+        // 5.1 frame: FL=0.2, FR=0.4, FC=0.5, LFE=0.9, SL=0.1, SR=0.3
+        downmix_to_stereo(&[0.2, 0.4, 0.5, 0.9, 0.1, 0.3], 6, &mut q);
+        assert_eq!(q.len(), 2);
+        assert!((q[0] - (0.2 + 0.5 * 0.707 + 0.1 * 0.5)).abs() < 1e-4);
+        assert!((q[1] - (0.4 + 0.5 * 0.707 + 0.3 * 0.5)).abs() < 1e-4);
+
+        let mut fast_q = VecDeque::from(vec![
+            0.0, 0.0, 0.2, 0.2, 0.4, 0.4, 0.6, 0.6, 0.8, 0.8, 1.0, 1.0,
+        ]);
+        let mut out = [0.0f32; 4];
+        let mut phase = 0.0;
+        let consumed = consume_resampled_frames(&mut fast_q, 2, &mut out, &mut phase, 2000, 1.0);
+        assert_eq!(consumed, 4);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[2] - 0.4).abs() < 1e-5);
+        assert_eq!(fast_q.len(), 4);
+
+        let mut slow_q = VecDeque::from(vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+        let mut slow_out = [0.0f32; 4];
+        let mut slow_phase = 0.0;
+        let slow_consumed =
+            consume_resampled_frames(&mut slow_q, 2, &mut slow_out, &mut slow_phase, 500, 1.0);
+        assert_eq!(slow_consumed, 1);
+        assert!((slow_out[0] - 0.0).abs() < 1e-5);
+        assert!((slow_out[2] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sync_position_tracks_resume_pts_without_restarting_zero() {
+        let mut audio = AudioController::new();
+        audio.sync_position(12_345_678);
+        assert_eq!(audio.atomics.current_pts_100ns.load(Ordering::Acquire), 12_345_678);
+        audio.notify_loop(0);
+        assert_eq!(audio.atomics.current_pts_100ns.load(Ordering::Acquire), 0);
+        audio.sync_position(5_000_000);
+        audio.set_media(Path::new("C:\\other.mp4"), true);
+        assert_eq!(audio.atomics.current_pts_100ns.load(Ordering::Acquire), 0);
     }
 }

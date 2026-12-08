@@ -1258,7 +1258,7 @@ fn resolve_effective_outputs(
                 .find(|a| a.monitor.eq_ignore_ascii_case(&o.monitor))
             {
                 Some((o.clone(), exact.clone()))
-            } else if !fallback_assign.path.is_empty() && o.primary {
+            } else if !fallback_assign.path.is_empty() && (o.primary || outputs.len() == 1) {
                 let mut a = fallback_assign.clone();
                 a.monitor = o.monitor.clone();
                 Some((o.clone(), a))
@@ -1302,9 +1302,11 @@ fn resolve_auto_poster(path: &str, candidate: &str) -> String {
     lookup_library_poster(path).unwrap_or_default()
 }
 
-fn lookup_library_poster(path: &str) -> Option<String> {
-    let lib = playlists::read_library().ok()?;
-    let arr = lib.as_array()?;
+fn find_library_poster_in_json(lib: &Json, path: &str) -> Option<String> {
+    let arr = lib
+        .get("items")
+        .and_then(Json::as_array)
+        .or_else(|| lib.as_array())?;
     for item in arr {
         if item.str_field("path") == Some(path) {
             if let Some(p) = item.str_field("poster") {
@@ -1315,6 +1317,11 @@ fn lookup_library_poster(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn lookup_library_poster(path: &str) -> Option<String> {
+    let lib = playlists::read_library().ok()?;
+    find_library_poster_in_json(&lib, path)
 }
 
 fn local_hour_now() -> u8 {
@@ -1642,5 +1649,40 @@ mod tests {
         }
         client.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_poster_lookup_and_single_unflagged_output_resolution_work() {
+        use super::{find_library_poster_in_json, resolve_effective_outputs};
+        let obj_lib = litewall_core::Json::parse(
+            r#"{"schema":1,"items":[{"path":"/tmp/day.mp4","poster":"/tmp/day.png"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_library_poster_in_json(&obj_lib, "/tmp/day.mp4").as_deref(),
+            Some("/tmp/day.png")
+        );
+
+        let arr_lib = litewall_core::Json::parse(
+            r#"[{"path":"/tmp/night.mp4","poster":"/tmp/night.png"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_library_poster_in_json(&arr_lib, "/tmp/night.mp4").as_deref(),
+            Some("/tmp/night.png")
+        );
+
+        let sole = vec![OutputMapping {
+            monitor: "HDMI-A-1".into(),
+            primary: false,
+            ..Default::default()
+        }];
+        let mut cfg = Config::default();
+        cfg.path = "/tmp/day.mp4".into();
+        cfg.poster = "/tmp/day.png".into();
+        let resolved = resolve_effective_outputs(&cfg, &sole);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0.monitor, "HDMI-A-1");
+        assert_eq!(resolved[0].1.path, "/tmp/day.mp4");
     }
 }

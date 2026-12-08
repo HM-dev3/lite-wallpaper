@@ -35,12 +35,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetParent, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     RegisterClassW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_USERDATA, GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV,
-    GW_OWNER, HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE, SMTO_ABORTIFHUNG,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_USERDATA, GWL_EXSTYLE, GW_CHILD,
+    GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
@@ -154,10 +155,25 @@ unsafe extern "system" fn count_monitors(
 }
 
 fn cover(bounds: Rect, window: RECT) -> bool {
-    window.left <= bounds.left
-        && window.top <= bounds.top
-        && window.right >= bounds.right
-        && window.bottom >= bounds.bottom
+    const TOL: i32 = 4;
+    window.left <= bounds.left + TOL
+        && window.top <= bounds.top + TOL
+        && window.right >= bounds.right - TOL
+        && window.bottom >= bounds.bottom - TOL
+}
+
+fn client_area_animations_enabled() -> bool {
+    let mut enabled: u32 = 1;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut u32 as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && enabled != 0
 }
 
 fn valid_rect(rect: RECT) -> bool {
@@ -287,11 +303,40 @@ pub fn exclusive_d3d_fullscreen_active() -> bool {
     )
 }
 
-fn find_worker(shell: &Topology, raised: bool, icon_owner: HWND) -> Option<(HWND, u32, u32)> {
+fn is_wallpaper_worker(window: HWND, shell: &Topology) -> (bool, bool) {
+    let mut owner = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut owner));
+    }
+    let mut rect = RECT::default();
+    let matched = class_name(window) == "WorkerW"
+        && owner == shell.pid
+        && unsafe {
+            FindWindowExW(
+                Some(window),
+                None,
+                windows::core::w!("SHELLDLL_DefView"),
+                None,
+            )
+        }
+        .is_err()
+        && unsafe { GetWindowRect(window, &mut rect) }.is_ok()
+        && cover(shell.bounds, rect);
+    let visible = matched && unsafe { IsWindowVisible(window) }.as_bool();
+    (matched, visible)
+}
+
+fn find_worker(
+    shell: &Topology,
+    raised_style: bool,
+    icon_owner: HWND,
+    prepare_host: bool,
+) -> Option<(HWND, u32, u32)> {
     let mut worker = HWND::default();
+    let mut hidden_worker = HWND::default();
     let mut raised_workers = 0u32;
     let mut classic_workers = 0u32;
-    if raised {
+    if raised_style {
         let mut below_icons = false;
         let mut current = unsafe { GetWindow(shell.progman, GW_CHILD) }.ok();
         while let Some(window) = current.filter(|value| !value.0.is_null()) {
@@ -300,72 +345,52 @@ fn find_worker(shell: &Topology, raised: bool, icon_owner: HWND) -> Option<(HWND
                 current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
                 continue;
             }
-            let mut owner = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(window, Some(&mut owner));
-            }
-            let mut rect = RECT::default();
-            let is_worker = class_name(window) == "WorkerW"
-                && owner == shell.pid
-                && unsafe { IsWindowVisible(window) }.as_bool()
-                && unsafe {
-                    FindWindowExW(
-                        Some(window),
-                        None,
-                        windows::core::w!("SHELLDLL_DefView"),
-                        None,
-                    )
-                }
-                .is_err()
-                && unsafe { GetWindowRect(window, &mut rect) }.is_ok()
-                && cover(shell.bounds, rect);
-            if is_worker {
+            let (matched, visible) = is_wallpaper_worker(window, shell);
+            if matched {
                 raised_workers += 1;
-                if below_icons && worker.0.is_null() {
-                    worker = window;
+                if below_icons {
+                    if visible && worker.0.is_null() {
+                        worker = window;
+                    } else if !visible && hidden_worker.0.is_null() {
+                        hidden_worker = window;
+                    }
                 }
             }
             current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
-        }
-        if raised_workers == 0 {
-            worker = HWND::default();
         }
     }
-    if !raised
-        && unsafe { GetWindowLongPtrW(shell.progman, GWL_EXSTYLE) }
-            & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
-            == 0
-    {
+    if worker.0.is_null() && !hidden_worker.0.is_null() && prepare_host {
+        unsafe {
+            let _ = ShowWindow(hidden_worker, SW_SHOWNOACTIVATE);
+        }
+        if unsafe { IsWindowVisible(hidden_worker) }.as_bool() {
+            worker = hidden_worker;
+        }
+    }
+    if worker.0.is_null() {
+        let mut classic_hidden = HWND::default();
         let mut current = unsafe { GetWindow(icon_owner, GW_HWNDNEXT) }.ok();
         while let Some(window) = current.filter(|value| !value.0.is_null()) {
-            let mut owner = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(window, Some(&mut owner));
-            }
-            let mut rect = RECT::default();
-            let is_worker = class_name(window) == "WorkerW"
-                && owner == shell.pid
-                && unsafe { IsWindowVisible(window) }.as_bool()
-                && unsafe {
-                    FindWindowExW(
-                        Some(window),
-                        None,
-                        windows::core::w!("SHELLDLL_DefView"),
-                        None,
-                    )
-                }
-                .is_err()
-                && unsafe { GetWindowRect(window, &mut rect) }.is_ok()
-                && cover(shell.bounds, rect);
-            if is_worker {
-                if worker.0.is_null() {
-                    worker = window;
-                }
+            let (matched, visible) = is_wallpaper_worker(window, shell);
+            if matched {
                 classic_workers += 1;
+                if visible && worker.0.is_null() {
+                    worker = window;
+                } else if !visible && classic_hidden.0.is_null() {
+                    classic_hidden = window;
+                }
             }
             current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
         }
-        if classic_workers == 0 {
+        if worker.0.is_null() && !classic_hidden.0.is_null() && prepare_host {
+            unsafe {
+                let _ = ShowWindow(classic_hidden, SW_SHOWNOACTIVATE);
+            }
+            if unsafe { IsWindowVisible(classic_hidden) }.as_bool() {
+                worker = classic_hidden;
+            }
+        }
+        if classic_workers == 0 && raised_workers == 0 {
             worker = HWND::default();
         }
     }
@@ -471,18 +496,19 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     unsafe {
         let _ = GetWindowRect(topology.defview, &mut view);
     }
-    topology.raised = inventory.owner == topology.progman
-        && unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
-            & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
-            != 0
-        && unsafe { GetWindowLongPtrW(topology.defview, GWL_EXSTYLE) } & (WS_EX_LAYERED.0 as isize)
-            != 0
-        && unsafe { IsWindowVisible(topology.defview) }.as_bool()
-        && view.right - view.left >= topology.bounds.right - topology.bounds.left
-        && view.bottom - view.top >= topology.bounds.bottom - topology.bounds.top;
+    let progman_noredir = unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
+        & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
+        != 0;
+    let defview_layered = unsafe { GetWindowLongPtrW(topology.defview, GWL_EXSTYLE) }
+        & (WS_EX_LAYERED.0 as isize)
+        != 0;
+    let covers = cover(topology.bounds, view);
+    topology.raised =
+        inventory.owner == topology.progman && progman_noredir && defview_layered && covers;
     topology.icon_owner = inventory.owner;
-    let (worker, raised_workers, classic_workers) =
-        find_worker(&topology, topology.raised, inventory.owner).unwrap_or((HWND::default(), 0, 0));
+    let (mut worker, _, _) =
+        find_worker(&topology, progman_noredir, inventory.owner, prepare_host)
+            .unwrap_or((HWND::default(), 0, 0));
     // Bounded Explorer preparation, once per observed absence in a shell
     // incarnation, only in a host transaction.
     if !worker.0.is_null() {
@@ -490,14 +516,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
         PREPARED_BIRTH.store(0, Ordering::Relaxed);
         PREPARED_ATTEMPTS.store(0, Ordering::Relaxed);
     }
-    let can_prepare = if topology.raised {
-        raised_workers == 0
-    } else {
-        classic_workers == 0
-            && unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
-                & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
-                == 0
-    };
+    let can_prepare = worker.0.is_null();
     let same_incarnation = PREPARED_HWND.load(Ordering::Relaxed) == topology.progman.0 as isize
         && PREPARED_BIRTH.load(Ordering::Relaxed) == topology.birth;
     let attempts = if same_incarnation {
@@ -513,29 +532,48 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
             let _ = SendMessageTimeoutW(
                 topology.progman,
                 0x052C,
-                WPARAM(if topology.raised { 0xD } else { 0 }),
-                LPARAM(if topology.raised { 1 } else { 0 }),
-                SMTO_ABORTIFHUNG,
+                WPARAM(0xD),
+                LPARAM(1),
+                SMTO_NORMAL | SMTO_ABORTIFHUNG,
                 1000,
                 None,
             );
         }
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let (found, _, _) =
+                find_worker(&topology, progman_noredir, inventory.owner, true)
+                    .unwrap_or((HWND::default(), 0, 0));
+            if !found.0.is_null() {
+                worker = found;
+                break;
+            }
+        }
+        if worker.0.is_null() && !progman_noredir {
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    topology.progman,
+                    0x052C,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL | SMTO_ABORTIFHUNG,
+                    1000,
+                    None,
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         return inspect_topology(false);
     }
     topology.wallpaper_window = worker;
-    let covers = cover(topology.bounds, view);
     topology.backend = choose_host_backend(HostSignals {
         identity: true,
         unique: true,
         icons_visible: unsafe { IsWindowVisible(topology.defview) }.as_bool(),
         icons_cover: covers,
         direct_icons: inventory.owner == topology.progman,
-        raised: unsafe { GetWindowLongPtrW(topology.progman, GWL_EXSTYLE) }
-            & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)
-            != 0,
-        layered_icons: unsafe { GetWindowLongPtrW(topology.defview, GWL_EXSTYLE) }
-            & (WS_EX_LAYERED.0 as isize)
-            != 0,
+        raised: progman_noredir,
+        layered_icons: defview_layered,
         worker_behind: !worker.0.is_null(),
     });
     topology.host_parent = if topology.backend == HostBackend::RaisedProgman {
@@ -543,10 +581,8 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     } else {
         worker
     };
-    topology.shell_pending = topology.backend == HostBackend::Unsupported
-        && (!unsafe { IsWindowVisible(topology.defview) }.as_bool()
-            || !covers
-            || (worker.0.is_null() && can_prepare));
+    topology.shell_pending =
+        topology.backend == HostBackend::Unsupported && (!covers || worker.0.is_null());
     topology.kind = match topology.backend {
         HostBackend::RaisedProgman => "RaisedDesktop",
         HostBackend::ClassicWorkerW => "ClassicDesktop",
@@ -555,6 +591,10 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     .into();
     topology.reason = if topology.qualified() {
         "detected Explorer host structure"
+    } else if worker.0.is_null() && !client_area_animations_enabled() {
+        "Windows desktop animations are disabled; enable 'Animate controls and elements inside windows' in Performance Options (sysdm.cpl)"
+    } else if !covers {
+        "desktop icon layer does not cover virtual screen bounds"
     } else {
         "desktop host structure is not ready or unsupported"
     }

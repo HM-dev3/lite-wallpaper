@@ -155,10 +155,28 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
             bottom as i32,
         );
         let monitor = canonical(&target.monitorDevicePath);
-        let matches = targets
+        let matches_exact = targets
             .iter()
             .filter(|candidate| candidate.monitor == monitor && candidate.bounds == bounds)
             .count();
+        let matches = if matches_exact == 1 {
+            1
+        } else if matches_exact > 1 {
+            matches_exact
+        } else {
+            let by_monitor = targets
+                .iter()
+                .filter(|candidate| !monitor.is_empty() && candidate.monitor == monitor)
+                .count();
+            if by_monitor == 1 {
+                1
+            } else {
+                targets
+                    .iter()
+                    .filter(|candidate| candidate.bounds == bounds)
+                    .count()
+            }
+        };
         if matches != 1 {
             continue;
         }
@@ -246,8 +264,7 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
                 output.dpi = dpi_x;
             }
         }
-        output.supported =
-            shell.qualified() && luid(path.sourceInfo.adapterId) == luid(path.targetInfo.adapterId);
+        output.supported = shell.qualified() && output.adapter != 0;
         source_ids.push((src_adapter, path.sourceInfo.id));
         result.push(output);
     }

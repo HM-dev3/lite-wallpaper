@@ -16,8 +16,19 @@ function Test-LiteTaskOwned($task,$store) {
  return $task.Definition.RegistrationInfo.Source -ceq $liteTaskSource -and (Test-LiteTaskUser $task.Definition.Principal.UserId $store.sid)
 }
 function Test-LiteTaskUser([string]$User,[string]$Sid) {
+ if(-not $User){return $false}
  if($User -ieq $Sid){return $true}
- try{return ([Security.Principal.NTAccount]::new($User).Translate([Security.Principal.SecurityIdentifier]).Value -ieq $Sid)}catch{return $false}
+ $names=@($User)
+ if($User -notmatch '[\\@]'){
+  if($env:USERDOMAIN){$names+="$env:USERDOMAIN\$User"}
+  if($env:COMPUTERNAME){$names+="$env:COMPUTERNAME\$User"}
+ }
+ foreach($name in $names){
+  $resolved=$null
+  try{$resolved=[Security.Principal.NTAccount]::new($name).Translate([Security.Principal.SecurityIdentifier]).Value}catch{}
+  if($resolved -ieq $Sid){return $true}
+ }
+ return $false
 }
 function Get-LiteLegacyRuns {
  $entries=@()

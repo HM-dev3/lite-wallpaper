@@ -798,6 +798,32 @@ fn host_selection_geometry_and_qualification() {
     );
     assert_eq!(
         choose_host_backend(HostSignals {
+            identity: true,
+            unique: true,
+            icons_visible: false,
+            icons_cover: true,
+            direct_icons: true,
+            raised: true,
+            layered_icons: true,
+            worker_behind: true,
+        }),
+        HostBackend::RaisedProgman
+    );
+    assert_eq!(
+        choose_host_backend(HostSignals {
+            identity: true,
+            unique: true,
+            icons_visible: false,
+            icons_cover: true,
+            direct_icons: false,
+            raised: false,
+            layered_icons: false,
+            worker_behind: true,
+        }),
+        HostBackend::ClassicWorkerW
+    );
+    assert_eq!(
+        choose_host_backend(HostSignals {
             identity: false,
             unique: true,
             icons_visible: true,
@@ -1428,4 +1454,45 @@ fn sync_global_behavior_and_auto_switch_signature_work_consistently() {
         auto_switch_signature(&dst).5,
     );
     assert_eq!(sig1, sig2);
+}
+
+#[test]
+fn single_monitor_primary_target_switches_repeatedly_even_without_primary_flag() {
+    use litewall_core::config::{Config, OutputAssignment};
+    use litewall_core::output_selection::{
+        merge_assignment_resolved, resolve_outputs, resolve_target, PRIMARY_TARGET,
+    };
+    use litewall_core::output_topology::OutputMapping;
+
+    let sole_unflagged = vec![OutputMapping {
+        monitor: r"\\?\DISPLAY#SINGLE#0001".into(),
+        stable_identity: "id-single-1".into(),
+        primary: false,
+        ..Default::default()
+    }];
+    assert_eq!(
+        resolve_target(PRIMARY_TARGET, "", &sole_unflagged, true).map(|m| m.monitor.as_str()),
+        Some(r"\\?\DISPLAY#SINGLE#0001")
+    );
+    assert!(resolve_target(PRIMARY_TARGET, "", &sole_unflagged, false).is_none());
+
+    let mut cfg = Config::default();
+    for step in ["C:/first.mp4", "C:/second.mp4", "C:/third.mp4"] {
+        let mut next = OutputAssignment {
+            monitor: PRIMARY_TARGET.into(),
+            path: step.into(),
+            poster: format!("{step}.png"),
+            fit: "fill".into(),
+            ..Default::default()
+        };
+        if let Some(m) = resolve_target(&next.monitor, "", &sole_unflagged, true) {
+            next.monitor = m.monitor.clone();
+            next.identity = m.stable_identity.clone();
+        }
+        merge_assignment_resolved(&mut cfg.assignments, next, &sole_unflagged);
+        assert_eq!(cfg.assignments.len(), 1);
+        let res = resolve_outputs(&cfg, &sole_unflagged);
+        assert_eq!(res.concrete.assignments.len(), 1);
+        assert_eq!(res.concrete.assignments[0].path, step);
+    }
 }

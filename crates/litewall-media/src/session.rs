@@ -1373,7 +1373,8 @@ impl MediaOwner {
             self.schedule_presenters(&mut content_deadline);
             self.probe_capacity();
             let mut active = false;
-            let mut motion_active = false;
+            let mut any_video_eligible = false;
+            let mut primary_video_pts: Option<i64> = None;
             let mut blocked = false;
             let mut due = false;
             for index in 0..self.presenters.len() {
@@ -1407,8 +1408,18 @@ impl MediaOwner {
                     }
                 ) && self.presenters[index].presents > 0
                     && self.presenters[index].current.is_none();
-                if is_active && !settled_image {
-                    motion_active = true;
+                if eligible
+                    && !settled_image
+                    && matches!(
+                        self.domains[domain_idx].producer.media,
+                        DomainMedia::Video
+                    )
+                {
+                    any_video_eligible = true;
+                    if primary_video_pts.is_none() {
+                        primary_video_pts =
+                            Some(self.domains[domain_idx].producer.timeline.last_pts);
+                    }
                 }
                 blocked |= waiting;
                 due |= has_due;
@@ -1424,18 +1435,16 @@ impl MediaOwner {
                 .store(blocked, Ordering::Relaxed);
             self.shared.counters.active.store(active, Ordering::Relaxed);
             self.shared.counters.due.store(due, Ordering::Relaxed);
-            let any_video_active = motion_active
-                && self
-                    .domains
-                    .iter()
-                    .any(|d| !d.retiring && !d.closed && matches!(d.producer.media, DomainMedia::Video));
-            self.audio.set_playback_active(any_video_active);
+            if let Some(pts) = primary_video_pts {
+                self.audio.sync_position(pts);
+            }
+            self.audio.set_playback_active(any_video_eligible);
             self.shared
                 .audio_muted_effective
                 .store(self.audio.effective_muted(), Ordering::Relaxed);
             self.present_next()?;
             self.settle_static_images();
-            motion_active = false;
+            let mut motion_active = false;
             for p in &self.presenters {
                 if p.retired {
                     continue;

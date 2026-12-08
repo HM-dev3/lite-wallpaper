@@ -166,7 +166,7 @@ fn parse_player_state(doc: &Json) -> PlayerState {
                     .get("speed")
                     .and_then(Json::as_f64)
                     .unwrap_or(1.0)
-                    .clamp(0.25, 4.0),
+                    .clamp(0.10, 4.0),
                 brightness: item.get("brightness").and_then(Json::as_f64).unwrap_or(0.0) as i32,
                 contrast: item.get("contrast").and_then(Json::as_f64).unwrap_or(0.0) as i32,
                 saturation: item.get("saturation").and_then(Json::as_f64).unwrap_or(0.0) as i32,

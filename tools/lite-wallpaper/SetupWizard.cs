@@ -9,7 +9,9 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -18,7 +20,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Lite Wallpaper Setup")]
 [assembly: AssemblyProduct("Lite Wallpaper")]
+[assembly: AssemblyCompany("Hasib (@HM-dev3)")]
+[assembly: AssemblyDescription("Lite Wallpaper per-user setup wizard")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 Hasib (HM-dev3)")]
 [assembly: AssemblyVersion("@PACKAGE_ASSEMBLY_VERSION@")]
+[assembly: AssemblyFileVersion("@PACKAGE_ASSEMBLY_VERSION@")]
 [assembly: AssemblyInformationalVersion("@PACKAGE_VERSION@ setup; runtime @PACKAGE_COMMIT@")]
 
 internal static class SetupTheme
@@ -853,12 +859,8 @@ internal sealed class SetupWizard : Form
     {
         try {
             if (args.Length == 1 && args[0] == "--verify-payload") {
-                string root;
-                string payload = ExtractVerified(out root);
-                try {
-                    Console.WriteLine("Verified embedded ZIP, payload root '" + PayloadRoot + "', all manifest files and runtime commit " + Commit + " for version " + Version + ".");
-                    Console.WriteLine(payload);
-                } finally { DeleteTemporary(root); }
+                string rootName = VerifyPayloadInMemory();
+                Console.WriteLine("Verified embedded ZIP, payload root '" + PayloadRoot + "' (" + rootName + "), all manifest files and runtime commit " + Commit + " for version " + Version + ".");
                 return 0;
             }
             Application.EnableVisualStyles();
@@ -1464,6 +1466,53 @@ internal sealed class SetupWizard : Form
         _progressDestLabel.Text = "Target folder: " + _selectedDestination;
     }
 
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLinkCom { }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+    private interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxArgs);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out ushort pwHotkey);
+        void SetHotkey(ushort wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+        void Resolve(IntPtr hwnd, uint fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetCurrentPackageFullName(ref uint length, StringBuilder name);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder path, uint length, uint flags);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, string dwItem2);
+
+    [DllImport("shell32.dll")]
+    private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
+    private const string StartupTaskName = "Lite Wallpaper Startup";
+    private const string StartupTaskSource = "LiteWallpaper/Startup/v1";
+
     private async Task RunInstall()
     {
         _working = true;
@@ -1480,43 +1529,7 @@ internal sealed class SetupWizard : Form
 
         try {
             await Task.Run(delegate {
-                SetStage(0.28, "1/4 · Verifying SHA-256 package checksums...");
-                string root;
-                string payload = ExtractVerified(out root);
-                try {
-                    SetStage(0.54, "2/4 · Preparing installation script...");
-                    string script = Path.Combine(payload, "Install.ps1");
-                    if (!File.Exists(script)) throw new InvalidOperationException("The embedded package does not contain Install.ps1.");
-
-                    var psArgs = new StringBuilder();
-                    psArgs.Append("-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"");
-                    psArgs.Append(script).Append("\" -NoLaunch -InstallDir \"").Append(dest).Append("\"");
-                    if (desktop) psArgs.Append(" -DesktopShortcut");
-                    if (!startMenu) psArgs.Append(" -NoStartMenuShortcut");
-                    psArgs.Append(" -StartWithWindows ").Append(startup ? "true" : "false");
-
-                    SetStage(0.86, "3/4 · Copying files, shortcuts & startup config...");
-                    var info = new ProcessStartInfo(
-                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
-                        psArgs.ToString()) {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
-                    using (var process = Process.Start(info)) {
-                        var output = process.StandardOutput.ReadToEndAsync();
-                        var errors = process.StandardError.ReadToEndAsync();
-                        process.WaitForExit();
-                        Task.WaitAll(output, errors);
-                        if (process.ExitCode != 0) throw new InvalidOperationException("Installation did not finish.\n\n" + errors.Result + "\n" + output.Result);
-                    }
-
-                    SetStage(0.96, "4/4 · Verifying installed build identity...");
-                    var installed = ReadManifest(Path.Combine(dest, "package.json"));
-                    if (!string.Equals((string)installed["commit"], Commit, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("Installed build identity did not match the package.");
-                } finally { DeleteTemporary(root); }
+                InstallNative(dest, desktop, startMenu, startup);
             });
 
             _progressAnimTimer.Stop();
@@ -1529,6 +1542,523 @@ internal sealed class SetupWizard : Form
             _working = false;
             SetPage(1);
             MessageBox.Show(this, error.Message, "Setup could not finish", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private void InstallNative(string dest, bool desktopShortcut, bool startMenuShortcut, bool startupRequested)
+    {
+        SetStage(0.22, "1/4 · Verifying environment and embedded package checksums...");
+        uint pkgLen = 0;
+        if (GetCurrentPackageFullName(ref pkgLen, null) != 15700) {
+            throw new InvalidOperationException("Run Setup directly from Windows File Explorer. This packaged context redirects AppData.");
+        }
+
+        string destFull = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string storeDir = Path.Combine(localAppData, "LiteWallpaper");
+        VerifyRealDirectory(localAppData);
+        VerifyRealDirectory(storeDir);
+        string appDataFull = Path.GetFullPath(localAppData).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (destFull.StartsWith(appDataFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) {
+            VerifyRealDirectory(Path.Combine(localAppData, "Programs"));
+            Directory.CreateDirectory(destFull);
+            VerifyRealDirectory(destFull);
+        } else {
+            VerifyWritableDirectory(destFull);
+        }
+
+        using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("WallpaperPackage")) {
+            if (resource == null) throw new InvalidOperationException("Setup payload is missing.");
+            if (!string.Equals(Hash(resource), PayloadHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Setup payload checksum failed.");
+            resource.Position = 0;
+            using (var zip = new ZipArchive(resource, ZipArchiveMode.Read)) {
+                string prefix;
+                Dictionary<string, object> manifest = VerifyZipArchive(zip, out prefix);
+
+                SetStage(0.45, "2/4 · Checking running processes & restoring active state...");
+                foreach (var p in Process.GetProcessesByName("LiteWallpaper")) {
+                    p.Dispose();
+                    throw new InvalidOperationException("Close the Lite Wallpaper window, then run Setup again.");
+                }
+
+                bool emptyStore = !File.Exists(Path.Combine(storeDir, "config.json"))
+                    && !File.Exists(Path.Combine(storeDir, "selection.json"))
+                    && !File.Exists(Path.Combine(storeDir, "Library", "library.json"))
+                    && !File.Exists(Path.Combine(storeDir, "playlists.json"))
+                    && !File.Exists(Path.Combine(localAppData, "QuietWall", "config.json"));
+
+                string configFile = Path.Combine(storeDir, "config.json");
+                bool wasActive = false;
+                if (File.Exists(configFile)) {
+                    try {
+                        var priorCfg = ReadManifest(configFile);
+                        object act;
+                        if (priorCfg != null && priorCfg.TryGetValue("active", out act) && act is bool && (bool)act) {
+                            wasActive = true;
+                        }
+                    } catch { }
+                }
+
+                StopRunningRuntime(destFull);
+
+                SetStage(0.72, "3/4 · Extracting verified files, shortcuts & registry metadata...");
+                Directory.CreateDirectory(destFull);
+                foreach (Dictionary<string, object> file in (IEnumerable)manifest["files"]) {
+                    string name = (string)file["name"];
+                    ZipArchiveEntry entry = zip.GetEntry(prefix + name);
+                    if (entry == null) throw new InvalidOperationException("Payload entry missing: " + name);
+                    string targetPath = Path.Combine(destFull, name);
+                    using (var src = entry.Open())
+                    using (var dst = File.Create(targetPath)) {
+                        src.CopyTo(dst);
+                    }
+                    using (var check = File.OpenRead(targetPath)) {
+                        if (!string.Equals(Hash(check), (string)file["sha256"], StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("Extracted file checksum mismatch: " + name);
+                    }
+                }
+                ZipArchiveEntry manifestEntry = zip.GetEntry(prefix + "package.json");
+                if (manifestEntry != null) {
+                    using (var src = manifestEntry.Open())
+                    using (var dst = File.Create(Path.Combine(destFull, "package.json"))) {
+                        src.CopyTo(dst);
+                    }
+                }
+
+                string installedUi = Path.Combine(destFull, "LiteWallpaper.exe");
+                string installedRuntime = Path.Combine(destFull, "LiteWallpaper.Runtime.exe");
+                WriteInstallRegistry(destFull, installedUi, manifest);
+
+                var refreshTargets = new List<string> { destFull, installedUi, installedRuntime };
+                if (startMenuShortcut) {
+                    string programsDir = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                    Directory.CreateDirectory(programsDir);
+                    string lnk = Path.Combine(programsDir, "Lite Wallpaper.lnk");
+                    CreateShortcut(lnk, installedUi, destFull, "Lite Wallpaper native controls");
+                    refreshTargets.Add(lnk);
+                }
+                if (desktopShortcut) {
+                    string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                    string lnk = Path.Combine(desktopDir, "Lite Wallpaper.lnk");
+                    CreateShortcut(lnk, installedUi, destFull, "Lite Wallpaper native controls");
+                    refreshTargets.Add(lnk);
+                }
+                RefreshShellIcons(refreshTargets);
+
+                SetStage(0.92, "4/4 · Configuring startup integration & verifying build identity...");
+                if (emptyStore) {
+                    string selFile = Path.Combine(storeDir, "selection.json");
+                    Directory.CreateDirectory(storeDir);
+                    var initial = new Dictionary<string, object>();
+                    initial["schema"] = 1;
+                    initial["defaults_version"] = 1;
+                    initial["optimizer_preset"] = "efficient";
+                    initial["path"] = "";
+                    initial["output"] = "primary";
+                    initial["fit"] = "fill";
+                    initial["drafts"] = new object[0];
+                    WriteAtomicUtf8(selFile, new JavaScriptSerializer().Serialize(initial));
+                }
+
+                if (startupRequested) {
+                    SetStartupTask(installedRuntime);
+                } else {
+                    RemoveStartupTask();
+                }
+
+                if (wasActive && File.Exists(configFile) && File.Exists(installedRuntime)) {
+                    try {
+                        var saved = ReadManifest(configFile);
+                        if (saved != null) {
+                            saved["active"] = true;
+                            WriteAtomicUtf8(configFile, new JavaScriptSerializer().Serialize(saved));
+                        }
+                    } catch { }
+                    try {
+                        Process.Start(new ProcessStartInfo(installedRuntime, "--autostart") {
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            WorkingDirectory = destFull
+                        });
+                    } catch { }
+                }
+
+                var installed = ReadManifest(Path.Combine(destFull, "package.json"));
+                if (!string.Equals((string)installed["commit"], Commit, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Installed build identity did not match the package.");
+            }
+        }
+    }
+
+    static void VerifyRealDirectory(string path)
+    {
+        if (!Directory.Exists(path)) return;
+        string probe = Path.Combine(path, ".lite-install-check-" + Guid.NewGuid().ToString("N"));
+        IntPtr handle = CreateFileW(probe, 0xC0010080u, 7u, IntPtr.Zero, 1u, 0x04000100u, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) throw new IOException("Cannot verify installation directory: " + path);
+        var buf = new StringBuilder(32768);
+        try {
+            uint size = GetFinalPathNameByHandleW(handle, buf, 32768u, 0u);
+            if (size == 0 || size >= 32768u) throw new IOException("Cannot resolve installation directory: " + path);
+            string actual = buf.ToString();
+            if (actual.StartsWith(@"\\?\")) actual = actual.Substring(4);
+            if (!string.Equals(actual, Path.GetFullPath(probe), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Redirected AppData detected; run Setup directly from Windows File Explorer.");
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+
+    static void VerifyWritableDirectory(string path)
+    {
+        Directory.CreateDirectory(path);
+        string probe = Path.Combine(path, ".lite-install-write-" + Guid.NewGuid().ToString("N"));
+        IntPtr handle = CreateFileW(probe, 0xC0010080u, 7u, IntPtr.Zero, 1u, 0x04000100u, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) throw new IOException("Cannot write to installation directory: " + path);
+        CloseHandle(handle);
+    }
+
+    static void StopRunningRuntime(string destFull)
+    {
+        var owners = new List<Process>();
+        foreach (string name in new[] { "LiteWallpaper.Runtime", "LiteWallpaperRuntime" }) {
+            foreach (var p in Process.GetProcessesByName(name)) owners.Add(p);
+        }
+        if (owners.Count == 0) return;
+
+        string restoreExe = Path.Combine(destFull, "LiteWallpaper.Runtime.exe");
+        if (!File.Exists(restoreExe)) {
+            foreach (var p in owners) {
+                try {
+                    string exePath = p.MainModule != null ? p.MainModule.FileName : "";
+                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath)) {
+                        restoreExe = exePath;
+                        break;
+                    }
+                } catch { }
+            }
+        }
+        if (File.Exists(restoreExe)) {
+            using (var client = Process.Start(new ProcessStartInfo(restoreExe, "--restore") {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })) {
+                if (client == null || !client.WaitForExit(15000) || client.ExitCode != 0)
+                    throw new InvalidOperationException("Stop/restore the active wallpaper before updating.");
+            }
+        }
+        foreach (var p in owners) {
+            try {
+                if (!p.WaitForExit(15000)) throw new InvalidOperationException("Runtime did not stop; click Stop or Restore Desktop in Lite Wallpaper first.");
+            } finally {
+                p.Dispose();
+            }
+        }
+    }
+
+    static void WriteInstallRegistry(string destFull, string installedUi, Dictionary<string, object> manifest)
+    {
+        using (var appKey = Registry.CurrentUser.CreateSubKey(@"Software\LiteWallpaper")) {
+            if (appKey != null) appKey.SetValue("InstallPath", destFull, RegistryValueKind.String);
+        }
+        using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\Lite Wallpaper")) {
+            if (key == null) return;
+            key.SetValue("DisplayName", "Lite Wallpaper", RegistryValueKind.String);
+            key.SetValue("DisplayVersion", (string)manifest["version"], RegistryValueKind.String);
+            key.SetValue("InstallLocation", destFull, RegistryValueKind.String);
+            key.SetValue("UninstallString", "\"" + Path.Combine(destFull, "Uninstall.cmd") + "\"", RegistryValueKind.String);
+            key.SetValue("DisplayIcon", installedUi + ",0", RegistryValueKind.String);
+            key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+            key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+            long totalBytes = 0;
+            foreach (Dictionary<string, object> file in (IEnumerable)manifest["files"]) {
+                object b;
+                if (file.TryGetValue("bytes", out b) && b != null) totalBytes += Convert.ToInt64(b);
+            }
+            if (totalBytes > 0) key.SetValue("EstimatedSize", (int)(totalBytes / 1024), RegistryValueKind.DWord);
+            string idFile = Path.Combine(destFull, "build-identity.json");
+            if (File.Exists(idFile)) {
+                try {
+                    var idObj = ReadManifest(idFile);
+                    object authorObj;
+                    if (idObj != null && idObj.TryGetValue("author", out authorObj) && authorObj != null) {
+                        string author = authorObj.ToString();
+                        if (!string.IsNullOrEmpty(author) && author != "Not configured") {
+                            key.SetValue("Publisher", author, RegistryValueKind.String);
+                        }
+                    }
+                } catch { }
+            }
+        }
+    }
+
+    static void CreateShortcut(string shortcutPath, string targetPath, string workDir, string description)
+    {
+        object obj = null;
+        try {
+            obj = new ShellLinkCom();
+            IShellLinkW link = (IShellLinkW)obj;
+            link.SetPath(targetPath);
+            link.SetWorkingDirectory(workDir);
+            link.SetIconLocation(targetPath, 0);
+            link.SetDescription(description);
+            ((IPersistFile)obj).Save(shortcutPath, true);
+        } finally {
+            if (obj != null && Marshal.IsComObject(obj)) Marshal.FinalReleaseComObject(obj);
+        }
+    }
+
+    static void RefreshShellIcons(List<string> paths)
+    {
+        try {
+            if (paths != null) {
+                foreach (string p in paths) {
+                    if (!string.IsNullOrWhiteSpace(p)) SHChangeNotify(0x00002000, 0x1005u, p, null);
+                }
+            }
+            SHChangeNotify(0x08000000, 0x1000u, IntPtr.Zero, IntPtr.Zero);
+        } catch { }
+    }
+
+    static bool TestTaskUser(string user, string expectedSid)
+    {
+        if (string.IsNullOrEmpty(user)) return false;
+        if (string.Equals(user, expectedSid, StringComparison.OrdinalIgnoreCase)) return true;
+        var candidates = new List<string> { user };
+        if (user.IndexOf('\\') < 0 && user.IndexOf('@') < 0) {
+            string dom = Environment.UserDomainName;
+            string comp = Environment.MachineName;
+            if (!string.IsNullOrEmpty(dom)) candidates.Add(dom + "\\" + user);
+            if (!string.IsNullOrEmpty(comp)) candidates.Add(comp + "\\" + user);
+        }
+        foreach (string name in candidates) {
+            try {
+                var sid = (SecurityIdentifier)new NTAccount(name).Translate(typeof(SecurityIdentifier));
+                if (string.Equals(sid.Value, expectedSid, StringComparison.OrdinalIgnoreCase)) return true;
+            } catch { }
+        }
+        return false;
+    }
+
+    static string GetCurrentUserSid()
+    {
+        using (var id = WindowsIdentity.GetCurrent()) {
+            return id != null && id.User != null ? id.User.Value : "";
+        }
+    }
+
+    static void RemoveLegacyRunEntries()
+    {
+        try {
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) {
+                if (key == null) return;
+                foreach (string name in new[] { "Lite Wallpaper", "LiteWallpaper", "QuietWall" }) {
+                    object val = key.GetValue(name);
+                    string cmd = val as string;
+                    if (string.IsNullOrEmpty(cmd)) continue;
+                    string trimmed = cmd.TrimEnd();
+                    if (!trimmed.EndsWith(" --autostart", StringComparison.OrdinalIgnoreCase)) continue;
+                    string stem = trimmed.Substring(0, trimmed.Length - " --autostart".Length).Trim().Trim('"');
+                    string exeName = Path.GetFileName(stem);
+                    if (string.Equals(exeName, "LiteWallpaper.Runtime.exe", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(exeName, "QuietWall.Runtime.exe", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(exeName, "quietwall-runtime.exe", StringComparison.OrdinalIgnoreCase)) {
+                        key.DeleteValue(name, false);
+                    }
+                }
+            }
+        } catch { }
+    }
+
+    static void SetStartupTask(string runtimePath)
+    {
+        string path = Path.GetFullPath(runtimePath);
+        if (!File.Exists(path) || path.StartsWith(@"\\") || path.Contains("\""))
+            throw new InvalidOperationException("Local installed runtime path required.");
+
+        string sid = GetCurrentUserSid();
+        object service = null;
+        object folder = null;
+        object prior = null;
+        object def = null;
+        object reg = null;
+        try {
+            Type t = Type.GetTypeFromProgID("Schedule.Service");
+            if (t == null) throw new InvalidOperationException("Windows Task Scheduler COM service unavailable.");
+            service = Activator.CreateInstance(t);
+            t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
+            folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
+
+            try {
+                prior = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTaskName });
+            } catch { prior = null; }
+
+            if (prior != null) {
+                object pDef = prior.GetType().InvokeMember("Definition", BindingFlags.GetProperty, null, prior, null);
+                object pReg = pDef.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, pDef, null);
+                string pSrc = pReg.GetType().InvokeMember("Source", BindingFlags.GetProperty, null, pReg, null) as string;
+                object pPrin = pDef.GetType().InvokeMember("Principal", BindingFlags.GetProperty, null, pDef, null);
+                string pUser = pPrin.GetType().InvokeMember("UserId", BindingFlags.GetProperty, null, pPrin, null) as string;
+                if (!string.Equals(pSrc, StartupTaskSource, StringComparison.Ordinal) || !TestTaskUser(pUser, sid)) {
+                    throw new InvalidOperationException("Startup task name belongs to another user/application.");
+                }
+            }
+
+            def = t.InvokeMember("NewTask", BindingFlags.InvokeMethod, null, service, new object[] { 0 });
+            object regInfo = def.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, def, null);
+            regInfo.GetType().InvokeMember("Source", BindingFlags.SetProperty, null, regInfo, new object[] { StartupTaskSource });
+            regInfo.GetType().InvokeMember("Description", BindingFlags.SetProperty, null, regInfo, new object[] { "Start the native wallpaper runtime at this user's logon; no UI or helper." });
+
+            object principal = def.GetType().InvokeMember("Principal", BindingFlags.GetProperty, null, def, null);
+            principal.GetType().InvokeMember("UserId", BindingFlags.SetProperty, null, principal, new object[] { sid });
+            principal.GetType().InvokeMember("LogonType", BindingFlags.SetProperty, null, principal, new object[] { 3 });
+            principal.GetType().InvokeMember("RunLevel", BindingFlags.SetProperty, null, principal, new object[] { 0 });
+
+            object settings = def.GetType().InvokeMember("Settings", BindingFlags.GetProperty, null, def, null);
+            settings.GetType().InvokeMember("Enabled", BindingFlags.SetProperty, null, settings, new object[] { true });
+            settings.GetType().InvokeMember("StartWhenAvailable", BindingFlags.SetProperty, null, settings, new object[] { true });
+            settings.GetType().InvokeMember("DisallowStartIfOnBatteries", BindingFlags.SetProperty, null, settings, new object[] { false });
+            settings.GetType().InvokeMember("StopIfGoingOnBatteries", BindingFlags.SetProperty, null, settings, new object[] { false });
+            settings.GetType().InvokeMember("RunOnlyIfIdle", BindingFlags.SetProperty, null, settings, new object[] { false });
+            settings.GetType().InvokeMember("RunOnlyIfNetworkAvailable", BindingFlags.SetProperty, null, settings, new object[] { false });
+            settings.GetType().InvokeMember("ExecutionTimeLimit", BindingFlags.SetProperty, null, settings, new object[] { "PT0S" });
+            settings.GetType().InvokeMember("AllowHardTerminate", BindingFlags.SetProperty, null, settings, new object[] { false });
+            settings.GetType().InvokeMember("MultipleInstances", BindingFlags.SetProperty, null, settings, new object[] { 2 });
+            settings.GetType().InvokeMember("Priority", BindingFlags.SetProperty, null, settings, new object[] { 4 });
+
+            object triggers = def.GetType().InvokeMember("Triggers", BindingFlags.GetProperty, null, def, null);
+            object trigger = triggers.GetType().InvokeMember("Create", BindingFlags.InvokeMethod, null, triggers, new object[] { 9 });
+            trigger.GetType().InvokeMember("UserId", BindingFlags.SetProperty, null, trigger, new object[] { sid });
+            trigger.GetType().InvokeMember("Delay", BindingFlags.SetProperty, null, trigger, new object[] { "PT0S" });
+
+            object actions = def.GetType().InvokeMember("Actions", BindingFlags.GetProperty, null, def, null);
+            object action = actions.GetType().InvokeMember("Create", BindingFlags.InvokeMethod, null, actions, new object[] { 0 });
+            action.GetType().InvokeMember("Path", BindingFlags.SetProperty, null, action, new object[] { path });
+            action.GetType().InvokeMember("Arguments", BindingFlags.SetProperty, null, action, new object[] { "--autostart" });
+            action.GetType().InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, action, new object[] { Path.GetDirectoryName(path) });
+
+            reg = folder.GetType().InvokeMember("RegisterTaskDefinition", BindingFlags.InvokeMethod, null, folder,
+                new object[] { StartupTaskName, def, 6, sid, null, 3, null });
+            RemoveLegacyRunEntries();
+        } finally {
+            if (reg != null && Marshal.IsComObject(reg)) Marshal.ReleaseComObject(reg);
+            if (def != null && Marshal.IsComObject(def)) Marshal.ReleaseComObject(def);
+            if (prior != null && Marshal.IsComObject(prior)) Marshal.ReleaseComObject(prior);
+            if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
+            if (service != null && Marshal.IsComObject(service)) Marshal.ReleaseComObject(service);
+        }
+    }
+
+    static void RemoveStartupTask()
+    {
+        string sid = GetCurrentUserSid();
+        object service = null;
+        object folder = null;
+        object task = null;
+        try {
+            Type t = Type.GetTypeFromProgID("Schedule.Service");
+            if (t != null) {
+                service = Activator.CreateInstance(t);
+                t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
+                folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
+                try {
+                    task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTaskName });
+                } catch { task = null; }
+                if (task != null) {
+                    object pDef = task.GetType().InvokeMember("Definition", BindingFlags.GetProperty, null, task, null);
+                    object pReg = pDef.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, pDef, null);
+                    string pSrc = pReg.GetType().InvokeMember("Source", BindingFlags.GetProperty, null, pReg, null) as string;
+                    object pPrin = pDef.GetType().InvokeMember("Principal", BindingFlags.GetProperty, null, pDef, null);
+                    string pUser = pPrin.GetType().InvokeMember("UserId", BindingFlags.GetProperty, null, pPrin, null) as string;
+                    if (string.Equals(pSrc, StartupTaskSource, StringComparison.Ordinal) && TestTaskUser(pUser, sid)) {
+                        folder.GetType().InvokeMember("DeleteTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTaskName, 0 });
+                    }
+                }
+            }
+        } catch {
+        } finally {
+            if (task != null && Marshal.IsComObject(task)) Marshal.ReleaseComObject(task);
+            if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
+            if (service != null && Marshal.IsComObject(service)) Marshal.ReleaseComObject(service);
+        }
+        RemoveLegacyRunEntries();
+    }
+
+    static void WriteAtomicUtf8(string destPath, string content)
+    {
+        string tmp = destPath + "." + Process.GetCurrentProcess().Id + ".pending";
+        File.WriteAllText(tmp, content, new UTF8Encoding(false));
+        File.Copy(tmp, destPath, true);
+        File.Delete(tmp);
+    }
+
+    static Dictionary<string, object> VerifyZipArchive(ZipArchive zip, out string prefix)
+    {
+        var entries = new List<ZipArchiveEntry>();
+        var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries) {
+            if (string.IsNullOrEmpty(entry.Name)) continue;
+            entries.Add(entry);
+            string[] parts = entry.FullName.Replace('\\', '/').Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 2 && string.Equals(parts[1], "package.json", StringComparison.OrdinalIgnoreCase)) {
+                roots.Add(parts[0]);
+            } else if (parts.Length == 1 && string.Equals(parts[0], "package.json", StringComparison.OrdinalIgnoreCase)) {
+                roots.Add("");
+            }
+        }
+        if (roots.Count != 1) throw new InvalidOperationException("Expected exactly one payload root inside the package.");
+        string foundRoot = "";
+        foreach (string r in roots) foundRoot = r;
+        if (!string.Equals(foundRoot, PayloadRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Payload root '" + foundRoot + "' does not match the verified root '" + PayloadRoot + "'.");
+        prefix = string.IsNullOrEmpty(foundRoot) ? "" : foundRoot + "/";
+        ZipArchiveEntry manifestEntry = zip.GetEntry(prefix + "package.json");
+        if (manifestEntry == null) throw new InvalidOperationException("Payload manifest missing.");
+        Dictionary<string, object> manifest;
+        using (var reader = new StreamReader(manifestEntry.Open())) {
+            manifest = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+        }
+        if (!string.Equals((string)manifest["commit"], Commit, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Unexpected runtime build identity.");
+        if (manifest.ContainsKey("version") && !string.Equals((string)manifest["version"], Version, StringComparison.Ordinal))
+            throw new InvalidOperationException("Unexpected package version.");
+        if (manifest.ContainsKey("package_root") && !string.Equals((string)manifest["package_root"], PayloadRoot, StringComparison.Ordinal))
+            throw new InvalidOperationException("Packaged payload root does not match the manifest.");
+
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        allowed.Add(prefix + "package.json");
+        foreach (Dictionary<string, object> file in (IEnumerable)manifest["files"]) {
+            string name = (string)file["name"];
+            if (Path.GetFileName(name) != name) throw new InvalidOperationException("Invalid manifest path: " + name);
+            string rel = prefix + name;
+            allowed.Add(rel);
+            ZipArchiveEntry e = zip.GetEntry(rel);
+            if (e == null) throw new InvalidOperationException("Payload entry missing: " + name);
+            using (var stream = e.Open()) {
+                if (!string.Equals(Hash(stream), (string)file["sha256"], StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Payload verification failed: " + name);
+            }
+        }
+        foreach (var e in entries) {
+            string norm = e.FullName.Replace('\\', '/');
+            if (!allowed.Contains(norm)) throw new InvalidOperationException("Unexpected package entry: " + norm);
+        }
+        return manifest;
+    }
+
+    static string VerifyPayloadInMemory()
+    {
+        using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("WallpaperPackage")) {
+            if (resource == null) throw new InvalidOperationException("Setup payload is missing.");
+            if (!string.Equals(Hash(resource), PayloadHash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Setup payload checksum failed.");
+            resource.Position = 0;
+            using (var zip = new ZipArchive(resource, ZipArchiveMode.Read)) {
+                string prefix;
+                VerifyZipArchive(zip, out prefix);
+                return string.IsNullOrEmpty(prefix) ? "(root)" : prefix.TrimEnd('/');
+            }
         }
     }
 
@@ -1609,64 +2139,4 @@ internal sealed class SetupWizard : Form
     {
         using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
     }
-
-    static string ExtractVerified(out string root)
-    {
-        root = Path.Combine(Path.GetTempPath(), "LiteWallpaper-Setup-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
-        try {
-            using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("WallpaperPackage")) {
-                if (resource == null) throw new InvalidOperationException("Setup payload is missing.");
-                if (Hash(resource) != PayloadHash) throw new InvalidOperationException("Setup payload checksum failed.");
-                resource.Position = 0;
-                string rootPrefix = Path.GetFullPath(root);
-                if (!rootPrefix.EndsWith(Path.DirectorySeparatorChar.ToString())) rootPrefix += Path.DirectorySeparatorChar;
-                using (var zip = new ZipArchive(resource, ZipArchiveMode.Read)) {
-                    foreach (var entry in zip.Entries) {
-                        if (string.IsNullOrEmpty(entry.Name)) continue;
-                        string target = Path.GetFullPath(Path.Combine(rootPrefix, entry.FullName));
-                        if (!target.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Invalid package path.");
-                        Directory.CreateDirectory(Path.GetDirectoryName(target));
-                        using (var source = entry.Open()) using (var file = File.Create(target)) source.CopyTo(file);
-                    }
-                }
-            }
-            string discovered = null;
-            var candidates = new List<string>();
-            if (File.Exists(Path.Combine(root, "package.json"))) candidates.Add(root);
-            foreach (var directory in Directory.GetDirectories(root)) if (File.Exists(Path.Combine(directory, "package.json"))) candidates.Add(directory);
-            if (candidates.Count != 1) throw new InvalidOperationException("Expected exactly one payload root inside the package.");
-            discovered = candidates[0];
-            string discoveredRoot = string.Equals(discovered, root, StringComparison.OrdinalIgnoreCase)
-                ? ""
-                : Path.GetFileName(discovered);
-            if (!string.Equals(discoveredRoot, PayloadRoot, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Payload root '" + discoveredRoot + "' does not match the verified root '" + PayloadRoot + "'.");
-            string payload = discovered;
-            var manifest = ReadManifest(Path.Combine(payload, "package.json"));
-            if ((string)manifest["commit"] != Commit) throw new InvalidOperationException("Unexpected runtime build identity.");
-            if (manifest.ContainsKey("version") && !string.Equals((string)manifest["version"], Version, StringComparison.Ordinal))
-                throw new InvalidOperationException("Unexpected package version.");
-            if (manifest.ContainsKey("package_root") && !string.Equals((string)manifest["package_root"], PayloadRoot, StringComparison.Ordinal))
-                throw new InvalidOperationException("Packaged payload root does not match the manifest.");
-            foreach (Dictionary<string, object> file in (IEnumerable)manifest["files"]) {
-                string name = (string)file["name"];
-                if (Path.GetFileName(name) != name) throw new InvalidOperationException("Invalid manifest path.");
-                using (var data = File.OpenRead(Path.Combine(payload, name))) {
-                    if (!string.Equals(Hash(data), (string)file["sha256"], StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Payload verification failed: " + name);
-                }
-            }
-            return payload;
-        } catch { DeleteTemporary(root); throw; }
-    }
-
-    static void DeleteTemporary(string root)
-    {
-        string full = Path.GetFullPath(root);
-        string prefix = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "LiteWallpaper-Setup-"));
-        if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || !Guid.TryParseExact(full.Substring(prefix.Length), "N", out _unusedGuid))
-            throw new InvalidOperationException("Unexpected setup temporary directory.");
-        try { Directory.Delete(full, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-    }
-    static Guid _unusedGuid;
 }

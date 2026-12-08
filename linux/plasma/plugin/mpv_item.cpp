@@ -498,6 +498,7 @@ bool MpvWallpaperItem::ensureMpv() {
     mpv_set_option_string(h, "ytdl", "no");
     mpv_set_option_string(h, "idle", "yes");
     mpv_set_option_string(h, "loop-file", "inf");
+    mpv_set_option_string(h, "image-display-duration", "inf");
     mpv_set_option_string(h, "cache", "no");
     mpv_set_option_string(h, "demuxer-max-bytes", "33554432");
     mpv_set_option_string(h, "demuxer-max-back-bytes", "8388608");

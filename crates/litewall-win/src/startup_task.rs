@@ -123,15 +123,8 @@ impl Store {
     }
 }
 
-fn same_user(name: &str, expected: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    if eq_ignore_case(name, expected) {
-        return true;
-    }
-    // Task Scheduler returns canonical account names even when registered by SID.
-    let wide = to_wide(name);
+fn lookup_sid(account: &str) -> Option<String> {
+    let wide = to_wide(account);
     let mut sid_size = 0u32;
     let mut domain_chars = 0u32;
     let mut kind = SID_NAME_USE::default();
@@ -147,7 +140,7 @@ fn same_user(name: &str, expected: &str) -> bool {
         )
     };
     if sid_size == 0 || sid_size > 68 || domain_chars > 32768 {
-        return false;
+        return None;
     }
     let mut sid = vec![0u32; (sid_size as usize).div_ceil(4)];
     let mut domain = vec![0u16; domain_chars as usize + 1];
@@ -164,7 +157,7 @@ fn same_user(name: &str, expected: &str) -> bool {
     }
     .is_err()
     {
-        return false;
+        return None;
     }
     let mut text = windows::core::PWSTR::null();
     if unsafe {
@@ -176,7 +169,7 @@ fn same_user(name: &str, expected: &str) -> bool {
     .is_err()
         || text.0.is_null()
     {
-        return false;
+        return None;
     }
     let mut length = 0usize;
     while unsafe { *text.0.add(length) } != 0 {
@@ -188,7 +181,34 @@ fn same_user(name: &str, expected: &str) -> bool {
             text.0 as *mut _,
         )));
     }
-    eq_ignore_case(&value, expected)
+    Some(value)
+}
+
+fn same_user(name: &str, expected: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if eq_ignore_case(name, expected) {
+        return true;
+    }
+    // Task Scheduler returns canonical or bare account names even when registered by SID.
+    if lookup_sid(name).is_some_and(|sid| eq_ignore_case(&sid, expected)) {
+        return true;
+    }
+    if !name.contains('\\') && !name.contains('@') {
+        for var in ["USERDOMAIN", "COMPUTERNAME"] {
+            if let Ok(prefix) = std::env::var(var) {
+                let prefix = prefix.trim();
+                if !prefix.is_empty() {
+                    let qualified = format!("{prefix}\\{name}");
+                    if lookup_sid(&qualified).is_some_and(|sid| eq_ignore_case(&sid, expected)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn ours(command: &str) -> bool {
@@ -549,4 +569,27 @@ pub fn task_name() -> &'static str {
 
 pub fn task_source() -> &'static str {
     TASK_SOURCE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_user;
+
+    #[test]
+    fn same_user_accepts_sid_bare_username_and_domain_forms() {
+        let sid = crate::ipc::task_user_sid().unwrap();
+        assert!(same_user(&sid, &sid));
+        if let Ok(user) = std::env::var("USERNAME") {
+            if !user.trim().is_empty() {
+                assert!(same_user(&user, &sid));
+                if let Ok(domain) = std::env::var("USERDOMAIN") {
+                    if !domain.trim().is_empty() {
+                        assert!(same_user(&format!("{domain}\\{user}"), &sid));
+                    }
+                }
+            }
+        }
+        assert!(!same_user("nonexistent_litewall_test_user_99999", &sid));
+        assert!(!same_user("", &sid));
+    }
 }
