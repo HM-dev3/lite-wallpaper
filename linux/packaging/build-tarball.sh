@@ -22,7 +22,8 @@ fi
 STAGE_PARENT="$(mktemp -d)"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 
-PKG_NAME="LiteWallpaper-${VERSION}-linux-x86_64"
+UNAME_ARCH="${UNAME_ARCH:-$(uname -m)}"
+PKG_NAME="LiteWallpaper-${VERSION}-linux-${UNAME_ARCH}"
 STAGE="$STAGE_PARENT/$PKG_NAME"
 
 mkdir -p \

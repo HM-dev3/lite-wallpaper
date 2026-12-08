@@ -1,0 +1,83 @@
+{
+  "device": "Poco F5 (23049PCD8G, Snapdragon 7+ Gen 2 aarch64, Ubuntu 26.04.1 chroot)",
+  "cold_autostart": {
+    "runs_ms": [
+      70.25,
+      72.83,
+      66.04,
+      66.32,
+      108.73
+    ],
+    "min_ms": 66.04,
+    "median_ms": 70.25,
+    "max_ms": 108.73
+  },
+  "cold_ui_render_preview": {
+    "runs_ms": [
+      55.66,
+      46.84,
+      50.15,
+      48.3,
+      47.81
+    ],
+    "min_ms": 46.84,
+    "median_ms": 48.3,
+    "max_ms": 55.66
+  },
+  "live_x11_first_frame": {
+    "runs_ms": [
+      21.6,
+      21.3,
+      21.1,
+      22.2,
+      22.6
+    ],
+    "min_ms": 21.1,
+    "median_ms": 21.6,
+    "max_ms": 22.6
+  },
+  "hot_ipc": {
+    "--status": {
+      "runs_ms": [
+        39.61,
+        40.22,
+        40.92,
+        40.9,
+        40.26
+      ],
+      "min_ms": 39.61,
+      "median_ms": 40.26,
+      "max_ms": 40.92
+    },
+    "--pause": {
+      "runs_ms": [
+        44.1,
+        81.88,
+        81.0,
+        80.85,
+        81.17
+      ],
+      "min_ms": 44.1,
+      "median_ms": 81.0,
+      "max_ms": 81.88
+    },
+    "--resume": {
+      "runs_ms": [
+        83.51,
+        43.07,
+        40.89,
+        40.67,
+        40.65
+      ],
+      "min_ms": 40.65,
+      "median_ms": 40.89,
+      "max_ms": 83.51
+    }
+  },
+  "memory": {
+    "runtime_active_vmrss_mb": 4.54,
+    "runtime_paused_vmrss_mb": 4.7,
+    "ui_window_vmrss_mb": 22.63
+  },
+  "paused_daemon_cpu_pct": "0.4"
+}

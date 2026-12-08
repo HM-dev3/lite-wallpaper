@@ -95,6 +95,7 @@ pub struct Controller {
     last_auto_switch_slot: Option<(String, bool)>,
 
     window_reports: BTreeMap<String, WindowStateReport>,
+    last_dbus_report: Option<Instant>,
     last_written_state_json: String,
     last_config_save_json: String,
     last_status_save: Instant,
@@ -166,6 +167,7 @@ impl Controller {
             system_is_light: true,
             last_auto_switch_slot: None,
             window_reports: BTreeMap::new(),
+            last_dbus_report: None,
             last_written_state_json: String::new(),
             last_config_save_json: String::new(),
             last_status_save: Instant::now(),
@@ -549,8 +551,11 @@ impl Controller {
             }
 
             while let Ok(report) = self.kwin_rx.try_recv() {
-                self.window_reports.insert(report.screen.clone(), report);
-                dirty = true;
+                self.last_dbus_report = Some(Instant::now());
+                if self.window_reports.get(&report.screen) != Some(&report) {
+                    self.window_reports.insert(report.screen.clone(), report);
+                    dirty = true;
+                }
             }
 
             while let Ok(ev) = self.sys_rx.try_recv() {
@@ -602,8 +607,11 @@ impl Controller {
                 }
             }
 
-            // X11 fallback window occlusion check if KWin script isn't active
+            // X11 fallback window occlusion check if KWin script isn't active and no recent D-Bus watcher report arrived
             if self.kwin_watcher.as_ref().is_none_or(|k| !k.script_active())
+                && self
+                    .last_dbus_report
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
                 && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
                 && self.last_x11_poll.elapsed() >= Duration::from_millis(1000)
             {
@@ -614,8 +622,10 @@ impl Controller {
                     .map(|o| o.bounds)
                     .unwrap_or_else(|| Rect::new(0, 0, 1920, 1080));
                 if let Ok(rep) = kwin::observe_x11_windows(bounds) {
-                    self.window_reports.insert(rep.screen.clone(), rep);
-                    dirty = true;
+                    if self.window_reports.get(&rep.screen) != Some(&rep) {
+                        self.window_reports.insert(rep.screen.clone(), rep);
+                        dirty = true;
+                    }
                 }
             }
 
@@ -773,6 +783,11 @@ impl Controller {
                 .get(&mapping.monitor)
                 .or_else(|| self.window_reports.get("*"))
                 .or_else(|| self.window_reports.get("__all__"))
+                .or_else(|| {
+                    (self.outputs.len() == 1)
+                        .then(|| self.window_reports.values().next())
+                        .flatten()
+                })
                 .cloned()
                 .unwrap_or_default();
             let (dec, app_rule, covered_pause) =

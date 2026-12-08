@@ -48,6 +48,8 @@ detect_system_qml_dir() {
     echo "$base"
   elif [[ -d /usr/lib64/qt6/qml ]]; then
     echo "/usr/lib64/qt6/qml"
+  elif [[ -d /usr/lib/aarch64-linux-gnu/qt6/qml ]]; then
+    echo "/usr/lib/aarch64-linux-gnu/qt6/qml"
   elif [[ -d /usr/lib/x86_64-linux-gnu/qt6/qml ]]; then
     echo "/usr/lib/x86_64-linux-gnu/qt6/qml"
   else

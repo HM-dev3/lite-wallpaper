@@ -50,7 +50,7 @@ flowchart LR
 - **Framing & Multi-Display:** `Fill`, `Fit`, `Stretch`, `Center`; `Per-Monitor`, `Duplicate`, and `Span` (normalized viewport crop per screen); primary/concrete display deduplication matching Windows.
 - **Visual Grading & Motion:** Real-time `Brightness`, `Contrast`, `Saturation`, `Hue`, `Sharpness`, playback speed (`0.10x`–`4.00x`), FPS cap.
 - **Policies & Power:** Pause or unload GPU/decoder (`release`) on fullscreen, Pause on covered desktop, pause/reduce on battery / power-saver, Lock-screen & `logind` Suspend/Resume automatic pause and recovery.
-- **Pause Apps (Customizable):** User-editable process rules (`.exe` suffixes stripped automatically on Linux) matching KWin focused window / X11 `_NET_WM_PID` process names.
+- **Pause Apps (Customizable):** User-editable process rules (`.exe` suffixes stripped automatically on Linux) matching both KWin focused windows (`focused_app`) and visible current-screen/desktop windows (`visible_apps`, including unfocused X11 apps like `xclock`), with X11 `_NET_WM_PID` / `WM_CLASS` fallback.
 - **Auto-Switch & Feedback-Loop Protection:** Switch wallpapers automatically by 24h Day/Night schedule or KDE Light/Dark color-scheme changes (`org.freedesktop.portal.Settings`), preserving both configured assignments without overwrite feedback loops.
 - **Global Hotkeys (Customizable):** Editable keybindings registered cleanly via KDE `org.kde.kglobalaccel` (`Ctrl+Alt+P`, `Ctrl+Alt+M`, `Ctrl+Alt+Right`, `Ctrl+Alt+Left` defaults).
 - **Audio & Tray:** Volume & mute controls, fullscreen/concurrent PipeWire+PulseAudio auto-mute, native KDE StatusNotifierItem (`ksni`) tray menu.
@@ -72,19 +72,34 @@ Measured in WSL2 (`Ubuntu 26.04.1 LTS`, Linux `6.18.58.1-microsoft-standard-WSL2
 | Formats (`.mp4`, `.mkv`, `.webm`, `.gif`, `.png`) & Error Recovery | **Verified** | Poster extraction, runtime state publication, clean error on missing file, automatic recovery ([`verification/lifecycle-and-pkg-test.log`](verification/lifecycle-and-pkg-test.log)) |
 | Packaging (`.deb`, `.tar.gz`, `.AppImage`) | **Verified** | Metadata validation (`desktop-file-validate`, `appstreamcli`), `dpkg -i` install/reinstall/remove, user `--user` install/uninstall, AppImage execution ([`verification/lifecycle-and-pkg-test.log`](verification/lifecycle-and-pkg-test.log)) |
 
+### Verified on Physical ARM64 Hardware (`aarch64` / KDE Plasma 6.6.7)
+
+Tested natively on a rooted **Poco F5 (`23049PCD8G`, Snapdragon 7+ Gen 2 `aarch64`, 8 cores)** inside an isolated **Ubuntu 26.04.1 LTS `aarch64`** chroot (KDE Plasma `6.6.7`, KWin `6.6.7`, Qt6, `libmpv` `2.5.0` / `mpv v0.41.0`, `ffmpeg 8.0.1`, Termux PulseAudio `17.0-dirty` over TCP, real kernel `/sys/class/power_supply` sysfs). Note that Android SELinux isolates `SurfaceFlinger` from chroot clients and the Android kernel disables SVE in `AT_HWCAP` (causing Mesa `llvmpipe` LLVM 22 MCJIT to raise `SIGILL`), so live compositor verification ran inside `Xvfb :10`/`:12` and `kwin_wayland --virtual` with `GALLIUM_DRIVER=softpipe LIBGL_ALWAYS_SOFTWARE=1`:
+
+| Configuration / Scenario | Status | Observed Evidence |
+|---|---|---|
+| Native ARM64 Build, Lint & Tests | **Verified** | `cargo clippy -- -D warnings` (0 warnings), `cargo test --workspace` (**27/27 passed**: `15 + 4 + 5 + 3`), `appstreamcli validate` (`pedantic: 1`) |
+| Qt6 `MpvWallpaperItem` 6-Phase Lifecycle (`aarch64`) | **Verified** | Active playback (`frames=5`, `hwdec=no`, `grabbed=1`), `--pause` freeze (`5 -> 5`), `--resume` (`6`), fullscreen `release` (`hwdec=none`) & reload (`frames=2`), `--restore` ([`verification/arm64-phone/qml-arm64-test.log`](verification/arm64-phone/qml-arm64-test.log), [`verification/arm64-phone/qml-arm64-frame.png`](verification/arm64-phone/qml-arm64-frame.png)) |
+| Live KDE Plasma 6 X11 (`kwin_x11` + `plasmashell`) | **Verified** | Attached (`plasma.attached: true`, `kwin_watcher_active: true` via KWin 6 `/Scripting/Script<id>`), `xclock` triggered `app_rule: true -> false`, `mpv --fs` triggered `policy_released: true -> false`, `--restore` `RESTORED=1`, UI `27.4–37.6 ms` first frame ([`verification/arm64-phone/kde-x11-live-test.log`](verification/arm64-phone/kde-x11-live-test.log)) |
+| Real PulseAudio Concurrent Audio Auto-Mute | **Verified** | Termux PulseAudio `17.0-dirty` + `ffmpeg` / `paplay` playback auto-muted (`other_audio_active: true`, `muted: true`) and restored cleanly on stop ([`verification/arm64-phone/pulseaudio-automute-test.log`](verification/arm64-phone/pulseaudio-automute-test.log)) |
+| Sysfs Battery, Auto-Switch & 30-Cycle Soak Test | **Verified** | Read real kernel `/sys/class/power_supply/battery` (`Full`, `100%`) + `USB`/`Wireless`; verified Theme (`kdeglobals`) & Schedule switching; 30 rapid cycles (`.mkv`/`.mp4`/4K/`.webm`/`.gif`/`.png`, playlists, pause/resume) with `3412 KB -> 3780 KB` RSS, `PAUSED_3S_TICKS=1`, `0` leaked players ([`verification/arm64-phone/soak-and-policies-test.log`](verification/arm64-phone/soak-and-policies-test.log)) |
+| ARM64 KDE Wayland (`kwin_wayland --virtual`) | **Verified** | Live Wayland session started, `kwin_watcher_active: true`, `4/4` `KGlobalAccel` hotkeys active, live Wayland UI `138.6 ms` first frame ([`verification/arm64-phone/kde-wayland-arm64-test.log`](verification/arm64-phone/kde-wayland-arm64-test.log)) |
+
 ### Implemented, Unverified on Physical Hardware
 
-- Physical bare-metal **AMD VA-API**, **Intel QSV / VA-API**, and native Linux NVIDIA EGL zero-copy (`hwdec=nvdec` vs `nvdec-copy`).
-- Physical multi-monitor Wayland Plasma desktop with active panel/desktop containment integration across reboots.
+- Physical bare-metal **AMD VA-API**, **Intel QSV / VA-API**, Adreno native EGL/Vulkan zero-copy, and native Linux NVIDIA EGL zero-copy (`hwdec=nvdec` vs `nvdec-copy`).
+- Physical bare-metal multi-monitor Wayland/X11 desktop outside virtual compositors (`Xvfb` / `--virtual` / WSL2) with active panel/desktop containment integration across reboots.
 - Physical **KDE Plasma 5.27** (Qt5 QML fallback plugin in [`plasma/package-plasma5`](plasma/package-plasma5) — QML scene plugin compiled for Qt6 only; Plasma 5 uses the `package-plasma5` QML package paired with Qt5/compatible build or `litewallpaper-player` X11 fallback).
-- Physical laptop battery discharge power consumption and long-term suspend/resume thermal behavior.
+- Physical laptop battery discharge power-saving state transitions (`Discharging` threshold curve) and suspend/resume hardware wake behavior (phone tests observed AC/`Full` kernel sysfs state).
 - Full `flatpak-builder` sandbox build of [`packaging/flatpak/com.hasib.LiteWallpaper.yml`](packaging/flatpak/com.hasib.LiteWallpaper.yml).
 
 ---
 
 ## Verified Benchmarks (Release LTO)
 
-See [`verification/benchmarks.md`](verification/benchmarks.md) and [`verification/benchmarks.json`](verification/benchmarks.json):
+See [`verification/benchmarks.md`](verification/benchmarks.md) (`x86_64` WSL2) and [`verification/arm64-phone/arm64-benchmarks.md`](verification/arm64-phone/arm64-benchmarks.md) (`aarch64` Poco F5 Snapdragon 7+ Gen 2):
+
+#### x86_64 Testbed Benchmarks (`Ubuntu 26.04.1 WSL2`, Release LTO)
 
 | Metric | Min | Median | Max | Target |
 |---|---:|---:|---:|---|
@@ -96,6 +111,18 @@ See [`verification/benchmarks.md`](verification/benchmarks.md) and [`verificatio
 | Daemon memory (`litewallpaper-runtime` `VmRSS`) | `4.58 MB` (active) | — | `4.67 MB` (paused) | — |
 | Studio UI memory (`litewallpaper` `VmRSS` live 1280×800) | — | **`39.21 MB`** (`0 MB` when closed) | — | — |
 | Paused daemon CPU usage (3 s window) | — | **`0.0%`** | — | `~0%` |
+
+#### ARM64 Phone Benchmarks (Poco F5 `aarch64`, Release LTO, 5 Runs Each)
+
+| Metric | Min | Median | Max | Target |
+|---|---:|---:|---:|---|
+| Cold `litewallpaper-runtime --autostart` | `66.04 ms` | **`70.25 ms`** | `108.73 ms` | `< 700 ms` |
+| Cold `litewallpaper --render-preview` (1280×800 PNG) | `46.84 ms` | **`48.3 ms`** | `55.66 ms` | `< 700 ms` |
+| Live X11 `litewallpaper` first frame (`first_frame_ms`) | `21.1 ms` | **`21.6 ms`** | `22.6 ms` | `< 700 ms` |
+| Hot IPC (`--status` / `--pause` / `--resume`) | `39.61 ms` | `40.26` / `81.0` / `40.89 ms` | `83.51 ms` | — |
+| Daemon memory (`litewallpaper-runtime` `VmRSS`) | `4.54 MB` (active) | — | `4.7 MB` (paused) | — |
+| Studio UI memory (`litewallpaper` `VmRSS` live 1280×800) | — | **`22.63 MB`** (`0 MB` when closed) | — | — |
+| Paused daemon CPU usage (3 s window) | — | **`0.4%`** (soak `1` CPU tick / 3 s) | — | `~0%` |
 
 ---
 
@@ -122,16 +149,26 @@ See [`verification/benchmarks.md`](verification/benchmarks.md) and [`verificatio
       <p align="center"><strong>Qt6 + <code>libmpv</code> QML FBO Frame (<code>nvdec-copy</code>)</strong></p>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./verification/arm64-phone/arm64-x11-ui-wallpaper.png"><img src="./verification/arm64-phone/arm64-x11-ui-wallpaper.png" alt="ARM64 Live KDE Plasma 6 Studio UI" width="100%" /></a>
+      <p align="center"><strong>ARM64 Poco F5 — Live Studio on Plasma 6 (<code>RAM 9 MB</code>)</strong></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./verification/arm64-phone/arm64-x11-ui-preferences.png"><img src="./verification/arm64-phone/arm64-x11-ui-preferences.png" alt="ARM64 Live KDE Plasma 6 Preferences &amp; Wallpaper" width="100%" /></a>
+      <p align="center"><strong>ARM64 Poco F5 — Live <code>Plasma 6 • x11</code> &amp; Pause Rules</strong></p>
+    </td>
+  </tr>
 </table>
 
 ---
 
 ## Installation & Removal
 
-### Option 1: Debian / Ubuntu / KDE Neon (`.deb`)
+### Option 1: Debian / Ubuntu / KDE Neon (`.deb`, `amd64` & `arm64`)
 
 ```bash
-sudo apt install ./lite-wallpaper_2.0.0_amd64.deb
+sudo apt install ./lite-wallpaper_2.0.0_amd64.deb   # or _arm64.deb on aarch64
 ```
 
 Remove (keeps user library & settings in `~/.config/lite-wallpaper` and `~/.local/share/lite-wallpaper`):
@@ -140,12 +177,12 @@ Remove (keeps user library & settings in `~/.config/lite-wallpaper` and `~/.loca
 sudo apt remove lite-wallpaper
 ```
 
-### Option 2: Portable Archive (`.tar.gz`, Any Distro)
+### Option 2: Portable Archive (`.tar.gz`, Any Distro, `x86_64` & `aarch64`)
 
 Requires Qt6 Quick/QML/OpenGL and `libmpv2` (plus optional `ffmpeg`, `kdialog`, `mpv`) installed from your distro packages.
 
 ```bash
-tar -xzf LiteWallpaper-2.0.0-linux-x86_64.tar.gz
+tar -xzf LiteWallpaper-2.0.0-linux-x86_64.tar.gz   # or LiteWallpaper-2.0.0-linux-aarch64.tar.gz
 cd LiteWallpaper-2.0.0-linux-x86_64
 ./install.sh --user        # or: sudo ./install.sh --system
 ```
@@ -215,4 +252,5 @@ BIN_DIR=$PWD/target/release QML_DIR=/tmp/litewall-qml-build/qml/com/hasib/litewa
 
 - **Wayland vs X11 fallback:** On native KDE Plasma 6 sessions with `org.kde.plasmashell` over D-Bus and `liblitewallqml.so` installed in `QT_INSTALL_QML`, `litewallpaper-runtime` attaches directly to Plasma Desktop containments via `evaluateScript`. When `plasmashell` D-Bus or the QML plugin is unavailable (e.g., standalone compositors or X11 tests), runtime automatically falls back to `litewallpaper-player` (`_NET_WM_WINDOW_TYPE_DESKTOP` under X11/XWayland).
 - **Qt6 QML plugin load order after user install:** `plasmashell` reads `QML_IMPORT_PATH` at session login; run `systemctl --user restart plasma-plasmashell.service` or re-login after `--user` installation if Plasma reports module `"com.hasib.litewallpaper"` is not installed.
+- **Software GL on non-SVE ARM64 kernels:** In software-rendered containers/chroots on ARM64 kernels that disable SVE in `AT_HWCAP`, Mesa `llvmpipe` (LLVM 22 MCJIT) can raise `SIGILL`; export `GALLIUM_DRIVER=softpipe LIBGL_ALWAYS_SOFTWARE=1` when hardware Vulkan/GLES drivers are absent.
 - **PipeWire/PulseAudio monitoring:** Audio auto-mute inspects active streams via `pw-dump` / `pactl`; in headless sessions without PipeWire/PulseAudio sockets, audio ducking stays idle cleanly with zero errors.

@@ -19,6 +19,7 @@ pub struct WindowStateReport {
     pub fullscreen: bool,
     pub covered: bool,
     pub focused_app: String,
+    pub visible_apps: Vec<String>,
     pub any_window_focused: bool,
 }
 
@@ -29,6 +30,15 @@ pub fn parse_watcher_report(raw: &str) -> Result<WindowStateReport> {
         fullscreen: obj.bool_field("fullscreen").unwrap_or(false),
         covered: obj.bool_field("covered").unwrap_or(false),
         focused_app: obj.str_field("focused_app").unwrap_or("").to_string(),
+        visible_apps: obj
+            .array_field("visible_apps")
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default(),
         any_window_focused: obj.bool_field("any_window_focused").unwrap_or(false),
     })
 }
@@ -38,8 +48,12 @@ pub fn evaluate_screen_policy(
     report: &WindowStateReport,
     conserving: bool,
 ) -> (OutputPolicyDecision, bool, bool) {
-    let app_rule = !report.focused_app.is_empty()
-        && matches_pause_app_linux(&behavior.pause_apps, &report.focused_app);
+    let app_rule = (!report.focused_app.is_empty()
+        && matches_pause_app_linux(&behavior.pause_apps, &report.focused_app))
+        || report
+            .visible_apps
+            .iter()
+            .any(|app| matches_pause_app_linux(&behavior.pause_apps, app));
     let mut dec = output_policy(
         behavior,
         &PolicyObservation {
@@ -138,15 +152,26 @@ fn load_kwin_script(conn: &zbus::blocking::Connection, script_file: &Path) -> Re
         )
         .map_err(|e| Error::new(format!("KWin loadScript: {e}")))?;
     if id >= 0 {
-        let obj_path = format!("/{id}");
-        if let Ok(script_proxy) = zbus::blocking::Proxy::new(
-            conn,
-            "org.kde.KWin",
-            obj_path.as_str(),
-            "org.kde.kwin.Script",
-        ) {
-            let _ = script_proxy.call::<_, _, ()>("run", &());
-        };
+        let mut started = false;
+        // KWin 6 exposes scripts at /Scripting/Script<id>; KWin 5 used /<id>.
+        for obj_path in [format!("/Scripting/Script{id}"), format!("/{id}")] {
+            if let Ok(script_proxy) = zbus::blocking::Proxy::new(
+                conn,
+                "org.kde.KWin",
+                obj_path.as_str(),
+                "org.kde.kwin.Script",
+            ) {
+                if script_proxy.call::<_, _, ()>("run", &()).is_ok() {
+                    started = true;
+                    break;
+                }
+            }
+        }
+        if !started {
+            return Err(Error::new(format!(
+                "KWin script {id} loaded but could not invoke org.kde.kwin.Script.run"
+            )));
+        }
     }
     Ok(id)
 }
@@ -163,6 +188,43 @@ fn unload_kwin_script(_id: i32) -> Result<()> {
     .map_err(|e| Error::new(format!("KWin Scripting proxy: {e}")))?;
     let _ = scripting.call::<_, _, bool>("unloadScript", &(KWIN_SCRIPT_PLUGIN_NAME,));
     Ok(())
+}
+
+/// Reads a window's process name from `_NET_WM_PID` or its X11 `WM_CLASS`.
+fn read_x11_window_app<C: x11rb::connection::Connection>(
+    conn: &C,
+    pid_atom: u32,
+    win: u32,
+) -> Option<String> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    if let Ok(Ok(prop)) = conn
+        .get_property(false, win, pid_atom, 0u32, 0, 1)
+        .map(|c| c.reply())
+    {
+        if let Some(pid) = prop.value32().and_then(|mut it| it.next()) {
+            if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+                let name = comm.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(Ok(prop)) = conn
+        .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
+        .map(|c| c.reply())
+    {
+        if let Some(first) = prop.value.split(|&b| b == 0).next() {
+            if let Ok(cls) = std::str::from_utf8(first) {
+                let cls = cls.trim();
+                if !cls.is_empty() {
+                    return Some(cls.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// X11 EWMH fallback observer when KWin Scripting is unavailable (e.g. non-KWin X11 WM
@@ -223,15 +285,8 @@ pub fn observe_x11_windows(display_bounds: Rect) -> Result<WindowStateReport> {
         }
         if !ignored_type {
             report.any_window_focused = true;
-            if let Ok(Ok(prop)) = conn
-                .get_property(false, active_win, pid_atom, 0u32, 0, 1)
-                .map(|c| c.reply())
-            {
-                if let Some(pid) = prop.value32().and_then(|mut it| it.next()) {
-                    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-                        report.focused_app = comm.trim().to_string();
-                    }
-                }
+            if let Some(app) = read_x11_window_app(&conn, pid_atom, active_win) {
+                report.focused_app = app;
             }
         }
     }
@@ -271,11 +326,16 @@ pub fn observe_x11_windows(display_bounds: Rect) -> Result<WindowStateReport> {
         if states.contains(&hidden_atom) {
             continue;
         }
+        if let Some(app) = read_x11_window_app(&conn, pid_atom, win) {
+            if !report.visible_apps.contains(&app) {
+                report.visible_apps.push(app);
+            }
+        }
         if states.contains(&fs_atom) || (states.contains(&max_h_atom) && states.contains(&max_v_atom))
         {
             report.fullscreen = true;
             report.covered = true;
-            break;
+            continue;
         }
         if let Ok(Ok(g)) = conn.get_geometry(win).map(|c| c.reply()) {
             let win_area = i64::from(g.width) * i64::from(g.height);
@@ -307,5 +367,14 @@ mod tests {
         assert!(covered);
         assert_ne!(dec.local & litewall_core::policy::APP_RULE, 0);
         assert_ne!(dec.local & litewall_core::policy::DESKTOP_COVERED, 0);
+
+        let visible_json = r#"{"screen":"screen","fullscreen":false,"covered":false,"focused_app":"","visible_apps":["xclock"],"any_window_focused":false}"#;
+        let visible_report = parse_watcher_report(visible_json).unwrap();
+        let mut clock_behavior = BehaviorSettings::default();
+        clock_behavior.pause_apps = vec!["xclock.exe".into()];
+        let (clock_dec, clock_rule, _) =
+            evaluate_screen_policy(&clock_behavior, &visible_report, false);
+        assert!(clock_rule);
+        assert_ne!(clock_dec.local & litewall_core::policy::APP_RULE, 0);
     }
 }

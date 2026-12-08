@@ -1,0 +1,11 @@
+--- SYSFS POWER SUPPLY ---
+SUPPLY=/sys/class/power_supply/battery type=Battery status=Full online= cap=100
+SUPPLY=/sys/class/power_supply/ucsi-source-psy-soc:qcom,pmic_glink:qcom,ucsi1 type=USB status= online=1 cap=
+SUPPLY=/sys/class/power_supply/usb type=USB_CDP status= online=1 cap=
+SUPPLY=/sys/class/power_supply/wireless type=Wireless status= online=0 cap=
+SOAK_RSS_BEFORE_KB=3412
+--- RUNNING 30-CYCLE SOAK ---
+SOAK_RSS_AFTER_KB=3780
+SOAK_PAUSED_CPU_PCT=3.7 PAUSED_3S_TICKS=1
+LEAKED_PLAYERS=0
+SOAK_30_CYCLES_OK

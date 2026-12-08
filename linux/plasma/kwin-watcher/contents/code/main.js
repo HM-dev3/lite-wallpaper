@@ -128,6 +128,7 @@
             var screenArea = sg && sg.width > 0 && sg.height > 0 ? sg.width * sg.height : 1;
             var fullscreen = false;
             var covered = false;
+            var visibleApps = [];
 
             for (var j = 0; j < windows.length; ++j) {
                 var w = windows[j];
@@ -141,6 +142,10 @@
                 if (scr.name !== "__all__" && wName.length > 0 && wName !== scr.name) {
                     continue;
                 }
+                var appId = String(w.resourceClass || w.caption || "");
+                if (appId.length > 0 && visibleApps.indexOf(appId) === -1) {
+                    visibleApps.push(appId);
+                }
                 var r = winRect(w);
                 if (!r) {
                     continue;
@@ -149,9 +154,7 @@
                 if (w.fullScreen || coveredRatio >= 0.99) {
                     fullscreen = true;
                     covered = true;
-                    break;
-                }
-                if (coveredRatio >= 0.85) {
+                } else if (coveredRatio >= 0.85) {
                     covered = true;
                 }
             }
@@ -161,6 +164,7 @@
                 fullscreen: fullscreen,
                 covered: covered,
                 focused_app: focusedApp,
+                visible_apps: visibleApps,
                 any_window_focused: anyFocused
             });
 
@@ -182,6 +186,9 @@
         if (w.frameGeometryChanged) w.frameGeometryChanged.connect(notify);
         if (w.outputChanged) w.outputChanged.connect(notify);
         if (w.screenChanged) w.screenChanged.connect(notify);
+        if (w.windowClassChanged) w.windowClassChanged.connect(notify);
+        if (w.desktopsChanged) w.desktopsChanged.connect(notify);
+        if (w.activitiesChanged) w.activitiesChanged.connect(notify);
     }
 
     if (workspace.windowAdded) {

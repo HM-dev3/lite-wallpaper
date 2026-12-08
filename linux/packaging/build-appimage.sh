@@ -2,12 +2,13 @@
 set -euo pipefail
 
 VERSION="${VERSION:-2.0.0}"
+APPIMAGE_ARCH="${APPIMAGE_ARCH:-$(uname -m)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LINUX_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="${BIN_DIR:-/tmp/litewall-linux-target/release}"
 QML_DIR="${QML_DIR:-/tmp/litewall-qml-build/qml/com/hasib/litewallpaper}"
 OUT_DIR="${OUT_DIR:-$LINUX_ROOT/dist}"
-TOOL_CACHE="${APPIMAGETOOL_CACHE:-/tmp/appimagetool-x86_64.AppImage}"
+TOOL_CACHE="${APPIMAGETOOL_CACHE:-/tmp/appimagetool-${APPIMAGE_ARCH}.AppImage}"
 
 for f in litewallpaper litewallpaper-runtime litewallpaper-player; do
   if [[ ! -f "$BIN_DIR/$f" ]]; then
@@ -130,7 +131,7 @@ if command -v appimagetool >/dev/null 2>&1; then
   TOOL_BIN="appimagetool"
 else
   if [[ ! -x "$TOOL_CACHE" ]]; then
-    URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+    URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${APPIMAGE_ARCH}.AppImage"
     if command -v curl >/dev/null 2>&1; then
       curl -fsSL "$URL" -o "$TOOL_CACHE"
     elif command -v wget >/dev/null 2>&1; then
@@ -144,11 +145,11 @@ else
   TOOL_BIN="$TOOL_CACHE"
 fi
 
-APPIMAGE_PATH="$OUT_DIR/LiteWallpaper-${VERSION}-x86_64.AppImage"
+APPIMAGE_PATH="$OUT_DIR/LiteWallpaper-${VERSION}-${APPIMAGE_ARCH}.AppImage"
 if [[ "$TOOL_BIN" == *".AppImage" ]]; then
-  ARCH=x86_64 "$TOOL_BIN" --appimage-extract-and-run "$APPDIR" "$APPIMAGE_PATH"
+  ARCH="$APPIMAGE_ARCH" "$TOOL_BIN" --appimage-extract-and-run "$APPDIR" "$APPIMAGE_PATH"
 else
-  ARCH=x86_64 "$TOOL_BIN" "$APPDIR" "$APPIMAGE_PATH"
+  ARCH="$APPIMAGE_ARCH" "$TOOL_BIN" "$APPDIR" "$APPIMAGE_PATH"
 fi
 chmod 0755 "$APPIMAGE_PATH"
 echo "Built AppImage: $APPIMAGE_PATH"

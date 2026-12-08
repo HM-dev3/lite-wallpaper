@@ -75,8 +75,35 @@ pub fn system_uses_light_theme() -> bool {
     true
 }
 
+pub fn parse_sysfs_battery_status(entries: &[(&str, &str)]) -> bool {
+    entries.iter().any(|(supply_type, status)| {
+        supply_type.trim().eq_ignore_ascii_case("Battery")
+            && status.trim().eq_ignore_ascii_case("Discharging")
+    })
+}
+
+pub fn query_sysfs_on_battery(base_dir: &std::path::Path) -> Option<bool> {
+    let entries = std::fs::read_dir(base_dir).ok()?;
+    let mut found_battery = false;
+    let mut discharging = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+            continue;
+        };
+        let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        if kind.trim().eq_ignore_ascii_case("Battery") {
+            found_battery = true;
+            if parse_sysfs_battery_status(&[(&kind, &status)]) {
+                discharging = true;
+            }
+        }
+    }
+    found_battery.then_some(discharging)
+}
+
 pub fn query_initial_power() -> (bool, bool) {
-    let mut on_battery = false;
+    let mut on_battery: Option<bool> = None;
     let mut saver = false;
     if let Ok(conn) = Connection::system() {
         if let Ok(upower) = Proxy::new(
@@ -85,7 +112,9 @@ pub fn query_initial_power() -> (bool, bool) {
             "/org/freedesktop/UPower",
             "org.freedesktop.UPower",
         ) {
-            on_battery = upower.get_property::<bool>("OnBattery").unwrap_or(false);
+            if let Ok(val) = upower.get_property::<bool>("OnBattery") {
+                on_battery = Some(val);
+            }
         }
         if let Ok(pp) = Proxy::new(
             &conn,
@@ -98,7 +127,10 @@ pub fn query_initial_power() -> (bool, bool) {
             }
         }
     }
-    (on_battery, saver)
+    let bat = on_battery
+        .or_else(|| query_sysfs_on_battery(std::path::Path::new("/sys/class/power_supply")))
+        .unwrap_or(false);
+    (bat, saver)
 }
 
 pub fn query_screen_locked() -> bool {
@@ -236,5 +268,22 @@ mod tests {
             "[General]\nColorScheme=BreezeLight\n"
         ));
         assert!(parse_kdeglobals_is_light(""));
+    }
+
+    #[test]
+    fn sysfs_battery_parser_detects_discharging_and_ac() {
+        assert!(!parse_sysfs_battery_status(&[
+            ("Mains", "1"),
+            ("Battery", "Full"),
+        ]));
+        assert!(!parse_sysfs_battery_status(&[
+            ("Mains", "1"),
+            ("Battery", "Charging"),
+        ]));
+        assert!(parse_sysfs_battery_status(&[
+            ("Mains", "0"),
+            ("Battery", "Discharging\n"),
+        ]));
+        assert!(!parse_sysfs_battery_status(&[("USB", "Discharging")]));
     }
 }

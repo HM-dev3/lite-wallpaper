@@ -2,7 +2,19 @@
 set -euo pipefail
 
 VERSION="${VERSION:-2.0.0}"
-ARCH="${ARCH:-amd64}"
+ARCH="${ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
+if [[ -z "${MULTIARCH:-}" ]]; then
+  if command -v dpkg-architecture >/dev/null 2>&1; then
+    MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
+  fi
+  if [[ -z "${MULTIARCH:-}" ]]; then
+    case "$ARCH" in
+      arm64) MULTIARCH="aarch64-linux-gnu" ;;
+      armhf) MULTIARCH="arm-linux-gnueabihf" ;;
+      *)     MULTIARCH="x86_64-linux-gnu" ;;
+    esac
+  fi
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LINUX_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="${BIN_DIR:-/tmp/litewall-linux-target/release}"
@@ -27,7 +39,7 @@ PKG_DIR="$STAGE_PARENT/lite-wallpaper_${VERSION}_${ARCH}"
 mkdir -p \
   "$PKG_DIR/DEBIAN" \
   "$PKG_DIR/usr/bin" \
-  "$PKG_DIR/usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper" \
+  "$PKG_DIR/usr/lib/${MULTIARCH}/qt6/qml/com/hasib/litewallpaper" \
   "$PKG_DIR/usr/share/plasma/wallpapers/com.hasib.litewallpaper" \
   "$PKG_DIR/usr/share/lite-wallpaper/plasma5/com.hasib.litewallpaper" \
   "$PKG_DIR/usr/share/kwin/scripts/com.hasib.litewallpaper.watcher" \
@@ -43,14 +55,14 @@ for f in litewallpaper litewallpaper-runtime litewallpaper-player; do
 done
 
 install -m 0755 "$QML_DIR/liblitewallqml.so" \
-  "$PKG_DIR/usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/liblitewallqml.so"
+  "$PKG_DIR/usr/lib/${MULTIARCH}/qt6/qml/com/hasib/litewallpaper/liblitewallqml.so"
 if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded \
-    "$PKG_DIR/usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/liblitewallqml.so" || true
+    "$PKG_DIR/usr/lib/${MULTIARCH}/qt6/qml/com/hasib/litewallpaper/liblitewallqml.so" || true
 fi
 tr -d '\r' <"$QML_DIR/qmldir" \
-  >"$PKG_DIR/usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/qmldir"
-chmod 0644 "$PKG_DIR/usr/lib/x86_64-linux-gnu/qt6/qml/com/hasib/litewallpaper/qmldir"
+  >"$PKG_DIR/usr/lib/${MULTIARCH}/qt6/qml/com/hasib/litewallpaper/qmldir"
+chmod 0644 "$PKG_DIR/usr/lib/${MULTIARCH}/qt6/qml/com/hasib/litewallpaper/qmldir"
 
 cp -a "$LINUX_ROOT/plasma/package-plasma6/." \
   "$PKG_DIR/usr/share/plasma/wallpapers/com.hasib.litewallpaper/"
@@ -119,7 +131,11 @@ EOF
 chmod 0755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/postrm"
 
 DEB_PATH="$OUT_DIR/lite-wallpaper_${VERSION}_${ARCH}.deb"
-if ! fakeroot dpkg-deb --build --root-owner-group "$PKG_DIR" "$DEB_PATH"; then
-  fakeroot dpkg-deb --build "$PKG_DIR" "$DEB_PATH"
+if ! dpkg-deb --build --root-owner-group "$PKG_DIR" "$DEB_PATH" 2>/dev/null; then
+  if command -v fakeroot >/dev/null 2>&1; then
+    fakeroot dpkg-deb --build "$PKG_DIR" "$DEB_PATH"
+  else
+    dpkg-deb --build "$PKG_DIR" "$DEB_PATH"
+  fi
 fi
 echo "Built Debian package: $DEB_PATH"

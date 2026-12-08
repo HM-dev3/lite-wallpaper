@@ -1,0 +1,2 @@
+_XSERVTransmkdir: Owner of /tmp/.X11-unix should be set to root
+MESA: error: ZINK: vkCreateInstance failed (VK_ERROR_INCOMPATIBLE_DRIVER)
