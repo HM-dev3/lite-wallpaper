@@ -97,9 +97,7 @@ pub struct AdapterDomain {
     pub manager: IMFDXGIDeviceManager,
     pub budget_event: OwnedHandle,
     pub low_memory: OwnedHandle,
-    /// `IDXGIAdapter3` needs a WDDM 2.0+ driver. Older GPUs (e.g. WDDM 1.x) lack it,
-    /// so the memory-budget machinery is optional and playback never depends on it.
-    budget_adapter: Option<IDXGIAdapter3>,
+    budget_adapter: IDXGIAdapter3,
     budget_cookie: u32,
     budget_registered: bool,
     pub adapter_name: String,
@@ -127,7 +125,12 @@ impl AdapterDomain {
         )?;
         let desc = hr(unsafe { adapter.GetDesc1() }, "adapter description")?;
         let adapter_name = litewall_win::strings::to_utf8_lossy(&desc.Description);
-        let budget_adapter: Option<IDXGIAdapter3> = adapter.cast().ok();
+        let budget_adapter: IDXGIAdapter3 = adapter.cast().map_err(|error| {
+            Error::new(format!(
+                "adapter budget interface HRESULT={}",
+                error.code().0 as u32
+            ))
+        })?;
         let budget_event = OwnedHandle::new(hr(
             unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) },
             "resource events",
@@ -198,12 +201,12 @@ impl AdapterDomain {
         )?;
         let manager = manager.ok_or_else(|| Error::new("DXGI manager"))?;
         hr(unsafe { manager.ResetDevice(&device, token) }, "MF device")?;
-        let budget_cookie = budget_adapter.as_ref().and_then(|adapter| {
+        let budget_cookie = hr(
             unsafe {
-                adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(budget_event.get())
-            }
-            .ok()
-        });
+                budget_adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(budget_event.get())
+            },
+            "budget notification",
+        )?;
         let domain = Self {
             identity,
             device,
@@ -215,8 +218,8 @@ impl AdapterDomain {
             budget_event,
             low_memory,
             budget_adapter,
-            budget_cookie: budget_cookie.unwrap_or(0),
-            budget_registered: budget_cookie.is_some(),
+            budget_cookie,
+            budget_registered: true,
             adapter_name,
         };
         domain.check_budget()?;
@@ -281,9 +284,12 @@ impl AdapterDomain {
             };
             result.set(
                 key,
-                if self.budget_adapter.as_ref().is_some_and(|adapter| {
-                    unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.is_ok()
-                }) {
+                if unsafe {
+                    self.budget_adapter
+                        .QueryVideoMemoryInfo(0, group, &mut info)
+                }
+                .is_ok()
+                {
                     Json::Number(info.CurrentUsage as f64)
                 } else {
                     Json::Null
@@ -299,14 +305,13 @@ impl AdapterDomain {
             DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
         ] {
             let mut info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            // Budget telemetry is a WDDM 2.0+ feature; when the driver cannot report
-            // it, playback proceeds without the budget guard instead of failing.
-            let Some(adapter) = self.budget_adapter.as_ref() else {
-                return Ok(());
-            };
-            if unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.is_err() {
-                continue;
-            }
+            hr(
+                unsafe {
+                    self.budget_adapter
+                        .QueryVideoMemoryInfo(0, group, &mut info)
+                },
+                "allocation budget",
+            )?;
             require(
                 info.Budget == 0 || info.CurrentUsage <= info.Budget,
                 "graphics budget exceeded; static poster required",
@@ -329,10 +334,9 @@ impl AdapterDomain {
 impl Drop for AdapterDomain {
     fn drop(&mut self) {
         if self.budget_registered {
-            if let Some(adapter) = self.budget_adapter.as_ref() {
-                unsafe {
-                    adapter.UnregisterVideoMemoryBudgetChangeNotification(self.budget_cookie);
-                }
+            unsafe {
+                self.budget_adapter
+                    .UnregisterVideoMemoryBudgetChangeNotification(self.budget_cookie);
             }
         }
         unsafe {
