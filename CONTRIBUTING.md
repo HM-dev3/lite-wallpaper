@@ -29,9 +29,9 @@ When changing packaging, installer, or UI/runtime assets, also verify the end-to
 
 ```powershell
 $head = (git rev-parse HEAD).Trim()
-./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\dev\LiteWallpaper-2.0.0 -Version '2.0.0'
-./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\dev\LiteWallpaper-2.0.0-windows-x64.zip -OutputExe dist\dev\LiteWallpaper-2.0.0-Setup.exe
-./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\dev\LiteWallpaper-2.0.0-windows-x64.zip -SetupExe dist\dev\LiteWallpaper-2.0.0-Setup.exe -ExpectCommit $head -ExpectVersion '2.0.0'
+./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\dev\LiteWallpaper-2.1.0 -Version '2.1.0'
+./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\dev\LiteWallpaper-2.1.0-windows-x64.zip -OutputExe dist\dev\LiteWallpaper-2.1.0-Setup.exe
+./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\dev\LiteWallpaper-2.1.0-windows-x64.zip -SetupExe dist\dev\LiteWallpaper-2.1.0-Setup.exe -ExpectCommit $head -ExpectVersion '2.1.0'
 ```
 
 ## Guidelines

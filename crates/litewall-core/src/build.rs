@@ -7,6 +7,7 @@ pub const AUTHOR: &str = env!("LITEWALL_AUTHOR");
 pub const COPYRIGHT: &str = env!("LITEWALL_COPYRIGHT");
 pub const REPOSITORY: &str = env!("LITEWALL_REPOSITORY");
 pub const SUPPORT: &str = env!("LITEWALL_SUPPORT");
+pub const UPDATE_URL: &str = env!("LITEWALL_UPDATE_URL");
 
 /// Reject credentials, local targets, shell syntax and non-HTTPS protocols.
 pub fn safe_link(value: &str) -> bool {
@@ -73,6 +74,10 @@ pub fn metadata() -> Json {
 
 pub fn version() -> &'static str {
     VERSION
+}
+
+pub fn short_version() -> String {
+    crate::updates::short_version(VERSION)
 }
 
 pub fn commit() -> &'static str {

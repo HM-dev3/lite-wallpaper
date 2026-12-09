@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.1.0" date="2026-12-09">
+      <description>
+        <p>Update notifications, faster previews with far less memory, global hotkeys, per-app smart pause, light/dark auto-switch, cleaner synced audio and bug fixes.</p>
+      </description>
+    </release>
     <release version="2.0.0" date="2026-12-07">
       <description>
         <p>Initial native Linux KDE Plasma 6 / 5 release with full feature parity.</p>

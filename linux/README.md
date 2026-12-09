@@ -168,7 +168,7 @@ See [`verification/benchmarks.md`](verification/benchmarks.md) (`x86_64` WSL2) a
 ### Option 1: Debian / Ubuntu / KDE Neon (`.deb`, `amd64` & `arm64`)
 
 ```bash
-sudo apt install ./lite-wallpaper_2.0.0_amd64.deb   # or _arm64.deb on aarch64
+sudo apt install ./lite-wallpaper_2.1.0_amd64.deb   # or _arm64.deb on aarch64
 ```
 
 Remove (keeps user library & settings in `~/.config/lite-wallpaper` and `~/.local/share/lite-wallpaper`):
@@ -182,8 +182,8 @@ sudo apt remove lite-wallpaper
 Requires Qt6 Quick/QML/OpenGL and `libmpv2` (plus optional `ffmpeg`, `kdialog`, `mpv`) installed from your distro packages.
 
 ```bash
-tar -xzf LiteWallpaper-2.0.0-linux-x86_64.tar.gz   # or LiteWallpaper-2.0.0-linux-aarch64.tar.gz
-cd LiteWallpaper-2.0.0-linux-x86_64
+tar -xzf LiteWallpaper-2.1.0-linux-x86_64.tar.gz   # or LiteWallpaper-2.1.0-linux-aarch64.tar.gz
+cd LiteWallpaper-2.1.0-linux-x86_64
 ./install.sh --user        # or: sudo ./install.sh --system
 ```
 
@@ -198,15 +198,15 @@ Uninstall:
 ### Option 3: AppImage (`.AppImage`)
 
 ```bash
-chmod +x LiteWallpaper-2.0.0-x86_64.AppImage
-./LiteWallpaper-2.0.0-x86_64.AppImage --install-kde-integration
-./LiteWallpaper-2.0.0-x86_64.AppImage
+chmod +x LiteWallpaper-2.1.0-x86_64.AppImage
+./LiteWallpaper-2.1.0-x86_64.AppImage --install-kde-integration
+./LiteWallpaper-2.1.0-x86_64.AppImage
 ```
 
 Run `--runtime` to launch the headless daemon directly:
 
 ```bash
-./LiteWallpaper-2.0.0-x86_64.AppImage --runtime --autostart
+./LiteWallpaper-2.1.0-x86_64.AppImage --runtime --autostart
 ```
 
 ### Option 4: Flatpak Manifest

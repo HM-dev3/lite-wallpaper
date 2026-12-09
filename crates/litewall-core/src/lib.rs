@@ -32,6 +32,7 @@ pub mod status;
 pub mod time;
 pub mod trace;
 pub mod traits;
+pub mod updates;
 
 pub use config::{Command, Config, OutputAssignment};
 pub use error::Error;

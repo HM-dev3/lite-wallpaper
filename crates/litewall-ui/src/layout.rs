@@ -77,6 +77,7 @@ pub const INSPECTOR_TAB_PLAYBACK: i32 = 0;
 pub const INSPECTOR_TAB_ADJUST: i32 = 1;
 pub const SOCIAL_BUTTON_BASE: i32 = 300;
 pub const WALLPAPER_SOURCE_BASE: i32 = 320;
+pub const UPDATE_BUTTON: i32 = 295;
 pub const LIBRARY_ROW_HEIGHT: f32 = 68.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 
@@ -115,7 +116,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             id,
             pane,
             rect: Rect::new(x, y, w, h),
-            visible: true,
+            visible: id != UPDATE_BUTTON,
         });
     };
 
@@ -188,6 +189,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         );
     }
     put(100, Pane::Shell, 14.0, footer_y - 54.0, inner_side, 38.0);
+    // Optional glowing update notification badge positioned dynamically in top header
+    put(UPDATE_BUTTON, Pane::Shell, main_x + main_w - 118.0, 17.0, 118.0, 26.0);
 
     // Center & Right panes per page (aligned top and bottom across both columns)
     let panel_h = (content_h - 4.0).max(200.0);

@@ -34,6 +34,8 @@ pub struct View {
     pub has_meta: bool,
     pub telemetry: String,
     pub automation_summary: String,
+    pub update_version: String,
+    pub update_glow: f32,
 }
 
 impl Default for View {
@@ -66,6 +68,8 @@ impl Default for View {
             has_meta: false,
             telemetry: String::new(),
             automation_summary: String::new(),
+            update_version: String::new(),
+            update_glow: 0.85,
         }
     }
 }
@@ -450,7 +454,7 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
         false,
     );
     c.label(
-        "2.0",
+        &litewall_core::build::short_version(),
         Rect::new(s.sidebar.w - 44.0, 15.0, 30.0, 30.0),
         10.0,
         MUTED,
@@ -589,20 +593,18 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
         "Preferences"
     };
     let header_right = s.right.right();
-    let pill_w = if v.telemetry.is_empty() {
+    let pill_w = telemetry_pill_w(&v.telemetry, s, header_right);
+    let update_reserve = if v.update_version.is_empty() {
         0.0
     } else {
-        (v.telemetry.len() as f32 * 5.6 + 28.0).clamp(
-            180.0,
-            (header_right - s.center.x - 160.0).max(180.0),
-        )
+        update_pill_w(&v.update_version) + 12.0
     };
     c.label(
         title,
         Rect::new(
             s.center.x,
             14.0,
-            (header_right - s.center.x - pill_w - 12.0).max(100.0),
+            (header_right - s.center.x - pill_w - update_reserve - 12.0).max(100.0),
             34.0,
         ),
         21.0,
@@ -634,6 +636,87 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
             false,
         );
     }
+}
+
+pub fn telemetry_pill_w(telemetry: &str, s: &Scene, header_right: f32) -> f32 {
+    if telemetry.is_empty() {
+        0.0
+    } else {
+        (telemetry.len() as f32 * 5.6 + 28.0).clamp(
+            180.0,
+            (header_right - s.center.x - 290.0).max(180.0),
+        )
+    }
+}
+
+pub fn update_pill_w(version_short: &str) -> f32 {
+    (version_short.len() as f32 * 6.8 + 86.0).clamp(112.0, 152.0)
+}
+
+pub fn update_pill(c: &mut Canvas, r: Rect, v: &Component, glow: f32) {
+    let hover = v.hover || v.pressed;
+    let g = glow.clamp(0.0, 1.0);
+    let halo = Rect::new(r.x - 18.0, r.y - 10.0, r.w + 36.0, r.h + 20.0);
+    c.fill_radial_light(
+        halo,
+        r.x + r.w * 0.5,
+        r.y + r.h * 0.5,
+        r.w * 0.62,
+        r.h * 0.92,
+        (WHITE, if hover { 0.34 } else { 0.14 + g * 0.18 }),
+        (WHITE, if hover { 0.15 } else { 0.05 + g * 0.09 }),
+        (WHITE, 0.0),
+    );
+    c.fill_linear(
+        r,
+        13.0,
+        (if hover { SURFACE_ACTIVE } else { SURFACE_HI }, 0.96),
+        (SURFACE, 0.98),
+    );
+    c.fill_radial_light(
+        r,
+        r.x + r.w * 0.5,
+        r.y + 3.0,
+        r.w * 0.52,
+        r.h * 0.65,
+        (WHITE, 0.12 + g * 0.08),
+        (WHITE, 0.04),
+        (WHITE, 0.0),
+    );
+    c.border_sunlit(
+        r,
+        13.0,
+        if v.focus { 1.8 } else { 1.3 },
+        (WHITE, if hover { 0.96 } else { 0.48 + g * 0.44 }),
+        (WHITE, if hover { 0.52 } else { 0.24 + g * 0.22 }),
+        (WHITE, 0.10 + g * 0.10),
+    );
+    let dot_x = r.x + 13.0;
+    let dot_y = r.y + r.h * 0.5;
+    c.fill_radial_light(
+        Rect::new(dot_x - 9.0, dot_y - 9.0, 18.0, 18.0),
+        dot_x,
+        dot_y,
+        8.5,
+        8.5,
+        (WHITE, 0.35 + g * 0.45),
+        (WHITE, 0.12 + g * 0.20),
+        (WHITE, 0.0),
+    );
+    c.dot(dot_x, dot_y, 2.7, WHITE);
+    let text = if v.label.is_empty() {
+        "Update ↗".to_string()
+    } else {
+        format!("Update {} ↗", v.label)
+    };
+    c.label(
+        &text,
+        Rect::new(r.x + 21.0, r.y, r.w - 27.0, r.h),
+        10.5,
+        WHITE,
+        true,
+        true,
+    );
 }
 
 pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {

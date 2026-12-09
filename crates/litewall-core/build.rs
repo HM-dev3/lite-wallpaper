@@ -27,15 +27,20 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LITEWALL_COPYRIGHT");
     println!("cargo:rerun-if-env-changed=LITEWALL_REPOSITORY");
     println!("cargo:rerun-if-env-changed=LITEWALL_SUPPORT");
+    println!("cargo:rerun-if-env-changed=LITEWALL_UPDATE_URL");
     println!("cargo:rerun-if-changed=../../release/identity.json");
 
-    let version = std::env::var("LITEWALL_VERSION").unwrap_or_else(|_| "2.0.0".into());
+    let version = std::env::var("LITEWALL_VERSION")
+        .or_else(|_| std::env::var("CARGO_PKG_VERSION"))
+        .unwrap_or_else(|_| "2.1.0".into());
     let commit =
         std::env::var("LITEWALL_COMMIT").unwrap_or_else(|_| git(&["rev-parse", "HEAD"], &root));
     let mut author = String::from("Hasib (@HM-dev3)");
     let mut copyright = String::from("Copyright (c) 2026 Hasib (HM-dev3)");
     let mut repository = String::from("https://github.com/HM-dev3/lite-wallpaper");
     let mut support = String::from("https://github.com/HM-dev3/lite-wallpaper/issues");
+    let mut update_url =
+        String::from("https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/latest");
     if let Ok(text) = fs::read_to_string(root.join("release/identity.json")) {
         // Minimal extraction: the file is tiny, stable JSON written by the owner.
         if let Some(value) = json_string(&text, "author") {
@@ -54,6 +59,11 @@ fn main() {
         if let Some(value) = json_string(&text, "support_url") {
             support = value;
         }
+        if let Some(value) = json_string(&text, "update_url") {
+            if !value.is_empty() {
+                update_url = value;
+            }
+        }
     }
     if let Ok(value) = std::env::var("LITEWALL_AUTHOR") {
         author = value;
@@ -67,12 +77,16 @@ fn main() {
     if let Ok(value) = std::env::var("LITEWALL_SUPPORT") {
         support = value;
     }
+    if let Ok(value) = std::env::var("LITEWALL_UPDATE_URL") {
+        update_url = value;
+    }
     println!("cargo:rustc-env=LITEWALL_VERSION={version}");
     println!("cargo:rustc-env=LITEWALL_COMMIT={commit}");
     println!("cargo:rustc-env=LITEWALL_AUTHOR={author}");
     println!("cargo:rustc-env=LITEWALL_COPYRIGHT={copyright}");
     println!("cargo:rustc-env=LITEWALL_REPOSITORY={repository}");
     println!("cargo:rustc-env=LITEWALL_SUPPORT={support}");
+    println!("cargo:rustc-env=LITEWALL_UPDATE_URL={update_url}");
     println!("cargo:rustc-env=LITEWALL_ROOT={}", root.display());
 }
 

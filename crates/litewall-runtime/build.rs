@@ -4,7 +4,7 @@ use std::process::Command;
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.ancestors().nth(2).unwrap().to_path_buf();
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.0".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.1.0".into());
     let mut parts = version
         .split('.')
         .map(|part| {

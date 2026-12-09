@@ -25,6 +25,7 @@ use litewall_core::session_gate::SessionGate;
 use litewall_core::settings::{auto_switch_signature, sync_global_behavior};
 use litewall_core::startup_trace::{startup_trace, Stage};
 use litewall_core::trace::RENEWAL_LEAD_US;
+use litewall_core::updates::UpdateInfo;
 use litewall_core::{now_us, Error, Json, Result};
 use litewall_media::{
     Binding, VideoSession, VIDEO_FAILED_MESSAGE, VIDEO_READY_MESSAGE, VIDEO_RETIRED_MESSAGE,
@@ -113,6 +114,7 @@ enum QueuedMsg {
     WtsSessionChange,
     DisplayChange,
     DeviceChange { event_type: u32 },
+    UpdateCheckDone { info: Option<UpdateInfo> },
     Shutdown,
 }
 
@@ -243,6 +245,9 @@ pub struct Controller {
     last_auto_switch_applied_slot: String,
     last_auto_switch_check: Option<Instant>,
     in_auto_switch: bool,
+    available_update: Option<UpdateInfo>,
+    last_update_spawn: Option<Instant>,
+    update_check_in_flight: bool,
 }
 
 impl Controller {
@@ -323,6 +328,9 @@ impl Controller {
             last_auto_switch_applied_slot: String::new(),
             last_auto_switch_check: None,
             in_auto_switch: false,
+            available_update: litewall_win::updates::load_state().available,
+            last_update_spawn: None,
+            update_check_in_flight: false,
         });
         controller.initialize()?;
         Ok(controller)
@@ -3278,6 +3286,7 @@ impl Controller {
             self.service_coverage();
             self.service_rotations();
             self.service_auto_switch(AutoSwitchTrigger::Periodic);
+            self.service_update_check();
             if self
                 .run_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -3549,15 +3558,22 @@ impl Controller {
                         .as_ref()
                         .map(|m| m.audio_muted_effective())
                         .unwrap_or(self.config.settings.audio.muted);
-                    let action = self.tray.menu_with_hotkeys(
+                    let update_ver = self
+                        .available_update
+                        .as_ref()
+                        .map(|u| litewall_core::updates::short_version(&u.version));
+                    let action = self.tray.menu_with_options(
                         self.policy.has(PAUSED),
                         muted,
                         !self.rotations.is_empty(),
                         self.hotkeys.active_count() > 0,
+                        update_ver.as_deref(),
                     );
                     if action != 0 {
                         self.tray_action(action);
                     }
+                } else if litewall_win::tray::is_balloon_click_event(l) {
+                    self.open_update_url();
                 }
             }
             QueuedMsg::TrayCommand { id } => {
@@ -3630,6 +3646,19 @@ impl Controller {
                     self.request_rebuild("display topology changed");
                 }
             }
+            QueuedMsg::UpdateCheckDone { info } => {
+                self.update_check_in_flight = false;
+                self.available_update = info.clone();
+                if let Some(ref update) = info {
+                    let mut st = litewall_win::updates::load_state();
+                    if st.last_notified_version != update.version && self.tray.registered() {
+                        let short = litewall_core::updates::short_version(&update.version);
+                        self.tray.notify_update(&short, &update.notes);
+                        st.last_notified_version = update.version.clone();
+                        litewall_win::updates::save_state(&st);
+                    }
+                }
+            }
             QueuedMsg::Shutdown => {
                 self.policy.set(STOPPING, true);
                 self.publish_policy(false);
@@ -3678,8 +3707,59 @@ impl Controller {
                 command.verb = "restore".into();
                 let _ = self.execute_inner(command, None);
             }
+            x if x == TrayAction::OpenUpdate as u32 => {
+                self.open_update_url();
+            }
             _ => {}
         }
+    }
+
+    fn open_update_url(&self) {
+        if let Some(ref info) = self.available_update {
+            let _ = litewall_win::updates::open_https_url(Some(self.window), &info.url);
+        }
+    }
+
+    fn service_update_check(&mut self) {
+        if self.shutdown || self.update_check_in_flight {
+            return;
+        }
+        let now = Instant::now();
+        let has_override = std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some();
+        let due = match self.last_update_spawn {
+            None => has_override || now.duration_since(self.started) >= Duration::from_secs(6),
+            Some(prev) => {
+                now.duration_since(prev)
+                    >= Duration::from_secs(litewall_core::updates::CHECK_INTERVAL_SECS)
+            }
+        };
+        if !due {
+            return;
+        }
+        self.update_check_in_flight = true;
+        self.last_update_spawn = Some(now);
+        std::thread::spawn(|| {
+            let info = litewall_win::updates::check_for_update(false);
+            if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+                return;
+            }
+            let wake = {
+                let mut q = inbox().lock().unwrap();
+                if q.hwnd == 0 {
+                    return;
+                }
+                q.msgs.push_back(QueuedMsg::UpdateCheckDone { info });
+                q.hwnd
+            };
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(wake as *mut _)),
+                    INBOX_WAKE_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 }
 
@@ -3750,7 +3830,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         Some(QueuedMsg::TrayCallback { lparam: l.0 })
     } else if message == WM_COMMAND {
         let id = (w.0 as u32) & 0xFFFF;
-        if (TrayAction::Open as u32..=TrayAction::MuteToggle as u32).contains(&id) {
+        if (TrayAction::Open as u32..=TrayAction::OpenUpdate as u32).contains(&id) {
             Some(QueuedMsg::TrayCommand { id })
         } else {
             None

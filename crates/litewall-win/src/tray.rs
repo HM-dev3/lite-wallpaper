@@ -2,8 +2,8 @@
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
     NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -23,6 +23,7 @@ pub enum Action {
     Restore = 41005,
     Exit = 41006,
     MuteToggle = 41007,
+    OpenUpdate = 41008,
 }
 
 pub struct RuntimeTray {
@@ -38,11 +39,15 @@ impl Default for RuntimeTray {
     }
 }
 
-fn set_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
-    icon.szTip = [0; 128];
-    for (index, unit) in text.encode_utf16().take(127).enumerate() {
-        icon.szTip[index] = unit;
+fn set_wide_buf<const N: usize>(buf: &mut [u16; N], text: &str) {
+    *buf = [0; N];
+    for (index, unit) in text.encode_utf16().take(N - 1).enumerate() {
+        buf[index] = unit;
     }
+}
+
+fn set_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
+    set_wide_buf(&mut icon.szTip, text);
 }
 
 impl RuntimeTray {
@@ -128,6 +133,31 @@ impl RuntimeTray {
         );
     }
 
+    pub fn notify_update(&mut self, version_short: &str, notes: &str) {
+        if !self.registered || self.icon.hWnd.0.is_null() {
+            return;
+        }
+        let title = format!("Lite Wallpaper {version_short} is available");
+        let body = if notes.trim().is_empty() {
+            "Click to download the new release.".to_string()
+        } else {
+            format!("{} — Click to download.", notes.trim())
+        };
+        set_wide_buf(&mut self.icon.szInfoTitle, &title);
+        set_wide_buf(&mut self.icon.szInfo, &body);
+        self.icon.dwInfoFlags = NIIF_INFO;
+        self.icon.uFlags =
+            windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(NIF_INFO.0 | NIF_SHOWTIP.0);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &self.icon);
+        }
+        self.icon.szInfoTitle = [0; 64];
+        self.icon.szInfo = [0; 256];
+        self.icon.uFlags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(
+            NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0 | NIF_SHOWTIP.0,
+        );
+    }
+
     pub fn menu(&mut self, paused: bool, muted: bool, playlist: bool) -> u32 {
         self.menu_with_hotkeys(paused, muted, playlist, false)
     }
@@ -138,6 +168,17 @@ impl RuntimeTray {
         muted: bool,
         playlist: bool,
         hotkeys: bool,
+    ) -> u32 {
+        self.menu_with_options(paused, muted, playlist, hotkeys, None)
+    }
+
+    pub fn menu_with_options(
+        &mut self,
+        paused: bool,
+        muted: bool,
+        playlist: bool,
+        hotkeys: bool,
+        update_version: Option<&str>,
     ) -> u32 {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return 0;
@@ -159,6 +200,13 @@ impl RuntimeTray {
             };
         };
         add("Open Lite Wallpaper", Action::Open, true);
+        if let Some(version) = update_version {
+            add(
+                &format!("Update available (v{version})..."),
+                Action::OpenUpdate,
+                true,
+            );
+        }
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null()) };
         add(
             if paused {
@@ -261,6 +309,11 @@ pub fn is_menu_event(lparam: LPARAM) -> bool {
     let event = (lparam.0 as u32) & 0xFFFF;
     // Under NOTIFYICON_VERSION_4, Windows sends WM_CONTEXTMENU after WM_RBUTTONUP.
     event == windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
+}
+
+pub fn is_balloon_click_event(lparam: LPARAM) -> bool {
+    let event = (lparam.0 as u32) & 0xFFFF;
+    event == 1029 // NIN_BALLOONUSERCLICK
 }
 
 #[cfg(test)]

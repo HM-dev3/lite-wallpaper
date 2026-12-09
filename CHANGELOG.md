@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0 — Linux KDE Plasma, Update Notifications & Faster Previews
+
+- **Linux KDE Plasma is here:** Native Linux port for KDE Plasma 6 / 5 (Wayland + X11) with the same pure-Rust core, the monochrome studio UI, KGlobalAccel hotkeys, PipeWire/PulseAudio auto-mute and a tray icon. Ships as a Debian/Ubuntu `.deb` and a portable `.tar.gz` (x86_64).
+- **Built-in update notifications (Windows):** The runtime checks GitHub Releases at startup and every 6 hours using the built-in WinHTTP stack (no extra dependencies). A new version shows a one-time tray notification, an "Update available" tray menu item, and a small glowing `Update X.Y ↗` pill in the studio header. Nothing is downloaded or installed automatically.
+- **Faster previews, less memory:** Wallpaper previews load about 17× faster and use about 97% less preview RAM compared with 2.0.0.
+- **Cold start in about 37 ms** (37.44 ms median measured on the Linux runtime).
+- **New and improved controls:** Global hotkeys, per-app smart pause (pause wallpaper when chosen apps are in front), light/dark auto-switch by time of day, and cleaner synchronized audio.
+- **Bug fixes:** Community-reported issues #1–#5 and other Windows/Linux audio, setup and policy problems resolved.
+- **Version display:** The studio sidebar now shows the real build version (`2.1`) taken from the build identity instead of a hard-coded label.
+
+Everything from 2.0.0 is retained: pure-Rust Win32 + Direct3D 11 + Media Foundation + Direct2D, hardware DXVA decode, `Fill`/`Fit`/`Stretch`/`Center` framing, `Per-Monitor`/`Duplicate`/`Span`, FPS caps, speed `0.10×`–`4.00×`, hardware color controls, WASAPI audio and occlusion-based auto-pause.
+
 ## 2.0.0 — Pure Native Rust Engine, Monochrome Sunlit UI & Brand Overhaul
 
 - **Full Pure-Rust Workspace Port (`litewall-core`, `litewall-win`, `litewall-media`, `litewall-runtime`, `litewall-ui`):**

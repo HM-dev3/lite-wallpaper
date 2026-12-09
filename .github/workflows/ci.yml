@@ -34,10 +34,10 @@ jobs:
         shell: pwsh
         run: |
           $out = "$env:GITHUB_WORKSPACE/target/ci-package"
-          ./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/LiteWallpaper-ci" -Version '2.0.0'
+          ./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/LiteWallpaper-ci" -Version '2.1.0'
           $zip = Join-Path $out 'LiteWallpaper-ci-windows-x64.zip'
           ./tools/lite-wallpaper/build-setup.ps1 -PackageZip $zip -OutputExe "$out/LiteWallpaper-ci-Setup.exe"
-          ./tools/lite-wallpaper/check-package.ps1 -PackageZip $zip -SetupExe "$out/LiteWallpaper-ci-Setup.exe" -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion '2.0.0'
+          ./tools/lite-wallpaper/check-package.ps1 -PackageZip $zip -SetupExe "$out/LiteWallpaper-ci-Setup.exe" -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion '2.1.0'
           if ($LASTEXITCODE) { throw 'Package integrity check failed' }
       - uses: actions/upload-artifact@v4
         if: always()

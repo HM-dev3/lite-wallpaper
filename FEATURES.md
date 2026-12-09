@@ -1,4 +1,4 @@
-# Features — Lite Wallpaper 2.0.0
+# Features — Lite Wallpaper 2.1.0
 
 | Area | Capabilities |
 | --- | --- |
@@ -12,6 +12,6 @@
 | **Library & Playlists** | Up to 64 library items with frame-0 GIF/WIC cached stills, file & folder drag-and-drop, **All / Favorites / Pinned** filters, manual / name / recent sorting, missing-file relink, playlists supporting mixed videos/GIFs/images with timed rotation (`10s` – `24h`) |
 | **Automation & Global Hotkeys** | System-wide hotkeys (`Ctrl+Alt+P` Pause/Resume, `Ctrl+Alt+M` Mute, `Ctrl+Alt+Left/Right` Prev/Next via `RegisterHotKey`), **Per-App Smart Pause Rules** (customizable executable pause presets + exclusive D3D fullscreen detection), and **Smart Auto-Switch** (Windows Light/Dark theme or Day/Night time schedule) |
 | **Offline Optimizer** | Non-destructive hardware H.264 conversion sized accurately to your display resolution, refresh rate, and selected fit mode — original files remain untouched |
-| **Installer & Integration** | Custom monochrome **Setup Wizard** (`LiteWallpaper-2.0.0-Setup.exe`), SHA-256 verified payload integrity, customizable install directory, Start Menu & Desktop shortcuts, Task Scheduler logon startup (`--autostart`), and uniform multi-resolution Win32 icons (`16px`–`256px`) across taskbar, desktop, Explorer, and Task Manager |
+| **Installer & Integration** | Custom monochrome **Setup Wizard** (`LiteWallpaper-2.1.0-Setup.exe`), SHA-256 verified payload integrity, customizable install directory, Start Menu & Desktop shortcuts, Task Scheduler logon startup (`--autostart`), and uniform multi-resolution Win32 icons (`16px`–`256px`) across taskbar, desktop, Explorer, and Task Manager |
 
 Browsing the library does not decode videos. Only active display assignments decode and present frames, pausing automatically when covered or occluded.

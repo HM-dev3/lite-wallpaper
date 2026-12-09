@@ -1,7 +1,7 @@
 use crate::canvas::Canvas;
 use crate::layout::{
     self, Pane, Rect, Scene, INSPECTOR_TAB_PLAYBACK, LIBRARY_ROW_HEIGHT, PLAYLIST_ROW_HEIGHT,
-    SOCIAL_BUTTON_BASE, WALLPAPER_SOURCE_BASE,
+    SOCIAL_BUTTON_BASE, UPDATE_BUTTON, WALLPAPER_SOURCE_BASE,
 };
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
@@ -19,13 +19,14 @@ use litewall_core::settings::{
     sync_global_behavior, PlaybackSettings,
 };
 use litewall_core::status::{format_control_error, output_status};
+use litewall_core::updates::UpdateInfo;
 use litewall_core::{Error, Result};
 use litewall_win::fileio;
 use litewall_win::imaging::Still;
 use litewall_win::ipc::{local_identity, send_command, status};
 use litewall_win::startup_task;
 use litewall_win::strings::to_wide;
-use litewall_win::{imaging, paths};
+use litewall_win::{imaging, paths, updates};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,8 @@ const STILL_MESSAGE: u32 = WM_APP + 42;
 const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LAYOUT_MESSAGE: u32 = WM_APP + 44;
+const UPDATE_MESSAGE: u32 = WM_APP + 45;
+const TIMER_UPDATE_GLOW: usize = 4;
 
 const BROWSE: i32 = 100;
 const APPLY: i32 = 101;
@@ -355,6 +358,10 @@ struct App {
     pending_high_surrogate: Option<u16>,
     accessible: Option<IAccessible>,
     accessibility_state: Arc<accessibility::AccessibilityState>,
+    available_update: Option<UpdateInfo>,
+    update_pending: Arc<Mutex<Option<Option<UpdateInfo>>>>,
+    update_anim_epoch: Instant,
+    static_capture_glow: bool,
     _com: UiCom,
 }
 
@@ -636,6 +643,10 @@ impl App {
             pending_high_surrogate: None,
             accessible: None,
             accessibility_state: accessibility_state.clone(),
+            available_update: updates::load_state().available,
+            update_pending: Arc::new(Mutex::new(None)),
+            update_anim_epoch: Instant::now(),
+            static_capture_glow: false,
             _com: com,
         });
         app.read_selection()?;
@@ -723,6 +734,8 @@ impl App {
         }
         self.enabled();
         self.initialized = true;
+        self.sync_update_badge();
+        self.spawn_update_check();
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
         }
@@ -915,6 +928,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "×", CLEAR_DAY_WALLPAPER),
         (Kind::Button, "Set Night", SET_NIGHT_WALLPAPER),
         (Kind::Button, "×", CLEAR_NIGHT_WALLPAPER),
+        (Kind::Button, "", UPDATE_BUTTON),
     ]
 }
 
@@ -1158,7 +1172,86 @@ impl App {
             }
         }
         self.popup = 0;
+        self.sync_update_badge();
         self.scroll_panes();
+    }
+
+    fn current_update_glow(&self) -> f32 {
+        if self.static_capture_glow {
+            return 0.85;
+        }
+        let secs = self.update_anim_epoch.elapsed().as_secs_f32();
+        0.5 + 0.5 * (secs * 3.0).sin()
+    }
+
+    fn sync_update_badge(&mut self) {
+        let header_right = self.scene.right.right();
+        let telemetry = self.telemetry_text();
+        let pill_w = render::telemetry_pill_w(&telemetry, &self.scene, header_right);
+        let update_opt = self.available_update.clone();
+
+        let (visible, rect, short, name) = if let Some(info) = update_opt {
+            let short = litewall_core::updates::short_version(&info.version);
+            let uw = render::update_pill_w(&short);
+            let ux = if pill_w > 0.0 {
+                header_right - pill_w - 10.0 - uw
+            } else {
+                header_right - uw
+            };
+            (
+                true,
+                Rect::new(ux, 17.0, uw, 26.0),
+                short.clone(),
+                format!("Update {short} available"),
+            )
+        } else {
+            (false, Rect::default(), String::new(), "Update".to_string())
+        };
+
+        for placement in &mut self.scene.controls {
+            if placement.id == UPDATE_BUTTON {
+                placement.visible = visible;
+                if visible {
+                    placement.rect = rect;
+                }
+            }
+        }
+        if let Some(widget) = self.controls.get_mut(&UPDATE_BUTTON) {
+            widget.visible = visible;
+            if visible {
+                widget.rect = rect;
+                widget.text = short;
+                widget.name = name;
+            }
+        }
+        if !self.window.0.is_null() {
+            unsafe {
+                if visible && !self.static_capture_glow {
+                    let _ = SetTimer(Some(self.window), TIMER_UPDATE_GLOW, 50, None);
+                } else {
+                    let _ = KillTimer(Some(self.window), TIMER_UPDATE_GLOW);
+                }
+            }
+        }
+    }
+
+    fn spawn_update_check(&self) {
+        let hwnd_raw = self.window.0 as isize;
+        let slot = Arc::clone(&self.update_pending);
+        std::thread::spawn(move || {
+            let info = updates::check_for_update(false);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(info);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    UPDATE_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn scroll_panes(&mut self) {
@@ -2295,38 +2388,10 @@ impl App {
                 "Unavailable".into()
             };
         }
-        let priv_ws_mb = self
-            .last_status
-            .get("process_memory")
-            .and_then(|m| m.num_field("private_working_set_bytes"))
-            .unwrap_or(0.0)
-            / 1_048_576.0;
-        let app_rule_paused = self.last_status.bool_field("paused_by_app_rule") == Some(true);
-        let fg_app = text(&self.last_status, "foreground_app", "");
-        let slot = text(&self.last_status, "auto_switch_active_slot", "");
-        if self.running {
-            let mut badge = if app_rule_paused && !fg_app.is_empty() {
-                format!("App Rule ({fg_app})")
-            } else if self.paused_now {
-                "Paused".into()
-            } else if self.playback_active {
-                "Live".into()
-            } else {
-                "Suspended".into()
-            };
-            if self.settings.behavior.hotkeys {
-                badge.push_str("  ·  HK");
-            }
-            if !slot.is_empty() {
-                badge.push_str(&format!("  ·  {slot}"));
-            }
-            view.telemetry = format!("{badge}  ·  RAM {priv_ws_mb:.1} MB");
-        } else {
-            view.telemetry = if self.settings.behavior.hotkeys {
-                "Engine Idle  ·  Hotkeys Ready".into()
-            } else {
-                "Engine Idle  ·  RAM 0.0 MB".into()
-            };
+        view.telemetry = self.telemetry_text();
+        if let Some(info) = &self.available_update {
+            view.update_version = litewall_core::updates::short_version(&info.version);
+            view.update_glow = self.current_update_glow();
         }
         let rules_str = if self.settings.behavior.pause_apps.is_empty() {
             "None".into()
@@ -2355,6 +2420,7 @@ impl App {
             };
             format!("Hotkeys: {p}, {m}, {n}, {prev}{reg_info}")
         };
+        let slot = text(&self.last_status, "auto_switch_active_slot", "");
         view.automation_summary = format!(
             "{hk_summary}\nPause apps: {rules_str}\nDay: {day_str}   ·   Night: {night_str}{}",
             if slot.is_empty() {
@@ -2364,6 +2430,40 @@ impl App {
             }
         );
         view
+    }
+
+    fn telemetry_text(&self) -> String {
+        let priv_ws_mb = self
+            .last_status
+            .get("process_memory")
+            .and_then(|m| m.num_field("private_working_set_bytes"))
+            .unwrap_or(0.0)
+            / 1_048_576.0;
+        let app_rule_paused = self.last_status.bool_field("paused_by_app_rule") == Some(true);
+        let fg_app = text(&self.last_status, "foreground_app", "");
+        let slot = text(&self.last_status, "auto_switch_active_slot", "");
+        if self.running {
+            let mut badge = if app_rule_paused && !fg_app.is_empty() {
+                format!("App Rule ({fg_app})")
+            } else if self.paused_now {
+                "Paused".into()
+            } else if self.playback_active {
+                "Live".into()
+            } else {
+                "Suspended".into()
+            };
+            if self.settings.behavior.hotkeys {
+                badge.push_str("  ·  HK");
+            }
+            if !slot.is_empty() {
+                badge.push_str(&format!("  ·  {slot}"));
+            }
+            format!("{badge}  ·  RAM {priv_ws_mb:.1} MB")
+        } else if self.settings.behavior.hotkeys {
+            "Engine Idle  ·  Hotkeys Ready".into()
+        } else {
+            "Engine Idle  ·  RAM 0.0 MB".into()
+        }
     }
 
     fn paint_widget(&mut self, widget: &Widget) {
@@ -2395,6 +2495,11 @@ impl App {
                 render::source_row(&mut self.canvas, rect, &component, source);
                 return;
             }
+        }
+        if widget.id == UPDATE_BUTTON {
+            let glow = self.current_update_glow();
+            render::update_pill(&mut self.canvas, rect, &component, glow);
+            return;
         }
         match widget.kind {
             Kind::Slider => render::slider(&mut self.canvas, rect, &component),
@@ -3110,6 +3215,35 @@ impl App {
                         self.save();
                         self.job("live", false);
                     }
+                } else if w.0 == TIMER_UPDATE_GLOW {
+                    if let Some(widget) = self.controls.get(&UPDATE_BUTTON) {
+                        if widget.visible {
+                            let s = self.dpi as f32 / 96.0;
+                            let r = widget.rect;
+                            let dirty = RECT {
+                                left: ((r.x - 22.0) * s).floor() as i32,
+                                top: ((r.y - 14.0) * s).floor() as i32,
+                                right: ((r.right() + 22.0) * s).ceil() as i32,
+                                bottom: ((r.bottom() + 14.0) * s).ceil() as i32,
+                            };
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            UPDATE_MESSAGE => {
+                let taken = self
+                    .update_pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(info) = taken {
+                    self.available_update = info;
+                    self.sync_update_badge();
+                    self.repaint();
                 }
                 LRESULT(0)
             }
@@ -3140,6 +3274,7 @@ impl App {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), 2);
                     let _ = KillTimer(Some(hwnd), 3);
+                    let _ = KillTimer(Some(hwnd), TIMER_UPDATE_GLOW);
                 }
                 if self.live_pending {
                     self.live_pending = false;
@@ -4274,6 +4409,12 @@ impl App {
             }
             return true;
         }
+        if id == UPDATE_BUTTON {
+            if let Some(info) = self.available_update.clone() {
+                self.open_external(&info.url);
+            }
+            return true;
+        }
         if id == HOTKEYS_TOGGLE {
             self.settings.behavior.hotkeys = !self.settings.behavior.hotkeys;
             self.set_controls();
@@ -5123,6 +5264,7 @@ impl App {
         }
         if !result.reply.is_null() {
             self.display_status(&result.reply);
+            self.sync_update_badge();
         }
         if matches!(
             result.action.as_str(),
@@ -5720,11 +5862,15 @@ impl JobContext {
 
 impl App {
     fn prepare_capture(&mut self, page: i32, tab: i32, size: Option<(i32, i32)>) {
+        self.static_capture_glow = true;
         if let Some((w, h)) = size {
             self.size_window_to(None, w, h);
         }
         self.page = page.clamp(0, 2);
         self.inspector_tab = tab.clamp(0, 1);
+        if std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some() {
+            self.available_update = updates::check_for_update(true);
+        }
         self.place();
     }
 
@@ -5929,6 +6075,7 @@ mod wiring_tests {
             PLAY_PREPARED,
             REMOVE_PREPARED,
             RELINK_SOURCE,
+            UPDATE_BUTTON,
         ]
         .into_iter()
         .chain((0..SocialLinks::all.len() as i32).map(|i| SOCIAL_BUTTON_BASE + i))

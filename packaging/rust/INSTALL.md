@@ -1,11 +1,11 @@
-# Install Lite Wallpaper 2.0.0
+# Install Lite Wallpaper 2.1.0
 
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 digests against SHA256SUMS.txt or package.json before installing.
 
 ## Install and use
 
-1. Run `LiteWallpaper-2.0.0-Setup.exe` for the guided per-user installer, OR
+1. Run `LiteWallpaper-2.1.0-Setup.exe` for the guided per-user installer, OR
    extract the whole ZIP and run `Install.cmd` (or launch `LiteWallpaper.exe`
    directly for portable use; keep `LiteWallpaper.Runtime.exe` beside it).
    No bundled DLLs or administrator rights are required.
@@ -34,4 +34,4 @@ remove binaries, shortcuts, and the startup task while keeping `%LOCALAPPDATA%\L
 
 `Install.cmd` verifies every file listed in `package.json` against its recorded
 SHA-256 digest before installation. Verify the installer payload standalone with
-`LiteWallpaper-2.0.0-Setup.exe --verify-payload`.
+`LiteWallpaper-2.1.0-Setup.exe --verify-payload`.

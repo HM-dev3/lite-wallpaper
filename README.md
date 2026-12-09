@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.0.0-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v2.0.0" />
+    <img src="https://img.shields.io/badge/Release-v2.1.0-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v2.1.0" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
@@ -37,7 +37,7 @@
 
 <br />
 
-<img src="./docs/images/hero-banner.png" alt="Lite Wallpaper 2.0 Showcase" width="100%" />
+<img src="./docs/images/hero-banner.png" alt="Lite Wallpaper 2.1 Showcase" width="100%" />
 
 </div>
 
@@ -47,7 +47,7 @@
 
 <div align="center">
   <a href="./docs/media/LiteWallpaper-2.0.0-Launch-Promo-16x9.mp4">
-    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 2.0 Official 3D Launch Film" width="100%" />
+    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 2.1 Official 3D Launch Film" width="100%" />
   </a>
   <p>
     <a href="./docs/media/LiteWallpaper-2.0.0-Launch-Promo-16x9.mp4"><strong>Watch in Repository (1080p60 MP4)</strong></a> ·
@@ -60,7 +60,7 @@
 
 ## Why Lite Wallpaper?
 
-Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemons that stay resident even when you aren't looking at your desktop. **Lite Wallpaper 2.0.0** is engineered from the ground up in pure Rust to give you native GPU video behind your icons with **zero bloat**:
+Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemons that stay resident even when you aren't looking at your desktop. **Lite Wallpaper 2.1.0** is engineered from the ground up in pure Rust to give you native GPU video behind your icons with **zero bloat**:
 
 - **Zero Browser / Electron Overhead:** Pure Win32 + Direct3D 11 + Media Foundation + Direct2D — zero WebView processes, zero node runtimes, zero polling loops.
 - **Zero-Copy Hardware Pipeline:** Hardware DXVA `NV12` decode (`H.264`, `HEVC`, `AV1`, `VP8`, `VP9`), hardware `0/90/180/270°` rotation, and `D3D11_USAGE_DEFAULT` `BGRA` surfaces (animated `GIF`s and up to `8K` static images with zero-copy GPU retention) render directly through the Direct3D 11 Video Processor into `FLIP_DISCARD` swapchains (`0` CPU frame readbacks).
@@ -69,7 +69,7 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 
 ### How It Compares
 
-| Dimension | Lite Wallpaper 2.0 | Lively Wallpaper | Wallpaper Engine |
+| Dimension | Lite Wallpaper 2.1 | Lively Wallpaper | Wallpaper Engine |
 | --- | --- | --- | --- |
 | **Price & License** | **100% Free & Open Source** | Free & Open Source | Paid (Steam Store) |
 | **Package / Installer Footprint** | **`1.4 MB` Setup (`1.27 MB` ZIP)** | ~200–300+ MB + WebView2 / .NET | Large Steam install + Workshop client |
@@ -80,25 +80,39 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 
 ---
 
-## Download v2.0.0
+## What's New in 2.1.0
+
+- **Linux KDE Plasma is here** — native port for Plasma 6 / 5 (Wayland + X11). See [Linux (KDE)](#linux-kde-plasma-6--5).
+- **Update notifications (Windows)** — a one-time tray notification, a tray menu entry and a small glowing `Update X.Y ↗` pill in the studio header when a newer GitHub release exists. Nothing is installed automatically.
+- **Faster, lighter previews** — about 17× faster preview loading and about 97% less preview RAM versus 2.0.0, with a ~37 ms cold start.
+- **Global hotkeys, per-app smart pause, light/dark auto-switch and cleaner synced audio.**
+- **Community bug reports resolved.**
+
+Full details: [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## Download v2.1.0
 
 Get the latest official release directly from [GitHub Releases](https://github.com/HM-dev3/lite-wallpaper/releases/latest):
 
 | Artifact | Purpose | Details |
 | --- | --- | --- |
-| **`LiteWallpaper-2.0.0-Setup.exe`** | **Guided Installer (Recommended)** | Custom monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
-| **`LiteWallpaper-2.0.0-windows-x64.zip`** | **Portable / Scripted Package** | Extract and run `LiteWallpaper.exe` directly or run `Install.cmd` for automated per-user install with `Uninstall.cmd` |
+| **`LiteWallpaper-2.1.0-Setup.exe`** | **Guided Installer (Recommended)** | Custom monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
+| **`LiteWallpaper-2.1.0-windows-x64.zip`** | **Portable / Scripted Package** | Extract and run `LiteWallpaper.exe` directly or run `Install.cmd` for automated per-user install with `Uninstall.cmd` |
+| **`lite-wallpaper_2.1.0_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_2.1.0_amd64.deb` |
+| **`LiteWallpaper-2.1.0-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
 | **`SHA256SUMS.txt`** | **Integrity Verification** | SHA-256 checksums for both release artifacts |
 
 Verify downloaded binaries before installation:
 
 ```powershell
 # Check SHA-256 digests against SHA256SUMS.txt
-Get-FileHash .\LiteWallpaper-2.0.0-Setup.exe -Algorithm SHA256
-Get-FileHash .\LiteWallpaper-2.0.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-2.1.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-2.1.0-windows-x64.zip -Algorithm SHA256
 
 # Verify the Setup Wizard's embedded payload & release commit offline
-.\LiteWallpaper-2.0.0-Setup.exe --verify-payload
+.\LiteWallpaper-2.1.0-Setup.exe --verify-payload
 ```
 
 > **Unsigned binary notice:** Release executables do not carry a paid Authenticode signature yet. Compare SHA-256 checksums and commit provenance from `HM-dev3/lite-wallpaper` rather than disabling Windows SmartScreen globally. See [SECURITY.md](SECURITY.md).
@@ -107,7 +121,7 @@ Get-FileHash .\LiteWallpaper-2.0.0-windows-x64.zip -Algorithm SHA256
 
 ## Visual Showcase
 
-Every screen inside **Lite Wallpaper 2.0.0** is crafted in a restrained **Pure Monochrome Sunlit** palette (`#050505` obsidian surfaces, crisp `1px` borders, subtle top-left directional depth, and aligned 2-column layouts across scaling levels from `1100×660` up to 4K DPI).
+Every screen inside **Lite Wallpaper 2.1.0** is crafted in a restrained **Pure Monochrome Sunlit** palette (`#050505` obsidian surfaces, crisp `1px` borders, subtle top-left directional depth, and aligned 2-column layouts across scaling levels from `1100×660` up to 4K DPI).
 
 <table>
   <tr>
@@ -145,7 +159,7 @@ Every screen inside **Lite Wallpaper 2.0.0** is crafted in a restrained **Pure M
 <br />
 <p align="center">
   <a href="./docs/images/setup-wizard.png">
-    <img src="./docs/images/setup-wizard.png" alt="Lite Wallpaper 2.0.0 Setup Wizard" width="760" />
+    <img src="./docs/images/setup-wizard.png" alt="Lite Wallpaper 2.1.0 Setup Wizard" width="760" />
   </a>
 </p>
 <p align="center"><sub>Customizable destination path, per-user AppData isolation check, Start Menu &amp; Desktop shortcuts, logon startup toggle, and instant Windows Shell icon cache refresh.</sub></p>
@@ -222,7 +236,7 @@ flowchart LR
 
 ### Interactive Setup vs Scripted Install
 
-1. **Setup Wizard:** Double-click `LiteWallpaper-2.0.0-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
+1. **Setup Wizard:** Double-click `LiteWallpaper-2.1.0-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
 2. **Silent / Automated PowerShell Install:**
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\LiteWallpaper" -DesktopShortcut -NoLaunch
@@ -236,7 +250,7 @@ flowchart LR
 | `LiteWallpaper.exe` | `--capture <out.png> --page <0..2> --tab <0..1> --size <WxH>` | Render deterministic UI page screenshot to PNG |
 | `LiteWallpaper.exe` | `--preview <media> <poster.png> <meta.json>` | Inspect media streams & generate WIC/MF poster frame |
 | `LiteWallpaper.Runtime.exe` | `--start` / `--autostart` / `--status` / `--pause` / `--resume` / `--restore` | Direct headless runtime control and JSON status inspection |
-| `LiteWallpaper-2.0.0-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
+| `LiteWallpaper-2.1.0-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
 
 ---
 
@@ -262,9 +276,9 @@ cargo build --release --workspace
 
 # 4. Package portable ZIP, compile Setup Wizard, and verify bit-for-bit integrity
 $commit = (git rev-parse HEAD).Trim()
-./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-2.0.0 -Version '2.0.0'
-./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-2.0.0-windows-x64.zip -OutputExe dist\LiteWallpaper-2.0.0-Setup.exe
-./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-2.0.0-windows-x64.zip -SetupExe dist\LiteWallpaper-2.0.0-Setup.exe -ExpectCommit $commit -ExpectVersion '2.0.0'
+./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-2.1.0 -Version '2.1.0'
+./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-2.1.0-windows-x64.zip -OutputExe dist\LiteWallpaper-2.1.0-Setup.exe
+./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-2.1.0-windows-x64.zip -SetupExe dist\LiteWallpaper-2.1.0-Setup.exe -ExpectCommit $commit -ExpectVersion '2.1.0'
 ```
 
 ---

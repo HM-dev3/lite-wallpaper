@@ -19,6 +19,7 @@ pub mod session;
 pub mod startup_task;
 pub mod strings;
 pub mod tray;
+pub mod updates;
 pub mod wallpaper;
 
 pub use error::{check_hr, hr, last_error, require, win32_error};

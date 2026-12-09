@@ -3,6 +3,7 @@
   "copyright": "Copyright (c) 2026 Hasib (HM-dev3)",
   "repository": "https://github.com/HM-dev3/lite-wallpaper",
   "support_url": "https://github.com/HM-dev3/lite-wallpaper/issues",
+  "update_url": "https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/latest",
   "license_file": "",
   "source_publication_approved": true,
   "accept_source_contributions": true
