@@ -35,18 +35,14 @@ pub fn safe_link(value: &str) -> bool {
         return false;
     }
     let lower = host_trimmed.to_ascii_lowercase();
-    if lower == "localhost"
+    !(lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.starts_with("127.")
         || lower == "0.0.0.0"
         || lower.starts_with("10.")
         || lower.starts_with("169.254.")
         || is_rfc1918_172(&lower)
-        || lower.starts_with("192.168.")
-    {
-        return false;
-    }
-    true
+        || lower.starts_with("192.168."))
 }
 
 fn is_rfc1918_172(host: &str) -> bool {
