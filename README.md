@@ -149,7 +149,15 @@ Every screen inside **Lite Wallpaper 2.1.0** is crafted in a restrained **Pure M
       <a href="./docs/images/ui-preferences.png">
         <img src="./docs/images/ui-preferences.png" alt="Preferences, Power Policies & Offline Optimizer" width="100%" />
       </a>
-      <p align="center"><strong>Power Policies &amp; Offline Optimizer</strong><br /><sub>Fullscreen/covered/battery behavior presets, Task Scheduler logon startup, and hardware H.264 optimizer</sub></p>
+      <p align="center"><strong>Smart Automation, Power Policies &amp; Optimizer</strong><br /><sub>Global hotkeys, per-app smart pause, light/dark auto-switch, fullscreen/covered/energy-saver policies, logon startup, and offline optimizer</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <a href="./docs/images/ui-update-available.png">
+        <img src="./docs/images/ui-update-available.png" alt="Lite Wallpaper 2.1 update notification pill" width="100%" />
+      </a>
+      <p align="center"><strong>New in 2.1 — Update Notifications</strong><br /><sub>A small glowing <code>Update X.Y ↗</code> pill appears in the studio header when a newer GitHub release is available (plus a one-time tray notification)</sub></p>
     </td>
   </tr>
 </table>
