@@ -291,6 +291,9 @@ A native Linux desktop port targeting **KDE Plasma 6 / 5** on Wayland and X11 li
 - **Measured Performance:** `37.44 ms` cold runtime autostart median, `27.4 ms` live X11 first frame median (`37.7 ms` Wayland), `4.58 MB` daemon `VmRSS`, `0.0%` paused daemon CPU, and `0 MB` UI RAM once closed.
 - **Distribution Formats:** Debian/Ubuntu `.deb`, portable `.tar.gz` (with `--user` / `--system` installers), `.AppImage`, and Flatpak manifest (`packaging/flatpak/com.hasib.LiteWallpaper.yml`).
 
+> [!NOTE]
+> **Community testing wanted.** Due to limited resources, the Linux (KDE Plasma) version has not yet been tested as thoroughly as the Windows version, and it has only been verified on a small number of systems. We would greatly appreciate it if you tried it and shared your experience: what works, what doesn't, and your distribution, Plasma version and session type (Wayland or X11). Please report feedback through [GitHub Issues](https://github.com/HM-dev3/lite-wallpaper/issues).
+
 Read the full architecture, verified KDE benchmarks, screenshots, compatibility matrix, and build instructions in **[linux/README.md](linux/README.md)**.
 
 ---

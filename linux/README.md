@@ -7,6 +7,9 @@
 - **RAM-only telemetry:** Header status displays RAM usage only (zero GPU usage telemetry).
 - **Pure Monochrome Sunlit UI:** Matching visual identity (`winit` + `softbuffer` + `tiny-skia` + `cosmic-text`) with zero Electron/Chromium/WebView overhead.
 
+> [!NOTE]
+> **Community testing wanted.** Due to limited resources, the Linux (KDE Plasma) version has not yet been tested as thoroughly as the Windows version, and it has only been verified on a small number of systems. We would greatly appreciate it if you tried it and shared your experience: what works, what doesn't, and your distribution, Plasma version and session type (Wayland or X11). Please report feedback through [GitHub Issues](https://github.com/HM-dev3/lite-wallpaper/issues).
+
 ---
 
 ## Architecture
