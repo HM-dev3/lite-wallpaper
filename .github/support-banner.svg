@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="260" viewBox="0 0 1000 260" role="img" aria-label="Buy me a coffee - support this project">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#17140a"/><stop offset="1" stop-color="#0a0a0a"/></linearGradient>
+    <linearGradient id="btn" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFE94D"/><stop offset="1" stop-color="#FFC800"/></linearGradient>
+    <filter id="glow" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="9" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <rect x="3" y="3" width="994" height="254" rx="30" fill="url(#bg)" stroke="#FFDD00" stroke-width="3"/>
+  <!-- cup -->
+  <g transform="translate(70,48)">
+    <path d="M44 6c-8 12 8 18 0 30M70 0c-8 14 8 20 0 34M96 6c-8 12 8 18 0 30" fill="none" stroke="#FFDD00" stroke-width="6" stroke-linecap="round" opacity=".75"/>
+    <path d="M14 58h116l-12 98a22 22 0 0 1-22 20H48a22 22 0 0 1-22-20z" fill="#FFDD00"/>
+    <path d="M128 76h18a22 22 0 0 1 0 60h-26" fill="none" stroke="#FFDD00" stroke-width="12" stroke-linecap="round"/>
+    <path d="M24 86h96l-3 24H27z" fill="#0b0b0b" opacity=".18"/>
+    <rect x="0" y="182" width="160" height="12" rx="6" fill="#FFDD00" opacity=".55"/>
+  </g>
+  <text x="300" y="104" font-family="'Segoe UI',Helvetica,Arial,sans-serif" font-size="46" font-weight="800" fill="#FFFFFF">Enjoying this project?</text>
+  <text x="300" y="146" font-family="'Segoe UI',Helvetica,Arial,sans-serif" font-size="24" fill="#C9C9C9">Free and open source. A coffee keeps it growing. Thank you!</text>
+  <g filter="url(#glow)">
+    <rect x="300" y="170" width="420" height="64" rx="32" fill="url(#btn)"/>
+  </g>
+  <text x="510" y="213" text-anchor="middle" font-family="'Segoe UI',Helvetica,Arial,sans-serif" font-size="32" font-weight="800" fill="#111111">Buy me a coffee</text>
+</svg>
