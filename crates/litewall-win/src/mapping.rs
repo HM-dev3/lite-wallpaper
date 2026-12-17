@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow};
+use crate::dpi::{dpi_for_monitor, dpi_for_window};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 pub fn luid(value: LUID) -> u64 {
@@ -86,9 +86,10 @@ pub fn all_active_sdr() -> bool {
         };
         let status = unsafe { DisplayConfigGetDeviceInfo(&mut color.header) };
         if status != 0 {
-            // Virtual/RDP/legacy display drivers may return ERROR_NOT_SUPPORTED (50);
-            // those outputs do not support HDR.
-            if status == 50 {
+            // Virtual/RDP/legacy display drivers and Windows 10 <1803 may return
+            // ERROR_NOT_SUPPORTED (50) or ERROR_INVALID_PARAMETER (87); those outputs
+            // do not support HDR.
+            if status == 50 || status == 87 {
                 continue;
             }
             return false;
@@ -243,24 +244,12 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
         output.anchor = shell.defview.0 as usize as u64;
         output.shell_birth = shell.birth;
         output.parent_anchor = shell.progman.0 as usize as u64;
-        output.dpi = unsafe { GetDpiForWindow(shell.progman) };
+        output.dpi = dpi_for_window(shell.progman);
         if output.dpi == 0 {
             output.dpi = 96;
         }
         if !monitor_handle.0.is_null() {
-            let mut dpi_x = 0u32;
-            let mut dpi_y = 0u32;
-            if unsafe {
-                GetDpiForMonitor(
-                    monitor_handle,
-                    windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
-                    &mut dpi_x,
-                    &mut dpi_y,
-                )
-            }
-            .is_ok()
-                && dpi_x >= 96
-            {
+            if let Some(dpi_x) = dpi_for_monitor(monitor_handle) {
                 output.dpi = dpi_x;
             }
         }

@@ -1,12 +1,14 @@
 use crate::canvas::Canvas;
 use crate::layout::{
-    self, Pane, Rect, Scene, INSPECTOR_TAB_PLAYBACK, LIBRARY_ROW_HEIGHT, PLAYLIST_ROW_HEIGHT,
-    SOCIAL_BUTTON_BASE, UPDATE_BUTTON, WALLPAPER_SOURCE_BASE,
+    self, Pane, Rect, Scene, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR,
+    INSPECTOR_TAB_PLAYBACK, LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PLAYLIST_ROW_HEIGHT,
+    SOCIAL_BUTTON_BASE, SUPPORT_BUTTON, UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON,
+    WGT_ACTIVE_ROW_HEIGHT, WGT_CATALOG_ROW_HEIGHT,
 };
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
 use crate::render::{self, Component, View};
-use crate::social_links::{SocialLinks, WallpaperSources};
+use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK};
 use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
@@ -14,11 +16,24 @@ use litewall_core::optimizer::{optimizer_actions as compute_optimizer_actions, O
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::Playlist;
+use litewall_core::radial::{
+    self, parse_trigger_binding, MouseTriggerButton, RadialItem, RadialSettings, TriggerBinding,
+    MAX_RADIAL_ITEMS,
+};
 use litewall_core::settings::{
     format_pause_apps_csv, parse_hotkey_binding, parse_pause_apps_csv, performance_preset,
     sync_global_behavior, PlaybackSettings,
 };
+use litewall_core::start_menu::{StartMenuSettings, START_MENU_SIZES, START_MENU_THEMES};
 use litewall_core::status::{format_control_error, output_status};
+use litewall_core::taskbar::{TaskbarSettings, UI_TASKBAR_STYLES};
+use litewall_core::taskbar_hud::{
+    TaskbarHudSettings, CPU_UNITS, GPU_UNITS, NET_UNITS, RAM_UNITS, REFRESH_RATES, SSD_UNITS,
+};
+use litewall_core::widgets::{
+    find_catalog, snap_position, WidgetInstance, WidgetsSettings, MAX_WIDGETS,
+    WIDGET_ACCENT_PRESETS, WIDGET_CATALOG, WIDGET_SNAP_PRESETS, WIDGET_TEXT_MODES,
+};
 use litewall_core::updates::UpdateInfo;
 use litewall_core::{Error, Result};
 use litewall_win::fileio;
@@ -26,6 +41,7 @@ use litewall_win::imaging::Still;
 use litewall_win::ipc::{local_identity, send_command, status};
 use litewall_win::startup_task;
 use litewall_win::strings::to_wide;
+use litewall_win::widgets::render_widget_preview_still;
 use litewall_win::{imaging, paths, updates};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -51,16 +67,21 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{IAccessible, LresultFromObject, NotifyWinEvent};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NODEREFERENCELINKS,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use litewall_win::dpi::{adjust_window_rect_ex_for_dpi, dpi_for_window};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::{core::BOOL, Win32::Foundation::COLORREF};
 
@@ -75,6 +96,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const LAYOUT_MESSAGE: u32 = WM_APP + 44;
 const UPDATE_MESSAGE: u32 = WM_APP + 45;
 const TIMER_UPDATE_GLOW: usize = 4;
+const TIMER_DESKTOP_DEBOUNCE: usize = 5;
 
 const BROWSE: i32 = 100;
 const APPLY: i32 = 101;
@@ -132,6 +154,8 @@ const REFRESH_STATUS: i32 = 175;
 const TAB_WALLPAPER: i32 = 180;
 const TAB_PLAYLISTS: i32 = 181;
 const TAB_TOOLS: i32 = 182;
+const TAB_DESKTOP: i32 = 183;
+const TAB_WIDGETS: i32 = 184;
 const OPTIMIZER_PRESET: i32 = 190;
 const FILTER_ALL: i32 = 196;
 const FILTER_FAVORITES: i32 = 197;
@@ -155,6 +179,10 @@ const AUDIO_AUTO_FS: i32 = 264;
 const INSPECTOR_PLAYBACK: i32 = 270;
 const INSPECTOR_ADJUST: i32 = 271;
 const SPEED_RESET: i32 = 272;
+const TRANSITION_OFF: i32 = 273;
+const TRANSITION_300: i32 = 274;
+const TRANSITION_500: i32 = 275;
+const TRANSITION_1000: i32 = 276;
 const HOTKEYS_TOGGLE: i32 = 280;
 const PAUSE_APPS_CYCLE: i32 = 281;
 const AUTO_SWITCH_MODE: i32 = 282;
@@ -167,6 +195,126 @@ const PAUSE_APPS_SAVE: i32 = 288;
 const AUTO_SWITCH_NIGHT_HOUR: i32 = 289;
 const CLEAR_DAY_WALLPAPER: i32 = 290;
 const CLEAR_NIGHT_WALLPAPER: i32 = 291;
+
+const CHK_TB_ENABLED: i32 = 400;
+const BTN_TB_RESTORE: i32 = 401;
+const BTN_TB_STYLE_BASE: i32 = 402;
+const LBL_TB_OPACITY: i32 = 407;
+const SLD_TB_OPACITY: i32 = 408;
+const CHK_TB_FLOATING: i32 = 416;
+const CHK_TB_HIDE_BORDER: i32 = 417;
+const LBL_TB_STATUS: i32 = 419;
+const CHK_TB_MAXIMIZED: i32 = 420;
+const LBL_TB_RADIUS: i32 = 422;
+const SLD_TB_RADIUS: i32 = 423;
+
+const CHK_RADIAL_ENABLED: i32 = 430;
+const BTN_RADIAL_OPEN: i32 = 431;
+const BTN_RADIAL_MODE_BASE: i32 = 432;
+const CHK_RADIAL_FLICK: i32 = 435;
+const CHK_RADIAL_FLOATING_BTN: i32 = 436;
+const CMB_RADIAL_ANIM: i32 = 437;
+const LBL_RADIAL_RADIUS: i32 = 438;
+const SLD_RADIAL_RADIUS: i32 = 439;
+const RADIAL_ITEMS_LIST: i32 = 440;
+const BTN_RADIAL_ADD_APP: i32 = 441;
+const BTN_RADIAL_ADD_FOLDER: i32 = 442;
+const BTN_RADIAL_ADD_PRESET: i32 = 443;
+const BTN_RADIAL_ITEM_UP: i32 = 444;
+const BTN_RADIAL_ITEM_REMOVE: i32 = 445;
+const LBL_RADIAL_STATUS: i32 = 446;
+const BTN_RADIAL_TRIGGER: i32 = 447;
+const LBL_RADIAL_DWELL: i32 = 448;
+const SLD_RADIAL_DWELL: i32 = 449;
+const BTN_RADIAL_RESET: i32 = 450;
+const LBL_RADIAL_TIP: i32 = 451;
+
+const BTN_DESKTOP_TAB_TB: i32 = 460;
+const BTN_DESKTOP_TAB_SM: i32 = 461;
+const CHK_SM_ENABLED: i32 = 462;
+const BTN_SM_RESTORE: i32 = 463;
+const LBL_SM_STATUS: i32 = 464;
+const BTN_SM_STYLE_BASE: i32 = 465;
+const LBL_SM_OPACITY: i32 = 468;
+const SLD_SM_OPACITY: i32 = 469;
+const BTN_SM_SIZE_BASE: i32 = 470;
+const CHK_SM_HIDE_REC: i32 = 473;
+const CHK_SM_HIDE_ALL: i32 = 474;
+const CHK_SM_HIDE_SEARCH: i32 = 475;
+const CHK_SM_HIDE_FOOTER: i32 = 476;
+const LBL_SM_RADIUS: i32 = 477;
+const SLD_SM_RADIUS: i32 = 478;
+
+const BTN_DESKTOP_TAB_STATS: i32 = 480;
+const CHK_HUD_ENABLED: i32 = 481;
+const BTN_HUD_RESET: i32 = 482;
+const LBL_HUD_STATUS: i32 = 483;
+const CHK_HUD_CPU: i32 = 484;
+const CHK_HUD_RAM: i32 = 485;
+const CHK_HUD_GPU: i32 = 486;
+const CHK_HUD_NET: i32 = 487;
+const CHK_HUD_SSD: i32 = 488;
+const CMB_HUD_CPU_UNIT: i32 = 489;
+const CMB_HUD_RAM_UNIT: i32 = 490;
+const CMB_HUD_GPU_UNIT: i32 = 491;
+const CMB_HUD_NET_UNIT: i32 = 492;
+const CMB_HUD_SSD_UNIT: i32 = 493;
+const BTN_HUD_RATE_BASE: i32 = 494;
+const CHK_HUD_COMPACT: i32 = 497;
+const CHK_HUD_AVOID_WIDGETS: i32 = 498;
+const CHK_WGT_ENABLED: i32 = 500;
+const BTN_WGT_LOCK_ALL: i32 = 501;
+const LBL_WGT_STATUS: i32 = 502;
+const BTN_WGT_CAT_BASE: i32 = 503; // 503..=507
+const LST_WGT_CATALOG: i32 = 508;
+const BTN_WGT_ADD: i32 = 509;
+const BTN_WGT_STARTER: i32 = 510;
+const LST_WGT_ACTIVE: i32 = 511;
+const BTN_WGT_TOGGLE_VIS: i32 = 512;
+const BTN_WGT_REMOVE: i32 = 513;
+const BTN_WGT_CLEAR_ALL: i32 = 514;
+const LBL_WGT_SELECTED: i32 = 515;
+const CHK_WGT_LOCK_ONE: i32 = 516;
+const BTN_WGT_SNAP_CENTER: i32 = 517;
+const BTN_WGT_SURF_BASE: i32 = 518; // 518..=521
+const BTN_WGT_ACCENT_BASE: i32 = 522; // 522..=527
+const CMB_WGT_TEXT_MODE: i32 = 528;
+const CMB_WGT_SNAP: i32 = 529;
+const LBL_WGT_SCALE: i32 = 530;
+const SLD_WGT_SCALE: i32 = 531;
+const LBL_WGT_OPACITY: i32 = 532;
+const SLD_WGT_OPACITY: i32 = 533;
+const LBL_WGT_PARAM: i32 = 534;
+const EDT_WGT_PARAM: i32 = 535;
+const BTN_WGT_PARAM_SAVE: i32 = 536;
+const BTN_WGT_PARAM_BROWSE: i32 = 537;
+const BTN_WGT_PARAM_RESET: i32 = 538;
+const BTN_WGT_CAT_ALL: i32 = 539;
+
+/// Returns the fixed pixel row height for each list control.
+fn list_row_height(id: i32) -> f32 {
+    match id {
+        LIBRARY_LIST => LIBRARY_ROW_HEIGHT,
+        LST_WGT_CATALOG => WGT_CATALOG_ROW_HEIGHT,
+        LST_WGT_ACTIVE => WGT_ACTIVE_ROW_HEIGHT,
+        _ => PLAYLIST_ROW_HEIGHT,
+    }
+}
+
+const WGT_CATEGORIES: &[(&str, &str)] = &[
+    ("clocks", "Clocks"),
+    ("nothing", "Nothing"),
+    ("glass", "Glass"),
+    ("audio", "Audio"),
+    ("system", "System"),
+];
+
+const WGT_UI_SURFACES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("glass", "Glass"),
+    ("nothing", "Nothing"),
+    ("clear", "Clear"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -227,6 +375,10 @@ struct JobResult {
     action: String,
     error: String,
     preview: Json,
+    repair_preview: Json,
+    prepared_preview: Json,
+    applied_path: String,
+    applied_source_path: String,
     reply: Json,
     plan: Json,
     outputs: Vec<OutputMapping>,
@@ -237,6 +389,7 @@ struct JobResult {
 
 struct JobContext {
     path: String,
+    repair_path: String,
     poster: String,
     output: String,
     identity: String,
@@ -250,8 +403,17 @@ struct JobContext {
     preset: String,
     choice: String,
     fix_fit: bool,
+    auto_optimize: bool,
+    existing_prepared_path: String,
+    existing_prepared_poster: String,
     display: Option<OutputMapping>,
     stills: Vec<(String, bool)>,
+    taskbar: TaskbarSettings,
+    taskbar_hud: TaskbarHudSettings,
+    start_menu: StartMenuSettings,
+    radial: RadialSettings,
+    widgets: WidgetsSettings,
+    startup_target: Option<bool>,
     cancellation: Arc<AtomicBool>,
 }
 
@@ -322,17 +484,51 @@ struct App {
     mapping_dirty: bool,
     still_dirty: bool,
     live_pending: bool,
+    tb_pending: bool,
+    sm_pending: bool,
+    radial_pending: bool,
+    widgets_pending: bool,
+    queued_taskbar_action: Option<&'static str>,
+    queued_hud_action: Option<&'static str>,
+    queued_start_menu_action: Option<&'static str>,
+    queued_radial_action: Option<&'static str>,
+    queued_widgets_action: Option<&'static str>,
+    queued_startup_target: Option<bool>,
+    queued_status: bool,
+    pending_startup_target: Option<bool>,
+    last_ui_refresh_poll: Option<Instant>,
     conversion_serial: u32,
+    skip_auto_optimize: bool,
     cancel: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     result: Arc<Mutex<Option<JobResult>>>,
     canvas: Canvas,
     scene: Scene,
     controls: BTreeMap<i32, Widget>,
-    center_scroll: [i32; 3],
-    right_scroll: [i32; 3],
+    center_scroll: [i32; 5],
+    right_scroll: [i32; 5],
+    taskbar: TaskbarSettings,
+    taskbar_hud: TaskbarHudSettings,
+    start_menu: StartMenuSettings,
+    radial: RadialSettings,
+    widgets: WidgetsSettings,
+    taskbar_status_text: String,
+    taskbar_hud_status_text: String,
+    start_menu_status_text: String,
+    radial_status_text: String,
+    widgets_status_text: String,
+    recording_radial_trigger: bool,
+    wgt_category_filter: i32,
+    wgt_catalog_view: Vec<usize>,
+    wgt_loaded_uid: String,
+    wgt_inspect_catalog: bool,
+    wgt_thumbs: BTreeMap<&'static str, Arc<Still>>,
+    wgt_preview_key: String,
+    wgt_preview_still: Option<Arc<Still>>,
+    wgt_preview_summary: String,
     page: i32,
     inspector_tab: i32,
+    desktop_tab: i32,
     library_filter: i32,
     focused: i32,
     hovered: i32,
@@ -352,6 +548,8 @@ struct App {
     preview_path: String,
     library_bitmaps: BTreeMap<String, Arc<Still>>,
     import_queue: Vec<String>,
+    repair_queue: Vec<String>,
+    repair_target: String,
     pending_selection: String,
     pending_selection_apply: bool,
     fix_fit_pending: bool,
@@ -361,7 +559,12 @@ struct App {
     available_update: Option<UpdateInfo>,
     update_pending: Arc<Mutex<Option<Option<UpdateInfo>>>>,
     update_anim_epoch: Instant,
+    update_modal_open: bool,
+    update_modal_hover: i32,
+    update_modal_pressed: i32,
     static_capture_glow: bool,
+    minimized: bool,
+    paint_retries: u8,
     _com: UiCom,
 }
 
@@ -377,6 +580,20 @@ thread_local! {
 
 pub(super) fn ui_active() -> bool {
     UI_ACTIVE.with(|active| active.get())
+}
+
+fn clamp_list_scroll(top: i32, selected: i32, item_count: usize, visible_rows: i32) -> i32 {
+    let rows = visible_rows.max(1);
+    let max_top = (item_count as i32 - rows).max(0);
+    let mut next = top.clamp(0, max_top);
+    if selected >= 0 && (selected as usize) < item_count {
+        if selected < next {
+            next = selected;
+        } else if selected >= next + rows {
+            next = (selected - rows + 1).clamp(0, max_top);
+        }
+    }
+    next
 }
 
 struct UiCom {
@@ -532,9 +749,14 @@ fn number(value: &Json, key: &str) -> f64 {
     value.num_field(key).unwrap_or(0.0)
 }
 
+#[cfg(test)]
 fn selected_output_row(row: &Json, selected: &str) -> bool {
+    selected_output_row_in(row, selected, 0)
+}
+
+fn selected_output_row_in(row: &Json, selected: &str, total_outputs: usize) -> bool {
     selected.is_empty()
-        || (selected == PRIMARY_TARGET && flag(row, "primary"))
+        || (selected == PRIMARY_TARGET && (flag(row, "primary") || total_outputs == 1))
         || text(row, "monitor", "") == selected
         || text(row, "target", "") == selected
 }
@@ -607,17 +829,51 @@ impl App {
             mapping_dirty: false,
             still_dirty: true,
             live_pending: false,
+            tb_pending: false,
+            sm_pending: false,
+            radial_pending: false,
+            widgets_pending: false,
+            queued_taskbar_action: None,
+            queued_hud_action: None,
+            queued_start_menu_action: None,
+            queued_radial_action: None,
+            queued_widgets_action: None,
+            queued_startup_target: None,
+            queued_status: false,
+            pending_startup_target: None,
+            last_ui_refresh_poll: None,
             conversion_serial: 0,
+            skip_auto_optimize: false,
             cancel: Arc::new(AtomicBool::new(false)),
             worker: None,
             result: Arc::new(Mutex::new(None)),
             canvas: Canvas::new(),
             scene: Scene::default(),
             controls: BTreeMap::new(),
-            center_scroll: [0; 3],
-            right_scroll: [0; 3],
+            center_scroll: [0; 5],
+            right_scroll: [0; 5],
+            taskbar: TaskbarSettings::default(),
+            taskbar_hud: TaskbarHudSettings::default(),
+            start_menu: StartMenuSettings::default(),
+            radial: RadialSettings::default(),
+            widgets: WidgetsSettings::default(),
+            taskbar_status_text: "Default Windows taskbar".into(),
+            taskbar_hud_status_text: "Taskbar Live Stats active".into(),
+            start_menu_status_text: "Default Windows Start Menu".into(),
+            radial_status_text: "8 shortcuts · Ctrl+Alt+Space".into(),
+            widgets_status_text: "Desktop Widgets off · Pick a widget below".into(),
+            recording_radial_trigger: false,
+            wgt_category_filter: -1,
+            wgt_catalog_view: Vec::new(),
+            wgt_loaded_uid: String::new(),
+            wgt_inspect_catalog: true,
+            wgt_thumbs: BTreeMap::new(),
+            wgt_preview_key: String::new(),
+            wgt_preview_still: None,
+            wgt_preview_summary: String::new(),
             page: 0,
             inspector_tab: INSPECTOR_TAB_PLAYBACK,
+            desktop_tab: DESKTOP_TAB_TASKBAR,
             library_filter: 0,
             focused: 0,
             hovered: 0,
@@ -637,6 +893,8 @@ impl App {
             preview_path: String::new(),
             library_bitmaps: BTreeMap::new(),
             import_queue: Vec::new(),
+            repair_queue: Vec::new(),
+            repair_target: String::new(),
             pending_selection: String::new(),
             pending_selection_apply: false,
             fix_fit_pending: false,
@@ -646,7 +904,12 @@ impl App {
             available_update: updates::load_state().available,
             update_pending: Arc::new(Mutex::new(None)),
             update_anim_epoch: Instant::now(),
+            update_modal_open: false,
+            update_modal_hover: 0,
+            update_modal_pressed: 0,
             static_capture_glow: false,
+            minimized: false,
+            paint_retries: 0,
             _com: com,
         });
         app.read_selection()?;
@@ -710,7 +973,7 @@ impl App {
             )
         })?;
         litewall_win::icon::apply_window_icons(self.window, big_icon, small_icon);
-        self.dpi = unsafe { GetDpiForWindow(self.window) };
+        self.dpi = dpi_for_window(self.window);
         unsafe {
             DragAcceptFiles(self.window, true);
         }
@@ -728,6 +991,7 @@ impl App {
         self.apply_dark_chrome();
         self.set_controls();
         self.refresh_library();
+        self.queue_library_repairs();
         self.refresh_playlists("");
         if let Some(index) = self.library.find(&self.path) {
             self.select_library(index, false);
@@ -889,6 +1153,10 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "30", FPS_CAP_30),
         (Kind::Button, "60", FPS_CAP_60),
         (Kind::Button, "120", FPS_CAP_120),
+        (Kind::Button, "Off", TRANSITION_OFF),
+        (Kind::Button, "300ms", TRANSITION_300),
+        (Kind::Button, "500ms", TRANSITION_500),
+        (Kind::Button, "1s", TRANSITION_1000),
         (Kind::Button, "[x] Mute audio", AUDIO_MUTE),
         (Kind::Slider, "", AUDIO_VOLUME),
         (Kind::Label, "50%", AUDIO_VOLUME_VAL),
@@ -912,6 +1180,8 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Wallpaper", TAB_WALLPAPER),
         (Kind::Button, "Playlists", TAB_PLAYLISTS),
         (Kind::Button, "Preferences", TAB_TOOLS),
+        (Kind::Button, "Desktop", TAB_DESKTOP),
+        (Kind::Button, "Widgets", TAB_WIDGETS),
         (Kind::Edit, "1.00", SPEED_VALUE),
         (Kind::Button, "Playback", INSPECTOR_PLAYBACK),
         (Kind::Button, "Adjust", INSPECTOR_ADJUST),
@@ -929,6 +1199,123 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Set Night", SET_NIGHT_WALLPAPER),
         (Kind::Button, "×", CLEAR_NIGHT_WALLPAPER),
         (Kind::Button, "", UPDATE_BUTTON),
+        (Kind::Button, SUPPORT_LINK.label, SUPPORT_BUTTON),
+        (Kind::Button, "Wheel", WHEEL_BUTTON),
+        (Kind::Button, "[x] Enable taskbar", CHK_TB_ENABLED),
+        (Kind::Button, "Reset", BTN_TB_RESTORE),
+        (Kind::Button, "Clear", BTN_TB_STYLE_BASE),
+        (Kind::Button, "Pill", BTN_TB_STYLE_BASE + 1),
+        (Kind::Button, "Islands", BTN_TB_STYLE_BASE + 2),
+        (Kind::Button, "Shelf", BTN_TB_STYLE_BASE + 3),
+        (Kind::Button, "Prism", BTN_TB_STYLE_BASE + 4),
+        (Kind::Label, "Tint / Opacity · 0% (Crystal)", LBL_TB_OPACITY),
+        (Kind::Slider, "", SLD_TB_OPACITY),
+        (Kind::Button, "[ ] Floating bar", CHK_TB_FLOATING),
+        (Kind::Button, "[x] Hide top line", CHK_TB_HIDE_BORDER),
+        (Kind::Label, "Default Windows taskbar", LBL_TB_STATUS),
+        (Kind::Button, "[ ] Solid when maximized", CHK_TB_MAXIMIZED),
+        (Kind::Label, "Corner roundness · Auto", LBL_TB_RADIUS),
+        (Kind::Slider, "", SLD_TB_RADIUS),
+        (Kind::Button, "[x] Enable App Launcher", CHK_RADIAL_ENABLED),
+        (Kind::Button, "Open", BTN_RADIAL_OPEN),
+        (Kind::Button, "Hover", BTN_RADIAL_MODE_BASE),
+        (Kind::Button, "Dwell", BTN_RADIAL_MODE_BASE + 1),
+        (Kind::Button, "Click", BTN_RADIAL_MODE_BASE + 2),
+        (Kind::Button, "[x] Outer flick launch", CHK_RADIAL_FLICK),
+        (Kind::Button, "[ ] Floating edge tab", CHK_RADIAL_FLOATING_BTN),
+        (Kind::Combo, "", CMB_RADIAL_ANIM),
+        (Kind::Label, "Spread · 138 px", LBL_RADIAL_RADIUS),
+        (Kind::Slider, "", SLD_RADIAL_RADIUS),
+        (Kind::List, "", RADIAL_ITEMS_LIST),
+        (Kind::Button, "+ App", BTN_RADIAL_ADD_APP),
+        (Kind::Button, "+ Folder", BTN_RADIAL_ADD_FOLDER),
+        (Kind::Button, "+ Preset", BTN_RADIAL_ADD_PRESET),
+        (Kind::Button, "Up", BTN_RADIAL_ITEM_UP),
+        (Kind::Button, "Remove", BTN_RADIAL_ITEM_REMOVE),
+        (Kind::Label, "8 shortcuts · Ctrl+Alt+Space", LBL_RADIAL_STATUS),
+        (Kind::Button, "Ctrl+Alt+Space", BTN_RADIAL_TRIGGER),
+        (Kind::Label, "Dwell · 140 ms", LBL_RADIAL_DWELL),
+        (Kind::Slider, "", SLD_RADIAL_DWELL),
+        (Kind::Button, "Reset Defaults", BTN_RADIAL_RESET),
+        (Kind::Label, "Move mouse onto icon to launch", LBL_RADIAL_TIP),
+        (Kind::Button, "Taskbar", BTN_DESKTOP_TAB_TB),
+        (Kind::Button, "Live Stats", BTN_DESKTOP_TAB_STATS),
+        (Kind::Button, "Start Menu", BTN_DESKTOP_TAB_SM),
+        (Kind::Button, "[x] Enable Taskbar Stats", CHK_HUD_ENABLED),
+        (Kind::Button, "Reset", BTN_HUD_RESET),
+        (Kind::Label, "Taskbar Live Stats active", LBL_HUD_STATUS),
+        (Kind::Button, "[x] CPU monitor", CHK_HUD_CPU),
+        (Kind::Button, "[x] RAM memory", CHK_HUD_RAM),
+        (Kind::Button, "[x] GPU engine", CHK_HUD_GPU),
+        (Kind::Button, "[x] Network speed", CHK_HUD_NET),
+        (Kind::Button, "[x] SSD / Disk", CHK_HUD_SSD),
+        (Kind::Combo, "", CMB_HUD_CPU_UNIT),
+        (Kind::Combo, "", CMB_HUD_RAM_UNIT),
+        (Kind::Combo, "", CMB_HUD_GPU_UNIT),
+        (Kind::Combo, "", CMB_HUD_NET_UNIT),
+        (Kind::Combo, "", CMB_HUD_SSD_UNIT),
+        (Kind::Button, "0.5s Fast", BTN_HUD_RATE_BASE),
+        (Kind::Button, "1s Normal", BTN_HUD_RATE_BASE + 1),
+        (Kind::Button, "2s Eco", BTN_HUD_RATE_BASE + 2),
+        (Kind::Button, "[ ] Compact layout", CHK_HUD_COMPACT),
+        (Kind::Button, "[ ] Offset for Widgets", CHK_HUD_AVOID_WIDGETS),
+        (Kind::Button, "[x] Enable Start Menu", CHK_SM_ENABLED),
+        (Kind::Button, "Reset", BTN_SM_RESTORE),
+        (Kind::Label, "Default Windows Start Menu", LBL_SM_STATUS),
+        (Kind::Button, "Clear", BTN_SM_STYLE_BASE),
+        (Kind::Button, "Glass", BTN_SM_STYLE_BASE + 1),
+        (Kind::Button, "Prism", BTN_SM_STYLE_BASE + 2),
+        (Kind::Label, "Surface tint · 0% (Crystal)", LBL_SM_OPACITY),
+        (Kind::Slider, "", SLD_SM_OPACITY),
+        (Kind::Button, "Compact", BTN_SM_SIZE_BASE),
+        (Kind::Button, "Standard", BTN_SM_SIZE_BASE + 1),
+        (Kind::Button, "Wide", BTN_SM_SIZE_BASE + 2),
+        (Kind::Button, "[x] Pinned only", CHK_SM_HIDE_REC),
+        (Kind::Button, "[x] Hide All Apps", CHK_SM_HIDE_ALL),
+        (Kind::Button, "[ ] Hide search bar", CHK_SM_HIDE_SEARCH),
+        (Kind::Button, "[ ] Hide footer", CHK_SM_HIDE_FOOTER),
+        (Kind::Label, "Corner roundness · 28 px", LBL_SM_RADIUS),
+        (Kind::Slider, "", SLD_SM_RADIUS),
+        (Kind::Button, "[ ] Enable Desktop Widgets", CHK_WGT_ENABLED),
+        (Kind::Button, "Lock All", BTN_WGT_LOCK_ALL),
+        (Kind::Label, "Desktop Widgets off · Pick a widget below", LBL_WGT_STATUS),
+        (Kind::Button, "All", BTN_WGT_CAT_ALL),
+        (Kind::Button, WGT_CATEGORIES[0].1, BTN_WGT_CAT_BASE),
+        (Kind::Button, WGT_CATEGORIES[1].1, BTN_WGT_CAT_BASE + 1),
+        (Kind::Button, WGT_CATEGORIES[2].1, BTN_WGT_CAT_BASE + 2),
+        (Kind::Button, WGT_CATEGORIES[3].1, BTN_WGT_CAT_BASE + 3),
+        (Kind::Button, WGT_CATEGORIES[4].1, BTN_WGT_CAT_BASE + 4),
+        (Kind::List, "", LST_WGT_CATALOG),
+        (Kind::Button, "+ Add Widget", BTN_WGT_ADD),
+        (Kind::Button, "Starter Pack", BTN_WGT_STARTER),
+        (Kind::List, "", LST_WGT_ACTIVE),
+        (Kind::Button, "Hide", BTN_WGT_TOGGLE_VIS),
+        (Kind::Button, "Remove", BTN_WGT_REMOVE),
+        (Kind::Button, "Clear All", BTN_WGT_CLEAR_ALL),
+        (Kind::Label, "Select an active widget", LBL_WGT_SELECTED),
+        (Kind::Button, "[ ] Lock widget", CHK_WGT_LOCK_ONE),
+        (Kind::Button, "Center", BTN_WGT_SNAP_CENTER),
+        (Kind::Button, WGT_UI_SURFACES[0].1, BTN_WGT_SURF_BASE),
+        (Kind::Button, WGT_UI_SURFACES[1].1, BTN_WGT_SURF_BASE + 1),
+        (Kind::Button, WGT_UI_SURFACES[2].1, BTN_WGT_SURF_BASE + 2),
+        (Kind::Button, WGT_UI_SURFACES[3].1, BTN_WGT_SURF_BASE + 3),
+        (Kind::Button, WIDGET_ACCENT_PRESETS[0].0, BTN_WGT_ACCENT_BASE),
+        (Kind::Button, WIDGET_ACCENT_PRESETS[1].0, BTN_WGT_ACCENT_BASE + 1),
+        (Kind::Button, WIDGET_ACCENT_PRESETS[2].0, BTN_WGT_ACCENT_BASE + 2),
+        (Kind::Button, WIDGET_ACCENT_PRESETS[3].0, BTN_WGT_ACCENT_BASE + 3),
+        (Kind::Button, WIDGET_ACCENT_PRESETS[4].0, BTN_WGT_ACCENT_BASE + 4),
+        (Kind::Button, WIDGET_ACCENT_PRESETS[5].0, BTN_WGT_ACCENT_BASE + 5),
+        (Kind::Combo, "", CMB_WGT_TEXT_MODE),
+        (Kind::Combo, "", CMB_WGT_SNAP),
+        (Kind::Label, "Scale · 100%", LBL_WGT_SCALE),
+        (Kind::Slider, "", SLD_WGT_SCALE),
+        (Kind::Label, "Surface Opacity · 85%", LBL_WGT_OPACITY),
+        (Kind::Slider, "", SLD_WGT_OPACITY),
+        (Kind::Label, "Widget Option", LBL_WGT_PARAM),
+        (Kind::Edit, "", EDT_WGT_PARAM),
+        (Kind::Button, "Save", BTN_WGT_PARAM_SAVE),
+        (Kind::Button, "Browse…", BTN_WGT_PARAM_BROWSE),
+        (Kind::Button, "Reset", BTN_WGT_PARAM_RESET),
     ]
 }
 
@@ -951,6 +1338,10 @@ impl App {
             let widget = self.add(Kind::Button, source.name, WALLPAPER_SOURCE_BASE + index as i32);
             widget.name = source.name.into();
             widget.hint = source.subtitle.into();
+        }
+        if let Some(widget) = self.control_mut(SUPPORT_BUTTON) {
+            widget.name = "Support Lite Wallpaper (Buy Me a Coffee)".into();
+            widget.hint = SUPPORT_LINK.subtitle.into();
         }
         if let Some(widget) = self.control_mut(FULLSCREEN_COMBO) {
             widget.items = vec![
@@ -978,12 +1369,13 @@ impl App {
         }
         if let Some(widget) = self.control_mut(PRESET_COMBO) {
             widget.items = vec![
-                "Efficiency".into(),
-                "Balanced".into(),
+                "Auto (Adaptive)".into(),
+                "Eco (Ultra-Light)".into(),
+                "Quality (No Scaling)".into(),
                 "Always running".into(),
                 "Custom".into(),
             ];
-            widget.selected = 3;
+            widget.selected = 4;
         }
         let optimizer_index = if self.optimizer_choice == "quality" {
             2
@@ -1068,11 +1460,98 @@ impl App {
         let hour_labels: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
         if let Some(widget) = self.control_mut(AUTO_SWITCH_HOURS) {
             widget.items = hour_labels.clone();
-            widget.selected = 7;
+            widget.selected = 6;
         }
         if let Some(widget) = self.control_mut(AUTO_SWITCH_NIGHT_HOUR) {
             widget.items = hour_labels;
-            widget.selected = 19;
+            widget.selected = 18;
+        }
+        let tb_opacity = i32::from(self.taskbar.opacity);
+        let tb_radius = i32::from(self.taskbar.corner_radius);
+        let sm_opacity = i32::from(self.start_menu.opacity);
+        let sm_radius = i32::from(self.start_menu.corner_radius);
+        let rw_radius = i32::from(self.radial.radius_dip);
+        let rw_dwell = i32::from(self.radial.dwell_ms);
+        if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
+            widget.low = 0;
+            widget.high = 100;
+            widget.value = tb_opacity;
+        }
+        if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
+            widget.low = 0;
+            widget.high = 24;
+            widget.value = tb_radius;
+        }
+        if let Some(widget) = self.control_mut(SLD_SM_OPACITY) {
+            widget.low = 0;
+            widget.high = 100;
+            widget.value = sm_opacity;
+        }
+        if let Some(widget) = self.control_mut(SLD_SM_RADIUS) {
+            widget.low = 0;
+            widget.high = 28;
+            widget.value = sm_radius;
+        }
+        if let Some(widget) = self.control_mut(SLD_RADIAL_RADIUS) {
+            widget.low = 105;
+            widget.high = 190;
+            widget.value = rw_radius;
+        }
+        if let Some(widget) = self.control_mut(SLD_RADIAL_DWELL) {
+            widget.low = 80;
+            widget.high = 600;
+            widget.value = rw_dwell;
+        }
+        if let Some(widget) = self.control_mut(CMB_RADIAL_ANIM) {
+            widget.items = vec![
+                "Instant".into(),
+                "Snappy".into(),
+                "Smooth".into(),
+                "Cinematic".into(),
+            ];
+            widget.selected = 1;
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_CPU_UNIT) {
+            widget.items = CPU_UNITS.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_RAM_UNIT) {
+            widget.items = RAM_UNITS.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_GPU_UNIT) {
+            widget.items = GPU_UNITS.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_NET_UNIT) {
+            widget.items = NET_UNITS.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_SSD_UNIT) {
+            widget.items = SSD_UNITS.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_WGT_TEXT_MODE) {
+            widget.items = WIDGET_TEXT_MODES.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_WGT_SNAP) {
+            widget.items = WIDGET_SNAP_PRESETS.iter().map(|&(_, l)| l.into()).collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(SLD_WGT_SCALE) {
+            widget.low = 70;
+            widget.high = 180;
+            widget.value = 100;
+        }
+        if let Some(widget) = self.control_mut(SLD_WGT_OPACITY) {
+            widget.low = 0;
+            widget.high = 100;
+            widget.value = 85;
+        }
+        if let Some(widget) = self.control_mut(EDT_WGT_PARAM) {
+            widget.limit = 260;
+            widget.hint = "Widget option…".into();
         }
         for (id, name) in [
             (OUTPUT_COMBO, "Display"),
@@ -1082,6 +1561,10 @@ impl App {
             (FPS_CAP_30, "30 FPS cap"),
             (FPS_CAP_60, "60 FPS cap"),
             (FPS_CAP_120, "120 FPS cap"),
+            (TRANSITION_OFF, "Instant switch (no crossfade)"),
+            (TRANSITION_300, "300 ms crossfade transition"),
+            (TRANSITION_500, "500 ms crossfade transition"),
+            (TRANSITION_1000, "1 second crossfade transition"),
             (AUDIO_MUTE, "Mute wallpaper audio"),
             (AUDIO_VOLUME, "Audio volume"),
             (AUDIO_AUTO_OTHER, "Auto-mute on other app audio"),
@@ -1119,6 +1602,105 @@ impl App {
             (CLEAR_DAY_WALLPAPER, "Clear Day or Light wallpaper slot"),
             (SET_NIGHT_WALLPAPER, "Assign current wallpaper to Night or Dark slot"),
             (CLEAR_NIGHT_WALLPAPER, "Clear Night or Dark wallpaper slot"),
+            (TAB_DESKTOP, "Desktop studio: Custom taskbar and Radial app launcher"),
+            (WHEEL_BUTTON, "Open Radial App Launcher"),
+            (CHK_TB_ENABLED, "Enable custom taskbar"),
+            (BTN_TB_RESTORE, "Reset taskbar to default"),
+            (BTN_TB_STYLE_BASE, "Clear taskbar style"),
+            (BTN_TB_STYLE_BASE + 1, "Floating full-width pill taskbar style"),
+            (BTN_TB_STYLE_BASE + 2, "Split floating taskbar and system tray islands"),
+            (BTN_TB_STYLE_BASE + 3, "Bottom-anchored curved glass shelf taskbar style"),
+            (BTN_TB_STYLE_BASE + 4, "Futuristic edge-to-edge prismatic crystal HUD taskbar style"),
+            (SLD_TB_OPACITY, "Taskbar tint strength"),
+            (CHK_TB_FLOATING, "Floating rounded taskbar shape"),
+            (CHK_TB_HIDE_BORDER, "Hide top taskbar hairline"),
+            (CHK_TB_MAXIMIZED, "Make taskbar solid when a window is maximized"),
+            (SLD_TB_RADIUS, "Floating taskbar corner roundness"),
+            (CHK_RADIAL_ENABLED, "Enable Radial App Launcher"),
+            (BTN_RADIAL_OPEN, "Open Radial App Launcher now"),
+            (CHK_RADIAL_FLICK, "Launch when cursor flicks past outer edge"),
+            (CHK_RADIAL_FLOATING_BTN, "Show minimal floating desktop launcher tab"),
+            (CMB_RADIAL_ANIM, "Launcher spring animation speed"),
+            (BTN_RADIAL_TRIGGER, "Click to record any key or mouse shortcut"),
+            (SLD_RADIAL_RADIUS, "Launcher icon spread in DIPs"),
+            (SLD_RADIAL_DWELL, "Dwell launch timeout in milliseconds"),
+            (RADIAL_ITEMS_LIST, "Shortcuts shown on Radial App Launcher"),
+            (BTN_RADIAL_ADD_APP, "Add application or shortcut to Launcher"),
+            (BTN_RADIAL_ADD_FOLDER, "Add folder to Launcher"),
+            (BTN_RADIAL_ADD_PRESET, "Add preset action or tool to Launcher"),
+            (BTN_RADIAL_ITEM_UP, "Move selected shortcut earlier"),
+            (BTN_RADIAL_ITEM_REMOVE, "Remove selected shortcut"),
+            (BTN_RADIAL_RESET, "Reset launcher shortcuts to default"),
+            (BTN_DESKTOP_TAB_TB, "Taskbar customization settings"),
+            (BTN_DESKTOP_TAB_STATS, "Left-side taskbar live hardware telemetry settings"),
+            (BTN_DESKTOP_TAB_SM, "Start Menu transparency and layout settings"),
+            (CHK_HUD_ENABLED, "Enable style-matched left-side taskbar Live Stats"),
+            (BTN_HUD_RESET, "Reset Live Stats to default"),
+            (CHK_HUD_CPU, "Show CPU monitor on taskbar"),
+            (CHK_HUD_RAM, "Show RAM memory on taskbar"),
+            (CHK_HUD_GPU, "Show GPU usage or VRAM on taskbar"),
+            (CHK_HUD_NET, "Show Network upload/download speed on taskbar"),
+            (CHK_HUD_SSD, "Show SSD / Disk speed or activity on taskbar"),
+            (CMB_HUD_CPU_UNIT, "CPU display unit"),
+            (CMB_HUD_RAM_UNIT, "RAM display format"),
+            (CMB_HUD_GPU_UNIT, "GPU display format"),
+            (CMB_HUD_NET_UNIT, "Network speed format"),
+            (CMB_HUD_SSD_UNIT, "SSD / Disk display format"),
+            (BTN_HUD_RATE_BASE, "Fast 0.5 second refresh interval"),
+            (BTN_HUD_RATE_BASE + 1, "Balanced 1 second refresh interval"),
+            (BTN_HUD_RATE_BASE + 2, "Eco 2 second refresh interval"),
+            (CHK_HUD_COMPACT, "Use compact single-line metric layout"),
+            (CHK_HUD_AVOID_WIDGETS, "Shift HUD right to leave space for Windows Widgets"),
+            (CHK_SM_ENABLED, "Enable custom Windows 11 Start Menu"),
+            (BTN_SM_RESTORE, "Reset Start Menu to default"),
+            (BTN_SM_STYLE_BASE, "Clear Start Menu surface"),
+            (BTN_SM_STYLE_BASE + 1, "Liquid glass Start Menu surface"),
+            (BTN_SM_STYLE_BASE + 2, "Futuristic panoramic Prism HUD Start Menu style"),
+            (SLD_SM_OPACITY, "Start Menu surface tint or opacity strength"),
+            (BTN_SM_SIZE_BASE, "Compact Start Menu panel width"),
+            (BTN_SM_SIZE_BASE + 1, "Standard Start Menu panel width"),
+            (BTN_SM_SIZE_BASE + 2, "Wide Start Menu panel width"),
+            (CHK_SM_HIDE_REC, "Hide Recommended / Recent files section in Start Menu"),
+            (CHK_SM_HIDE_ALL, "Hide All Apps navigation button"),
+            (CHK_SM_HIDE_SEARCH, "Hide Start Menu top search box"),
+            (CHK_SM_HIDE_FOOTER, "Hide Start Menu bottom account and power footer"),
+            (SLD_SM_RADIUS, "Start Menu frame corner roundness in pixels"),
+            (TAB_WIDGETS, "Desktop Widgets catalog and live widget customization"),
+            (CHK_WGT_ENABLED, "Enable native interactive Desktop Widgets"),
+            (BTN_WGT_LOCK_ALL, "Toggle global lock across all widgets"),
+            (BTN_WGT_CAT_ALL, "Show all 31 Desktop Widgets"),
+            (BTN_WGT_CAT_BASE, "Filter catalog to Clocks widgets"),
+            (BTN_WGT_CAT_BASE + 1, "Filter catalog to Nothing OS widgets"),
+            (BTN_WGT_CAT_BASE + 2, "Filter catalog to Liquid Glass widgets"),
+            (BTN_WGT_CAT_BASE + 3, "Filter catalog to Audio widgets"),
+            (BTN_WGT_CAT_BASE + 4, "Filter catalog to System widgets"),
+            (LST_WGT_CATALOG, "31 available Desktop Widgets"),
+            (BTN_WGT_ADD, "Add selected widget to desktop"),
+            (BTN_WGT_STARTER, "Load curated 5-widget Starter Pack"),
+            (LST_WGT_ACTIVE, "Active desktop widgets"),
+            (BTN_WGT_TOGGLE_VIS, "Show or hide selected active widget"),
+            (BTN_WGT_REMOVE, "Remove selected active widget"),
+            (BTN_WGT_CLEAR_ALL, "Remove all active widgets"),
+            (CHK_WGT_LOCK_ONE, "Lock selected widget position on desktop"),
+            (BTN_WGT_SNAP_CENTER, "Snap selected widget to monitor center"),
+            (BTN_WGT_SURF_BASE, "Use widget default surface style"),
+            (BTN_WGT_SURF_BASE + 1, "Liquid glass surface style"),
+            (BTN_WGT_SURF_BASE + 2, "Nothing monochrome dot-matrix surface style"),
+            (BTN_WGT_SURF_BASE + 3, "Clear borderless surface style"),
+            (BTN_WGT_ACCENT_BASE, "Ice blue accent swatch"),
+            (BTN_WGT_ACCENT_BASE + 1, "Pure white accent swatch"),
+            (BTN_WGT_ACCENT_BASE + 2, "Crimson red accent swatch"),
+            (BTN_WGT_ACCENT_BASE + 3, "Emerald green accent swatch"),
+            (BTN_WGT_ACCENT_BASE + 4, "Violet accent swatch"),
+            (BTN_WGT_ACCENT_BASE + 5, "Amber gold accent swatch"),
+            (CMB_WGT_TEXT_MODE, "Widget foreground text ink mode"),
+            (CMB_WGT_SNAP, "Snap selected widget to preset screen position"),
+            (SLD_WGT_SCALE, "Selected widget scale from 70% to 180%"),
+            (SLD_WGT_OPACITY, "Selected widget surface opacity from 0% to 100%"),
+            (EDT_WGT_PARAM, "Widget-specific option (cities, ticker, image path, or apps)"),
+            (BTN_WGT_PARAM_SAVE, "Save widget option"),
+            (BTN_WGT_PARAM_BROWSE, "Browse image file or application for selected widget"),
+            (BTN_WGT_PARAM_RESET, "Reset widget option to default"),
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.name = name.into();
@@ -1137,15 +1719,25 @@ impl App {
     }
 
     fn place(&mut self) {
+        if unsafe { IsIconic(self.window).as_bool() } {
+            return;
+        }
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(self.window, &mut rect);
+        }
+        if rect.right <= 0 || rect.bottom <= 0 {
+            return;
         }
         self.scene = layout::layout(
             rect.right as f32 * 96.0 / self.dpi as f32,
             rect.bottom as f32 * 96.0 / self.dpi as f32,
             self.page,
-            self.inspector_tab,
+            if self.page == PAGE_DESKTOP {
+                self.desktop_tab
+            } else {
+                self.inspector_tab
+            },
         );
         for widget in self.controls.values_mut() {
             widget.visible = false;
@@ -1157,19 +1749,26 @@ impl App {
                 widget.visible = placement.visible;
             }
         }
-        if let Some(widget) = self.controls.get(&LIBRARY_LIST) {
-            if widget.selected >= 0 {
-                let rows = ((widget.rect.h / LIBRARY_ROW_HEIGHT) as i32).max(1);
-                let mut widget = widget.clone();
-                if widget.selected < widget.top {
-                    widget.top = widget.selected;
-                } else if widget.selected >= widget.top + rows {
-                    widget.top = widget.selected - rows + 1;
-                }
-                if let Some(entry) = self.controls.get_mut(&LIBRARY_LIST) {
-                    entry.top = widget.top;
+        for id in [
+            LIBRARY_LIST,
+            PLAYLIST_ITEMS,
+            RADIAL_ITEMS_LIST,
+            LST_WGT_CATALOG,
+            LST_WGT_ACTIVE,
+        ] {
+            let row_h = list_row_height(id);
+            if let Some(widget) = self.controls.get_mut(&id) {
+                if widget.rect.h > 0.0 && row_h > 0.0 {
+                    let rows = ((widget.rect.h / row_h) as i32).max(1);
+                    widget.top =
+                        clamp_list_scroll(widget.top, widget.selected, widget.items.len(), rows);
                 }
             }
+        }
+        if self.page == layout::PAGE_WIDGETS {
+            self.ensure_wgt_previews();
+        } else if !self.wgt_thumbs.is_empty() || self.wgt_preview_still.is_some() {
+            self.clear_widget_previews();
         }
         self.popup = 0;
         self.sync_update_badge();
@@ -1198,15 +1797,35 @@ impl App {
             } else {
                 header_right - uw
             };
+            let tip = if info.notes.trim().is_empty() {
+                format!("Lite Wallpaper {short} is available · Click to see what's new & update")
+            } else {
+                format!(
+                    "Lite Wallpaper {short}: {} · Click to see changes & update",
+                    info.notes.trim()
+                )
+            };
             (
                 true,
                 Rect::new(ux, 17.0, uw, 26.0),
-                short.clone(),
-                format!("Update {short} available"),
+                short,
+                tip,
             )
         } else {
             (false, Rect::default(), String::new(), "Update".to_string())
         };
+
+        let sw = render::SUPPORT_PILL_W;
+        let sx = if visible {
+            rect.x - 10.0 - sw
+        } else if pill_w > 0.0 {
+            header_right - pill_w - 10.0 - sw
+        } else {
+            header_right - sw
+        };
+        let support_rect = Rect::new(sx, 17.0, sw, 26.0);
+        let ww = render::WHEEL_PILL_W;
+        let wheel_rect = Rect::new(support_rect.x - 8.0 - ww, 17.0, ww, 26.0);
 
         for placement in &mut self.scene.controls {
             if placement.id == UPDATE_BUTTON {
@@ -1214,6 +1833,12 @@ impl App {
                 if visible {
                     placement.rect = rect;
                 }
+            } else if placement.id == SUPPORT_BUTTON {
+                placement.visible = true;
+                placement.rect = support_rect;
+            } else if placement.id == WHEEL_BUTTON {
+                placement.visible = true;
+                placement.rect = wheel_rect;
             }
         }
         if let Some(widget) = self.controls.get_mut(&UPDATE_BUTTON) {
@@ -1224,10 +1849,18 @@ impl App {
                 widget.name = name;
             }
         }
+        if let Some(widget) = self.controls.get_mut(&SUPPORT_BUTTON) {
+            widget.visible = true;
+            widget.rect = support_rect;
+        }
+        if let Some(widget) = self.controls.get_mut(&WHEEL_BUTTON) {
+            widget.visible = true;
+            widget.rect = wheel_rect;
+        }
         if !self.window.0.is_null() {
             unsafe {
                 if visible && !self.static_capture_glow {
-                    let _ = SetTimer(Some(self.window), TIMER_UPDATE_GLOW, 50, None);
+                    let _ = SetTimer(Some(self.window), TIMER_UPDATE_GLOW, 180, None);
                 } else {
                     let _ = KillTimer(Some(self.window), TIMER_UPDATE_GLOW);
                 }
@@ -1374,6 +2007,263 @@ impl App {
             }
             sync_global_behavior(&mut draft.settings.behavior, &self.settings.behavior);
         }
+    }
+
+    fn save_taskbar(&self) {
+        let _ = fileio::write_json(&self.directory.join("taskbar.json"), &self.taskbar.json());
+    }
+
+    fn save_taskbar_hud(&self) {
+        let _ = fileio::write_json(
+            &self.directory.join("taskbar-hud.json"),
+            &self.taskbar_hud.json(),
+        );
+    }
+
+    fn save_start_menu(&self) {
+        let _ = fileio::write_json(
+            &self.directory.join("start-menu.json"),
+            &self.start_menu.json(),
+        );
+    }
+
+    fn save_radial(&self) {
+        let _ = fileio::write_json(&self.directory.join("radial-wheel.json"), &self.radial.json());
+    }
+
+    fn save_widgets(&self) {
+        let _ = fileio::write_json(&self.directory.join("widgets.json"), &self.widgets.json());
+    }
+
+    fn primary_work_area_dip(&self) -> (i32, i32, i32, i32) {
+        let dpi = self.dpi.max(96) as i32;
+        let monitor = unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let l = info.rcWork.left * 96 / dpi;
+            let t = info.rcWork.top * 96 / dpi;
+            let w = ((info.rcWork.right - info.rcWork.left) * 96 / dpi).max(640);
+            let h = ((info.rcWork.bottom - info.rcWork.top) * 96 / dpi).max(480);
+            (l, t, w, h)
+        } else {
+            (0, 0, 1280, 720)
+        }
+    }
+
+    fn selected_widget_index(&self) -> Option<usize> {
+        let sel = self.control(LST_WGT_ACTIVE)?.selected;
+        if sel < 0 {
+            return None;
+        }
+        let idx = sel as usize;
+        (idx < self.widgets.widgets.len()).then_some(idx)
+    }
+
+    fn inspected_catalog_entry(&self) -> Option<&'static litewall_core::widgets::WidgetCatalogEntry> {
+        let sel = self
+            .control(LST_WGT_CATALOG)
+            .map(|w| w.selected)
+            .unwrap_or(0);
+        let idx = if sel >= 0 {
+            self.wgt_catalog_view.get(sel as usize).copied()
+        } else {
+            self.wgt_catalog_view.first().copied()
+        };
+        idx.and_then(|i| WIDGET_CATALOG.get(i))
+            .or_else(|| WIDGET_CATALOG.first())
+    }
+
+    /// Lazily generates visible catalog/active thumbnails and right-pane Hero Preview only on Widgets page.
+    fn ensure_wgt_previews(&mut self) {
+        if self.page != layout::PAGE_WIDGETS {
+            return;
+        }
+        let mut needed: Vec<&'static litewall_core::widgets::WidgetCatalogEntry> = Vec::new();
+        if let Some(cat) = self.control(LST_WGT_CATALOG) {
+            let start = cat.top.max(0) as usize;
+            let end = (start + 4).min(self.wgt_catalog_view.len());
+            for &entry_idx in &self.wgt_catalog_view[start..end] {
+                if let Some(entry) = WIDGET_CATALOG.get(entry_idx) {
+                    if !self.wgt_thumbs.contains_key(entry.slug) {
+                        needed.push(entry);
+                    }
+                }
+            }
+        }
+        if let Some(act) = self.control(LST_WGT_ACTIVE) {
+            let start = act.top.max(0) as usize;
+            let end = (start + 3).min(self.widgets.widgets.len());
+            for w in &self.widgets.widgets[start..end] {
+                if let Some(entry) = find_catalog(&w.kind) {
+                    if !self.wgt_thumbs.contains_key(entry.slug) {
+                        needed.push(entry);
+                    }
+                }
+            }
+        }
+        for entry in needed {
+            if !self.wgt_thumbs.contains_key(entry.slug) {
+                if let Some(still) = render_widget_preview_still(entry, None) {
+                    self.wgt_thumbs.insert(entry.slug, Arc::new(still));
+                }
+            }
+        }
+
+        let active_target = if !self.wgt_inspect_catalog {
+            self.selected_widget_index()
+                .and_then(|idx| self.widgets.widgets.get(idx))
+        } else {
+            None
+        };
+        if let Some(w) = active_target {
+            if let Some(entry) = find_catalog(&w.kind) {
+                let key = format!(
+                    "inst:{}:{}:{}:{}:{}:{}",
+                    w.kind, w.surface, w.accent_rgb, w.text_mode, w.opacity_pct, w.param
+                );
+                if self.wgt_preview_key != key {
+                    let next = render_widget_preview_still(entry, Some(w)).map(Arc::new);
+                    self.set_wgt_preview_still(next);
+                    self.wgt_preview_key = key;
+                }
+                self.wgt_preview_summary = entry.summary.to_string();
+                return;
+            }
+        }
+        if let Some(entry) = self.inspected_catalog_entry() {
+            let key = format!("cat:{}", entry.slug);
+            if self.wgt_preview_key != key {
+                let cached = self
+                    .wgt_thumbs
+                    .get(entry.slug)
+                    .cloned()
+                    .or_else(|| {
+                        render_widget_preview_still(entry, None).map(|still| {
+                            let arc = Arc::new(still);
+                            self.wgt_thumbs.insert(entry.slug, arc.clone());
+                            arc
+                        })
+                    });
+                self.set_wgt_preview_still(cached);
+                self.wgt_preview_key = key;
+            }
+            let active = self
+                .widgets
+                .widgets
+                .iter()
+                .any(|w| w.kind == entry.slug && w.enabled);
+            self.wgt_preview_summary = if active {
+                format!("{} · Active on desktop", entry.summary)
+            } else {
+                format!("{} · Click + Add Widget", entry.summary)
+            };
+        } else {
+            self.wgt_preview_key.clear();
+            self.set_wgt_preview_still(None);
+            self.wgt_preview_summary.clear();
+        }
+    }
+
+    fn set_wgt_preview_still(&mut self, next: Option<Arc<Still>>) {
+        let next_id = next.as_ref().map(|still| still.id);
+        if let Some(prev) = self.wgt_preview_still.take() {
+            if Some(prev.id) != next_id
+                && !self.wgt_thumbs.values().any(|still| still.id == prev.id)
+            {
+                self.canvas.remove_image(prev.id);
+            }
+        }
+        self.wgt_preview_still = next;
+    }
+
+    fn clear_widget_previews(&mut self) {
+        let thumbs = std::mem::take(&mut self.wgt_thumbs);
+        for still in thumbs.into_values() {
+            self.canvas.remove_image(still.id);
+        }
+        self.set_wgt_preview_still(None);
+        self.wgt_preview_key.clear();
+        self.wgt_preview_summary.clear();
+        litewall_win::widgets::release_widget_preview_canvas();
+    }
+
+    fn on_minimized(&mut self) {
+        self.minimized = true;
+        self.library_bitmaps.clear();
+        self.preview_bitmap = None;
+        self.thumbnail = None;
+        self.preview_path.clear();
+        self.clear_widget_previews();
+        self.still_dirty = true;
+        self.canvas.release_render_target();
+        litewall_win::process::trim_working_set();
+    }
+
+    fn refresh_wgt_catalog(&mut self) {
+        let cat_filter = WGT_CATEGORIES.get(self.wgt_category_filter as usize).map(|x| x.0);
+        self.wgt_catalog_view.clear();
+        let mut items = Vec::new();
+        for (idx, entry) in WIDGET_CATALOG.iter().enumerate() {
+            if let Some(cat) = cat_filter {
+                if entry.category != cat {
+                    continue;
+                }
+            }
+            self.wgt_catalog_view.push(idx);
+            let active = self.widgets.widgets.iter().any(|w| w.kind == entry.slug && w.enabled);
+            items.push(format!(
+                "#{}  {}{}",
+                entry.number,
+                entry.name,
+                if active { "  ✓" } else { "" }
+            ));
+        }
+        if let Some(widget) = self.control_mut(LST_WGT_CATALOG) {
+            let prev_sel = widget.selected;
+            let prev_top = widget.top;
+            widget.items = items;
+            if widget.items.is_empty() {
+                widget.selected = -1;
+                widget.top = 0;
+            } else {
+                widget.selected = if prev_sel >= 0 && (prev_sel as usize) < widget.items.len() {
+                    prev_sel
+                } else {
+                    0
+                };
+                let rows = ((widget.rect.h / list_row_height(LST_WGT_CATALOG)) as i32).max(1);
+                let max_top = (widget.items.len() as i32 - rows).max(0);
+                widget.top = prev_top.clamp(0, max_top);
+            }
+        }
+    }
+
+    fn choose_widget_image(&self) -> Option<String> {
+        let mut buffer = vec![0u16; 1024];
+        let filter: Vec<u16> =
+            "Images & GIFs\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif\0All files\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let title = to_wide("Choose image for Photo Frame widget");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.window,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+            ..Default::default()
+        };
+        if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+            return None;
+        }
+        let end = buffer.iter().position(|u| *u == 0).unwrap_or(0);
+        let path = String::from_utf16_lossy(&buffer[..end]);
+        (!path.is_empty()).then_some(path)
     }
 
     fn save(&mut self) {
@@ -1527,15 +2417,67 @@ impl App {
                 .join("library.json")
                 .is_file()
             && !self.directory.join("playlists.json").is_file();
-        if fresh_store && !startup_task::task_startup_enabled() {
-            if let Ok(runtime) = runtime_executable() {
-                let _ = startup_task::configure_startup_task(true, &runtime);
+        if fresh_store {
+            if startup_task::task_startup_enabled() || startup_task::legacy_startup_enabled() {
                 self.startup_enabled = true;
+            } else if let Ok(runtime) = runtime_executable() {
+                if startup_task::configure_startup_task(true, &runtime).is_ok() {
+                    self.startup_enabled = true;
+                }
             }
             self.save();
+            if !self.directory.join("taskbar.json").is_file() {
+                self.save_taskbar();
+            }
+            if !self.directory.join("taskbar-hud.json").is_file() {
+                self.save_taskbar_hud();
+            }
+            if !self.directory.join("start-menu.json").is_file() {
+                self.save_start_menu();
+            }
         }
         if !matches!(self.fit.as_str(), "fill" | "fit" | "stretch" | "center") {
             self.fit = "fill".into();
+        }
+        let tb_path = self.directory.join("taskbar.json");
+        if tb_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&tb_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TaskbarSettings::parse(&v))
+            {
+                self.taskbar = parsed;
+            }
+        }
+        let hud_path = self.directory.join("taskbar-hud.json");
+        if hud_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&hud_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TaskbarHudSettings::parse(&v))
+            {
+                self.taskbar_hud = parsed;
+            }
+        }
+        let sm_path = self.directory.join("start-menu.json");
+        if sm_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&sm_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| StartMenuSettings::parse(&v))
+            {
+                self.start_menu = parsed;
+            }
+        }
+        let rw_path = self.directory.join("radial-wheel.json");
+        if rw_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&rw_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| RadialSettings::parse(&v))
+            {
+                self.radial = parsed;
+            }
+        }
+        let w_path = self.directory.join("widgets.json");
+        if w_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&w_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| WidgetsSettings::parse(&v))
+            {
+                self.widgets = parsed;
+            }
         }
         if selection_broken || lib_err || pl_err {
             self.selection_error =
@@ -1557,15 +2499,13 @@ impl App {
             bottom: self.px(client_h),
         };
         let style = unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) } as u32;
-        unsafe {
-            let _ = AdjustWindowRectExForDpi(
-                &mut bounds,
-                WINDOW_STYLE(style),
-                false,
-                WINDOW_EX_STYLE(0),
-                self.dpi,
-            );
-        }
+        let _ = adjust_window_rect_ex_for_dpi(
+            &mut bounds,
+            WINDOW_STYLE(style),
+            false,
+            WINDOW_EX_STYLE(0),
+            self.dpi,
+        );
         let monitor = unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1607,23 +2547,63 @@ impl App {
     }
 
     fn optimizer_state(&self) -> OptimizerActions {
-        let available =
-            !self.busy || matches!(self.active_job.as_str(), "status" | "settings" | "live");
+        let available = !self.busy
+            || matches!(
+                self.active_job.as_str(),
+                "status"
+                    | "startup-query"
+                    | "repair-preview"
+                    | "settings"
+                    | "live"
+                    | "taskbar-config"
+                    | "taskbar-restore"
+                    | "taskbar-hud-config"
+                    | "taskbar-hud-restore"
+                    | "start-menu-config"
+                    | "start-menu-restore"
+                    | "radial-config"
+                    | "radial-config-commit"
+                    | "radial-capture-on"
+                    | "radial-capture-off"
+                    | "radial-toggle"
+                    | "widgets-config"
+                    | "widgets-restore"
+            );
         compute_optimizer_actions(
             &self.library.entries,
             &self.path,
             |item| self.library.evidence(item),
             available,
-            self.running,
-            self.busy && self.active_job == "convert",
+            false,
+            self.busy && matches!(self.active_job.as_str(), "convert" | "apply" | "apply-playlist"),
             &self.optimization,
         )
     }
 
     fn enabled(&mut self) {
         let optimizer = self.optimizer_state();
-        let available =
-            !self.busy || matches!(self.active_job.as_str(), "status" | "settings" | "live");
+        let available = !self.busy
+            || matches!(
+                self.active_job.as_str(),
+                "status"
+                    | "startup-query"
+                    | "repair-preview"
+                    | "settings"
+                    | "live"
+                    | "taskbar-config"
+                    | "taskbar-restore"
+                    | "taskbar-hud-config"
+                    | "taskbar-hud-restore"
+                    | "start-menu-config"
+                    | "start-menu-restore"
+                    | "radial-config"
+                    | "radial-config-commit"
+                    | "radial-capture-on"
+                    | "radial-capture-off"
+                    | "radial-toggle"
+                    | "widgets-config"
+                    | "widgets-restore"
+            );
         let selected = self.selected_library();
         let sort = self
             .control(SORT_COMBO)
@@ -1738,8 +2718,10 @@ impl App {
                 widget.enabled = enabled;
             }
         }
-        let startup_enabled = self.startup_enabled;
+        let startup_enabled = self.queued_startup_target.unwrap_or(self.startup_enabled);
+        let startup_queued = self.queued_startup_target.is_some();
         if let Some(widget) = self.control_mut(STARTUP_BUTTON) {
+            widget.enabled = available && !startup_queued;
             widget.text = if startup_enabled {
                 "[x] Start with Windows".into()
             } else {
@@ -1757,6 +2739,156 @@ impl App {
         let has_night = !self.settings.behavior.night_path.is_empty();
         if let Some(widget) = self.control_mut(CLEAR_NIGHT_WALLPAPER) {
             widget.enabled = available && has_night;
+        }
+        let tb_on = self.taskbar.enabled;
+        let tb_clear = self.taskbar.style == "clear";
+        let tb_float = self.taskbar.floating;
+        for i in 0..UI_TASKBAR_STYLES.len() as i32 {
+            if let Some(widget) = self.control_mut(BTN_TB_STYLE_BASE + i) {
+                widget.enabled = available && tb_on;
+            }
+        }
+        if let Some(widget) = self.control_mut(CHK_TB_FLOATING) {
+            widget.enabled = available && tb_on && tb_clear;
+        }
+        for id in [CHK_TB_HIDE_BORDER, CHK_TB_MAXIMIZED] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && tb_on;
+            }
+        }
+        if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
+            widget.enabled = available && tb_on;
+        }
+        if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
+            widget.enabled = available && tb_on && (tb_float || !tb_clear);
+        }
+        let sm_on = self.start_menu.enabled;
+        let hud_on = self.taskbar_hud.enabled;
+        for id in [
+            BTN_DESKTOP_TAB_TB,
+            BTN_DESKTOP_TAB_STATS,
+            BTN_DESKTOP_TAB_SM,
+            CHK_HUD_ENABLED,
+            BTN_HUD_RESET,
+            CHK_SM_ENABLED,
+            BTN_SM_RESTORE,
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available;
+            }
+        }
+        let metric_flags = [
+            self.taskbar_hud.show_cpu,
+            self.taskbar_hud.show_ram,
+            self.taskbar_hud.show_gpu,
+            self.taskbar_hud.show_net,
+            self.taskbar_hud.show_ssd,
+        ];
+        for i in 0..5 {
+            if let Some(widget) = self.control_mut(CHK_HUD_CPU + i as i32) {
+                widget.enabled = available && hud_on;
+            }
+            if let Some(widget) = self.control_mut(CMB_HUD_CPU_UNIT + i as i32) {
+                widget.enabled = available && hud_on && metric_flags[i];
+            }
+        }
+        for i in 0..REFRESH_RATES.len() as i32 {
+            if let Some(widget) = self.control_mut(BTN_HUD_RATE_BASE + i) {
+                widget.enabled = available && hud_on;
+            }
+        }
+        for id in [CHK_HUD_COMPACT, CHK_HUD_AVOID_WIDGETS] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && hud_on;
+            }
+        }
+        for i in 0..START_MENU_THEMES.len() as i32 {
+            if let Some(widget) = self.control_mut(BTN_SM_STYLE_BASE + i) {
+                widget.enabled = available && sm_on;
+            }
+        }
+        for i in 0..START_MENU_SIZES.len() as i32 {
+            if let Some(widget) = self.control_mut(BTN_SM_SIZE_BASE + i) {
+                widget.enabled = available && sm_on;
+            }
+        }
+        for id in [
+            CHK_SM_HIDE_REC,
+            CHK_SM_HIDE_ALL,
+            CHK_SM_HIDE_SEARCH,
+            CHK_SM_HIDE_FOOTER,
+            SLD_SM_OPACITY,
+            SLD_SM_RADIUS,
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && sm_on;
+            }
+        }
+        let rw_count = self.radial.items.len();
+        let rw_sel = self
+            .control(RADIAL_ITEMS_LIST)
+            .map(|w| w.selected)
+            .unwrap_or(-1);
+        let rw_dwell = self.radial.launch_mode == "hover-dwell";
+        if let Some(widget) = self.control_mut(SLD_RADIAL_DWELL) {
+            widget.enabled = available && rw_dwell;
+        }
+        for id in [BTN_RADIAL_ADD_APP, BTN_RADIAL_ADD_FOLDER, BTN_RADIAL_ADD_PRESET] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && rw_count < MAX_RADIAL_ITEMS;
+            }
+        }
+        if let Some(widget) = self.control_mut(BTN_RADIAL_ITEM_UP) {
+            widget.enabled = available && rw_sel > 0 && (rw_sel as usize) < rw_count;
+        }
+        if let Some(widget) = self.control_mut(BTN_RADIAL_ITEM_REMOVE) {
+            widget.enabled = available && rw_sel >= 0 && (rw_sel as usize) < rw_count;
+        }
+        let cat_sel_ok = self
+            .control(LST_WGT_CATALOG)
+            .map(|w| w.selected >= 0 && (w.selected as usize) < self.wgt_catalog_view.len())
+            .unwrap_or(false);
+        let wgt_len = self.widgets.widgets.len();
+        if let Some(widget) = self.control_mut(BTN_WGT_ADD) {
+            widget.enabled = available && cat_sel_ok && wgt_len < MAX_WIDGETS;
+        }
+        if let Some(widget) = self.control_mut(BTN_WGT_CLEAR_ALL) {
+            widget.enabled = available && wgt_len > 0;
+        }
+        let wgt_sel = self.selected_widget_index();
+        let has_wgt_sel = wgt_sel.is_some();
+        let can_browse = wgt_sel
+            .and_then(|i| self.widgets.widgets.get(i))
+            .is_some_and(|w| w.kind == "photo_frame" || w.kind == "app_dock");
+        for id in [
+            BTN_WGT_TOGGLE_VIS,
+            BTN_WGT_REMOVE,
+            CHK_WGT_LOCK_ONE,
+            BTN_WGT_SNAP_CENTER,
+            CMB_WGT_TEXT_MODE,
+            CMB_WGT_SNAP,
+            SLD_WGT_SCALE,
+            SLD_WGT_OPACITY,
+            EDT_WGT_PARAM,
+            BTN_WGT_PARAM_SAVE,
+            BTN_WGT_PARAM_RESET,
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && has_wgt_sel;
+            }
+        }
+        for i in 0..4 {
+            if let Some(widget) = self.control_mut(BTN_WGT_SURF_BASE + i) {
+                widget.enabled = available && has_wgt_sel;
+            }
+        }
+        for i in 0..WIDGET_ACCENT_PRESETS.len() as i32 {
+            if let Some(widget) = self.control_mut(BTN_WGT_ACCENT_BASE + i) {
+                widget.enabled = available && has_wgt_sel;
+            }
+        }
+        if let Some(widget) = self.control_mut(BTN_WGT_PARAM_BROWSE) {
+            widget.enabled = available && can_browse;
         }
         self.repaint();
     }
@@ -1836,7 +2968,7 @@ impl App {
         if let Some(widget) = self.control_mut(LIBRARY_LIST) {
             widget.items = items;
             widget.selected = selected;
-            let rows = ((widget.rect.h / LIBRARY_ROW_HEIGHT) as i32).max(1);
+            let rows = ((widget.rect.h / list_row_height(LIBRARY_LIST)) as i32).max(1);
             let max_top = (view_len as i32 - rows).max(0);
             widget.top = saved_top.clamp(0, max_top);
             if selected >= 0 {
@@ -1849,6 +2981,20 @@ impl App {
         }
         self.enabled();
         self.repaint();
+    }
+
+    fn queue_library_repairs(&mut self) {
+        for entry in &self.library.entries {
+            let p = text(entry, "path", "");
+            if !p.is_empty()
+                && p != self.path
+                && Path::new(&p).is_file()
+                && !self.library.fresh(entry)
+                && !self.repair_queue.contains(&p)
+            {
+                self.repair_queue.push(p);
+            }
+        }
     }
 
     fn load_thumbnail(&mut self) {
@@ -1867,6 +3013,21 @@ impl App {
         }
         let item = self.library.entries[index].clone();
         self.path = text(&item, "path", "");
+        if let Some(view_index) = self
+            .library_view
+            .iter()
+            .position(|&entry_idx| entry_idx == index)
+        {
+            let row_h = list_row_height(LIBRARY_LIST);
+            if let Some(widget) = self.controls.get_mut(&LIBRARY_LIST) {
+                widget.selected = view_index as i32;
+                if widget.rect.h > 0.0 && row_h > 0.0 {
+                    let rows = ((widget.rect.h / row_h) as i32).max(1);
+                    widget.top =
+                        clamp_list_scroll(widget.top, widget.selected, widget.items.len(), rows);
+                }
+            }
+        }
         self.selection_error.clear();
         self.save();
         if !Path::new(&self.path).is_file() {
@@ -1886,9 +3047,14 @@ impl App {
             self.preview = Json::Null;
             self.preview_bitmap = None;
             self.thumbnail = None;
-            self.selection_error =
-                "Source file changed on disk. Add it again to refresh metadata.".into();
+            self.selection_error.clear();
+            self.set(STATUS_TITLE, "Refreshing wallpaper preview...");
+            self.set(STATUS_DETAIL, &paths::file_name(&self.path));
+            if apply_now {
+                self.pending_action = "apply".into();
+            }
             self.enabled();
+            self.job("preview", false);
             return;
         }
         self.optimization = Json::Null;
@@ -2141,6 +3307,352 @@ impl App {
         if let Some(widget) = self.control_mut(SET_NIGHT_WALLPAPER) {
             widget.text = night_name;
         }
+        // Taskbar Studio controls
+        let check_text = |on: bool, label: &str| {
+            if on {
+                format!("[x] {label}")
+            } else {
+                format!("[ ] {label}")
+            }
+        };
+        let tb = self.taskbar.clone();
+        if let Some(widget) = self.control_mut(CHK_TB_ENABLED) {
+            widget.text = check_text(tb.enabled, "Enable taskbar");
+        }
+        if let Some(widget) = self.control_mut(CHK_TB_FLOATING) {
+            widget.text = check_text(tb.floating, "Floating bar");
+        }
+        if let Some(widget) = self.control_mut(CHK_TB_HIDE_BORDER) {
+            widget.text = check_text(tb.hide_border, "Hide top line");
+        }
+        if let Some(widget) = self.control_mut(CHK_TB_MAXIMIZED) {
+            widget.text = check_text(tb.maximized_style != "same", "Solid when maximized");
+        }
+        if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
+            widget.value = i32::from(tb.opacity);
+        }
+        self.set(
+            LBL_TB_OPACITY,
+            &if tb.opacity == 0 {
+                if tb.style == "clear" {
+                    "Tint / Opacity · 0% (Clear)".to_string()
+                } else {
+                    "Tint / Opacity · 0% (Crystal)".to_string()
+                }
+            } else {
+                format!("Tint / Opacity · {}%", tb.opacity)
+            },
+        );
+        if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
+            widget.value = i32::from(tb.corner_radius);
+        }
+        self.set(
+            LBL_TB_RADIUS,
+            &if tb.corner_radius == 0 && tb.style != "clear" {
+                "Corner roundness · Auto".to_string()
+            } else {
+                format!("Corner roundness · {} px", tb.corner_radius)
+            },
+        );
+        let tb_status = self.taskbar_status_text.clone();
+        self.set(LBL_TB_STATUS, &tb_status);
+
+        let sm = self.start_menu.clone();
+        if let Some(widget) = self.control_mut(CHK_SM_ENABLED) {
+            widget.text = check_text(sm.enabled, "Enable Start Menu");
+        }
+        if let Some(widget) = self.control_mut(SLD_SM_OPACITY) {
+            widget.value = i32::from(sm.opacity);
+        }
+        self.set(
+            LBL_SM_OPACITY,
+            &if sm.opacity == 0 {
+                if sm.style == "clear" {
+                    "Surface tint · 0% (Clear)".to_string()
+                } else {
+                    "Surface tint · 0% (Crystal)".to_string()
+                }
+            } else {
+                format!("Surface tint · {}%", sm.opacity)
+            },
+        );
+        if let Some(widget) = self.control_mut(CHK_SM_HIDE_REC) {
+            widget.text = check_text(sm.hide_recommended, "Pinned only");
+        }
+        if let Some(widget) = self.control_mut(CHK_SM_HIDE_ALL) {
+            widget.text = check_text(sm.hide_all_apps, "Hide All Apps");
+        }
+        if let Some(widget) = self.control_mut(CHK_SM_HIDE_SEARCH) {
+            widget.text = check_text(sm.hide_search, "Hide search bar");
+        }
+        if let Some(widget) = self.control_mut(CHK_SM_HIDE_FOOTER) {
+            widget.text = check_text(sm.hide_footer, "Hide footer");
+        }
+        if let Some(widget) = self.control_mut(SLD_SM_RADIUS) {
+            widget.value = i32::from(sm.corner_radius);
+        }
+        self.set(
+            LBL_SM_RADIUS,
+            &format!("Corner roundness · {} px", sm.corner_radius),
+        );
+        let sm_status = self.start_menu_status_text.clone();
+        self.set(LBL_SM_STATUS, &sm_status);
+
+        let hud = self.taskbar_hud.clone();
+        if let Some(widget) = self.control_mut(CHK_HUD_ENABLED) {
+            widget.text = check_text(hud.enabled, "Enable Taskbar Stats");
+        }
+        for (id, checked, label) in [
+            (CHK_HUD_CPU, hud.show_cpu, "CPU monitor"),
+            (CHK_HUD_RAM, hud.show_ram, "RAM memory"),
+            (CHK_HUD_GPU, hud.show_gpu, "GPU engine"),
+            (CHK_HUD_NET, hud.show_net, "Network speed"),
+            (CHK_HUD_SSD, hud.show_ssd, "SSD / Disk"),
+            (CHK_HUD_COMPACT, hud.compact, "Compact layout"),
+            (CHK_HUD_AVOID_WIDGETS, hud.avoid_widgets, "Offset for Widgets"),
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.text = check_text(checked, label);
+            }
+        }
+        let unit_sel = |list: &[(&str, &str)], val: &str| -> i32 {
+            list.iter().position(|&(k, _)| k == val).unwrap_or(0) as i32
+        };
+        if let Some(widget) = self.control_mut(CMB_HUD_CPU_UNIT) {
+            widget.selected = unit_sel(CPU_UNITS, &hud.cpu_unit);
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_RAM_UNIT) {
+            widget.selected = unit_sel(RAM_UNITS, &hud.ram_unit);
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_GPU_UNIT) {
+            widget.selected = unit_sel(GPU_UNITS, &hud.gpu_unit);
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_NET_UNIT) {
+            widget.selected = unit_sel(NET_UNITS, &hud.net_unit);
+        }
+        if let Some(widget) = self.control_mut(CMB_HUD_SSD_UNIT) {
+            widget.selected = unit_sel(SSD_UNITS, &hud.ssd_unit);
+        }
+        let hud_status = self.taskbar_hud_status_text.clone();
+        self.set(LBL_HUD_STATUS, &hud_status);
+
+        // Radial App Launcher controls
+        let rw = self.radial.clone();
+        if let Some(widget) = self.control_mut(CHK_RADIAL_ENABLED) {
+            widget.text = check_text(rw.enabled, "Enable App Launcher");
+        }
+        if let Some(widget) = self.control_mut(CHK_RADIAL_FLICK) {
+            widget.text = check_text(rw.outer_flick_launch, "Outer flick launch");
+        }
+        if let Some(widget) = self.control_mut(CHK_RADIAL_FLOATING_BTN) {
+            widget.text = check_text(rw.floating_button, "Floating edge tab");
+        }
+        let anim_sel = match rw.anim_speed.as_str() {
+            "instant" => 0,
+            "smooth" => 2,
+            "cinematic" => 3,
+            _ => 1,
+        };
+        if let Some(widget) = self.control_mut(CMB_RADIAL_ANIM) {
+            widget.selected = anim_sel;
+        }
+        let trigger_text = if self.recording_radial_trigger {
+            "Press key or mouse...".to_string()
+        } else if rw.hotkey.trim().is_empty() {
+            "Click to set...".to_string()
+        } else {
+            parse_trigger_binding(&rw.hotkey)
+                .map(|b| b.display_label())
+                .unwrap_or_else(|| rw.hotkey.clone())
+        };
+        if let Some(widget) = self.control_mut(BTN_RADIAL_TRIGGER) {
+            widget.text = trigger_text;
+        }
+        if let Some(widget) = self.control_mut(SLD_RADIAL_RADIUS) {
+            widget.value = i32::from(rw.radius_dip);
+        }
+        self.set(LBL_RADIAL_RADIUS, &format!("Spread · {} px", rw.radius_dip));
+        if let Some(widget) = self.control_mut(SLD_RADIAL_DWELL) {
+            widget.value = i32::from(rw.dwell_ms);
+        }
+        self.set(LBL_RADIAL_DWELL, &format!("Dwell · {} ms", rw.dwell_ms));
+        if !self.recording_radial_trigger {
+            let tip = match rw.launch_mode.as_str() {
+                "hover-dwell" => format!("Hold cursor on tile for {} ms to open", rw.dwell_ms),
+                "click" => "Move onto tile and click to open".into(),
+                _ => "Move cursor onto icon to launch instantly".into(),
+            };
+            self.set(LBL_RADIAL_TIP, &tip);
+        }
+        let rw_status = self.radial_status_text.clone();
+        self.set(LBL_RADIAL_STATUS, &rw_status);
+        if let Some(widget) = self.control_mut(RADIAL_ITEMS_LIST) {
+            let prev_sel = widget.selected;
+            widget.items = rw
+                .items
+                .iter()
+                .map(|item| {
+                    let badge = match item.kind.as_str() {
+                        "folder" => "Folder",
+                        "url" => "URL",
+                        "action" => "Action",
+                        _ => "App",
+                    };
+                    format!("{}  ·  {}", item.label, badge)
+                })
+                .collect();
+            if widget.items.is_empty() {
+                widget.selected = -1;
+                widget.top = 0;
+            } else if prev_sel >= 0 && (prev_sel as usize) < widget.items.len() {
+                widget.selected = prev_sel;
+            } else {
+                widget.selected = 0;
+            }
+        }
+
+        // Desktop Widgets controls
+        let wgt_enabled = self.widgets.enabled;
+        let wgt_global_lock = self.widgets.global_locked;
+        if let Some(widget) = self.control_mut(CHK_WGT_ENABLED) {
+            widget.text = check_text(wgt_enabled, "Enable Desktop Widgets");
+        }
+        if let Some(widget) = self.control_mut(BTN_WGT_LOCK_ALL) {
+            widget.text = if wgt_global_lock {
+                "Unlock All".into()
+            } else {
+                "Lock All".into()
+            };
+        }
+        let wgt_status = self.widgets_status_text.clone();
+        self.set(LBL_WGT_STATUS, &wgt_status);
+        self.refresh_wgt_catalog();
+        let active_items: Vec<String> = self
+            .widgets
+            .widgets
+            .iter()
+            .map(|w| {
+                let entry = find_catalog(&w.kind);
+                let num = entry.map(|e| e.number).unwrap_or(0);
+                let name = entry.map(|e| e.name).unwrap_or(w.kind.as_str());
+                let state = if w.enabled { "On" } else { "Off" };
+                let lock = if w.locked || wgt_global_lock {
+                    " · Locked"
+                } else {
+                    ""
+                };
+                format!("#{num}  {name} · {state}{lock}")
+            })
+            .collect();
+        if let Some(widget) = self.control_mut(LST_WGT_ACTIVE) {
+            let prev_sel = widget.selected;
+            let prev_top = widget.top;
+            widget.items = active_items;
+            if widget.items.is_empty() {
+                widget.selected = -1;
+                widget.top = 0;
+            } else {
+                widget.selected = if prev_sel >= 0 && (prev_sel as usize) < widget.items.len() {
+                    prev_sel
+                } else {
+                    0
+                };
+                let rows = ((widget.rect.h / list_row_height(LST_WGT_ACTIVE)) as i32).max(1);
+                let max_top = (widget.items.len() as i32 - rows).max(0);
+                widget.top = prev_top.clamp(0, max_top);
+            }
+        }
+        let sel_w = self
+            .selected_widget_index()
+            .and_then(|i| self.widgets.widgets.get(i))
+            .cloned();
+        if let Some(w) = sel_w {
+            let entry = find_catalog(&w.kind);
+            let num = entry.map(|e| e.number).unwrap_or(0);
+            let name = entry.map(|e| e.name).unwrap_or(w.kind.as_str());
+            let param_label = entry.map(|e| e.param_label).unwrap_or("Widget Option");
+            if self.wgt_inspect_catalog {
+                if let Some(cat_entry) = self.inspected_catalog_entry() {
+                    self.set(
+                        LBL_WGT_SELECTED,
+                        &format!("#{} {} · Preview", cat_entry.number, cat_entry.name),
+                    );
+                } else {
+                    self.set(LBL_WGT_SELECTED, &format!("#{num} {name} ({}, {})", w.x, w.y));
+                }
+            } else {
+                self.set(LBL_WGT_SELECTED, &format!("#{num} {name} · ({}, {})", w.x, w.y));
+            }
+            if let Some(widget) = self.control_mut(CHK_WGT_LOCK_ONE) {
+                widget.text = check_text(w.locked, "Lock widget");
+            }
+            if let Some(widget) = self.control_mut(BTN_WGT_TOGGLE_VIS) {
+                widget.text = if w.enabled { "Hide" } else { "Show" }.into();
+            }
+            if let Some(widget) = self.control_mut(CMB_WGT_TEXT_MODE) {
+                widget.selected = WIDGET_TEXT_MODES
+                    .iter()
+                    .position(|&(k, _)| k == w.text_mode)
+                    .unwrap_or(0) as i32;
+            }
+            if let Some(widget) = self.control_mut(CMB_WGT_SNAP) {
+                widget.selected = 0;
+            }
+            if let Some(widget) = self.control_mut(SLD_WGT_SCALE) {
+                widget.value = i32::from(w.scale_pct);
+            }
+            self.set(LBL_WGT_SCALE, &format!("Scale · {}%", w.scale_pct));
+            if let Some(widget) = self.control_mut(SLD_WGT_OPACITY) {
+                widget.value = i32::from(w.opacity_pct);
+            }
+            self.set(LBL_WGT_OPACITY, &format!("Surface Opacity · {}%", w.opacity_pct));
+            self.set(LBL_WGT_PARAM, param_label);
+            if self.focused != EDT_WGT_PARAM || self.wgt_loaded_uid != w.uid {
+                if let Some(widget) = self.control_mut(EDT_WGT_PARAM) {
+                    widget.text = w.param.clone();
+                    widget.select_all = false;
+                }
+                self.wgt_loaded_uid = w.uid.clone();
+            }
+        } else {
+            if let Some(entry) = self.inspected_catalog_entry() {
+                self.set(
+                    LBL_WGT_SELECTED,
+                    &format!("#{} {} · Preview", entry.number, entry.name),
+                );
+            } else {
+                self.set(LBL_WGT_SELECTED, "Select a widget");
+            }
+            if let Some(widget) = self.control_mut(CHK_WGT_LOCK_ONE) {
+                widget.text = "[ ] Lock widget".into();
+            }
+            if let Some(widget) = self.control_mut(BTN_WGT_TOGGLE_VIS) {
+                widget.text = "Hide".into();
+            }
+            if let Some(widget) = self.control_mut(CMB_WGT_TEXT_MODE) {
+                widget.selected = 0;
+            }
+            if let Some(widget) = self.control_mut(CMB_WGT_SNAP) {
+                widget.selected = 0;
+            }
+            if let Some(widget) = self.control_mut(SLD_WGT_SCALE) {
+                widget.value = 100;
+            }
+            self.set(LBL_WGT_SCALE, "Scale · 100%");
+            if let Some(widget) = self.control_mut(SLD_WGT_OPACITY) {
+                widget.value = 85;
+            }
+            self.set(LBL_WGT_OPACITY, "Surface Opacity · 85%");
+            self.set(LBL_WGT_PARAM, "Widget Option");
+            if self.focused != EDT_WGT_PARAM {
+                if let Some(widget) = self.control_mut(EDT_WGT_PARAM) {
+                    widget.text.clear();
+                    widget.select_all = false;
+                }
+            }
+            self.wgt_loaded_uid.clear();
+        }
+        self.ensure_wgt_previews();
     }
 
     fn read_controls(&mut self, persist: bool) {
@@ -2189,15 +3701,19 @@ impl App {
     }
 
     fn sync_preset(&mut self) {
-        let mut selected = 3;
+        let mut selected = 4;
         let cur = &self.settings.behavior;
-        for (index, name) in ["efficiency", "balanced", "always"].iter().enumerate() {
+        for (index, name) in ["balanced", "efficiency", "quality", "always"]
+            .iter()
+            .enumerate()
+        {
             if let Ok(preset) = performance_preset(name) {
                 let p = &preset.behavior;
                 if p.fullscreen == cur.fullscreen
                     && p.focus == cur.focus
                     && p.covered == cur.covered
                     && p.power == cur.power
+                    && p.adaptive_mode == cur.adaptive_mode
                 {
                     selected = index as i32;
                 }
@@ -2330,7 +3846,11 @@ impl App {
             && number(&self.preview, "height") > 0.0;
         let mut view = View {
             page: self.page,
-            inspector_tab: self.inspector_tab,
+            inspector_tab: if self.page == PAGE_DESKTOP {
+                self.desktop_tab
+            } else {
+                self.inspector_tab
+            },
             library_count: self.library_view.len() as i32,
             library_total: self.library.entries.len() as i32,
             running: self.running,
@@ -2384,6 +3904,8 @@ impl App {
             view.codec = "—".into();
             view.compatibility = if self.path.is_empty() {
                 "—".into()
+            } else if self.busy && self.selection_error.is_empty() {
+                "Loading…".into()
             } else {
                 "Unavailable".into()
             };
@@ -2429,6 +3951,11 @@ impl App {
                 format!("   ·   Active: {slot}")
             }
         );
+        view.taskbar_style = self.taskbar.style.clone();
+        view.taskbar_status = self.taskbar_status_text.clone();
+        view.radial_status = self.radial_status_text.clone();
+        view.widget_preview = self.wgt_preview_still.clone();
+        view.widget_preview_summary = self.wgt_preview_summary.clone();
         view
     }
 
@@ -2499,6 +4026,14 @@ impl App {
         if widget.id == UPDATE_BUTTON {
             let glow = self.current_update_glow();
             render::update_pill(&mut self.canvas, rect, &component, glow);
+            return;
+        }
+        if widget.id == SUPPORT_BUTTON {
+            render::support_pill(&mut self.canvas, rect, &component);
+            return;
+        }
+        if widget.id == WHEEL_BUTTON {
+            render::wheel_pill(&mut self.canvas, rect, &component);
             return;
         }
         match widget.kind {
@@ -2590,13 +4125,19 @@ impl App {
             }
             Kind::List => {
                 self.canvas.clip(rect);
-                let row = if widget.id == LIBRARY_LIST {
-                    LIBRARY_ROW_HEIGHT
-                } else {
-                    PLAYLIST_ROW_HEIGHT
-                };
+                let row = list_row_height(widget.id);
                 let list_focused = component.focus;
-                for index in widget.top..widget.items.len() as i32 {
+                if widget.id == LST_WGT_ACTIVE && widget.items.is_empty() {
+                    self.canvas.label(
+                        "No active widgets · Pick one above and click + Add Widget",
+                        rect,
+                        10.5,
+                        render::MUTED,
+                        false,
+                        true,
+                    );
+                }
+                for index in widget.top.max(0)..widget.items.len() as i32 {
                     let y = rect.y + (index - widget.top) as f32 * row;
                     if y >= rect.bottom() {
                         break;
@@ -2658,6 +4199,134 @@ impl App {
                                 status,
                             );
                         }
+                    } else if widget.id == LST_WGT_CATALOG || widget.id == LST_WGT_ACTIVE {
+                        self.canvas.fill(
+                            item,
+                            if component.selected {
+                                render::SURFACE_ACTIVE
+                            } else if component.hover {
+                                render::SURFACE_HI
+                            } else {
+                                render::SURFACE
+                            },
+                            9.0,
+                        );
+                        if component.selected {
+                            self.canvas.border(item, render::LINE_LIT, 1.1, 9.0);
+                            self.canvas.fill(
+                                Rect::new(item.x + 1.0, item.y + 8.0, 2.5, item.h - 16.0),
+                                render::WHITE,
+                                1.2,
+                            );
+                        }
+                        let is_cat = widget.id == LST_WGT_CATALOG;
+                        let thumb_w = if is_cat { 74.0 } else { 60.0 };
+                        let thumb_box = Rect::new(item.x + 8.0, item.y + 5.0, thumb_w, item.h - 10.0);
+                        self.canvas.fill(thumb_box, render::WELL, 6.0);
+                        self.canvas.border(
+                            thumb_box,
+                            if component.selected {
+                                render::LINE_LIT
+                            } else {
+                                render::LINE_SOFT
+                            },
+                            1.0,
+                            6.0,
+                        );
+                        let (title, subtitle, badge, slug_opt): (String, String, &'static str, Option<&'static str>) = if is_cat {
+                            if let Some(entry) = self
+                                .wgt_catalog_view
+                                .get(index as usize)
+                                .and_then(|&ei| WIDGET_CATALOG.get(ei))
+                            {
+                                let active = self
+                                    .widgets
+                                    .widgets
+                                    .iter()
+                                    .any(|w| w.kind == entry.slug && w.enabled);
+                                (
+                                    format!("#{}  {}", entry.number, entry.name),
+                                    entry.summary.to_string(),
+                                    if active { "ACTIVE" } else { "" },
+                                    Some(entry.slug),
+                                )
+                            } else {
+                                (component.label.clone(), String::new(), "", None)
+                            }
+                        } else if let Some(w) = self.widgets.widgets.get(index as usize) {
+                            let entry = find_catalog(&w.kind);
+                            let name = entry.map(|e| e.name).unwrap_or(w.kind.as_str());
+                            let num = entry.map(|e| e.number).unwrap_or(0);
+                            let vis = if w.enabled { "Live" } else { "Hidden" };
+                            let lock = if w.locked || self.widgets.global_locked {
+                                " · Locked"
+                            } else {
+                                ""
+                            };
+                            (
+                                format!("#{num}  {name}"),
+                                format!("{vis}{lock} · ({}, {}) · {}%", w.x, w.y, w.opacity_pct),
+                                if w.enabled { "ON" } else { "OFF" },
+                                entry.map(|e| e.slug),
+                            )
+                        } else {
+                            (component.label.clone(), String::new(), "", None)
+                        };
+                        if let Some(still) = slug_opt.and_then(|s| self.wgt_thumbs.get(s)) {
+                            self.canvas.image_fit(
+                                still,
+                                Rect::new(
+                                    thumb_box.x + 4.0,
+                                    thumb_box.y + 3.0,
+                                    thumb_box.w - 8.0,
+                                    thumb_box.h - 6.0,
+                                ),
+                                "fit",
+                            );
+                        }
+                        let tx = thumb_box.right() + 10.0;
+                        let badge_w = if badge.is_empty() { 0.0 } else { 44.0 };
+                        let tw = (item.right() - tx - badge_w - 8.0).max(40.0);
+                        let title_y = item.y + if is_cat { 6.0 } else { 4.0 };
+                        let sub_y = title_y + 18.0;
+                        self.canvas.label(
+                            &title,
+                            Rect::new(tx, title_y, tw, 17.0),
+                            11.5,
+                            if component.selected {
+                                render::WHITE
+                            } else {
+                                render::TEXT
+                            },
+                            component.selected,
+                            false,
+                        );
+                        self.canvas.label(
+                            &subtitle,
+                            Rect::new(tx, sub_y, (item.right() - tx - 10.0).max(40.0), 15.0),
+                            9.5,
+                            if component.selected {
+                                render::TEXT2
+                            } else {
+                                render::MUTED
+                            },
+                            false,
+                            false,
+                        );
+                        if !badge.is_empty() {
+                            self.canvas.label(
+                                badge,
+                                Rect::new(item.right() - badge_w - 8.0, title_y, badge_w, 16.0),
+                                9.0,
+                                if badge == "ACTIVE" || badge == "ON" {
+                                    render::WHITE
+                                } else {
+                                    render::MUTED
+                                },
+                                true,
+                                true,
+                            );
+                        }
                     } else {
                         self.canvas.fill(
                             item,
@@ -2673,17 +4342,35 @@ impl App {
                         if component.selected {
                             self.canvas.border(item, render::LINE_LIT, 1.0, 6.0);
                         }
+                        let (badge, title_text) =
+                            if (widget.id == LST_WGT_CATALOG || widget.id == LST_WGT_ACTIVE)
+                                && component.label.starts_with('#')
+                            {
+                                component
+                                    .label
+                                    .split_once("  ")
+                                    .map(|(b, r)| (b.to_string(), r))
+                                    .unwrap_or_else(|| (String::new(), component.label.as_str()))
+                            } else {
+                                ((index + 1).to_string(), component.label.as_str())
+                            };
+                        let badge_w = if badge.starts_with('#') { 30.0 } else { 24.0 };
                         self.canvas.label(
-                            &(index + 1).to_string(),
-                            Rect::new(item.x + 10.0, item.y, 24.0, item.h),
+                            &badge,
+                            Rect::new(item.x + 10.0, item.y, badge_w, item.h),
                             9.5,
                             render::MUTED,
                             false,
                             false,
                         );
                         self.canvas.label(
-                            &component.label,
-                            Rect::new(item.x + 34.0, item.y, item.w - 44.0, item.h),
+                            title_text,
+                            Rect::new(
+                                item.x + 12.0 + badge_w,
+                                item.y,
+                                item.w - (22.0 + badge_w),
+                                item.h,
+                            ),
                             11.5,
                             if component.selected {
                                 render::WHITE
@@ -2695,6 +4382,25 @@ impl App {
                         );
                     }
                 }
+                let rows = if row > 0.0 {
+                    ((rect.h / row) as i32).max(1)
+                } else {
+                    1
+                };
+                let total = widget.items.len() as i32;
+                if total > rows {
+                    let track_h = (rect.h - 8.0).max(12.0);
+                    let thumb_h = ((rows as f32 / total as f32) * track_h).clamp(18.0, track_h);
+                    let max_top = (total - rows).max(1) as f32;
+                    let frac = (widget.top as f32 / max_top).clamp(0.0, 1.0);
+                    let thumb_y = rect.y + 4.0 + frac * (track_h - thumb_h);
+                    self.canvas.fill_rgba(
+                        Rect::new(rect.right() - 4.0, thumb_y, 3.0, thumb_h),
+                        render::MUTED,
+                        0.55,
+                        1.5,
+                    );
+                }
                 self.canvas.unclip();
             }
             Kind::Button => {
@@ -2703,7 +4409,7 @@ impl App {
                 if component.toggle {
                     component.label = widget.text[4..].to_string();
                 }
-                component.selected |= ((180..=182).contains(&widget.id)
+                component.selected |= ((180..=184).contains(&widget.id)
                     && widget.id - 180 == self.page)
                     || ((196..=198).contains(&widget.id) && widget.id - 196 == self.library_filter)
                     || (widget.id == INSPECTOR_PLAYBACK && self.inspector_tab == 0)
@@ -2715,7 +4421,67 @@ impl App {
                     || (widget.id == FPS_CAP_NATIVE && self.settings.fps_cap == 0)
                     || (widget.id == FPS_CAP_30 && self.settings.fps_cap == 30)
                     || (widget.id == FPS_CAP_60 && self.settings.fps_cap == 60)
-                    || (widget.id == FPS_CAP_120 && self.settings.fps_cap == 120);
+                    || (widget.id == FPS_CAP_120 && self.settings.fps_cap == 120)
+                    || (widget.id == TRANSITION_OFF && self.settings.behavior.transition_ms == 0)
+                    || (widget.id == TRANSITION_300 && self.settings.behavior.transition_ms == 300)
+                    || (widget.id == TRANSITION_500
+                        && self.settings.behavior.transition_ms != 0
+                        && self.settings.behavior.transition_ms != 300
+                        && self.settings.behavior.transition_ms != 1000)
+                    || (widget.id == TRANSITION_1000
+                        && self.settings.behavior.transition_ms == 1000)
+                    || (widget.id == BTN_RADIAL_TRIGGER && self.recording_radial_trigger)
+                    || (widget.id == BTN_RADIAL_MODE_BASE && self.radial.launch_mode == "hover-instant")
+                    || (widget.id == BTN_RADIAL_MODE_BASE + 1
+                        && self.radial.launch_mode == "hover-dwell")
+                    || (widget.id == BTN_RADIAL_MODE_BASE + 2 && self.radial.launch_mode == "click")
+                    || (widget.id == BTN_DESKTOP_TAB_TB && self.desktop_tab == DESKTOP_TAB_TASKBAR)
+                    || (widget.id == BTN_DESKTOP_TAB_STATS && self.desktop_tab == DESKTOP_TAB_STATS)
+                    || (widget.id == BTN_DESKTOP_TAB_SM && self.desktop_tab == DESKTOP_TAB_START_MENU)
+                    || REFRESH_RATES
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &(ms, _))| {
+                            widget.id == BTN_HUD_RATE_BASE + i as i32
+                                && self.taskbar_hud.refresh_ms == ms
+                        })
+                    || UI_TASKBAR_STYLES
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &(style_id, _))| {
+                            widget.id == BTN_TB_STYLE_BASE + i as i32
+                                && self.taskbar.style == style_id
+                        })
+                    || START_MENU_THEMES
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &(style_id, _))| {
+                            widget.id == BTN_SM_STYLE_BASE + i as i32
+                                && self.start_menu.style == style_id
+                        })
+                    || START_MENU_SIZES
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &(size_id, _))| {
+                            widget.id == BTN_SM_SIZE_BASE + i as i32
+                                && self.start_menu.size == size_id
+                        })
+                    || (widget.id == BTN_WGT_LOCK_ALL && self.widgets.global_locked)
+                    || (widget.id == BTN_WGT_CAT_ALL && self.wgt_category_filter == -1)
+                    || (0..WGT_CATEGORIES.len() as i32)
+                        .any(|i| widget.id == BTN_WGT_CAT_BASE + i && self.wgt_category_filter == i)
+                    || self
+                        .selected_widget_index()
+                        .and_then(|idx| self.widgets.widgets.get(idx))
+                        .is_some_and(|w| {
+                            (0..WGT_UI_SURFACES.len() as i32).any(|i| {
+                                widget.id == BTN_WGT_SURF_BASE + i
+                                    && w.surface == WGT_UI_SURFACES[i as usize].0
+                            }) || (0..WIDGET_ACCENT_PRESETS.len() as i32).any(|i| {
+                                widget.id == BTN_WGT_ACCENT_BASE + i
+                                    && w.accent_rgb == WIDGET_ACCENT_PRESETS[i as usize].1
+                            })
+                        });
                 if let Some(index) = self.selected_library() {
                     if widget.id == FAVORITE_BUTTON || widget.id == PIN_BUTTON {
                         component.selected = flag(
@@ -2728,7 +4494,10 @@ impl App {
                         );
                     }
                 }
-                component.primary = widget.id == APPLY || widget.id == PLAYLIST_START;
+                component.primary =
+                    widget.id == APPLY
+                        || widget.id == PLAYLIST_START
+                        || (widget.id == BTN_RADIAL_TRIGGER && self.recording_radial_trigger);
                 render::button(&mut self.canvas, rect, &component);
             }
         }
@@ -2745,7 +4514,7 @@ impl App {
             let _ = GetClientRect(self.window, &mut bounds);
         }
         let began = self.canvas.begin(dc, bounds, self.dpi);
-        if began {
+        let paint_ok = if began {
             let scene = self.scene.clone();
             let view = self.view();
             render::shell(&mut self.canvas, &scene, &view);
@@ -2840,15 +4609,38 @@ impl App {
                     self.canvas.unclip();
                 }
             }
-            self.canvas.end();
+            if self.update_modal_open {
+                if let Some(info) = &self.available_update {
+                    render::update_modal(
+                        &mut self.canvas,
+                        self.scene.width,
+                        self.scene.height,
+                        info,
+                        self.update_modal_hover,
+                        self.update_modal_pressed,
+                    );
+                }
+            }
+            let ended = self.canvas.end();
+            if ended {
+                self.paint_retries = 0;
+            }
+            ended
         } else {
             unsafe {
                 let _ = FillRect(dc, &bounds, HBRUSH::default());
             }
-        }
+            true
+        };
         if supplied.is_none() {
             unsafe {
                 let _ = EndPaint(self.window, &paint);
+            }
+        }
+        if !paint_ok && self.paint_retries < 2 && supplied.is_none() && !self.window.0.is_null() {
+            self.paint_retries = self.paint_retries.saturating_add(1);
+            unsafe {
+                let _ = InvalidateRect(Some(self.window), None, false);
             }
         }
     }
@@ -2945,11 +4737,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 let _ = PostMessageW(Some(hwnd), message, w, l);
             }
         }
-        if LAYOUT_PENDING.load(Ordering::Acquire) {
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), LAYOUT_MESSAGE, WPARAM(0), LPARAM(0));
-            }
-        }
         if PAINT_DEFERRED.swap(false, Ordering::AcqRel) {
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2997,14 +4784,14 @@ pub fn run(args: &[String]) -> Result<i32> {
             .and_then(|position| args.get(position + 1))
             .and_then(|value| value.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 2);
+            .clamp(0, 4);
         let tab = args
             .iter()
             .position(|value| value == "--tab")
             .and_then(|position| args.get(position + 1))
             .and_then(|value| value.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 1);
+            .clamp(0, 2);
         let size = args
             .iter()
             .position(|value| value == "--size")
@@ -3068,16 +4855,14 @@ impl App {
                     bottom: self.px(660),
                 };
                 let style = unsafe { GetWindowLongPtrW(self.window, GWL_STYLE) } as u32;
-                let ok = unsafe {
-                    AdjustWindowRectExForDpi(
-                        &mut bounds,
-                        WINDOW_STYLE(style),
-                        false,
-                        WINDOW_EX_STYLE(0),
-                        self.dpi.max(96),
-                    )
-                };
-                if ok.is_ok() {
+                let ok = adjust_window_rect_ex_for_dpi(
+                    &mut bounds,
+                    WINDOW_STYLE(style),
+                    false,
+                    WINDOW_EX_STYLE(0),
+                    self.dpi.max(96),
+                );
+                if ok {
                     limits.ptMinTrackSize.x = bounds.right - bounds.left;
                     limits.ptMinTrackSize.y = bounds.bottom - bounds.top;
                 } else {
@@ -3088,14 +4873,9 @@ impl App {
             }
             WM_SIZE => {
                 if w.0 as u32 == SIZE_MINIMIZED {
-                    self.library_bitmaps.clear();
-                    self.preview_bitmap = None;
-                    self.thumbnail = None;
-                    self.preview_path.clear();
-                    self.still_dirty = true;
-                    let brand_id = self.brand.as_ref().map(|still| still.id);
-                    self.canvas.prune_images(|id| brand_id == Some(id));
+                    self.on_minimized();
                 } else {
+                    self.minimized = false;
                     self.place();
                     if self.initialized && self.still_dirty && !self.busy {
                         self.job("preview-still", false);
@@ -3109,9 +4889,19 @@ impl App {
             }
             LAYOUT_MESSAGE => {
                 LAYOUT_PENDING.store(false, Ordering::Release);
-                self.dpi = unsafe { GetDpiForWindow(self.window) };
+                if unsafe { IsIconic(self.window).as_bool() } {
+                    if !self.minimized {
+                        self.on_minimized();
+                    }
+                    return LRESULT(0);
+                }
+                self.minimized = false;
+                self.dpi = dpi_for_window(self.window);
                 self.place();
                 self.repaint();
+                if self.initialized && self.still_dirty && !self.busy {
+                    self.job("preview-still", false);
+                }
                 LRESULT(0)
             }
             WM_DPICHANGED => {
@@ -3162,35 +4952,117 @@ impl App {
             WM_MOUSELEAVE => {
                 self.hovered = 0;
                 self.hovered_item = -1;
+                self.update_modal_hover = 0;
                 self.repaint();
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                 let x = lo_word(l) as f32 * 96.0 / self.dpi as f32;
                 let y = hi_word(l) as f32 * 96.0 / self.dpi as f32;
+                if message == WM_LBUTTONDOWN && self.recording_radial_trigger {
+                    let (ctrl, alt, shift, win) = self.current_modifiers();
+                    if ctrl || alt || shift || win {
+                        self.handle_radial_record_mouse(MouseTriggerButton::Left);
+                        return LRESULT(0);
+                    }
+                    if self.hit(x, y) != BTN_RADIAL_TRIGGER {
+                        self.stop_radial_recording(true);
+                    }
+                }
                 self.pointer(message, x, y);
+                if message == WM_LBUTTONUP
+                    && (self.tb_pending
+                        || self.sm_pending
+                        || self.radial_pending
+                        || self.widgets_pending)
+                {
+                    self.flush_desktop_debounce();
+                }
                 LRESULT(0)
+            }
+            WM_MBUTTONDOWN => {
+                if self.recording_radial_trigger {
+                    self.handle_radial_record_mouse(MouseTriggerButton::Middle);
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, message, w, l) }
+                }
+            }
+            WM_RBUTTONDOWN => {
+                if self.recording_radial_trigger {
+                    self.handle_radial_record_mouse(MouseTriggerButton::Right);
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, message, w, l) }
+                }
+            }
+            WM_XBUTTONDOWN => {
+                if self.recording_radial_trigger {
+                    let xbutton = ((w.0 >> 16) & 0xFFFF) as u16;
+                    if let Some(btn) = match xbutton {
+                        1 => Some(MouseTriggerButton::X1),
+                        2 => Some(MouseTriggerButton::X2),
+                        _ => None,
+                    } {
+                        self.handle_radial_record_mouse(btn);
+                    }
+                    LRESULT(1)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, message, w, l) }
+                }
             }
             WM_CAPTURECHANGED => {
                 self.pressed = 0;
                 self.drag_pane = 0;
+                if self.tb_pending
+                    || self.sm_pending
+                    || self.radial_pending
+                    || self.widgets_pending
+                {
+                    self.flush_desktop_debounce();
+                }
                 self.repaint();
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                self.key(w.0 as u32);
+                if self.recording_radial_trigger {
+                    self.handle_radial_record_key(w.0 as u32);
+                } else {
+                    self.key(w.0 as u32);
+                }
                 LRESULT(0)
+            }
+            WM_SYSKEYDOWN => {
+                if self.recording_radial_trigger {
+                    self.handle_radial_record_key(w.0 as u32);
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, message, w, l) }
+                }
             }
             WM_CHAR => {
-                self.character(w.0 as u16);
+                if !self.recording_radial_trigger {
+                    self.character(w.0 as u16);
+                }
                 LRESULT(0)
             }
-            WM_SETFOCUS | WM_KILLFOCUS => {
+            WM_SETFOCUS => {
+                self.repaint();
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                if self.recording_radial_trigger {
+                    self.stop_radial_recording(true);
+                }
                 self.repaint();
                 LRESULT(0)
             }
             WM_ACTIVATE => {
-                if (w.0 as u32) & 0xFFFF != WA_INACTIVE && self.initialized {
+                if (w.0 as u32) & 0xFFFF == WA_INACTIVE {
+                    if self.recording_radial_trigger {
+                        self.stop_radial_recording(true);
+                    }
+                } else if self.initialized {
                     self.job("status", false);
                 }
                 LRESULT(0)
@@ -3215,19 +5087,26 @@ impl App {
                         self.save();
                         self.job("live", false);
                     }
+                } else if w.0 == TIMER_DESKTOP_DEBOUNCE {
+                    self.flush_desktop_debounce();
                 } else if w.0 == TIMER_UPDATE_GLOW {
-                    if let Some(widget) = self.controls.get(&UPDATE_BUTTON) {
-                        if widget.visible {
-                            let s = self.dpi as f32 / 96.0;
-                            let r = widget.rect;
-                            let dirty = RECT {
-                                left: ((r.x - 22.0) * s).floor() as i32,
-                                top: ((r.y - 14.0) * s).floor() as i32,
-                                right: ((r.right() + 22.0) * s).ceil() as i32,
-                                bottom: ((r.bottom() + 14.0) * s).ceil() as i32,
-                            };
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
+                    let window_visible = unsafe {
+                        !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
+                    };
+                    if window_visible && !self.update_modal_open {
+                        if let Some(widget) = self.controls.get(&UPDATE_BUTTON) {
+                            if widget.visible {
+                                let s = self.dpi as f32 / 96.0;
+                                let r = widget.rect;
+                                let dirty = RECT {
+                                    left: ((r.x - 22.0) * s).floor() as i32,
+                                    top: ((r.y - 14.0) * s).floor() as i32,
+                                    right: ((r.right() + 22.0) * s).ceil() as i32,
+                                    bottom: ((r.bottom() + 14.0) * s).ceil() as i32,
+                                };
+                                unsafe {
+                                    let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
+                                }
                             }
                         }
                     }
@@ -3257,16 +5136,40 @@ impl App {
                 LRESULT(0)
             }
             UI_REFRESH_MESSAGE => {
-                self.job("status", false);
+                let throttled = self
+                    .last_ui_refresh_poll
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                if self.busy {
+                    self.queued_status = true;
+                } else if throttled {
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), 3, 250, None);
+                    }
+                } else {
+                    self.job("status", false);
+                }
                 LRESULT(0)
             }
             PROGRESS_MESSAGE => {
-                if self.busy && self.active_job == "convert" && w.0 as u32 == self.conversion_serial
+                if self.busy
+                    && matches!(self.active_job.as_str(), "convert" | "apply" | "apply-playlist")
+                    && w.0 as u32 == self.conversion_serial
                 {
-                    self.set(
-                        OPTIMIZATION_INFO,
-                        &format!("Offline conversion / {}% · original untouched", l.0),
-                    );
+                    if self.active_job == "convert" {
+                        self.set(
+                            OPTIMIZATION_INFO,
+                            &format!("Offline conversion / {}% · original untouched", l.0),
+                        );
+                    } else {
+                        self.set(
+                            OPTIMIZATION_INFO,
+                            &format!("Efficient optimization · {}%", l.0),
+                        );
+                        self.set(
+                            STATUS_DETAIL,
+                            &format!("Optimizing video in efficient mode ({}%)…", l.0),
+                        );
+                    }
                 }
                 LRESULT(0)
             }
@@ -3275,11 +5178,16 @@ impl App {
                     let _ = KillTimer(Some(hwnd), 2);
                     let _ = KillTimer(Some(hwnd), 3);
                     let _ = KillTimer(Some(hwnd), TIMER_UPDATE_GLOW);
+                    let _ = KillTimer(Some(hwnd), TIMER_DESKTOP_DEBOUNCE);
                 }
                 if self.live_pending {
                     self.live_pending = false;
                     self.save();
                     self.job("live", false);
+                }
+                self.flush_desktop_debounce();
+                if self.recording_radial_trigger {
+                    self.stop_radial_recording(true);
                 }
                 self.closing = true;
                 self.cancel.store(true, Ordering::Relaxed);
@@ -3372,6 +5280,19 @@ impl App {
                 }
             }
             PAUSE_APPS_EDIT => self.commit_pause_apps(),
+            EDT_WGT_PARAM => {
+                if let Some(idx) = self.selected_widget_index() {
+                    self.wgt_inspect_catalog = false;
+                    self.widgets.widgets[idx].param = widget.text.trim().to_string();
+                    self.wgt_loaded_uid.clear();
+                    self.save_widgets();
+                    self.set_controls();
+                    self.enabled();
+                    if self.widgets.any_active() {
+                        self.job("widgets-config", false);
+                    }
+                }
+            }
             PLAYLIST_NAME => {}
             _ => {}
         }
@@ -3492,8 +5413,8 @@ impl App {
         let selected = self
             .control(PRESET_COMBO)
             .map(|widget| widget.selected)
-            .unwrap_or(3);
-        if selected < 3 {
+            .unwrap_or(4);
+        if (0..4).contains(&selected) {
             let visual = self.settings.visual;
             let rate = self.settings.rate_milli;
             let fps_cap = self.settings.fps_cap;
@@ -3504,6 +5425,7 @@ impl App {
             let hk_next = self.settings.behavior.hotkey_next.clone();
             let hk_prev = self.settings.behavior.hotkey_prev.clone();
             let pause_apps = self.settings.behavior.pause_apps.clone();
+            let transition_ms = self.settings.behavior.transition_ms;
             let auto_mode = self.settings.behavior.auto_switch_mode.clone();
             let day_path = self.settings.behavior.day_path.clone();
             let day_poster = self.settings.behavior.day_poster.clone();
@@ -3511,12 +5433,11 @@ impl App {
             let night_poster = self.settings.behavior.night_poster.clone();
             let day_hour = self.settings.behavior.day_hour;
             let night_hour = self.settings.behavior.night_hour;
-            let name = if selected == 0 {
-                "efficiency"
-            } else if selected == 1 {
-                "balanced"
-            } else {
-                "always"
+            let name = match selected {
+                0 => "balanced",
+                1 => "efficiency",
+                2 => "quality",
+                _ => "always",
             };
             if let Ok(mut preset) = performance_preset(name) {
                 preset.visual = visual;
@@ -3529,6 +5450,7 @@ impl App {
                 preset.behavior.hotkey_next = hk_next;
                 preset.behavior.hotkey_prev = hk_prev;
                 preset.behavior.pause_apps = pause_apps;
+                preset.behavior.transition_ms = transition_ms;
                 preset.behavior.auto_switch_mode = auto_mode;
                 preset.behavior.day_path = day_path;
                 preset.behavior.day_poster = day_poster;
@@ -3551,6 +5473,68 @@ impl App {
             self.live_settings();
             return;
         }
+        if id == SLD_TB_OPACITY || id == SLD_TB_RADIUS {
+            self.taskbar.tint_rgb = 0;
+            self.taskbar.use_accent_color = false;
+            self.taskbar.start_menu_style = "same".into();
+            if let Some(widget) = self.control(SLD_TB_OPACITY) {
+                self.taskbar.opacity = widget.value.clamp(0, 100) as u8;
+            }
+            if let Some(widget) = self.control(SLD_TB_RADIUS) {
+                self.taskbar.corner_radius = widget.value.clamp(0, 24) as u16;
+            }
+            self.set_controls();
+            self.tb_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 60, None);
+            }
+            return;
+        }
+        if id == SLD_SM_OPACITY || id == SLD_SM_RADIUS {
+            if let Some(widget) = self.control(SLD_SM_OPACITY) {
+                self.start_menu.opacity = widget.value.clamp(0, 100) as u8;
+            }
+            if let Some(widget) = self.control(SLD_SM_RADIUS) {
+                self.start_menu.corner_radius = widget.value.clamp(0, 28) as u16;
+            }
+            self.set_controls();
+            self.sm_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 60, None);
+            }
+            return;
+        }
+        if id == SLD_RADIAL_RADIUS || id == SLD_RADIAL_DWELL {
+            if let Some(widget) = self.control(SLD_RADIAL_RADIUS) {
+                self.radial.radius_dip = widget.value.clamp(105, 190) as u16;
+            }
+            if let Some(widget) = self.control(SLD_RADIAL_DWELL) {
+                self.radial.dwell_ms = widget.value.clamp(80, 600) as u16;
+            }
+            self.set_controls();
+            self.radial_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 60, None);
+            }
+            return;
+        }
+        if id == SLD_WGT_SCALE || id == SLD_WGT_OPACITY {
+            if let Some(idx) = self.selected_widget_index() {
+                self.wgt_inspect_catalog = false;
+                if let Some(widget) = self.control(SLD_WGT_SCALE) {
+                    self.widgets.widgets[idx].scale_pct = widget.value.clamp(70, 180) as u16;
+                }
+                if let Some(widget) = self.control(SLD_WGT_OPACITY) {
+                    self.widgets.widgets[idx].opacity_pct = widget.value.clamp(0, 100) as u8;
+                }
+                self.set_controls();
+                self.widgets_pending = true;
+                unsafe {
+                    let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 60, None);
+                }
+            }
+            return;
+        }
         if id == VISUAL_RESET {
             self.settings.visual.values = [0; 5];
             self.set_controls();
@@ -3563,7 +5547,23 @@ impl App {
             }
             return;
         }
-        if id == PLAYLIST_ITEMS {
+        if id == PLAYLIST_ITEMS || id == RADIAL_ITEMS_LIST {
+            self.enabled();
+            return;
+        }
+        if id == LST_WGT_CATALOG {
+            if notification == LBN_DBLCLK {
+                self.add_selected_catalog_widget();
+            } else {
+                self.wgt_inspect_catalog = true;
+                self.set_controls();
+                self.enabled();
+            }
+            return;
+        }
+        if id == LST_WGT_ACTIVE {
+            self.wgt_inspect_catalog = false;
+            self.set_controls();
             self.enabled();
             return;
         }
@@ -3619,14 +5619,16 @@ impl App {
                 SORT_COMBO => self.refresh_library(),
                 PLAYLIST_COMBO => self.refresh_playlist(),
                 PRESET_COMBO => {
-                    if index < 3 {
+                    if (0..4).contains(&index) {
                         self.sync_preset_values();
                         self.set_controls();
                         self.save();
-                        if index == 0 {
+                        if index == 1 {
                             let copy = text(&self.preview, "prepared_path", "");
                             if let Some(prepared) = self.library.find(&copy) {
-                                if number(&self.library.entries[prepared], "fps") == 30.0
+                                let fps = number(&self.library.entries[prepared], "fps");
+                                if fps > 0.0
+                                    && fps <= 30.0
                                     && self.library.fresh(&self.library.entries[prepared])
                                 {
                                     self.select_library(prepared, false);
@@ -3639,7 +5641,7 @@ impl App {
                 FULLSCREEN_COMBO | FOCUS_COMBO | COVERED_COMBO | POWER_COMBO => {
                     self.read_controls(true);
                     if let Some(widget) = self.control_mut(PRESET_COMBO) {
-                        widget.selected = 3;
+                        widget.selected = 4;
                     }
                     self.job("settings", false);
                 }
@@ -3680,19 +5682,126 @@ impl App {
                         self.job("settings", false);
                     }
                 }
+                CMB_RADIAL_ANIM => {
+                    self.radial.anim_speed = match index {
+                        0 => "instant",
+                        2 => "smooth",
+                        3 => "cinematic",
+                        _ => "snappy",
+                    }
+                    .into();
+                    self.save_radial();
+                    self.set_controls();
+                    self.job("radial-config", false);
+                }
+                CMB_HUD_CPU_UNIT => {
+                    if let Some(&(u, _)) = CPU_UNITS.get(index as usize) {
+                        self.taskbar_hud.cpu_unit = u.into();
+                        self.save_taskbar_hud();
+                        self.set_controls();
+                        self.job("taskbar-hud-config", false);
+                    }
+                }
+                CMB_HUD_RAM_UNIT => {
+                    if let Some(&(u, _)) = RAM_UNITS.get(index as usize) {
+                        self.taskbar_hud.ram_unit = u.into();
+                        self.save_taskbar_hud();
+                        self.set_controls();
+                        self.job("taskbar-hud-config", false);
+                    }
+                }
+                CMB_HUD_GPU_UNIT => {
+                    if let Some(&(u, _)) = GPU_UNITS.get(index as usize) {
+                        self.taskbar_hud.gpu_unit = u.into();
+                        self.save_taskbar_hud();
+                        self.set_controls();
+                        self.job("taskbar-hud-config", false);
+                    }
+                }
+                CMB_HUD_NET_UNIT => {
+                    if let Some(&(u, _)) = NET_UNITS.get(index as usize) {
+                        self.taskbar_hud.net_unit = u.into();
+                        self.save_taskbar_hud();
+                        self.set_controls();
+                        self.job("taskbar-hud-config", false);
+                    }
+                }
+                CMB_HUD_SSD_UNIT => {
+                    if let Some(&(u, _)) = SSD_UNITS.get(index as usize) {
+                        self.taskbar_hud.ssd_unit = u.into();
+                        self.save_taskbar_hud();
+                        self.set_controls();
+                        self.job("taskbar-hud-config", false);
+                    }
+                }
+                CMB_WGT_TEXT_MODE => {
+                    if let Some(&(mode, _)) = WIDGET_TEXT_MODES.get(index as usize) {
+                        if let Some(idx) = self.selected_widget_index() {
+                            self.wgt_inspect_catalog = false;
+                            self.widgets.widgets[idx].text_mode = mode.into();
+                            self.save_widgets();
+                            self.set_controls();
+                            if self.widgets.any_active() {
+                                self.job("widgets-config", false);
+                            }
+                        }
+                    }
+                }
+                CMB_WGT_SNAP if index > 0 => {
+                    if let Some(&(preset, _)) = WIDGET_SNAP_PRESETS.get(index as usize) {
+                        if let Some(idx) = self.selected_widget_index() {
+                            self.wgt_inspect_catalog = false;
+                            let (wl, wt, ww, wh) = self.primary_work_area_dip();
+                            let (sw, sh) = self.widgets.widgets[idx].scaled_size();
+                            let (nx, ny) = snap_position(
+                                preset,
+                                i32::from(sw),
+                                i32::from(sh),
+                                wl,
+                                wt,
+                                ww,
+                                wh,
+                            );
+                            self.widgets.widgets[idx].x = nx;
+                            self.widgets.widgets[idx].y = ny;
+                            self.save_widgets();
+                            self.set_controls();
+                            if self.widgets.any_active() {
+                                self.job("widgets-config", false);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             self.repaint();
             return;
         }
         if notification == BN_CLICKED || notification == 0 {
-            if (TAB_WALLPAPER..=TAB_TOOLS).contains(&id) {
+            if (TAB_WALLPAPER..=TAB_WIDGETS).contains(&id) {
+                if self.recording_radial_trigger {
+                    self.stop_radial_recording(true);
+                }
                 self.page = id - TAB_WALLPAPER;
                 self.place();
+                if self.page == layout::PAGE_PREFERENCES && !self.busy {
+                    self.job("startup-query", false);
+                }
                 return;
             }
             if id == INSPECTOR_PLAYBACK || id == INSPECTOR_ADJUST {
                 self.inspector_tab = id - INSPECTOR_PLAYBACK;
+                self.place();
+                return;
+            }
+            if id == BTN_DESKTOP_TAB_TB || id == BTN_DESKTOP_TAB_STATS || id == BTN_DESKTOP_TAB_SM {
+                self.desktop_tab = if id == BTN_DESKTOP_TAB_SM {
+                    DESKTOP_TAB_START_MENU
+                } else if id == BTN_DESKTOP_TAB_STATS {
+                    DESKTOP_TAB_STATS
+                } else {
+                    DESKTOP_TAB_TASKBAR
+                };
                 self.place();
                 return;
             }
@@ -3757,6 +5866,38 @@ impl App {
     }
 
     fn pointer(&mut self, message: u32, x: f32, y: f32) {
+        if self.update_modal_open {
+            let hit = render::update_modal_hit(x, y, self.scene.width, self.scene.height);
+            if message == WM_MOUSEMOVE {
+                let hover = hit.max(0);
+                if self.update_modal_hover != hover {
+                    self.update_modal_hover = hover;
+                    self.repaint();
+                }
+            } else if message == WM_LBUTTONDOWN {
+                if hit == -1 {
+                    self.update_modal_open = false;
+                    self.update_modal_hover = 0;
+                    self.update_modal_pressed = 0;
+                } else {
+                    self.update_modal_pressed = hit;
+                }
+                self.repaint();
+            } else if message == WM_LBUTTONUP {
+                let pressed = std::mem::take(&mut self.update_modal_pressed);
+                if pressed != 0 && pressed == hit {
+                    if pressed == 1 {
+                        if let Some(info) = self.available_update.clone() {
+                            self.open_external(&info.url);
+                        }
+                    }
+                    self.update_modal_open = false;
+                    self.update_modal_hover = 0;
+                }
+                self.repaint();
+            }
+            return;
+        }
         if message == WM_MOUSEMOVE {
             if self.popup != 0 && self.popup_rect.contains(x, y) {
                 if let Some(widget) = self.control(self.popup) {
@@ -3771,14 +5912,15 @@ impl App {
             }
             let id = self.hit(x, y);
             let mut row = -1;
-            if id == LIBRARY_LIST || id == PLAYLIST_ITEMS {
+            if id == LIBRARY_LIST
+                || id == PLAYLIST_ITEMS
+                || id == RADIAL_ITEMS_LIST
+                || id == LST_WGT_CATALOG
+                || id == LST_WGT_ACTIVE
+            {
                 if let Some(widget) = self.control(id) {
                     let rect = self.screen_rect(widget);
-                    let row_height = if id == LIBRARY_LIST {
-                        LIBRARY_ROW_HEIGHT
-                    } else {
-                        PLAYLIST_ROW_HEIGHT
-                    };
+                    let row_height = list_row_height(id);
                     let candidate = widget.top + ((y - rect.y) / row_height) as i32;
                     if candidate >= 0 && candidate < widget.items.len() as i32 {
                         row = candidate;
@@ -3916,11 +6058,7 @@ impl App {
             }
             if widget.kind == Kind::List {
                 let rect = self.screen_rect(&widget);
-                let row_height = if id == LIBRARY_LIST {
-                    LIBRARY_ROW_HEIGHT
-                } else {
-                    PLAYLIST_ROW_HEIGHT
-                };
+                let row_height = list_row_height(id);
                 let row = widget.top + ((y - rect.y) / row_height) as i32;
                 if row >= 0 && row < widget.items.len() as i32 {
                     if let Some(list) = self.control_mut(id) {
@@ -3962,12 +6100,34 @@ impl App {
             self.repaint();
             return;
         }
-        if message == WM_LBUTTONDBLCLK && self.hit(x, y) == LIBRARY_LIST {
-            self.activate(LIBRARY_LIST, LBN_DBLCLK);
+        if message == WM_LBUTTONDBLCLK {
+            let hit_id = self.hit(x, y);
+            if hit_id == LIBRARY_LIST {
+                self.activate(LIBRARY_LIST, LBN_DBLCLK);
+            } else if hit_id == LST_WGT_CATALOG {
+                self.activate(LST_WGT_CATALOG, LBN_DBLCLK);
+            }
         }
     }
 
     fn key(&mut self, key: u32) {
+        if self.update_modal_open {
+            if key == VK_ESCAPE.0 as u32 {
+                self.update_modal_open = false;
+                self.update_modal_hover = 0;
+                self.update_modal_pressed = 0;
+                self.repaint();
+            } else if key == VK_RETURN.0 as u32 {
+                if let Some(info) = self.available_update.clone() {
+                    self.open_external(&info.url);
+                }
+                self.update_modal_open = false;
+                self.update_modal_hover = 0;
+                self.update_modal_pressed = 0;
+                self.repaint();
+            }
+            return;
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         if key == VK_ESCAPE.0 as u32 {
             if self.popup != 0 {
@@ -4106,13 +6266,7 @@ impl App {
             if let Some(list) = self.control_mut(widget.id) {
                 list.selected = (list.selected + if key == VK_UP.0 as u32 { -1 } else { 1 })
                     .clamp(0, (list.items.len() as i32 - 1).max(0));
-                let rows = ((list.rect.h
-                    / if widget.id == LIBRARY_LIST {
-                        LIBRARY_ROW_HEIGHT
-                    } else {
-                        PLAYLIST_ROW_HEIGHT
-                    }) as i32)
-                    .max(1);
+                let rows = ((list.rect.h / list_row_height(widget.id)) as i32).max(1);
                 if list.selected < list.top {
                     list.top = list.selected;
                 }
@@ -4215,6 +6369,9 @@ impl App {
     }
 
     fn wheel(&mut self, w: WPARAM, l: LPARAM) {
+        if self.update_modal_open {
+            return;
+        }
         let mut point = POINT {
             x: lo_word(l),
             y: hi_word(l),
@@ -4238,13 +6395,7 @@ impl App {
         let id = self.hit(x, y);
         if let Some(widget) = self.control(id) {
             if widget.kind == Kind::List {
-                let rows = ((widget.rect.h
-                    / if id == LIBRARY_LIST {
-                        LIBRARY_ROW_HEIGHT
-                    } else {
-                        PLAYLIST_ROW_HEIGHT
-                    }) as i32)
-                    .max(1);
+                let rows = ((widget.rect.h / list_row_height(id)) as i32).max(1);
                 let top = (widget.top - delta).clamp(0, (widget.items.len() as i32 - rows).max(0));
                 if let Some(list) = self.control_mut(id) {
                     list.top = top;
@@ -4252,6 +6403,8 @@ impl App {
                 if id == LIBRARY_LIST {
                     self.still_dirty = true;
                     self.job("status", false);
+                } else if id == LST_WGT_CATALOG || id == LST_WGT_ACTIVE {
+                    self.ensure_wgt_previews();
                 }
                 self.repaint();
                 return;
@@ -4336,6 +6489,96 @@ impl App {
         }
     }
 
+    fn current_modifiers(&self) -> (bool, bool, bool, bool) {
+        unsafe {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0
+                || GetKeyState(VK_LCONTROL.0 as i32) < 0
+                || GetKeyState(VK_RCONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0
+                || GetKeyState(VK_LMENU.0 as i32) < 0
+                || GetKeyState(VK_RMENU.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0
+                || GetKeyState(VK_LSHIFT.0 as i32) < 0
+                || GetKeyState(VK_RSHIFT.0 as i32) < 0;
+            let win = GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0;
+            (ctrl, alt, shift, win)
+        }
+    }
+
+    fn stop_radial_recording(&mut self, notify_runtime: bool) {
+        if !self.recording_radial_trigger {
+            return;
+        }
+        self.recording_radial_trigger = false;
+        self.set_controls();
+        self.repaint();
+        if notify_runtime {
+            self.job("radial-capture-off", false);
+        }
+    }
+
+    fn commit_radial_trigger(&mut self, binding: TriggerBinding) {
+        self.recording_radial_trigger = false;
+        self.radial.hotkey = binding.canonical();
+        self.save_radial();
+        self.set_controls();
+        self.enabled();
+        self.repaint();
+        self.job("radial-config-commit", false);
+    }
+
+    fn handle_radial_record_key(&mut self, vk: u32) {
+        if vk == VK_ESCAPE.0 as u32 {
+            self.stop_radial_recording(true);
+            return;
+        }
+        let is_modifier_only = [
+            VK_SHIFT.0,
+            VK_LSHIFT.0,
+            VK_RSHIFT.0,
+            VK_CONTROL.0,
+            VK_LCONTROL.0,
+            VK_RCONTROL.0,
+            VK_MENU.0,
+            VK_LMENU.0,
+            VK_RMENU.0,
+            VK_LWIN.0,
+            VK_RWIN.0,
+        ]
+        .iter()
+        .any(|&m| u32::from(m) == vk);
+        if is_modifier_only {
+            self.set(
+                LBL_RADIAL_TIP,
+                "Hold modifiers + press a key or mouse button (Esc cancels)",
+            );
+            return;
+        }
+        let (ctrl, alt, shift, win) = self.current_modifiers();
+        if let Some(binding) = TriggerBinding::from_vk(ctrl, alt, shift, win, vk) {
+            self.commit_radial_trigger(binding);
+        } else {
+            self.set(
+                LBL_RADIAL_TIP,
+                "Add Ctrl/Alt/Shift/Win for letters, or press F1-F24 / Mouse4 / Middle click",
+            );
+            self.repaint();
+        }
+    }
+
+    fn handle_radial_record_mouse(&mut self, button: MouseTriggerButton) {
+        let (ctrl, alt, shift, win) = self.current_modifiers();
+        if let Some(binding) = TriggerBinding::from_mouse(ctrl, alt, shift, win, button) {
+            self.commit_radial_trigger(binding);
+        } else {
+            self.set(
+                LBL_RADIAL_TIP,
+                "Hold Ctrl/Alt/Shift/Win for Left/Right click, or press Middle / Mouse4 / Mouse5",
+            );
+            self.repaint();
+        }
+    }
+
     fn product_action(&mut self, id: i32, _notification: u32) -> bool {
         if (FIT_FILL..=FIT_STRETCH).contains(&id) || id == FIT_CENTER {
             self.fit = match id {
@@ -4358,6 +6601,20 @@ impl App {
                 FPS_CAP_60 => 60,
                 FPS_CAP_120 => 120,
                 _ => 0,
+            };
+            self.save();
+            if self.running {
+                self.job("settings", false);
+            }
+            self.repaint();
+            return true;
+        }
+        if (TRANSITION_OFF..=TRANSITION_1000).contains(&id) {
+            self.settings.behavior.transition_ms = match id {
+                TRANSITION_OFF => 0,
+                TRANSITION_300 => 300,
+                TRANSITION_1000 => 1000,
+                _ => 500,
             };
             self.save();
             if self.running {
@@ -4410,8 +6667,666 @@ impl App {
             return true;
         }
         if id == UPDATE_BUTTON {
-            if let Some(info) = self.available_update.clone() {
-                self.open_external(&info.url);
+            if self.available_update.is_some() {
+                self.popup = 0;
+                self.update_modal_open = true;
+                self.update_modal_hover = 0;
+                self.update_modal_pressed = 0;
+            }
+            return true;
+        }
+        if id == SUPPORT_BUTTON {
+            self.open_external(SUPPORT_LINK.url);
+            return true;
+        }
+        if id == WHEEL_BUTTON || id == BTN_RADIAL_OPEN {
+            self.save_radial();
+            self.job("radial-toggle", false);
+            return true;
+        }
+        if id == CHK_TB_ENABLED {
+            self.taskbar.enabled = !self.taskbar.enabled;
+            self.taskbar.tint_rgb = 0;
+            self.taskbar.use_accent_color = false;
+            self.taskbar.start_menu_style = "same".into();
+            self.save_taskbar();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.taskbar.enabled {
+                    "taskbar-config"
+                } else {
+                    "taskbar-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_TB_RESTORE {
+            self.taskbar = TaskbarSettings {
+                enabled: false,
+                ..TaskbarSettings::default()
+            };
+            self.save_taskbar();
+            self.set_controls();
+            self.enabled();
+            self.job("taskbar-restore", false);
+            return true;
+        }
+        if (BTN_TB_STYLE_BASE..BTN_TB_STYLE_BASE + UI_TASKBAR_STYLES.len() as i32).contains(&id) {
+            let idx = (id - BTN_TB_STYLE_BASE) as usize;
+            if let Some(&(style_id, _)) = UI_TASKBAR_STYLES.get(idx) {
+                self.taskbar.style = style_id.into();
+                self.taskbar.opacity = 0;
+                self.taskbar.corner_radius = 0;
+                self.taskbar.tint_rgb = 0;
+                self.taskbar.use_accent_color = false;
+                self.taskbar.start_menu_style = "same".into();
+                self.save_taskbar();
+                self.set_controls();
+                self.enabled();
+                self.job("taskbar-config", false);
+            }
+            return true;
+        }
+        if matches!(id, CHK_TB_FLOATING | CHK_TB_HIDE_BORDER | CHK_TB_MAXIMIZED) {
+            self.taskbar.tint_rgb = 0;
+            self.taskbar.use_accent_color = false;
+            self.taskbar.start_menu_style = "same".into();
+            match id {
+                CHK_TB_FLOATING => self.taskbar.floating = !self.taskbar.floating,
+                CHK_TB_HIDE_BORDER => self.taskbar.hide_border = !self.taskbar.hide_border,
+                CHK_TB_MAXIMIZED => {
+                    self.taskbar.maximized_style = if self.taskbar.maximized_style == "same" {
+                        "opaque".into()
+                    } else {
+                        "same".into()
+                    };
+                }
+                _ => {}
+            }
+            self.save_taskbar();
+            self.set_controls();
+            self.enabled();
+            self.job("taskbar-config", false);
+            return true;
+        }
+        if id == CHK_SM_ENABLED {
+            self.start_menu.enabled = !self.start_menu.enabled;
+            self.save_start_menu();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.start_menu.enabled {
+                    "start-menu-config"
+                } else {
+                    "start-menu-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_SM_RESTORE {
+            self.start_menu = StartMenuSettings {
+                enabled: false,
+                ..StartMenuSettings::default()
+            };
+            self.save_start_menu();
+            self.set_controls();
+            self.enabled();
+            self.job("start-menu-restore", false);
+            return true;
+        }
+        if (BTN_SM_STYLE_BASE..BTN_SM_STYLE_BASE + START_MENU_THEMES.len() as i32).contains(&id) {
+            let idx = (id - BTN_SM_STYLE_BASE) as usize;
+            if let Some(&(style_id, _)) = START_MENU_THEMES.get(idx) {
+                self.start_menu.style = style_id.into();
+                self.start_menu.opacity = 0;
+                self.save_start_menu();
+                self.set_controls();
+                self.enabled();
+                self.job("start-menu-config", false);
+            }
+            return true;
+        }
+        if (BTN_SM_SIZE_BASE..BTN_SM_SIZE_BASE + START_MENU_SIZES.len() as i32).contains(&id) {
+            let idx = (id - BTN_SM_SIZE_BASE) as usize;
+            if let Some(&(size_id, _)) = START_MENU_SIZES.get(idx) {
+                self.start_menu.size = size_id.into();
+                self.save_start_menu();
+                self.set_controls();
+                self.enabled();
+                self.job("start-menu-config", false);
+            }
+            return true;
+        }
+        if matches!(
+            id,
+            CHK_SM_HIDE_REC | CHK_SM_HIDE_ALL | CHK_SM_HIDE_SEARCH | CHK_SM_HIDE_FOOTER
+        ) {
+            match id {
+                CHK_SM_HIDE_REC => {
+                    self.start_menu.hide_recommended = !self.start_menu.hide_recommended;
+                }
+                CHK_SM_HIDE_ALL => {
+                    self.start_menu.hide_all_apps = !self.start_menu.hide_all_apps;
+                }
+                CHK_SM_HIDE_SEARCH => {
+                    self.start_menu.hide_search = !self.start_menu.hide_search;
+                }
+                CHK_SM_HIDE_FOOTER => {
+                    self.start_menu.hide_footer = !self.start_menu.hide_footer;
+                }
+                _ => {}
+            }
+            self.save_start_menu();
+            self.set_controls();
+            self.enabled();
+            self.job("start-menu-config", false);
+            return true;
+        }
+        if id == CHK_HUD_ENABLED {
+            self.taskbar_hud.enabled = !self.taskbar_hud.enabled;
+            self.save_taskbar_hud();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.taskbar_hud.enabled {
+                    "taskbar-hud-config"
+                } else {
+                    "taskbar-hud-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_HUD_RESET {
+            self.taskbar_hud = TaskbarHudSettings::default();
+            self.save_taskbar_hud();
+            self.set_controls();
+            self.enabled();
+            self.job("taskbar-hud-config", false);
+            return true;
+        }
+        if matches!(
+            id,
+            CHK_HUD_CPU
+                | CHK_HUD_RAM
+                | CHK_HUD_GPU
+                | CHK_HUD_NET
+                | CHK_HUD_SSD
+                | CHK_HUD_COMPACT
+                | CHK_HUD_AVOID_WIDGETS
+        ) {
+            match id {
+                CHK_HUD_CPU => self.taskbar_hud.show_cpu = !self.taskbar_hud.show_cpu,
+                CHK_HUD_RAM => self.taskbar_hud.show_ram = !self.taskbar_hud.show_ram,
+                CHK_HUD_GPU => self.taskbar_hud.show_gpu = !self.taskbar_hud.show_gpu,
+                CHK_HUD_NET => self.taskbar_hud.show_net = !self.taskbar_hud.show_net,
+                CHK_HUD_SSD => self.taskbar_hud.show_ssd = !self.taskbar_hud.show_ssd,
+                CHK_HUD_COMPACT => self.taskbar_hud.compact = !self.taskbar_hud.compact,
+                CHK_HUD_AVOID_WIDGETS => {
+                    self.taskbar_hud.avoid_widgets = !self.taskbar_hud.avoid_widgets;
+                }
+                _ => {}
+            }
+            self.save_taskbar_hud();
+            self.set_controls();
+            self.enabled();
+            self.job("taskbar-hud-config", false);
+            return true;
+        }
+        if (BTN_HUD_RATE_BASE..BTN_HUD_RATE_BASE + REFRESH_RATES.len() as i32).contains(&id) {
+            let idx = (id - BTN_HUD_RATE_BASE) as usize;
+            if let Some(&(ms, _)) = REFRESH_RATES.get(idx) {
+                self.taskbar_hud.refresh_ms = ms;
+                self.save_taskbar_hud();
+                self.set_controls();
+                self.enabled();
+                self.job("taskbar-hud-config", false);
+            }
+            return true;
+        }
+        if id == BTN_RADIAL_TRIGGER {
+            if self.recording_radial_trigger {
+                self.stop_radial_recording(true);
+            } else {
+                self.recording_radial_trigger = true;
+                self.set(
+                    LBL_RADIAL_TIP,
+                    "Press any key, combo, or mouse button (Esc cancels)",
+                );
+                self.set_controls();
+                self.repaint();
+                unsafe {
+                    let _ = SetFocus(Some(self.window));
+                }
+                self.job("radial-capture-on", false);
+            }
+            return true;
+        }
+        if matches!(
+            id,
+            CHK_RADIAL_ENABLED | CHK_RADIAL_FLICK | CHK_RADIAL_FLOATING_BTN
+        ) {
+            match id {
+                CHK_RADIAL_ENABLED => self.radial.enabled = !self.radial.enabled,
+                CHK_RADIAL_FLICK => self.radial.outer_flick_launch = !self.radial.outer_flick_launch,
+                CHK_RADIAL_FLOATING_BTN => self.radial.floating_button = !self.radial.floating_button,
+                _ => {}
+            }
+            self.save_radial();
+            self.set_controls();
+            self.enabled();
+            self.job("radial-config", false);
+            return true;
+        }
+        if (BTN_RADIAL_MODE_BASE..BTN_RADIAL_MODE_BASE + 3).contains(&id) {
+            self.radial.launch_mode = match id - BTN_RADIAL_MODE_BASE {
+                1 => "hover-dwell",
+                2 => "click",
+                _ => "hover-instant",
+            }
+            .into();
+            self.save_radial();
+            self.set_controls();
+            self.enabled();
+            self.job("radial-config", false);
+            return true;
+        }
+        if id == BTN_RADIAL_ADD_APP {
+            if self.radial.items.len() < MAX_RADIAL_ITEMS {
+                if let Some(path) = self.choose_radial_app() {
+                    let stem = Path::new(&path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("App")
+                        .trim();
+                    let label = if stem.is_empty() { "App" } else { stem };
+                    let id_str = format!("app-{}", self.radial.items.len() + 1);
+                    if radial::validate_radial_target("app", &path).is_ok() {
+                        self.radial.items.push(RadialItem::new(&id_str, label, &path, "", "app"));
+                        let next_sel = self.radial.items.len() as i32 - 1;
+                        if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
+                            w.selected = next_sel;
+                        }
+                        self.save_radial();
+                        self.set_controls();
+                        self.enabled();
+                        self.job("radial-config", false);
+                    }
+                }
+            }
+            return true;
+        }
+        if id == BTN_RADIAL_ADD_FOLDER {
+            if self.radial.items.len() < MAX_RADIAL_ITEMS {
+                if let Some(folder) = self.choose_radial_folder() {
+                    let name = Path::new(&folder)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Folder");
+                    let id_str = format!("folder-{}", self.radial.items.len() + 1);
+                    if radial::validate_radial_target("folder", &folder).is_ok() {
+                        self.radial
+                            .items
+                            .push(RadialItem::new(&id_str, name, &folder, "", "folder"));
+                        let next_sel = self.radial.items.len() as i32 - 1;
+                        if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
+                            w.selected = next_sel;
+                        }
+                        self.save_radial();
+                        self.set_controls();
+                        self.enabled();
+                        self.job("radial-config", false);
+                    }
+                }
+            }
+            return true;
+        }
+        if id == BTN_RADIAL_ADD_PRESET {
+            if self.radial.items.len() < MAX_RADIAL_ITEMS {
+                const RADIAL_PRESETS: [(&str, &str, &str); 10] = [
+                    ("This PC", "action:thispc", "action"),
+                    ("Browser", "action:browser", "action"),
+                    ("Task Manager", "action:taskmgr", "action"),
+                    ("Drive D", "action:drive_d", "action"),
+                    ("Settings", "action:settings", "action"),
+                    ("Files", "action:explorer", "action"),
+                    ("Terminal", "action:terminal", "action"),
+                    ("Calculator", "action:calc", "action"),
+                    ("Notepad", "action:notepad", "action"),
+                    ("Lite Wall", "action:litewall", "action"),
+                ];
+                let chosen = RADIAL_PRESETS.iter().find(|(_, target, _)| {
+                    !self
+                        .radial
+                        .items
+                        .iter()
+                        .any(|it| it.target.eq_ignore_ascii_case(target))
+                });
+                if let Some(&(label, target, kind)) = chosen {
+                    let id_str = format!("preset-{}", self.radial.items.len() + 1);
+                    self.radial
+                        .items
+                        .push(RadialItem::new(&id_str, label, target, "", kind));
+                    let next_sel = self.radial.items.len() as i32 - 1;
+                    if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
+                        w.selected = next_sel;
+                    }
+                    self.save_radial();
+                    self.set_controls();
+                    self.enabled();
+                    self.job("radial-config", false);
+                }
+            }
+            return true;
+        }
+        if id == BTN_RADIAL_ITEM_UP {
+            let sel = self.control(RADIAL_ITEMS_LIST).map(|w| w.selected).unwrap_or(-1);
+            if sel > 0 && (sel as usize) < self.radial.items.len() {
+                let idx = sel as usize;
+                self.radial.items.swap(idx - 1, idx);
+                if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
+                    w.selected = (idx - 1) as i32;
+                }
+                self.save_radial();
+                self.set_controls();
+                self.enabled();
+                self.job("radial-config", false);
+            }
+            return true;
+        }
+        if id == BTN_RADIAL_ITEM_REMOVE {
+            let sel = self.control(RADIAL_ITEMS_LIST).map(|w| w.selected).unwrap_or(-1);
+            if sel >= 0 && (sel as usize) < self.radial.items.len() {
+                let idx = sel as usize;
+                self.radial.items.remove(idx);
+                let next_sel = if self.radial.items.is_empty() {
+                    -1
+                } else {
+                    idx.min(self.radial.items.len() - 1) as i32
+                };
+                if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
+                    w.selected = next_sel;
+                }
+                self.save_radial();
+                self.set_controls();
+                self.enabled();
+                self.job("radial-config", false);
+            }
+            return true;
+        }
+        if id == BTN_RADIAL_RESET {
+            self.radial.items = radial::default_items();
+            let next_sel = if self.radial.items.is_empty() { -1 } else { 0 };
+            if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
+                w.selected = next_sel;
+            }
+            self.save_radial();
+            self.set_controls();
+            self.enabled();
+            self.job("radial-config", false);
+            return true;
+        }
+        if id == CHK_WGT_ENABLED {
+            self.widgets.enabled = !self.widgets.enabled;
+            self.save_widgets();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.widgets.any_active() {
+                    "widgets-config"
+                } else {
+                    "widgets-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_WGT_LOCK_ALL {
+            self.widgets.global_locked = !self.widgets.global_locked;
+            self.save_widgets();
+            self.set_controls();
+            self.enabled();
+            if self.widgets.any_active() {
+                self.job("widgets-config", false);
+            }
+            return true;
+        }
+        if id == BTN_WGT_CAT_ALL {
+            self.wgt_category_filter = -1;
+            self.wgt_inspect_catalog = true;
+            if let Some(w) = self.control_mut(LST_WGT_CATALOG) {
+                w.selected = 0;
+                w.top = 0;
+            }
+            self.set_controls();
+            self.enabled();
+            return true;
+        }
+        if (BTN_WGT_CAT_BASE..BTN_WGT_CAT_BASE + WGT_CATEGORIES.len() as i32).contains(&id) {
+            let idx = id - BTN_WGT_CAT_BASE;
+            self.wgt_category_filter = if self.wgt_category_filter == idx { -1 } else { idx };
+            self.wgt_inspect_catalog = true;
+            if let Some(w) = self.control_mut(LST_WGT_CATALOG) {
+                w.selected = 0;
+                w.top = 0;
+            }
+            self.set_controls();
+            self.enabled();
+            return true;
+        }
+        if id == BTN_WGT_ADD {
+            self.add_selected_catalog_widget();
+            return true;
+        }
+        if id == BTN_WGT_STARTER {
+            let (wl, wt, ww, wh) = self.primary_work_area_dip();
+            let mut pack = WidgetsSettings::starter_pack(ww, wh);
+            for w in &mut pack.widgets {
+                w.x += wl;
+                w.y += wt;
+            }
+            self.widgets = pack;
+            self.wgt_loaded_uid.clear();
+            self.wgt_inspect_catalog = false;
+            if let Some(w) = self.control_mut(LST_WGT_ACTIVE) {
+                w.selected = 0;
+                w.top = 0;
+            }
+            self.save_widgets();
+            self.set_controls();
+            self.enabled();
+            self.job("widgets-config", false);
+            return true;
+        }
+        if id == BTN_WGT_TOGGLE_VIS {
+            if let Some(idx) = self.selected_widget_index() {
+                self.wgt_inspect_catalog = false;
+                self.widgets.widgets[idx].enabled = !self.widgets.widgets[idx].enabled;
+                self.save_widgets();
+                self.set_controls();
+                self.enabled();
+                self.job(
+                    if self.widgets.any_active() {
+                        "widgets-config"
+                    } else {
+                        "widgets-restore"
+                    },
+                    false,
+                );
+            }
+            return true;
+        }
+        if id == BTN_WGT_REMOVE {
+            if let Some(idx) = self.selected_widget_index() {
+                self.widgets.widgets.remove(idx);
+                self.wgt_loaded_uid.clear();
+                let next_sel = if self.widgets.widgets.is_empty() {
+                    -1
+                } else {
+                    idx.min(self.widgets.widgets.len() - 1) as i32
+                };
+                if let Some(w) = self.control_mut(LST_WGT_ACTIVE) {
+                    w.selected = next_sel;
+                }
+                self.save_widgets();
+                self.set_controls();
+                self.enabled();
+                self.job(
+                    if self.widgets.any_active() {
+                        "widgets-config"
+                    } else {
+                        "widgets-restore"
+                    },
+                    false,
+                );
+            }
+            return true;
+        }
+        if id == BTN_WGT_CLEAR_ALL {
+            self.widgets.widgets.clear();
+            self.widgets.enabled = false;
+            self.wgt_loaded_uid.clear();
+            if let Some(w) = self.control_mut(LST_WGT_ACTIVE) {
+                w.selected = -1;
+                w.top = 0;
+            }
+            self.save_widgets();
+            self.set_controls();
+            self.enabled();
+            self.job("widgets-restore", false);
+            return true;
+        }
+        if id == CHK_WGT_LOCK_ONE {
+            if let Some(idx) = self.selected_widget_index() {
+                self.widgets.widgets[idx].locked = !self.widgets.widgets[idx].locked;
+                self.save_widgets();
+                self.set_controls();
+                self.enabled();
+                if self.widgets.any_active() {
+                    self.job("widgets-config", false);
+                }
+            }
+            return true;
+        }
+        if id == BTN_WGT_SNAP_CENTER {
+            if let Some(idx) = self.selected_widget_index() {
+                self.wgt_inspect_catalog = false;
+                let (wl, wt, ww, wh) = self.primary_work_area_dip();
+                let (sw, sh) = self.widgets.widgets[idx].scaled_size();
+                let (nx, ny) = snap_position("center", i32::from(sw), i32::from(sh), wl, wt, ww, wh);
+                self.widgets.widgets[idx].x = nx;
+                self.widgets.widgets[idx].y = ny;
+                self.save_widgets();
+                self.set_controls();
+                self.enabled();
+                if self.widgets.any_active() {
+                    self.job("widgets-config", false);
+                }
+            }
+            return true;
+        }
+        if (BTN_WGT_SURF_BASE..BTN_WGT_SURF_BASE + WGT_UI_SURFACES.len() as i32).contains(&id) {
+            let sidx = (id - BTN_WGT_SURF_BASE) as usize;
+            if let Some(&(surface_id, _)) = WGT_UI_SURFACES.get(sidx) {
+                if let Some(idx) = self.selected_widget_index() {
+                    self.wgt_inspect_catalog = false;
+                    let w = &mut self.widgets.widgets[idx];
+                    w.surface = surface_id.into();
+                    if surface_id == "clear" && w.opacity_pct == 85 {
+                        w.opacity_pct = 0;
+                    } else if matches!(surface_id, "glass" | "nothing") && w.opacity_pct == 0 {
+                        w.opacity_pct = 85;
+                    } else if surface_id == "auto" {
+                        if let Some(entry) = find_catalog(&w.kind) {
+                            w.opacity_pct = if entry.default_surface == "clear" { 0 } else { 85 };
+                        }
+                    }
+                    self.save_widgets();
+                    self.set_controls();
+                    self.enabled();
+                    if self.widgets.any_active() {
+                        self.job("widgets-config", false);
+                    }
+                }
+            }
+            return true;
+        }
+        if (BTN_WGT_ACCENT_BASE..BTN_WGT_ACCENT_BASE + WIDGET_ACCENT_PRESETS.len() as i32)
+            .contains(&id)
+        {
+            let aidx = (id - BTN_WGT_ACCENT_BASE) as usize;
+            if let Some(&(_, rgb)) = WIDGET_ACCENT_PRESETS.get(aidx) {
+                if let Some(idx) = self.selected_widget_index() {
+                    self.wgt_inspect_catalog = false;
+                    self.widgets.widgets[idx].accent_rgb = rgb;
+                    self.save_widgets();
+                    self.set_controls();
+                    self.enabled();
+                    if self.widgets.any_active() {
+                        self.job("widgets-config", false);
+                    }
+                }
+            }
+            return true;
+        }
+        if id == BTN_WGT_PARAM_SAVE {
+            self.edit_commit(EDT_WGT_PARAM);
+            return true;
+        }
+        if id == BTN_WGT_PARAM_BROWSE {
+            if let Some(idx) = self.selected_widget_index() {
+                self.wgt_inspect_catalog = false;
+                let kind = self.widgets.widgets[idx].kind.clone();
+                let picked = if kind == "photo_frame" {
+                    self.choose_widget_image()
+                } else if kind == "app_dock" {
+                    self.choose_radial_app()
+                } else {
+                    None
+                };
+                if let Some(path) = picked {
+                    if let Some(w) = self.widgets.widgets.get_mut(idx) {
+                        if kind == "photo_frame" {
+                            w.param = path;
+                        } else {
+                            let combined = if w.param.trim().is_empty() {
+                                path
+                            } else {
+                                format!("{}, {}", w.param.trim(), path)
+                            };
+                            if combined.len() <= 260 {
+                                w.param = combined;
+                            }
+                        }
+                        self.wgt_loaded_uid.clear();
+                        self.save_widgets();
+                        self.set_controls();
+                        self.enabled();
+                        if self.widgets.any_active() {
+                            self.job("widgets-config", false);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if id == BTN_WGT_PARAM_RESET {
+            if let Some(idx) = self.selected_widget_index() {
+                self.wgt_inspect_catalog = false;
+                let default_param = find_catalog(&self.widgets.widgets[idx].kind)
+                    .map(|e| e.default_param)
+                    .unwrap_or("");
+                self.widgets.widgets[idx].param = default_param.into();
+                self.wgt_loaded_uid.clear();
+                self.save_widgets();
+                self.set_controls();
+                self.enabled();
+                if self.widgets.any_active() {
+                    self.job("widgets-config", false);
+                }
             }
             return true;
         }
@@ -4510,6 +7425,8 @@ impl App {
             return true;
         }
         if id == STARTUP_BUTTON {
+            let target = !self.startup_enabled;
+            self.pending_startup_target = Some(target);
             self.job("startup-toggle", false);
             return true;
         }
@@ -4689,6 +7606,9 @@ impl App {
                 optimizer.play_prepared.then_some(optimizer.prepared)
             };
             if let Some(target) = target.filter(|index| *index >= 0) {
+                if id == PLAY_ORIGINAL {
+                    self.skip_auto_optimize = true;
+                }
                 self.select_library(target as usize, true);
             }
             return true;
@@ -4740,6 +7660,97 @@ impl App {
             return true;
         }
         false
+    }
+
+    fn add_selected_catalog_widget(&mut self) {
+        if self.widgets.widgets.len() >= MAX_WIDGETS {
+            return;
+        }
+        let cat_sel = self
+            .control(LST_WGT_CATALOG)
+            .map(|w| w.selected)
+            .unwrap_or(-1);
+        if cat_sel < 0 {
+            return;
+        }
+        let Some(&entry_idx) = self.wgt_catalog_view.get(cat_sel as usize) else {
+            return;
+        };
+        let Some(entry) = WIDGET_CATALOG.get(entry_idx) else {
+            return;
+        };
+        let uid = self.widgets.next_uid(entry.slug);
+        let (wl, wt, ww, wh) = self.primary_work_area_dip();
+        let (sx, sy) = self.widgets.suggest_position(
+            i32::from(entry.default_w),
+            i32::from(entry.default_h),
+            ww,
+            wh,
+        );
+        self.widgets
+            .widgets
+            .push(WidgetInstance::from_catalog(entry, uid, wl + sx, wt + sy));
+        self.widgets.enabled = true;
+        self.wgt_loaded_uid.clear();
+        self.wgt_inspect_catalog = false;
+        let next_sel = self.widgets.widgets.len() as i32 - 1;
+        if let Some(w) = self.control_mut(LST_WGT_ACTIVE) {
+            w.selected = next_sel;
+        }
+        self.save_widgets();
+        self.set_controls();
+        self.enabled();
+        self.job("widgets-config", false);
+    }
+
+    fn choose_radial_app(&self) -> Option<String> {
+        let mut buffer = vec![0u16; 1024];
+        let filter: Vec<u16> =
+            "Applications & Shortcuts\0*.exe;*.lnk;*.bat;*.cmd\0All files\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let title = to_wide("Choose an application or shortcut for Radial Wheel");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.window,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_EXPLORER,
+            ..Default::default()
+        };
+        if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+            return None;
+        }
+        let end = buffer.iter().position(|u| *u == 0).unwrap_or(0);
+        let path = String::from_utf16_lossy(&buffer[..end]);
+        (!path.is_empty()).then_some(path)
+    }
+
+    fn choose_radial_folder(&self) -> Option<String> {
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .ok()?;
+            let title = to_wide("Choose a folder for Radial Wheel");
+            let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+            if dialog.Show(Some(self.window)).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let mut len = 0usize;
+            while *pwstr.0.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, len));
+            CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+            (!path.is_empty()).then_some(path)
+        }
     }
 
     fn save_playlists(&mut self) {
@@ -4927,6 +7938,30 @@ impl App {
         self.job("preview", false);
     }
 
+    fn flush_desktop_debounce(&mut self) {
+        if !self.window.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE);
+            }
+        }
+        if std::mem::take(&mut self.tb_pending) {
+            self.save_taskbar();
+            self.job("taskbar-config", false);
+        }
+        if std::mem::take(&mut self.sm_pending) {
+            self.save_start_menu();
+            self.job("start-menu-config", false);
+        }
+        if std::mem::take(&mut self.radial_pending) {
+            self.save_radial();
+            self.job("radial-config", false);
+        }
+        if std::mem::take(&mut self.widgets_pending) {
+            self.save_widgets();
+            self.job("widgets-config", false);
+        }
+    }
+
     fn finish_worker(&mut self, wait: Duration) {
         let Some(worker) = self.worker.take() else {
             return;
@@ -4948,22 +7983,102 @@ impl App {
             if map {
                 self.mapping_dirty = true;
             }
-            if action == "status" && self.pending_action.is_empty() {
-                self.pending_action = "status".into();
-            } else if matches!(action, "apply" | "apply-playlist")
-                || action == "settings"
-                || (self.pending_action != "settings"
-                    && !matches!(self.pending_action.as_str(), "apply" | "apply-playlist")
-                    && (action == "live"
-                        || (action != "status"
-                            && matches!(
-                                self.active_job.as_str(),
-                                "status" | "preview-still" | "live"
-                            ))))
-            {
-                self.pending_action = action.to_string();
+            match action {
+                "status" => {
+                    self.queued_status = true;
+                }
+                "startup-query" => {}
+                "startup-toggle" => {
+                    let target = self
+                        .pending_startup_target
+                        .take()
+                        .unwrap_or(!self.startup_enabled);
+                    self.queued_startup_target = Some(target);
+                    self.enabled();
+                }
+                "taskbar-config" => {
+                    self.queued_taskbar_action = Some("taskbar-config");
+                }
+                "taskbar-restore" => {
+                    self.queued_taskbar_action = Some("taskbar-restore");
+                }
+                "taskbar-hud-config" => {
+                    self.queued_hud_action = Some("taskbar-hud-config");
+                }
+                "taskbar-hud-restore" => {
+                    self.queued_hud_action = Some("taskbar-hud-restore");
+                }
+                "start-menu-config" => {
+                    self.queued_start_menu_action = Some("start-menu-config");
+                }
+                "start-menu-restore" => {
+                    self.queued_start_menu_action = Some("start-menu-restore");
+                }
+                "radial-config" => {
+                    if !matches!(
+                        self.queued_radial_action,
+                        Some("radial-config-commit" | "radial-capture-on" | "radial-capture-off")
+                    ) {
+                        self.queued_radial_action = Some("radial-config");
+                    }
+                }
+                "radial-config-commit" => {
+                    self.queued_radial_action = Some("radial-config-commit");
+                }
+                "radial-capture-on" => {
+                    self.queued_radial_action = Some("radial-capture-on");
+                }
+                "radial-capture-off" => {
+                    self.queued_radial_action = Some("radial-capture-off");
+                }
+                "radial-toggle" => {
+                    self.queued_radial_action = Some("radial-toggle");
+                }
+                "radial-open" => {
+                    self.queued_radial_action = Some("radial-open");
+                }
+                "widgets-config" => {
+                    self.queued_widgets_action = Some("widgets-config");
+                }
+                "widgets-restore" => {
+                    self.queued_widgets_action = Some("widgets-restore");
+                }
+                _ => {
+                    if matches!(action, "apply" | "apply-playlist")
+                        || action == "settings"
+                        || (self.pending_action != "settings"
+                            && !matches!(self.pending_action.as_str(), "apply" | "apply-playlist")
+                            && (action == "live"
+                                || matches!(
+                                    self.active_job.as_str(),
+                                    "status"
+                                        | "startup-query"
+                                        | "repair-preview"
+                                        | "preview-still"
+                                        | "live"
+                                        | "taskbar-config"
+                                        | "taskbar-restore"
+                                        | "taskbar-hud-config"
+                                        | "taskbar-hud-restore"
+                                        | "start-menu-config"
+                                        | "start-menu-restore"
+                                        | "radial-config"
+                                        | "radial-config-commit"
+                                        | "radial-capture-on"
+                                        | "radial-capture-off"
+                                        | "radial-toggle"
+                                        | "widgets-config"
+                                        | "widgets-restore"
+                                )))
+                    {
+                        self.pending_action = action.to_string();
+                    }
+                }
             }
             return;
+        }
+        if action == "status" {
+            self.last_ui_refresh_poll = Some(Instant::now());
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -4975,23 +8090,95 @@ impl App {
         if map {
             self.mapping_dirty = false;
         }
-        if action != "status" {
-            self.selection_error.clear();
-            if action != "live" {
-                self.set(
-                    STATUS_TITLE,
-                    if action == "preview" {
-                        "Reading video…"
+        let skip_auto_optimize = if matches!(action, "apply" | "apply-playlist") {
+            std::mem::take(&mut self.skip_auto_optimize)
+        } else {
+            false
+        };
+        let is_already_prepared = !text(&self.preview, "original_path", "").is_empty();
+        let auto_optimize =
+            matches!(action, "apply" | "apply-playlist") && !skip_auto_optimize && !is_already_prepared;
+        let (existing_prepared_path, existing_prepared_poster) = if auto_optimize {
+            let prepared_path = text(&self.preview, "prepared_path", "");
+            let prepared_rev = text(&self.preview, "prepared_revision", "");
+            if !prepared_path.is_empty() {
+                if let Some(idx) = self.library.find(&prepared_path) {
+                    let entry = &self.library.entries[idx];
+                    let entry_preset = text(entry, "optimizer_preset", "");
+                    if self.library.fresh(entry)
+                        && (prepared_rev.is_empty()
+                            || text(entry, "revision", "") == prepared_rev)
+                        && (entry_preset == "efficient"
+                            || (entry_preset.is_empty() && number(entry, "fps") <= 30.5))
+                    {
+                        (prepared_path, text(entry, "poster", ""))
                     } else {
-                        "Updating wallpaper…"
-                    },
-                );
+                        (String::new(), String::new())
+                    }
+                } else {
+                    (String::new(), String::new())
+                }
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            (String::new(), String::new())
+        };
+        if !matches!(action, "status" | "startup-query" | "repair-preview") {
+            self.selection_error.clear();
+            if !matches!(
+                action,
+                "live"
+                    | "taskbar-config"
+                    | "taskbar-restore"
+                    | "taskbar-hud-config"
+                    | "taskbar-hud-restore"
+                    | "start-menu-config"
+                    | "start-menu-restore"
+                    | "radial-config"
+                    | "radial-config-commit"
+                    | "radial-capture-on"
+                    | "radial-capture-off"
+                    | "radial-toggle"
+                    | "widgets-config"
+                    | "widgets-restore"
+            ) {
+                let title = if action == "preview" {
+                    "Reading video…"
+                } else if action == "startup-toggle" {
+                    "Updating Windows startup…"
+                } else if auto_optimize
+                    && media_jobs::media_kind_for_path(Path::new(&self.path)) == "video"
+                {
+                    "Analyzing & applying wallpaper…"
+                } else {
+                    "Updating wallpaper…"
+                };
+                self.set(STATUS_TITLE, title);
                 self.set(STATUS_DETAIL, "This should only take a moment.");
             }
         }
         let identity = self.identity.clone();
+        let repair_path = if action == "repair-preview" {
+            std::mem::take(&mut self.repair_target)
+        } else {
+            String::new()
+        };
+        let stills = if matches!(action, "status" | "preview-still") {
+            let list = self.pending_stills();
+            self.still_dirty = false;
+            list
+        } else {
+            Vec::new()
+        };
+        let startup_target = if action == "startup-toggle" {
+            self.pending_startup_target.take()
+        } else {
+            None
+        };
         let context = JobContext {
             path: self.path.clone(),
+            repair_path,
             poster: text(&self.preview, "poster", ""),
             output: self.apply_output(),
             identity: self.apply_identity(),
@@ -5008,8 +8195,17 @@ impl App {
             preset: self.optimizer_choice.clone(),
             choice: self.fit.clone(),
             fix_fit: std::mem::take(&mut self.fix_fit_pending),
+            auto_optimize,
+            existing_prepared_path,
+            existing_prepared_poster,
             display: self.analysis_display(),
-            stills: self.pending_stills(),
+            stills,
+            taskbar: self.taskbar.clone(),
+            taskbar_hud: self.taskbar_hud.clone(),
+            start_menu: self.start_menu.clone(),
+            radial: self.radial.clone(),
+            widgets: self.widgets.clone(),
+            startup_target,
             cancellation: self.cancel.clone(),
         };
         let serial = {
@@ -5142,25 +8338,39 @@ impl App {
         if let Some(enabled) = result.startup_enabled {
             self.startup_enabled = enabled;
         }
-        self.still_dirty = false;
         if !result.stills.is_empty() {
             let main = text(&self.preview, "poster", "");
             for (path, still) in &result.stills {
+                self.library_bitmaps.insert(path.clone(), still.clone());
                 if *path == main {
                     self.preview_bitmap = Some(still.clone());
                     self.thumbnail = Some(still.clone());
                     self.preview_path = path.clone();
-                } else {
-                    self.library_bitmaps.insert(path.clone(), still.clone());
                 }
             }
             self.canvas.prune_images(|id| {
                 self.brand.as_ref().is_some_and(|still| still.id == id)
                     || self.thumbnail.as_ref().is_some_and(|still| still.id == id)
+                    || self
+                        .wgt_preview_still
+                        .as_ref()
+                        .is_some_and(|still| still.id == id)
+                    || self.wgt_thumbs.values().any(|still| still.id == id)
                     || self.library_bitmaps.values().any(|still| still.id == id)
             });
         }
         if !result.error.is_empty() {
+            if result.repair_preview.is_object() {
+                let poster = text(&result.repair_preview, "poster", "");
+                if !poster.is_empty() {
+                    let _ = std::fs::remove_file(poster);
+                }
+            }
+            if result.action == "repair-preview" {
+                self.enabled();
+                self.pump_repair_queue();
+                return;
+            }
             let message = format_control_error(result.error.clone());
             if result.preview.is_object() {
                 let poster = text(&result.preview, "poster", "");
@@ -5183,41 +8393,28 @@ impl App {
                 self.relinking.clear();
                 self.relink_selection.clear();
             }
+            if result.action == "startup-toggle" {
+                self.queued_startup_target = None;
+            }
             self.enabled();
             if !self.import_queue.is_empty() {
                 self.path = self.import_queue.remove(0);
                 self.preview = Json::Null;
                 self.save();
                 self.job("preview", false);
+            } else if let Some(target) = self.queued_startup_target.take() {
+                self.pending_startup_target = Some(target);
+                self.job("startup-toggle", false);
             }
             return;
         }
-        if result.action == "analyze" && result.plan.is_object() {
+        if matches!(
+            result.action.as_str(),
+            "analyze" | "apply" | "apply-playlist"
+        ) && result.plan.is_object()
+        {
             self.optimization = result.plan.clone();
-            let plan = &self.optimization;
-            let mut description = format!(
-                "Original / {}×{} · {:.2} FPS · {:.1} Mbps · {} MiB\nCopy / {}×{} · {:.2} FPS · {:.1} Mbps · ~{} MiB\n{}",
-                number(plan, "source_width") as i64,
-                number(plan, "source_height") as i64,
-                number(plan, "source_fps"),
-                number(plan, "source_bitrate") / 1_000_000.0,
-                (number(plan, "bytes") / 1_048_576.0) as i64,
-                number(plan, "width") as i64,
-                number(plan, "height") as i64,
-                number(plan, "fps"),
-                number(plan, "bitrate") / 1_000_000.0,
-                (number(plan, "estimated_bytes") / 1_048_576.0) as i64,
-                text(plan, "expected_benefit", "")
-            );
-            if number(plan, "attached_displays") > 0.0 {
-                description += &format!(
-                    "\nSized for {} × {} at {:.0} Hz, fit '{}'",
-                    number(plan, "monitor_width") as i64,
-                    number(plan, "monitor_height") as i64,
-                    number(plan, "monitor_refresh"),
-                    text(plan, "monitor_fit", "fill")
-                );
-            }
+            let description = format_optimization_summary(&self.optimization);
             self.set(OPTIMIZATION_INFO, &description);
         }
         if result.action == "convert" && result.preview.is_object() {
@@ -5230,6 +8427,40 @@ impl App {
             }
             self.path = text(&result.preview, "path", "");
             self.save();
+        }
+        if matches!(result.action.as_str(), "apply" | "apply-playlist") {
+            if result.prepared_preview.is_object() {
+                let mut item = result.prepared_preview.clone();
+                item.remove("error");
+                if !result.applied_source_path.is_empty() {
+                    if let Some(entry) = self.library.find(&result.applied_source_path) {
+                        if flag(&self.library.entries[entry], "favorite") {
+                            item.set("favorite", true);
+                        }
+                        if flag(&self.library.entries[entry], "pinned") {
+                            item.set("pinned", true);
+                        }
+                    }
+                }
+                let _ = self.library.upsert(item.clone());
+                if !result.applied_source_path.is_empty() {
+                    if let Some(entry) = self.library.find(&result.applied_source_path) {
+                        let rev = text(&result.prepared_preview, "revision", "");
+                        self.library.entries[entry]
+                            .set("prepared_path", result.applied_path.clone());
+                        self.library.entries[entry].set("prepared_revision", rev);
+                    }
+                }
+                self.path = result.applied_path.clone();
+                self.preview = item;
+                self.still_dirty = true;
+            } else if !result.applied_path.is_empty() {
+                self.path = result.applied_path.clone();
+                if let Some(idx) = self.library.find(&result.applied_path) {
+                    self.preview = self.library.entries[idx].clone();
+                }
+                self.still_dirty = true;
+            }
         }
         if result.action == "preview" && !self.relinking.is_empty() && result.preview.is_object() {
             let mut replacement = result.preview.clone();
@@ -5260,7 +8491,27 @@ impl App {
             item.remove("error");
             let _ = self.library.upsert(item);
             self.refresh_library();
+            let poster = text(&self.preview, "poster", "");
+            if !poster.is_empty() {
+                if let Some(still) = self.library_bitmaps.get(&poster).cloned() {
+                    self.preview_bitmap = Some(still.clone());
+                    self.thumbnail = Some(still);
+                    self.preview_path = poster;
+                }
+            }
             self.load_thumbnail();
+        }
+        if result.repair_preview.is_object() {
+            let mut item = result.repair_preview.clone();
+            item.remove("error");
+            let repaired_path = text(&item, "path", "");
+            let _ = self.library.upsert(item.clone());
+            self.refresh_library();
+            self.still_dirty = false;
+            if repaired_path == self.path && !self.preview.is_object() {
+                self.preview = item;
+                self.load_thumbnail();
+            }
         }
         if !result.reply.is_null() {
             self.display_status(&result.reply);
@@ -5291,6 +8542,35 @@ impl App {
             self.job(&next, false);
             return;
         }
+        if let Some(next_tb) = self.queued_taskbar_action.take() {
+            self.job(next_tb, false);
+            return;
+        }
+        if let Some(next_hud) = self.queued_hud_action.take() {
+            self.job(next_hud, false);
+            return;
+        }
+        if let Some(next_sm) = self.queued_start_menu_action.take() {
+            self.job(next_sm, false);
+            return;
+        }
+        if let Some(next_rad) = self.queued_radial_action.take() {
+            self.job(next_rad, false);
+            return;
+        }
+        if let Some(next_wgt) = self.queued_widgets_action.take() {
+            self.job(next_wgt, false);
+            return;
+        }
+        if let Some(target) = self.queued_startup_target.take() {
+            self.pending_startup_target = Some(target);
+            self.job("startup-toggle", false);
+            return;
+        }
+        if std::mem::take(&mut self.queued_status) {
+            self.job("status", false);
+            return;
+        }
         if self.close_requested {
             unsafe {
                 let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -5318,7 +8598,32 @@ impl App {
             return;
         }
         if self.still_dirty && !self.busy {
-            self.job("status", false);
+            self.job("preview-still", false);
+            return;
+        }
+        if !self.busy {
+            self.pump_repair_queue();
+        }
+    }
+
+    fn pump_repair_queue(&mut self) {
+        if self.busy || self.closing {
+            return;
+        }
+        while let Some(next_path) = self.repair_queue.first().cloned() {
+            self.repair_queue.remove(0);
+            if !Path::new(&next_path).is_file() {
+                continue;
+            }
+            let needs_repair = self
+                .library
+                .find(&next_path)
+                .is_some_and(|i| !self.library.fresh(&self.library.entries[i]));
+            if needs_repair {
+                self.repair_target = next_path;
+                self.job("repair-preview", false);
+                return;
+            }
         }
     }
 
@@ -5338,8 +8643,9 @@ impl App {
         }
         if !self.selected_output.is_empty() {
             if let Some(outputs) = status.get("outputs").and_then(Json::as_array) {
+                let total = outputs.len();
                 for row in outputs {
-                    if selected_output_row(row, &self.selected_output) {
+                    if selected_output_row_in(row, &self.selected_output, total) {
                         if let Some(assignment) = row.get("assignment") {
                             active = text(assignment, "path", "");
                         }
@@ -5364,10 +8670,11 @@ impl App {
         let mut selected_status = false;
         if self.running {
             if let Some(outputs) = status.get("outputs").and_then(Json::as_array) {
+                let total = outputs.len();
                 for row in outputs {
                     let mask = number(row, "gates") as u32;
                     let value = output_status(row, mask, flag(status, "restoring"));
-                    let selected = selected_output_row(row, &self.selected_output);
+                    let selected = selected_output_row_in(row, &self.selected_output, total);
                     if selected {
                         self.playback_active |= value == "Playing" || value == "Reducing activity";
                         if !selected_status || value != "Playing" {
@@ -5457,6 +8764,141 @@ impl App {
             title = "Error".into();
             details = self.selection_error.clone();
         }
+        if let Some(tb) = status.get("taskbar") {
+            let note = text(tb, "status_note", "");
+            let tap = text(tb, "tap_status", "");
+            self.taskbar_status_text = if !self.taskbar.enabled {
+                "Default Windows taskbar".into()
+            } else if !note.is_empty() {
+                note
+            } else if !tap.is_empty() {
+                tap
+            } else {
+                "Custom taskbar active".into()
+            };
+        } else {
+            self.taskbar_status_text = if self.taskbar.enabled {
+                "Custom taskbar active".into()
+            } else {
+                "Default Windows taskbar".into()
+            };
+        }
+        if let Some(sm) = status.get("start_menu") {
+            let note = text(sm, "status_note", "");
+            let tap = text(sm, "tap_status", "");
+            self.start_menu_status_text = if !self.start_menu.enabled {
+                "Default Windows Start Menu".into()
+            } else if !note.is_empty() {
+                note
+            } else if !tap.is_empty() {
+                tap
+            } else {
+                "Custom Start Menu active".into()
+            };
+        } else {
+            self.start_menu_status_text = if self.start_menu.enabled {
+                "Custom Start Menu active".into()
+            } else {
+                "Default Windows Start Menu".into()
+            };
+        }
+        let trigger_label = if self.radial.hotkey.trim().is_empty() {
+            "Edge tab only".to_string()
+        } else {
+            parse_trigger_binding(&self.radial.hotkey)
+                .map(|b| b.display_label())
+                .unwrap_or_else(|| self.radial.hotkey.clone())
+        };
+        if let Some(rw) = status.get("radial") {
+            let count = number(rw, "item_count") as usize;
+            let launches = number(rw, "launches") as u64;
+            let last = text(rw, "last_launched", "");
+            self.radial_status_text = if !last.is_empty() {
+                format!("{count} items · Last: {last} ({launches}×)")
+            } else {
+                format!("{count} shortcuts · {trigger_label}")
+            };
+        } else {
+            self.radial_status_text = format!(
+                "{} shortcuts · {trigger_label}",
+                self.radial.items.len(),
+            );
+        }
+        if let Some(hud) = status.get("taskbar_hud") {
+            let note = text(hud, "status_note", "");
+            self.taskbar_hud_status_text = if !self.taskbar_hud.enabled {
+                "Taskbar Live Stats off".into()
+            } else if !note.is_empty() {
+                note
+            } else {
+                "Taskbar Live Stats active".into()
+            };
+        } else {
+            self.taskbar_hud_status_text = if self.taskbar_hud.enabled {
+                "Taskbar Live Stats active".into()
+            } else {
+                "Taskbar Live Stats off".into()
+            };
+        }
+        if let Some(wg) = status.get("widgets") {
+            let vis = number(wg, "visible_count") as u64;
+            let on = flag(wg, "enabled") && self.widgets.any_active();
+            self.widgets_status_text = if !on {
+                if self.widgets.widgets.is_empty() {
+                    "Desktop Widgets off · Choose a widget or Starter Pack".into()
+                } else {
+                    format!("Desktop Widgets off · {} saved", self.widgets.widgets.len())
+                }
+            } else if self.widgets.global_locked {
+                format!("{vis} live · All locked in place")
+            } else {
+                format!("{vis} live · Drag on desktop to move")
+            };
+        } else {
+            self.widgets_status_text = if self.widgets.any_active() {
+                format!("{} widgets configured", self.widgets.widgets.len())
+            } else {
+                "Desktop Widgets off".into()
+            };
+        }
+        if !self.widgets_pending
+            && !matches!(
+                self.active_job.as_str(),
+                "widgets-config" | "widgets-restore"
+            )
+        {
+            let w_path = self.directory.join("widgets.json");
+            if w_path.is_file() {
+                if let Ok(disk) = fileio::read_json(&w_path, fileio::MESSAGE_LIMIT)
+                    .and_then(|v| WidgetsSettings::parse(&v))
+                {
+                    let mut moved = false;
+                    for cur in &mut self.widgets.widgets {
+                        if let Some(dw) = disk.widgets.iter().find(|d| d.uid == cur.uid) {
+                            if cur.x != dw.x || cur.y != dw.y || cur.monitor != dw.monitor {
+                                cur.x = dw.x;
+                                cur.y = dw.y;
+                                cur.monitor = dw.monitor.clone();
+                                moved = true;
+                            }
+                        }
+                    }
+                    if moved {
+                        self.set_controls();
+                    }
+                }
+            }
+        }
+        let tb_status = self.taskbar_status_text.clone();
+        let hud_status = self.taskbar_hud_status_text.clone();
+        let sm_status = self.start_menu_status_text.clone();
+        let rw_status = self.radial_status_text.clone();
+        let wgt_status = self.widgets_status_text.clone();
+        self.set(LBL_TB_STATUS, &tb_status);
+        self.set(LBL_HUD_STATUS, &hud_status);
+        self.set(LBL_SM_STATUS, &sm_status);
+        self.set(LBL_RADIAL_STATUS, &rw_status);
+        self.set(LBL_WGT_STATUS, &wgt_status);
         self.set(STATUS_TITLE, &title);
         self.set(STATUS_DETAIL, &details);
         self.set(
@@ -5492,6 +8934,82 @@ fn load_playlists() -> Result<Vec<Playlist>> {
     Ok(lists)
 }
 
+fn resolve_analysis_display(context: &JobContext) -> (u32, u32, u64, f64, &str) {
+    let display = context.display.as_ref();
+    let mut width = display
+        .map(|mapping| (mapping.bounds.right - mapping.bounds.left) as u32)
+        .unwrap_or(0);
+    let mut height = display
+        .map(|mapping| (mapping.bounds.bottom - mapping.bounds.top) as u32)
+        .unwrap_or(0);
+    if width == 0 || height == 0 {
+        width = 1920;
+        height = 1080;
+    }
+    let refresh = display
+        .filter(|mapping| mapping.refresh_denominator != 0)
+        .map(|mapping| f64::from(mapping.refresh_numerator) / f64::from(mapping.refresh_denominator))
+        .unwrap_or(60.0);
+    let adapter = display.map(|mapping| mapping.adapter).unwrap_or(0);
+    let monitor = display.map(|mapping| mapping.monitor.as_str()).unwrap_or("");
+    (width, height, adapter, refresh, monitor)
+}
+
+fn format_optimization_summary(plan: &Json) -> String {
+    let mut description = format!(
+        "Original / {}×{} · {:.2} FPS · {:.1} Mbps · {} MiB\nCopy / {}×{} · {:.2} FPS · {:.1} Mbps · ~{} MiB\n{}",
+        number(plan, "source_width") as i64,
+        number(plan, "source_height") as i64,
+        number(plan, "source_fps"),
+        number(plan, "source_bitrate") / 1_000_000.0,
+        (number(plan, "bytes") / 1_048_576.0) as i64,
+        number(plan, "width") as i64,
+        number(plan, "height") as i64,
+        number(plan, "fps"),
+        number(plan, "bitrate") / 1_000_000.0,
+        (number(plan, "estimated_bytes") / 1_048_576.0) as i64,
+        text(plan, "expected_benefit", "")
+    );
+    if number(plan, "attached_displays") > 0.0 {
+        description += &format!(
+            "\nSized for {} × {} at {:.0} Hz, fit '{}'",
+            number(plan, "monitor_width") as i64,
+            number(plan, "monitor_height") as i64,
+            number(plan, "monitor_refresh"),
+            text(plan, "monitor_fit", "fill")
+        );
+    }
+    description
+}
+
+fn startup_status_after_job<FQuery>(action: &str, mapped: bool, query: FQuery) -> Option<bool>
+where
+    FQuery: FnOnce() -> bool,
+{
+    if action == "startup-toggle" || action == "startup-query" || (action == "status" && mapped) {
+        Some(query())
+    } else {
+        None
+    }
+}
+
+fn apply_startup_toggle<FPath, FConfig>(
+    enable: bool,
+    resolve_runtime: FPath,
+    configure: FConfig,
+) -> Result<()>
+where
+    FPath: FnOnce() -> Result<PathBuf>,
+    FConfig: FnOnce(bool, &Path) -> Result<()>,
+{
+    if enable {
+        let runtime = resolve_runtime()?;
+        configure(true, &runtime)
+    } else {
+        configure(false, Path::new(""))
+    }
+}
+
 fn run_job(
     action: &str,
     context: &JobContext,
@@ -5504,6 +9022,10 @@ fn run_job(
         action: action.into(),
         error: String::new(),
         preview: Json::Null,
+        repair_preview: Json::Null,
+        prepared_preview: Json::Null,
+        applied_path: String::new(),
+        applied_source_path: String::new(),
         reply: Json::Null,
         plan: Json::Null,
         outputs: Vec::new(),
@@ -5536,14 +9058,24 @@ fn run_job(
                         result.stills.push((path.clone(), Arc::new(still)));
                     }
                 }
-                result.startup_enabled = Some(media_jobs::query_startup_status());
+                result.startup_enabled =
+                    startup_status_after_job(action, context.map, media_jobs::query_startup_status);
                 result.reply = status_value(identity);
             }
+            "startup-query" => {
+                result.startup_enabled =
+                    startup_status_after_job(action, context.map, media_jobs::query_startup_status);
+            }
             "startup-toggle" => {
-                let enable = !media_jobs::query_startup_status();
-                let runtime = runtime_executable()?;
-                startup_task::configure_startup_task(enable, &runtime)?;
-                result.startup_enabled = Some(media_jobs::query_startup_status());
+                let enable = context
+                    .startup_target
+                    .unwrap_or_else(|| !media_jobs::query_startup_status());
+                let toggle_res = apply_startup_toggle(enable, runtime_executable, |en, path| {
+                    startup_task::configure_startup_task(en, path)
+                });
+                result.startup_enabled =
+                    startup_status_after_job(action, context.map, media_jobs::query_startup_status);
+                toggle_res?;
                 result.reply = status_value(identity);
             }
             "preview" => {
@@ -5559,6 +9091,21 @@ fn run_job(
                 result.preview = preview;
                 result.reply = status_value(identity);
             }
+            "repair-preview" => {
+                if !context.repair_path.is_empty() && Path::new(&context.repair_path).is_file() {
+                    let cache = directory.join("Library");
+                    std::fs::create_dir_all(&cache)
+                        .map_err(|error| Error::new(format!("preview cache: {error}")))?;
+                    let image = cache.join(format!("{}.png", guid_string()));
+                    let preview =
+                        media_jobs::make_preview(Path::new(&context.repair_path), &image)?;
+                    let still_path = text(&preview, "poster", "");
+                    if let Ok(still) = imaging::read_still(Path::new(&still_path), 160, 90) {
+                        result.stills.push((still_path.clone(), Arc::new(still)));
+                    }
+                    result.repair_preview = preview;
+                }
+            }
             "apply" | "apply-playlist" => {
                 let metadata = &context.metadata;
                 if metadata.is_object() {
@@ -5570,26 +9117,112 @@ fn run_job(
                     }
                 }
                 let kind = media_jobs::media_kind_for_path(Path::new(&context.path));
+                let mut target_path = context.path.clone();
+                let mut target_poster = context.poster.clone();
+                let mut new_prepared_preview: Option<Json> = None;
+                let mut reused_prepared = false;
+                if kind == "video" && context.auto_optimize {
+                    let (mon_w, mon_h, adapter, mon_hz, target_mon) =
+                        resolve_analysis_display(context);
+                    if let Ok(plan) = media_jobs::optimization_plan(
+                        Path::new(&context.path),
+                        mon_w,
+                        mon_h,
+                        "efficient",
+                        adapter,
+                        mon_hz,
+                        &context.fit,
+                        target_mon,
+                        context.outputs_len(),
+                    ) {
+                        result.plan = plan.clone();
+                        if plan.bool_field("conversion_useful") == Some(true)
+                            && plan.bool_field("target_device_supported") == Some(true)
+                        {
+                            if !context.existing_prepared_path.is_empty()
+                                && Path::new(&context.existing_prepared_path).is_file()
+                            {
+                                target_path = context.existing_prepared_path.clone();
+                                if !context.existing_prepared_poster.is_empty() {
+                                    target_poster = context.existing_prepared_poster.clone();
+                                }
+                                reused_prepared = true;
+                            } else {
+                                let prepared = directory.join("Prepared");
+                                if std::fs::create_dir_all(&prepared).is_ok() {
+                                    let stem = Path::new(&context.path)
+                                        .file_stem()
+                                        .map(|value| value.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    let copy_path =
+                                        prepared.join(format!("{stem}-lite-{}.mp4", guid_string()));
+                                    let poster_path = prepared.join(format!("{}.png", guid_string()));
+                                    let window_value = window;
+                                    match media_jobs::optimize_copy_with_lock(
+                                        Path::new(&context.path),
+                                        &copy_path,
+                                        &plan,
+                                        |percent| unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(window_value as *mut core::ffi::c_void)),
+                                                PROGRESS_MESSAGE,
+                                                WPARAM(serial as usize),
+                                                LPARAM(percent as isize),
+                                            );
+                                        },
+                                        &context.cancellation,
+                                        false,
+                                    ) {
+                                        Ok(_) => {
+                                            if let Ok(mut preview) =
+                                                media_jobs::make_preview(&copy_path, &poster_path)
+                                            {
+                                                preview.set("original_path", context.path.clone());
+                                                preview.set("optimizer_preset", "efficient");
+                                                target_path =
+                                                    copy_path.to_string_lossy().to_string();
+                                                target_poster =
+                                                    poster_path.to_string_lossy().to_string();
+                                                new_prepared_preview = Some(preview);
+                                            } else {
+                                                let _ = std::fs::remove_file(&copy_path);
+                                                let _ = std::fs::remove_file(&poster_path);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let _ = std::fs::remove_file(&copy_path);
+                                            if context.cancellation.load(Ordering::Relaxed) {
+                                                return Err(Error::new("Cancelled"));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (cli_flag, ipc_verb) = match kind {
                     "gif" => ("--set-gif", "set-gif"),
                     "image" => ("--set-image", "set-image"),
                     _ => ("--set-video", "set-video"),
                 };
                 let current = status_value(identity);
-                if text(&current, "state", "not-running") == "not-running" {
+                let apply_outcome: Result<()> = if text(&current, "state", "not-running")
+                    == "not-running"
+                {
                     let engine = runtime_executable()?;
                     let settings_file = directory.join("launch-settings.json");
                     fileio::write_json(&settings_file, &context.settings.json())?;
                     let mut command = std::process::Command::new(&engine);
                     command
                         .arg(cli_flag)
-                        .arg(&context.path)
+                        .arg(&target_path)
                         .arg("--fit")
                         .arg(&context.fit)
                         .arg("--monitor-mode")
                         .arg(&context.monitor_mode);
-                    if kind != "image" && !context.poster.is_empty() {
-                        command.arg("--poster").arg(&context.poster);
+                    if kind != "image" && !target_poster.is_empty() {
+                        command.arg("--poster").arg(&target_poster);
                     }
                     if !context.output.is_empty() {
                         command.arg("--output").arg(&context.output);
@@ -5627,6 +9260,7 @@ fn run_job(
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     result.reply = status_value(identity);
+                    Ok(())
                 } else {
                     if context.fix_fit {
                         let mut fix = Command::default();
@@ -5642,9 +9276,9 @@ fn run_job(
                     }
                     let mut command = Command::default();
                     command.verb = ipc_verb.into();
-                    command.path = context.path.clone();
+                    command.path = target_path.clone();
                     if kind != "image" {
-                        command.poster = context.poster.clone();
+                        command.poster = target_poster.clone();
                     }
                     command.fit = context.fit.clone();
                     command.monitor_mode = context.monitor_mode.clone();
@@ -5653,9 +9287,26 @@ fn run_job(
                     command.settings = context.settings.clone();
                     let reply = send_command(identity, &command)?;
                     if reply.bool_field("ok") == Some(false) {
-                        return Err(Error::new(text(&reply, "error", "Runtime command failed")));
+                        Err(Error::new(text(&reply, "error", "Runtime command failed")))
+                    } else {
+                        result.reply = status_value(identity);
+                        Ok(())
                     }
-                    result.reply = status_value(identity);
+                };
+                if let Err(err) = apply_outcome {
+                    if new_prepared_preview.is_some() {
+                        let _ = std::fs::remove_file(&target_path);
+                        let _ = std::fs::remove_file(&target_poster);
+                    }
+                    return Err(err);
+                }
+                if let Some(preview) = new_prepared_preview {
+                    result.prepared_preview = preview;
+                    result.applied_path = target_path;
+                    result.applied_source_path = context.path.clone();
+                } else if reused_prepared {
+                    result.applied_path = target_path;
+                    result.applied_source_path = context.path.clone();
                 }
             }
             "fit" => {
@@ -5761,46 +9412,22 @@ fn run_job(
                 }
             }
             "analyze" => {
-                let display = context.display.as_ref();
-                let mut width = display
-                    .map(|mapping| (mapping.bounds.right - mapping.bounds.left) as u32)
-                    .unwrap_or(0);
-                let mut height = display
-                    .map(|mapping| (mapping.bounds.bottom - mapping.bounds.top) as u32)
-                    .unwrap_or(0);
-                if width == 0 || height == 0 {
-                    width = 1920;
-                    height = 1080;
-                }
-                let refresh = display
-                    .filter(|mapping| mapping.refresh_denominator != 0)
-                    .map(|mapping| {
-                        f64::from(mapping.refresh_numerator)
-                            / f64::from(mapping.refresh_denominator)
-                    })
-                    .unwrap_or(60.0);
+                let (width, height, adapter, refresh, target_monitor) =
+                    resolve_analysis_display(context);
                 result.plan = media_jobs::optimization_plan(
                     Path::new(&context.path),
                     width,
                     height,
                     &context.preset,
-                    display.map(|mapping| mapping.adapter).unwrap_or(0),
+                    adapter,
                     refresh,
                     &context.choice,
-                    display
-                        .map(|mapping| mapping.monitor.as_str())
-                        .unwrap_or(""),
+                    target_monitor,
                     context.outputs_len(),
                 )?;
                 result.reply = status_value(identity);
             }
             "convert" => {
-                let current = status_value(identity);
-                if text(&current, "state", "not-running") != "not-running" {
-                    return Err(Error::new(
-                        "Stop wallpaper playback before offline conversion",
-                    ));
-                }
                 if !context.plan.is_object() {
                     return Err(Error::new("Analyze this source before conversion"));
                 }
@@ -5815,7 +9442,7 @@ fn run_job(
                 let window_value = window;
                 result.preview = {
                     let copy_path = copy.clone();
-                    let info = media_jobs::optimize_copy(
+                    let info = media_jobs::optimize_copy_with_lock(
                         Path::new(&context.path),
                         &copy_path,
                         &context.plan,
@@ -5828,6 +9455,7 @@ fn run_job(
                             );
                         },
                         &context.cancellation,
+                        false,
                     )?;
                     let mut preview = media_jobs::make_preview(
                         &copy_path,
@@ -5835,10 +9463,280 @@ fn run_job(
                     )?;
                     let _ = info;
                     preview.set("original_path", context.path.clone());
+                    preview.set("optimizer_preset", context.preset.clone());
                     preview
                 };
                 result.plan = context.plan.clone();
                 result.reply = status_value(identity);
+            }
+            "taskbar-config" => {
+                fileio::write_json(&directory.join("taskbar.json"), &context.taskbar.json())?;
+                let mut command = Command::default();
+                command.verb = "taskbar-config".into();
+                command.payload = context.taskbar.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(
+                            &reply,
+                            "error",
+                            "Taskbar update failed",
+                        )));
+                    }
+                    result.reply = reply;
+                } else if context.taskbar.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    litewall_win::taskbar::TaskbarController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "taskbar-restore" => {
+                let mut disabled = context.taskbar.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("taskbar.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "taskbar-restore".into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    litewall_win::taskbar::TaskbarController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "taskbar-hud-config" => {
+                fileio::write_json(
+                    &directory.join("taskbar-hud.json"),
+                    &context.taskbar_hud.json(),
+                )?;
+                let mut command = Command::default();
+                command.verb = "taskbar-hud-config".into();
+                command.payload = context.taskbar_hud.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(
+                            &reply,
+                            "error",
+                            "Taskbar Live Stats update failed",
+                        )));
+                    }
+                    result.reply = reply;
+                } else if context.taskbar_hud.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "taskbar-hud-restore" => {
+                let mut disabled = context.taskbar_hud.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("taskbar-hud.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "taskbar-hud-restore".into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "start-menu-config" => {
+                fileio::write_json(&directory.join("start-menu.json"), &context.start_menu.json())?;
+                let mut command = Command::default();
+                command.verb = "start-menu-config".into();
+                command.payload = context.start_menu.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(
+                            &reply,
+                            "error",
+                            "Start Menu update failed",
+                        )));
+                    }
+                    result.reply = reply;
+                } else if context.start_menu.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    litewall_win::start_menu::StartMenuController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "start-menu-restore" => {
+                let mut disabled = context.start_menu.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("start-menu.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "start-menu-restore".into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    litewall_win::start_menu::StartMenuController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "radial-capture-on" | "radial-capture-off" => {
+                let mut payload = Json::object();
+                payload.set("capturing", action == "radial-capture-on");
+                let mut command = Command::default();
+                command.verb = "radial-capture".into();
+                command.payload = payload;
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "radial-config" | "radial-config-commit" => {
+                fileio::write_json(&directory.join("radial-wheel.json"), &context.radial.json())?;
+                if action == "radial-config-commit" {
+                    let mut cap_payload = Json::object();
+                    cap_payload.set("capturing", false);
+                    let mut cap_cmd = Command::default();
+                    cap_cmd.verb = "radial-capture".into();
+                    cap_cmd.payload = cap_payload;
+                    let _ = send_command(identity, &cap_cmd);
+                }
+                let mut command = Command::default();
+                command.verb = "radial-config".into();
+                command.payload = context.radial.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(
+                            &reply,
+                            "error",
+                            "Radial wheel update failed",
+                        )));
+                    }
+                    result.reply = reply;
+                } else if context.radial.enabled && context.radial.floating_button {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "radial-toggle" | "radial-open" => {
+                fileio::write_json(&directory.join("radial-wheel.json"), &context.radial.json())?;
+                let mut command = Command::default();
+                command.verb = action.into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--radial-open")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Open Radial Wheel: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                }
+            }
+            "widgets-config" => {
+                fileio::write_json(&directory.join("widgets.json"), &context.widgets.json())?;
+                let mut command = Command::default();
+                command.verb = "widgets-config".into();
+                command.payload = context.widgets.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(
+                            &reply,
+                            "error",
+                            "Desktop Widgets update failed",
+                        )));
+                    }
+                    result.reply = reply;
+                } else if context.widgets.any_active() {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "widgets-restore" => {
+                let mut disabled = context.widgets.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("widgets.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "widgets-restore".into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
             }
             _ => return Err(Error::new("unknown UI action")),
         }
@@ -5866,10 +9764,18 @@ impl App {
         if let Some((w, h)) = size {
             self.size_window_to(None, w, h);
         }
-        self.page = page.clamp(0, 2);
+        self.page = page.clamp(0, 4);
         self.inspector_tab = tab.clamp(0, 1);
+        if self.page == PAGE_DESKTOP {
+            self.desktop_tab = tab.clamp(0, 2);
+        }
         if std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some() {
             self.available_update = updates::check_for_update(true);
+            if self.available_update.is_some()
+                && std::env::var_os("LITEWALLPAPER_CAPTURE_UPDATE_MODAL").is_some()
+            {
+                self.update_modal_open = true;
+            }
         }
         self.place();
     }
@@ -5993,6 +9899,9 @@ mod output_selection_tests {
         assert!(selected_output_row(&row, r"\?\display#two"));
         assert!(selected_output_row(&row, ""));
         assert!(!selected_output_row(&row, r"\?\display#one"));
+        let unflagged_single = Json::parse(r#"{"primary":false,"monitor":"DISPLAY1","target":"DISPLAY1"}"#).unwrap();
+        assert!(super::selected_output_row_in(&unflagged_single, PRIMARY_TARGET, 1));
+        assert!(!super::selected_output_row_in(&unflagged_single, PRIMARY_TARGET, 2));
     }
 }
 
@@ -6019,6 +9928,7 @@ mod wiring_tests {
             TAB_WALLPAPER,
             TAB_PLAYLISTS,
             TAB_TOOLS,
+            TAB_DESKTOP,
             INSPECTOR_PLAYBACK,
             INSPECTOR_ADJUST,
             SPEED_RESET,
@@ -6043,6 +9953,10 @@ mod wiring_tests {
             FPS_CAP_30,
             FPS_CAP_60,
             FPS_CAP_120,
+            TRANSITION_OFF,
+            TRANSITION_300,
+            TRANSITION_500,
+            TRANSITION_1000,
             AUDIO_MUTE,
             AUDIO_AUTO_OTHER,
             AUDIO_AUTO_FS,
@@ -6076,6 +9990,88 @@ mod wiring_tests {
             REMOVE_PREPARED,
             RELINK_SOURCE,
             UPDATE_BUTTON,
+            SUPPORT_BUTTON,
+            WHEEL_BUTTON,
+            CHK_TB_ENABLED,
+            BTN_TB_RESTORE,
+            BTN_TB_STYLE_BASE,
+            BTN_TB_STYLE_BASE + 1,
+            BTN_TB_STYLE_BASE + 2,
+            BTN_TB_STYLE_BASE + 3,
+            BTN_TB_STYLE_BASE + 4,
+            CHK_TB_FLOATING,
+            CHK_TB_HIDE_BORDER,
+            CHK_TB_MAXIMIZED,
+            BTN_DESKTOP_TAB_TB,
+            BTN_DESKTOP_TAB_STATS,
+            BTN_DESKTOP_TAB_SM,
+            CHK_HUD_ENABLED,
+            BTN_HUD_RESET,
+            CHK_HUD_CPU,
+            CHK_HUD_RAM,
+            CHK_HUD_GPU,
+            CHK_HUD_NET,
+            CHK_HUD_SSD,
+            BTN_HUD_RATE_BASE,
+            BTN_HUD_RATE_BASE + 1,
+            BTN_HUD_RATE_BASE + 2,
+            CHK_HUD_COMPACT,
+            CHK_HUD_AVOID_WIDGETS,
+            CHK_SM_ENABLED,
+            BTN_SM_RESTORE,
+            BTN_SM_STYLE_BASE,
+            BTN_SM_STYLE_BASE + 1,
+            BTN_SM_STYLE_BASE + 2,
+            BTN_SM_SIZE_BASE,
+            BTN_SM_SIZE_BASE + 1,
+            BTN_SM_SIZE_BASE + 2,
+            CHK_SM_HIDE_REC,
+            CHK_SM_HIDE_ALL,
+            CHK_SM_HIDE_SEARCH,
+            CHK_SM_HIDE_FOOTER,
+            CHK_RADIAL_ENABLED,
+            BTN_RADIAL_OPEN,
+            BTN_RADIAL_MODE_BASE,
+            BTN_RADIAL_MODE_BASE + 1,
+            BTN_RADIAL_MODE_BASE + 2,
+            CHK_RADIAL_FLICK,
+            CHK_RADIAL_FLOATING_BTN,
+            BTN_RADIAL_TRIGGER,
+            BTN_RADIAL_ADD_APP,
+            BTN_RADIAL_ADD_FOLDER,
+            BTN_RADIAL_ADD_PRESET,
+            BTN_RADIAL_ITEM_UP,
+            BTN_RADIAL_ITEM_REMOVE,
+            BTN_RADIAL_RESET,
+            TAB_WIDGETS,
+            CHK_WGT_ENABLED,
+            BTN_WGT_LOCK_ALL,
+            BTN_WGT_CAT_ALL,
+            BTN_WGT_CAT_BASE,
+            BTN_WGT_CAT_BASE + 1,
+            BTN_WGT_CAT_BASE + 2,
+            BTN_WGT_CAT_BASE + 3,
+            BTN_WGT_CAT_BASE + 4,
+            BTN_WGT_ADD,
+            BTN_WGT_STARTER,
+            BTN_WGT_TOGGLE_VIS,
+            BTN_WGT_REMOVE,
+            BTN_WGT_CLEAR_ALL,
+            CHK_WGT_LOCK_ONE,
+            BTN_WGT_SNAP_CENTER,
+            BTN_WGT_SURF_BASE,
+            BTN_WGT_SURF_BASE + 1,
+            BTN_WGT_SURF_BASE + 2,
+            BTN_WGT_SURF_BASE + 3,
+            BTN_WGT_ACCENT_BASE,
+            BTN_WGT_ACCENT_BASE + 1,
+            BTN_WGT_ACCENT_BASE + 2,
+            BTN_WGT_ACCENT_BASE + 3,
+            BTN_WGT_ACCENT_BASE + 4,
+            BTN_WGT_ACCENT_BASE + 5,
+            BTN_WGT_PARAM_SAVE,
+            BTN_WGT_PARAM_BROWSE,
+            BTN_WGT_PARAM_RESET,
         ]
         .into_iter()
         .chain((0..SocialLinks::all.len() as i32).map(|i| SOCIAL_BUTTON_BASE + i))
@@ -6097,6 +10093,14 @@ mod wiring_tests {
             AUTO_SWITCH_MODE,
             AUTO_SWITCH_HOURS,
             AUTO_SWITCH_NIGHT_HOUR,
+            CMB_RADIAL_ANIM,
+            CMB_HUD_CPU_UNIT,
+            CMB_HUD_RAM_UNIT,
+            CMB_HUD_GPU_UNIT,
+            CMB_HUD_NET_UNIT,
+            CMB_HUD_SSD_UNIT,
+            CMB_WGT_TEXT_MODE,
+            CMB_WGT_SNAP,
         ]
         .into_iter()
         .collect();
@@ -6107,6 +10111,7 @@ mod wiring_tests {
             PLAYLIST_NAME,
             PLAYLIST_INTERVAL,
             PAUSE_APPS_EDIT,
+            EDT_WGT_PARAM,
         ]
         .into_iter()
         .collect();
@@ -6119,15 +10124,37 @@ mod wiring_tests {
             VISUAL_SATURATION,
             VISUAL_HUE,
             VISUAL_SHARPNESS,
+            SLD_TB_OPACITY,
+            SLD_TB_RADIUS,
+            SLD_SM_OPACITY,
+            SLD_SM_RADIUS,
+            SLD_RADIAL_RADIUS,
+            SLD_RADIAL_DWELL,
+            SLD_WGT_SCALE,
+            SLD_WGT_OPACITY,
         ]
         .into_iter()
         .collect();
 
-        let handled_lists: HashSet<i32> = [LIBRARY_LIST, PLAYLIST_ITEMS].into_iter().collect();
+        let handled_lists: HashSet<i32> = [
+            LIBRARY_LIST,
+            PLAYLIST_ITEMS,
+            RADIAL_ITEMS_LIST,
+            LST_WGT_CATALOG,
+            LST_WGT_ACTIVE,
+        ]
+        .into_iter()
+        .collect();
 
-        for page in 0..=2 {
+        for page in 0..=4 {
             let tabs = if page == layout::PAGE_WALLPAPER {
                 &[layout::INSPECTOR_TAB_PLAYBACK, layout::INSPECTOR_TAB_ADJUST][..]
+            } else if page == layout::PAGE_DESKTOP {
+                &[
+                    layout::DESKTOP_TAB_TASKBAR,
+                    layout::DESKTOP_TAB_STATS,
+                    layout::DESKTOP_TAB_START_MENU,
+                ][..]
             } else {
                 &[0][..]
             };
@@ -6168,5 +10195,91 @@ mod wiring_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clamp_list_scroll_restores_upper_wallpapers_after_minimize() {
+        // Simulates minimize shrinking viewport to 1 visible row with item 3 selected
+        // (`top = 3`), then restoring the window to 5 visible rows with 4 items.
+        let top_while_minimized = clamp_list_scroll(0, 3, 4, 1);
+        assert_eq!(top_while_minimized, 3);
+        let top_after_restore = clamp_list_scroll(top_while_minimized, 3, 4, 5);
+        assert_eq!(top_after_restore, 0);
+    }
+
+    #[test]
+    fn clamp_list_scroll_tracks_selection_and_bounds() {
+        // Clamps above max_top when list shrinks, and scrolls selection into view.
+        assert_eq!(clamp_list_scroll(10, 1, 10, 4), 1);
+        assert_eq!(clamp_list_scroll(0, 7, 10, 4), 4);
+        assert_eq!(clamp_list_scroll(4, -1, 0, 5), 0);
+        assert_eq!(clamp_list_scroll(5, -1, 6, 4), 2);
+    }
+}
+
+#[cfg(test)]
+mod startup_toggle_tests {
+    use super::{apply_startup_toggle, startup_status_after_job};
+    use litewall_core::Error;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn startup_status_updates_after_toggle_and_query_without_map() {
+        assert_eq!(
+            startup_status_after_job("startup-toggle", false, || true),
+            Some(true)
+        );
+        assert_eq!(
+            startup_status_after_job("startup-toggle", false, || false),
+            Some(false)
+        );
+        assert_eq!(
+            startup_status_after_job("startup-query", false, || true),
+            Some(true)
+        );
+        assert_eq!(
+            startup_status_after_job("status", true, || false),
+            Some(false)
+        );
+        assert_eq!(startup_status_after_job("status", false, || true), None);
+        assert_eq!(startup_status_after_job("settings", false, || true), None);
+    }
+
+    #[test]
+    fn apply_startup_toggle_disables_without_requiring_runtime_exe() {
+        let mut called = None;
+        let res = apply_startup_toggle(
+            false,
+            || Err(Error::new("runtime missing")),
+            |enable, path| {
+                called = Some((enable, path.to_path_buf()));
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(called, Some((false, PathBuf::new())));
+    }
+
+    #[test]
+    fn apply_startup_toggle_enables_with_resolved_runtime_and_propagates_errors() {
+        let expected = PathBuf::from(r"C:\Program Files\LiteWallpaper\LiteWallpaper.Runtime.exe");
+        let mut seen = None;
+        let ok_res = apply_startup_toggle(
+            true,
+            || Ok(expected.clone()),
+            |enable, path| {
+                seen = Some((enable, path.to_path_buf()));
+                Ok(())
+            },
+        );
+        assert!(ok_res.is_ok());
+        assert_eq!(seen, Some((true, expected)));
+
+        let err_res = apply_startup_toggle(
+            true,
+            || Err(Error::new("missing runtime")),
+            |_, _: &Path| Ok(()),
+        );
+        assert!(err_res.is_err());
     }
 }

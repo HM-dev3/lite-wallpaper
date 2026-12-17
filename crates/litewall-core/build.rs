@@ -32,7 +32,7 @@ fn main() {
 
     let version = std::env::var("LITEWALL_VERSION")
         .or_else(|_| std::env::var("CARGO_PKG_VERSION"))
-        .unwrap_or_else(|_| "2.1.0".into());
+        .unwrap_or_else(|_| "3.0.0".into());
     let commit =
         std::env::var("LITEWALL_COMMIT").unwrap_or_else(|_| git(&["rev-parse", "HEAD"], &root));
     let mut author = String::from("Hasib (@HM-dev3)");

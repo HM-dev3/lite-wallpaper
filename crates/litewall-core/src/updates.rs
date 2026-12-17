@@ -8,6 +8,7 @@ pub struct UpdateInfo {
     pub version: String,
     pub url: String,
     pub notes: String,
+    pub details: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -72,26 +73,156 @@ pub fn is_newer(current: &str, remote: &str) -> bool {
     )
 }
 
-fn clean_notes(raw: &str) -> String {
-    let first = raw
-        .lines()
-        .map(|line| {
-            line.trim()
-                .trim_start_matches(['#', '*', '-', '>', ' '])
-                .trim()
-        })
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let mut out = String::new();
-    let mut count = 0usize;
-    for ch in first.chars() {
-        if count >= 117 {
-            out.push_str("...");
-            break;
+fn strip_inline_markdown(raw: &str) -> String {
+    let clean_raw = raw.trim_start_matches('\u{feff}');
+    // Replace `[label](url)` markdown links with `label`.
+    let mut unlinked = String::with_capacity(clean_raw.len());
+    let mut rest = clean_raw;
+    while let Some(open) = rest.find('[') {
+        unlinked.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(mid) = after_open.find("](") {
+            let label = &after_open[..mid];
+            let after_mid = &after_open[mid + 2..];
+            if let Some(close) = after_mid.find(')') {
+                let target = after_mid[..close].trim();
+                if !label.is_empty()
+                    && (target.starts_with("http://")
+                        || target.starts_with("https://")
+                        || target.starts_with('#')
+                        || target.ends_with(".md"))
+                {
+                    unlinked.push_str(label);
+                    rest = &after_mid[close + 1..];
+                    continue;
+                }
+            }
         }
-        if !ch.is_control() {
-            out.push(ch);
-            count += 1;
+        unlinked.push('[');
+        rest = after_open;
+    }
+    unlinked.push_str(rest);
+
+    let mut collapsed = String::with_capacity(unlinked.len());
+    let mut last_space = true;
+    for ch in unlinked.chars() {
+        if ch.is_control() || matches!(ch, '*' | '`') {
+            if ch == '`' || ch == '*' {
+                continue;
+            }
+            if !last_space {
+                collapsed.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_space {
+                collapsed.push(' ');
+                last_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            last_space = false;
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+fn truncate_clean(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut prefix: String = chars[..keep].iter().collect();
+    if let Some(space) = prefix.rfind(' ') {
+        if space >= keep / 2 {
+            prefix.truncate(space);
+        }
+    }
+    format!("{}...", prefix.trim_end_matches([' ', '.', ',', ';', ':']))
+}
+
+fn is_version_only_heading(cleaned: &str) -> bool {
+    let lower = cleaned.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("lite wallpaper")
+        .unwrap_or(lower.as_str())
+        .trim_start_matches([' ', '-', '—', ':', 'v']);
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn clean_notes(raw: &str) -> String {
+    let clean_raw = raw.trim_start_matches('\u{feff}');
+    let mut candidates = clean_raw.lines().filter_map(|line| {
+        let stripped = line
+            .trim()
+            .trim_start_matches(['#', '*', '-', '>', ' '])
+            .trim();
+        let cleaned = strip_inline_markdown(stripped);
+        if cleaned.is_empty()
+            || cleaned.starts_with('|')
+            || cleaned.chars().all(|c| c == '-' || c == '—' || c == '=')
+        {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
+    let first = candidates.next().unwrap_or_default();
+    let chosen = if is_version_only_heading(&first) {
+        candidates.next().unwrap_or(first)
+    } else {
+        first
+    };
+    truncate_clean(&chosen, 150)
+}
+
+pub fn extract_highlights(raw: &str) -> Vec<String> {
+    let clean_raw = raw.trim_start_matches('\u{feff}');
+    let headline = clean_notes(clean_raw);
+    let mut in_code = false;
+    let mut out = Vec::new();
+    for line in clean_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with('>') {
+            continue;
+        }
+        let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        else {
+            continue;
+        };
+        let lower = rest.to_ascii_lowercase();
+        if lower.contains(".exe")
+            || lower.contains(".zip")
+            || lower.contains(".deb")
+            || lower.contains(".tar.gz")
+            || lower.contains(".appimage")
+            || lower.contains("sha256sums")
+        {
+            continue;
+        }
+        let cleaned = strip_inline_markdown(rest);
+        if cleaned.len() < 8
+            || cleaned.eq_ignore_ascii_case(&headline)
+            || out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&cleaned))
+        {
+            continue;
+        }
+        out.push(truncate_clean(&cleaned, 110));
+        if out.len() >= 6 {
+            break;
         }
     }
     out
@@ -124,10 +255,12 @@ pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
         .or_else(|| doc.str_field("body"))
         .unwrap_or("");
     let notes = clean_notes(notes_raw);
+    let details = extract_highlights(notes_raw);
     Some(UpdateInfo {
         version,
         url,
         notes,
+        details,
     })
 }
 
@@ -148,6 +281,13 @@ impl UpdateState {
             av.set("version", info.version.as_str())
                 .set("url", info.url.as_str())
                 .set("notes", info.notes.as_str());
+            if !info.details.is_empty() {
+                let mut arr = Json::array();
+                for item in info.details.iter().take(6) {
+                    arr.push(Json::from(item.as_str()));
+                }
+                av.set("details", arr);
+            }
             root.set("available", av);
         } else {
             root.set("available", Json::Null);
@@ -173,10 +313,22 @@ impl UpdateState {
                 return None;
             }
             let notes = node.str_field("notes").unwrap_or("").trim().to_string();
+            let details = node
+                .get("details")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(str::to_string)
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(UpdateInfo {
                 version,
                 url,
                 notes,
+                details,
             })
         });
         Self {
@@ -221,10 +373,22 @@ mod tests {
         );
         assert_eq!(info.notes, "Performance update");
 
-        let gh = r#"{"tag_name":"v2.3.0","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v2.3.0","body":"Bug fixes & KDE improvements","draft":false,"prerelease":false}"#;
+        let gh = r#"{"tag_name":"v3.0.0","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.0","body":"\uFEFF## Lite Wallpaper 3.0.0\nAdaptive CPU Engine, Glass Taskbar, 31 Widgets & Smooth Crossfade!\n\n### Highlights\n- **Adaptive Engine:** Auto-scales GPU/CPU budget on older laptops.\n- **Smooth Crossfade:** Hardware transition between wallpapers (#9).\n- `LiteWallpaper-3.0.0-Setup.exe` — Windows installer\n- See [CHANGELOG.md](https://github.com/HM-dev3/lite-wallpaper/blob/main/CHANGELOG.md) for more.","draft":false,"prerelease":false}"#;
         let info_gh = parse_release_manifest(gh).expect("gh manifest");
-        assert_eq!(info_gh.version, "2.3.0");
-        assert_eq!(info_gh.notes, "Bug fixes & KDE improvements");
+        assert_eq!(info_gh.version, "3.0.0");
+        assert_eq!(
+            info_gh.notes,
+            "Adaptive CPU Engine, Glass Taskbar, 31 Widgets & Smooth Crossfade!"
+        );
+        assert_eq!(info_gh.details.len(), 3);
+        assert_eq!(
+            info_gh.details[0],
+            "Adaptive Engine: Auto-scales GPU/CPU budget on older laptops."
+        );
+        assert_eq!(
+            info_gh.details[2],
+            "See CHANGELOG.md for more."
+        );
 
         let unsafe_url = r#"{"version":"2.9.0","url":"http://127.0.0.1/evil.exe"}"#;
         assert!(parse_release_manifest(unsafe_url).is_none());
@@ -242,6 +406,10 @@ mod tests {
                 version: "2.2.0".into(),
                 url: "https://github.com/HM-dev3/lite-wallpaper/releases/latest".into(),
                 notes: "New release".into(),
+                details: vec![
+                    "Smooth crossfade transitions".into(),
+                    "Adaptive efficiency engine".into(),
+                ],
             }),
         };
         let dumped = state.to_json().dump();

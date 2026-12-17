@@ -62,7 +62,7 @@ fn run_media_command(args: &[String]) -> Option<Result<i32>> {
                 if args.len() >= 8 {
                     &args[7]
                 } else {
-                    "balanced"
+                    "efficient"
                 },
                 if args.len() == 10 {
                     args[8].parse().unwrap_or(0)

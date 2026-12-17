@@ -73,13 +73,22 @@ pub struct Scene {
 pub const PAGE_WALLPAPER: i32 = 0;
 pub const PAGE_PLAYLISTS: i32 = 1;
 pub const PAGE_PREFERENCES: i32 = 2;
+pub const PAGE_DESKTOP: i32 = 3;
+pub const PAGE_WIDGETS: i32 = 4;
 pub const INSPECTOR_TAB_PLAYBACK: i32 = 0;
 pub const INSPECTOR_TAB_ADJUST: i32 = 1;
+pub const DESKTOP_TAB_TASKBAR: i32 = 0;
+pub const DESKTOP_TAB_START_MENU: i32 = 1;
+pub const DESKTOP_TAB_STATS: i32 = 2;
 pub const SOCIAL_BUTTON_BASE: i32 = 300;
 pub const WALLPAPER_SOURCE_BASE: i32 = 320;
 pub const UPDATE_BUTTON: i32 = 295;
+pub const SUPPORT_BUTTON: i32 = 296;
+pub const WHEEL_BUTTON: i32 = 297;
 pub const LIBRARY_ROW_HEIGHT: f32 = 68.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
+pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
+pub const WGT_ACTIVE_ROW_HEIGHT: f32 = 46.0;
 
 pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
     let footer_h = 72.0;
@@ -121,22 +130,22 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
     };
 
     // Left sidebar navigation
-    let nav_y = 66.0;
-    let nav_h = 34.0;
-    for index in 0..3 {
+    let nav_y = 60.0;
+    let nav_h = 28.0;
+    for index in 0..5 {
         put(
             180 + index,
             Pane::Shell,
             12.0,
-            nav_y + index as f32 * (nav_h + 4.0),
+            nav_y + index as f32 * (nav_h + 2.0),
             side - 24.0,
             nav_h,
         );
     }
 
     // Library header + compact search/sort row + 3-way filter bar
-    scene.library_title_y = 200.0;
-    scene.search_y = 224.0;
+    scene.library_title_y = 220.0;
+    scene.search_y = 242.0;
     let inner_side = side - 28.0;
     let sort_w = (inner_side * 0.37).clamp(80.0, 98.0);
     let search_w = inner_side - sort_w - 6.0;
@@ -189,7 +198,23 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         );
     }
     put(100, Pane::Shell, 14.0, footer_y - 54.0, inner_side, 38.0);
-    // Optional glowing update notification badge positioned dynamically in top header
+    // Visible App Wheel button, Support (Buy Me a Coffee) button & optional glowing update badge in top header
+    put(
+        WHEEL_BUTTON,
+        Pane::Shell,
+        main_x + main_w - 118.0 - 10.0 - 104.0 - 8.0 - 86.0,
+        17.0,
+        86.0,
+        26.0,
+    );
+    put(
+        SUPPORT_BUTTON,
+        Pane::Shell,
+        main_x + main_w - 118.0 - 10.0 - 104.0,
+        17.0,
+        104.0,
+        26.0,
+    );
     put(UPDATE_BUTTON, Pane::Shell, main_x + main_w - 118.0, 17.0, 118.0, 26.0);
 
     // Center & Right panes per page (aligned top and bottom across both columns)
@@ -207,8 +232,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         let pad = 16.0;
         let iw = (rw - 2.0) - 2.0 * pad;
         let tab_w = (iw - 8.0) / 2.0;
-        put(270, Pane::Right, pad + 3.0, 17.0, tab_w, 26.0);
-        put(271, Pane::Right, pad + 5.0 + tab_w, 17.0, tab_w, 26.0);
+        put(270, Pane::Right, pad + 3.0, 14.0, tab_w, 26.0);
+        put(271, Pane::Right, pad + 5.0 + tab_w, 14.0, tab_w, 26.0);
 
         if inspector_tab == INSPECTOR_TAB_ADJUST {
             for index in 0..5 {
@@ -238,32 +263,42 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             put(263, Pane::Right, pad, 438.0, iw, 28.0);
             put(264, Pane::Right, pad, 472.0, iw, 28.0);
         } else {
-            put(104, Pane::Right, pad, 110.0, iw, 32.0);
-            put(255, Pane::Right, pad, 168.0, iw, 32.0);
+            put(104, Pane::Right, pad, 89.0, iw, 28.0);
+            put(255, Pane::Right, pad, 137.0, iw, 28.0);
             let fit_w = (iw - 18.0) / 4.0;
             for (index, id) in [245, 246, 247, 254].into_iter().enumerate() {
                 put(
                     id,
                     Pane::Right,
                     pad + index as f32 * (fit_w + 6.0),
-                    226.0,
+                    185.0,
                     fit_w,
-                    50.0,
+                    46.0,
                 );
             }
 
-            put(272, Pane::Right, pad + iw - 108.0, 332.0, 38.0, 24.0);
-            put(249, Pane::Right, pad + iw - 64.0, 332.0, 64.0, 24.0);
-            put(248, Pane::Right, pad, 362.0, iw, 26.0);
+            put(272, Pane::Right, pad + iw - 108.0, 268.0, 38.0, 22.0);
+            put(249, Pane::Right, pad + iw - 64.0, 268.0, 64.0, 22.0);
+            put(248, Pane::Right, pad, 294.0, iw, 24.0);
             let fps_w = (iw - 18.0) / 4.0;
             for index in 0..4 {
                 put(
                     256 + index,
                     Pane::Right,
                     pad + index as f32 * (fps_w + 6.0),
-                    426.0,
+                    352.0,
                     fps_w,
-                    30.0,
+                    28.0,
+                );
+            }
+            for index in 0..4 {
+                put(
+                    273 + index,
+                    Pane::Right,
+                    pad + index as f32 * (fps_w + 6.0),
+                    402.0,
+                    fps_w,
+                    28.0,
                 );
             }
             let dl_w = (iw - 8.0) / 2.0;
@@ -272,9 +307,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     WALLPAPER_SOURCE_BASE + index,
                     Pane::Right,
                     pad + index as f32 * (dl_w + 8.0),
-                    484.0,
+                    468.0,
                     dl_w,
-                    26.0,
+                    28.0,
                 );
             }
         }
@@ -341,6 +376,301 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         put(163, Pane::Right, rpad, prev_next_y, half, 32.0);
         put(164, Pane::Right, rpad + half + 8.0, prev_next_y, half, 32.0);
         scene.right_height = content_h;
+    } else if page == PAGE_DESKTOP {
+        let pad = 18.0;
+        let card_w = cw - 2.0;
+        let iw = card_w - 2.0 * pad;
+        let card_iw = iw - 24.0;
+        let card_half = (card_iw - 10.0) / 2.0;
+
+        // Top segmented switcher: Taskbar | Live Stats | Start Menu (0..40)
+        let tab_w = (card_w - 16.0) / 3.0;
+        put(460, Pane::Center, 4.0, 4.0, tab_w, 32.0);
+        put(480, Pane::Center, 8.0 + tab_w, 4.0, tab_w, 32.0);
+        put(461, Pane::Center, 12.0 + 2.0 * tab_w, 4.0, tab_w, 32.0);
+
+        if inspector_tab == DESKTOP_TAB_START_MENU {
+            // Card 1: Start Menu enable + reset + live status (48..126)
+            put(462, Pane::Center, pad + 12.0, 78.0, iw - 122.0, 26.0);
+            put(463, Pane::Center, pad + iw - 102.0, 78.0, 90.0, 26.0);
+            put(464, Pane::Center, pad + 12.0, 106.0, card_iw, 16.0);
+
+            // Card 2: Surface visual tiles & opacity slider (134..294)
+            let sm_style_w = (card_iw - 12.0) / 3.0;
+            for index in 0..3 {
+                put(
+                    465 + index,
+                    Pane::Center,
+                    pad + 12.0 + index as f32 * (sm_style_w + 6.0),
+                    164.0,
+                    sm_style_w,
+                    58.0,
+                );
+            }
+            put(468, Pane::Center, pad + 12.0, 232.0, card_iw, 18.0);
+            put(469, Pane::Center, pad + 12.0, 254.0, card_iw, 24.0);
+
+            // Card 3: Layout & sections (302..510)
+            let sm_size_w = (card_iw - 12.0) / 3.0;
+            for index in 0..3 {
+                put(
+                    470 + index,
+                    Pane::Center,
+                    pad + 12.0 + index as f32 * (sm_size_w + 6.0),
+                    332.0,
+                    sm_size_w,
+                    28.0,
+                );
+            }
+            put(473, Pane::Center, pad + 12.0, 368.0, card_half, 26.0);
+            put(
+                474,
+                Pane::Center,
+                pad + 12.0 + card_half + 10.0,
+                368.0,
+                card_half,
+                26.0,
+            );
+            put(475, Pane::Center, pad + 12.0, 402.0, card_half, 26.0);
+            put(
+                476,
+                Pane::Center,
+                pad + 12.0 + card_half + 10.0,
+                402.0,
+                card_half,
+                26.0,
+            );
+            put(477, Pane::Center, pad + 12.0, 446.0, card_iw, 18.0);
+            put(478, Pane::Center, pad + 12.0, 468.0, card_iw, 24.0);
+            scene.center_height = 510.0;
+        } else if inspector_tab == DESKTOP_TAB_STATS {
+            // Card 1: Live Stats enable + reset + live readout (48..126)
+            put(481, Pane::Center, pad + 12.0, 78.0, iw - 122.0, 26.0);
+            put(482, Pane::Center, pad + iw - 102.0, 78.0, 90.0, 26.0);
+            put(483, Pane::Center, pad + 12.0, 106.0, card_iw, 16.0);
+
+            // Card 2: Metrics & units (134..350)
+            let chk_w = (card_iw * 0.48).round();
+            let unit_w = card_iw - chk_w - 10.0;
+            for index in 0..5 {
+                let y = 164.0 + index as f32 * 35.0;
+                put(484 + index, Pane::Center, pad + 12.0, y, chk_w, 28.0);
+                put(
+                    489 + index,
+                    Pane::Center,
+                    pad + 12.0 + chk_w + 10.0,
+                    y,
+                    unit_w,
+                    28.0,
+                );
+            }
+
+            // Card 3: Refresh & layout (358..476)
+            let rate_w = (card_iw - 12.0) / 3.0;
+            for index in 0..3 {
+                put(
+                    494 + index,
+                    Pane::Center,
+                    pad + 12.0 + index as f32 * (rate_w + 6.0),
+                    386.0,
+                    rate_w,
+                    28.0,
+                );
+            }
+            put(497, Pane::Center, pad + 12.0, 424.0, card_half, 28.0);
+            put(
+                498,
+                Pane::Center,
+                pad + 12.0 + card_half + 10.0,
+                424.0,
+                card_half,
+                28.0,
+            );
+            scene.center_height = 476.0;
+        } else {
+            // Card 1: Taskbar enable + reset + live status (48..126)
+            put(400, Pane::Center, pad + 12.0, 78.0, iw - 122.0, 26.0);
+            put(401, Pane::Center, pad + iw - 102.0, 78.0, 90.0, 26.0);
+            put(419, Pane::Center, pad + 12.0, 106.0, card_iw, 16.0);
+
+            // Card 2: Style visual tiles & tint opacity slider (134..294)
+            let style_w = (card_iw - 24.0) / 5.0;
+            for index in 0..5 {
+                put(
+                    402 + index,
+                    Pane::Center,
+                    pad + 12.0 + index as f32 * (style_w + 6.0),
+                    164.0,
+                    style_w,
+                    58.0,
+                );
+            }
+            put(407, Pane::Center, pad + 12.0, 232.0, card_iw, 18.0);
+            put(408, Pane::Center, pad + 12.0, 254.0, card_iw, 24.0);
+
+            // Card 3: Floating bar shape & behavior (302..496)
+            put(416, Pane::Center, pad + 12.0, 332.0, card_half, 26.0);
+            put(
+                417,
+                Pane::Center,
+                pad + 12.0 + card_half + 10.0,
+                332.0,
+                card_half,
+                26.0,
+            );
+            put(420, Pane::Center, pad + 12.0, 366.0, card_iw, 26.0);
+            put(422, Pane::Center, pad + 12.0, 412.0, card_iw, 18.0);
+            put(423, Pane::Center, pad + 12.0, 434.0, card_iw, 24.0);
+            scene.center_height = 496.0;
+        }
+
+        // Right column: Radial App & Shortcut Wheel
+        let rpad = 18.0;
+        let riw = (rw - 2.0) - 2.0 * rpad;
+        let rhalf = (riw - 10.0) / 2.0;
+
+        put(430, Pane::Right, rpad + 12.0, 42.0, riw - 130.0, 24.0);
+        put(431, Pane::Right, rpad + riw - 110.0, 40.0, 98.0, 28.0);
+        put(446, Pane::Right, rpad + 12.0, 74.0, riw - 24.0, 24.0);
+
+        // Launch behavior pills: Hover Instant | Dwell Ring | Click Only
+        let mode_w = (riw - 12.0) / 3.0;
+        for index in 0..3 {
+            put(
+                432 + index,
+                Pane::Right,
+                rpad + index as f32 * (mode_w + 6.0),
+                134.0,
+                mode_w,
+                28.0,
+            );
+        }
+        put(435, Pane::Right, rpad, 168.0, rhalf, 24.0);
+        put(436, Pane::Right, rpad + rhalf + 10.0, 168.0, rhalf, 24.0);
+
+        // Animation speed & Hotkey selectors
+        put(437, Pane::Right, rpad, 218.0, rhalf, 28.0);
+        put(447, Pane::Right, rpad + rhalf + 10.0, 218.0, rhalf, 28.0);
+
+        // Wheel Radius & Dwell Timeout sliders side by side
+        put(438, Pane::Right, rpad, 254.0, rhalf, 18.0);
+        put(439, Pane::Right, rpad, 274.0, rhalf, 24.0);
+        put(448, Pane::Right, rpad + rhalf + 10.0, 254.0, rhalf, 18.0);
+        put(449, Pane::Right, rpad + rhalf + 10.0, 274.0, rhalf, 24.0);
+
+        // Wheel shortcuts listbox + 5 action buttons + reset
+        put(440, Pane::Right, rpad, 322.0, riw, 122.0);
+        let act_w = (riw - 24.0) / 5.0;
+        for index in 0..5 {
+            put(
+                441 + index,
+                Pane::Right,
+                rpad + index as f32 * (act_w + 6.0),
+                450.0,
+                act_w,
+                28.0,
+            );
+        }
+        put(451, Pane::Right, rpad, 486.0, riw - 134.0, 20.0);
+        put(450, Pane::Right, rpad + riw - 126.0, 484.0, 126.0, 26.0);
+        scene.right_height = 512.0;
+    } else if page == PAGE_WIDGETS {
+        let pad = 18.0;
+        let iw = (cw - 2.0) - 2.0 * pad;
+
+        // Card 1: Desktop Widgets master toggle, global lock & live status (0..84)
+        put(500, Pane::Center, pad, 34.0, iw - 134.0, 26.0);
+        put(501, Pane::Center, pad + iw - 126.0, 34.0, 126.0, 26.0);
+        put(502, Pane::Center, pad, 64.0, iw, 16.0);
+
+        // Card 2: All + Category filter + visual 31-widget Catalog + Add/Starter Pack (92..346)
+        let cat_w = (iw - 25.0) / 6.0;
+        put(539, Pane::Center, pad, 118.0, cat_w, 24.0);
+        for index in 0..5 {
+            put(
+                503 + index,
+                Pane::Center,
+                pad + (index + 1) as f32 * (cat_w + 5.0),
+                118.0,
+                cat_w,
+                24.0,
+            );
+        }
+        put(508, Pane::Center, pad + 4.0, 148.0, iw - 8.0, 162.0);
+        let btn_w = (iw - 8.0) / 2.0;
+        put(509, Pane::Center, pad, 316.0, btn_w, 24.0);
+        put(510, Pane::Center, pad + btn_w + 8.0, 316.0, btn_w, 24.0);
+
+        // Card 3: Active widgets on desktop + Show/Hide / Remove / Clear All (354..514)
+        put(511, Pane::Center, pad + 4.0, 378.0, iw - 8.0, 92.0);
+        let act_w = (iw - 12.0) / 3.0;
+        for index in 0..3 {
+            put(
+                512 + index,
+                Pane::Center,
+                pad + index as f32 * (act_w + 6.0),
+                480.0,
+                act_w,
+                24.0,
+            );
+        }
+        scene.center_height = 514.0;
+
+        // Right column: Visual Widget Preview + Customization
+        let rpad = 18.0;
+        let riw = (rw - 2.0) - 2.0 * rpad;
+        let rhalf = (riw - 10.0) / 2.0;
+
+        // Card 1: Hero Visual Preview Stage (34..106) + Selected title (110..126) + Lock/Center (142..166)
+        put(515, Pane::Right, rpad, 110.0, riw, 16.0);
+        put(516, Pane::Right, rpad, 142.0, riw - 108.0, 24.0);
+        put(517, Pane::Right, rpad + riw - 100.0, 142.0, 100.0, 24.0);
+
+        // Card 2: Surface style, Accent swatches, Text ink & Snap, Scale & Opacity (180..418)
+        let surf_w = (riw - 15.0) / 4.0;
+        for index in 0..4 {
+            put(
+                518 + index,
+                Pane::Right,
+                rpad + index as f32 * (surf_w + 5.0),
+                202.0,
+                surf_w,
+                24.0,
+            );
+        }
+        let sw_w = (riw - 25.0) / 6.0;
+        for index in 0..6 {
+            put(
+                522 + index,
+                Pane::Right,
+                rpad + index as f32 * (sw_w + 5.0),
+                246.0,
+                sw_w,
+                24.0,
+            );
+        }
+        put(528, Pane::Right, rpad, 290.0, rhalf, 26.0);
+        put(529, Pane::Right, rpad + rhalf + 10.0, 290.0, rhalf, 26.0);
+        put(530, Pane::Right, rpad, 322.0, riw, 16.0);
+        put(531, Pane::Right, rpad, 338.0, riw, 22.0);
+        put(532, Pane::Right, rpad, 366.0, riw, 16.0);
+        put(533, Pane::Right, rpad, 382.0, riw, 22.0);
+
+        // Card 3: Widget-specific option / image / app editor (426..514)
+        put(534, Pane::Right, rpad, 432.0, riw, 16.0);
+        put(535, Pane::Right, rpad, 450.0, riw, 26.0);
+        let opt_w = (riw - 12.0) / 3.0;
+        for index in 0..3 {
+            put(
+                536 + index,
+                Pane::Right,
+                rpad + index as f32 * (opt_w + 6.0),
+                482.0,
+                opt_w,
+                24.0,
+            );
+        }
+        scene.right_height = 514.0;
     } else {
         let _ = PAGE_PREFERENCES;
         let pad = 18.0;
@@ -466,14 +796,19 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, Pane, INSPECTOR_TAB_ADJUST, INSPECTOR_TAB_PLAYBACK, PAGE_WALLPAPER};
+    use super::{
+        layout, Pane, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR,
+        INSPECTOR_TAB_ADJUST, INSPECTOR_TAB_PLAYBACK, PAGE_DESKTOP, PAGE_WALLPAPER,
+    };
 
     #[test]
     fn panes_fit_default_minimum_and_large_windows() {
         for (width, height) in [(1100.0, 660.0), (1580.0, 900.0), (1920.0, 1080.0)] {
-            for page in 0..3 {
+            for page in 0..5 {
                 let tabs = if page == PAGE_WALLPAPER {
                     &[INSPECTOR_TAB_PLAYBACK, INSPECTOR_TAB_ADJUST][..]
+                } else if page == PAGE_DESKTOP {
+                    &[DESKTOP_TAB_TASKBAR, DESKTOP_TAB_STATS, DESKTOP_TAB_START_MENU][..]
                 } else {
                     &[0][..]
                 };
@@ -551,9 +886,11 @@ mod tests {
     #[test]
     fn all_pages_fit_without_scrolling() {
         for (width, height) in [(1100.0, 660.0), (1580.0, 900.0), (1920.0, 1080.0)] {
-            for page in 0..3 {
+            for page in 0..5 {
                 let tabs = if page == PAGE_WALLPAPER {
                     &[INSPECTOR_TAB_PLAYBACK, INSPECTOR_TAB_ADJUST][..]
+                } else if page == PAGE_DESKTOP {
+                    &[DESKTOP_TAB_TASKBAR, DESKTOP_TAB_STATS, DESKTOP_TAB_START_MENU][..]
                 } else {
                     &[0][..]
                 };

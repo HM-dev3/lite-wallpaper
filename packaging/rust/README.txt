@@ -1,11 +1,11 @@
-LITE WALLPAPER 2.1.0
+LITE WALLPAPER 3.0.0
 
 A lightweight native Windows live-wallpaper engine powered by pure Rust,
 Direct3D 11, Media Foundation, WASAPI, and Direct2D. Zero C++ runtime DLLs,
 zero WebView or Electron overhead.
 
 QUICK START
-1. Run LiteWallpaper-2.1.0-Setup.exe (or extract the ZIP and run Install.cmd)
+1. Run LiteWallpaper-3.0.0-Setup.exe (or extract the ZIP and run Install.cmd)
    for a per-user installation. You can choose any writable install folder,
    Desktop/Start Menu shortcuts, and Windows startup behavior. No
    administrator permission or VC++ redistributable is required.
@@ -19,16 +19,16 @@ QUICK START
    hardware color controls, startup, playlists, and offline optimization are
    inside the app.
 
-WHAT 2.1.0 INCLUDES
+WHAT 3.0.0 INCLUDES
 - Pure monochrome sunlit Direct2D UI & matching Setup Wizard with sculpted
   3D prism icon embedded uniformly across every executable and shortcut.
-- Hardware NV12 video decoding plus D3D11 USAGE_DEFAULT BGRA input path for
-  animated GIFs and up to 8K still images (zero CPU readbacks).
-- Active DXGI_STATUS_OCCLUDED recovery probe, Windows 11 raised-progman Z-order
-  self-healing, and unified bounded auto-recovery across lock/sleep/fullscreen.
-- Per-monitor, Duplicate, and Span multi-display modes (up to two SDR
-  displays), fit modes (Fill, Fit, Stretch, Center), and WASAPI audio with
-  fullscreen and concurrent-audio auto-mute.
+- Adaptive Hardware Efficiency Engine, pre-unlock frame-0 boot priming, and
+  legacy WDDM 1.x compatibility alongside zero-copy HW NV12 / SW NV12 / RGB32
+  decode and D3D11 USAGE_DEFAULT BGRA image/GIF playback.
+- Desktop Tools: Glass/Shelf/Clear Taskbar, Compact Glass Start Menu, Live HUD,
+  31 interactive Desktop Widgets, and Liquid-Glass Radial App Wheel.
+- Smooth GPU Crossfade transitions (Off / 300ms / 500ms / 1s) with preloader,
+  per-monitor/duplicate/span multi-display, WASAPI audio, and Update Changelog.
 
 START WITH WINDOWS
 On by default for fresh installs; existing user choices are preserved. Creates
@@ -45,4 +45,4 @@ installed files, shortcuts, and startup task while preserving
 INTEGRITY
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 against SHA256SUMS.txt or package.json. Verify Setup payload integrity anytime
-with: LiteWallpaper-2.1.0-Setup.exe --verify-payload.
+with: LiteWallpaper-3.0.0-Setup.exe --verify-payload.

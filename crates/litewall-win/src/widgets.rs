@@ -1,0 +1,2515 @@
+//! Desktop layered-window manager (`DesktopWidgetsController`) hosting all 31 native widgets:
+//! - Software Direct2D layered windows (`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
+//! - Strict `Lock in Place` (`WS_EX_TRANSPARENT` click-through on non-interactive widgets;
+//!   interactive toggles/sliders/dock/calendar/media/spotlight work without accidental dragging)
+//! - Smooth drag-to-move when unlocked + monitor work-area clamping + coordinate persistence
+//! - Desktop Z-order (`above Progman/SHELLDLL_DefView, below normal app windows`, visible on `Win+D`)
+//! - Adaptive per-widget refresh deadlines (`0%` CPU on silence/hidden/fullscreen/idle)
+//! - Built-in `capture_all_widgets` offscreen live renderer + contact sheet exporter
+
+use crate::dpi::dpi_for_window;
+use crate::imaging::save_png_from_bgra;
+use crate::shell_icons::{shell_open, IconCache};
+use crate::strings::to_wide;
+use crate::taskbar::monitor_has_fullscreen;
+use crate::telemetry::SystemTelemetry;
+use crate::widget_providers::{
+    dock_entry_to_radial, launch_dock_target, read_audio_and_quick_state, read_hardware_specs,
+    read_power_snapshot, read_primary_display_mode, scan_fixed_drives, set_master_volume_pct,
+    system_uptime_secs, toggle_desktop_icons, toggle_master_mute, toggle_mic_mute,
+    toggle_power_saver_scheme, trigger_screenshot, trigger_sleep_display, AudioSpectrumWorker,
+    AudioState, BrightnessController, DisplayInfo, DriveUsage, HardwareSpecs, MediaAction,
+    MediaSessionWorker, NetFeedWorker, PhotoFrameCache, PingWorker, PowerAndBtSnapshot,
+    SparklineHistory, SpotlightProvider, SpotlightResult, SPECTRUM_BANDS,
+};
+use crate::widget_render::{
+    base_widget_dimensions, render_widget, HitZone, PremulWidgetCanvas, WidgetAction, WidgetDib,
+    WidgetRenderData,
+};
+use litewall_core::taskbar_hud::TelemetrySample;
+use litewall_core::widgets::{
+    eval_spotlight_math, find_catalog, format_math_result, parse_dock_entries, WidgetInstance,
+    WidgetsSettings, WIDGET_CATALOG,
+};
+use litewall_core::{Json, Result};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetCursorPos,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE,
+    GW_HWNDNEXT, GW_HWNDPREV, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WIDGET_WINDOW_CLASS: &str = "LiteWallDesktopWidget";
+const BASE_EX_STYLE: u32 = WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+
+#[derive(Clone, Debug)]
+enum WidgetWinInput {
+    MouseMove { uid: String, x_px: i32, y_px: i32 },
+    MouseLeave { uid: String },
+    LeftDown { uid: String, x_px: i32, y_px: i32 },
+    LeftUp { uid: String, x_px: i32, y_px: i32 },
+    CaptureChanged { uid: String },
+    KeyDown { uid: String, vk: u32 },
+    Char { uid: String, ch: u16 },
+    Deactivated { uid: String },
+}
+
+struct SharedEventSink {
+    notify_hwnd: isize,
+    notify_msg: u32,
+    events: VecDeque<WidgetWinInput>,
+}
+
+struct WindowAtomPayload {
+    uid: String,
+    locked: AtomicBool,
+    interactive: AtomicBool,
+    spotlight_active: AtomicBool,
+    dragging_now: AtomicBool,
+    last_move_packed: AtomicU64,
+    sink: Arc<Mutex<SharedEventSink>>,
+}
+
+struct WidgetWindow {
+    hwnd: HWND,
+    payload: *mut WindowAtomPayload,
+    dib: Option<WidgetDib>,
+    hits: Vec<HitZone>,
+    last_sig: u64,
+    last_render_at: Option<Instant>,
+    visible: bool,
+    last_px_rect: (i32, i32, i32, i32),
+    last_spotlight_z: bool,
+    current_dpi: u32,
+    current_scale_pct: u16,
+
+    hover_pt: Option<(f32, f32)>,
+    hovered: bool,
+    drag_start: Option<DragState>,
+    slider_drag: Option<WidgetAction>,
+
+    prev_hm: Option<(u32, u32)>,
+    flip_started_at: Option<Instant>,
+
+    focus_running: bool,
+    focus_accum_sec: u32,
+    focus_started_at: Option<Instant>,
+
+    cal_year: i32,
+    cal_month: u32,
+    cal_custom: bool,
+
+    photo_advance_requested: bool,
+    last_photo_rotate_at: Option<Instant>,
+
+    spotlight_active: bool,
+    spotlight_query: String,
+    spotlight_results: Vec<SpotlightResult>,
+    spotlight_sel: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DragState {
+    start_cursor_x: i32,
+    start_cursor_y: i32,
+    start_win_x: i32,
+    start_win_y: i32,
+    dragging: bool,
+}
+
+impl WidgetWindow {
+    fn destroy_win(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+        if !self.payload.is_null() {
+            unsafe {
+                let _ = Box::from_raw(self.payload);
+            }
+            self.payload = std::ptr::null_mut();
+        }
+        self.dib = None;
+        self.visible = false;
+    }
+}
+
+impl Drop for WidgetWindow {
+    fn drop(&mut self) {
+        self.destroy_win();
+    }
+}
+
+pub struct DesktopWidgetsController {
+    windows: HashMap<String, WidgetWindow>,
+    sink: Arc<Mutex<SharedEventSink>>,
+    canvas: PremulWidgetCanvas,
+
+    sparkline: SparklineHistory,
+    net_feed: NetFeedWorker,
+    ping_worker: PingWorker,
+    spectrum_worker: AudioSpectrumWorker,
+    media_worker: MediaSessionWorker,
+    spotlight_provider: SpotlightProvider,
+    photo_cache: PhotoFrameCache,
+    dock_icons: IconCache,
+    brightness: BrightnessController,
+
+    hw_specs: Option<HardwareSpecs>,
+    last_sample: TelemetrySample,
+    last_sample_at: Option<Instant>,
+    drives_cache: Vec<DriveUsage>,
+    drives_at: Option<Instant>,
+    drives_filter: String,
+    display_cache: DisplayInfo,
+    display_at: Option<Instant>,
+    power_cache: PowerAndBtSnapshot,
+    power_at: Option<Instant>,
+    audio_cache: AudioState,
+    audio_at: Option<Instant>,
+
+    pending_positions: HashMap<String, (i32, i32)>,
+    pending_params: HashMap<String, String>,
+    last_enabled: bool,
+    visible_count: u32,
+    redraw_count: u64,
+    last_fg_desktop: bool,
+    last_sync_at: Option<Instant>,
+    last_sync_hm: Option<(u16, u16)>,
+}
+
+impl Default for DesktopWidgetsController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopWidgetsController {
+    pub fn new() -> Self {
+        Self {
+            windows: HashMap::new(),
+            sink: Arc::new(Mutex::new(SharedEventSink {
+                notify_hwnd: 0,
+                notify_msg: 0,
+                events: VecDeque::with_capacity(64),
+            })),
+            canvas: PremulWidgetCanvas::new(),
+            sparkline: SparklineHistory::default(),
+            net_feed: NetFeedWorker::new(),
+            ping_worker: PingWorker::new(),
+            spectrum_worker: AudioSpectrumWorker::new(),
+            media_worker: MediaSessionWorker::new(),
+            spotlight_provider: SpotlightProvider::default(),
+            photo_cache: PhotoFrameCache::default(),
+            dock_icons: IconCache::new(),
+            brightness: BrightnessController::new(),
+            hw_specs: None,
+            last_sample: TelemetrySample::default(),
+            last_sample_at: None,
+            drives_cache: Vec::new(),
+            drives_at: None,
+            drives_filter: String::new(),
+            display_cache: DisplayInfo::default(),
+            display_at: None,
+            power_cache: PowerAndBtSnapshot::default(),
+            power_at: None,
+            audio_cache: AudioState::default(),
+            audio_at: None,
+            pending_positions: HashMap::new(),
+            pending_params: HashMap::new(),
+            last_enabled: false,
+            visible_count: 0,
+            redraw_count: 0,
+            last_fg_desktop: false,
+            last_sync_at: None,
+            last_sync_hm: None,
+        }
+    }
+
+    pub fn set_notify_target(&self, hwnd: HWND, msg: u32) {
+        let mut s = self.sink.lock().unwrap();
+        s.notify_hwnd = hwnd.0 as isize;
+        s.notify_msg = msg;
+    }
+
+    pub fn invalidate_hardware_caches(&mut self) {
+        self.power_at = None;
+        self.drives_at = None;
+        self.display_at = None;
+        self.audio_at = None;
+    }
+
+    pub fn take_updates(&mut self, settings: &mut WidgetsSettings) -> bool {
+        if self.pending_positions.is_empty() && self.pending_params.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for w in &mut settings.widgets {
+            if let Some(&(nx, ny)) = self.pending_positions.get(&w.uid) {
+                if w.x != nx || w.y != ny {
+                    w.x = nx;
+                    w.y = ny;
+                    changed = true;
+                }
+            }
+            if let Some(np) = self.pending_params.get(&w.uid) {
+                if &w.param != np {
+                    w.param = np.clone();
+                    changed = true;
+                }
+            }
+        }
+        self.pending_positions.clear();
+        self.pending_params.clear();
+        changed
+    }
+
+    pub fn restore(&mut self) {
+        self.windows.clear();
+        self.canvas.release_surface_caches();
+        self.photo_cache = PhotoFrameCache::default();
+        self.dock_icons = IconCache::new();
+        self.drives_cache.clear();
+        self.drives_cache.shrink_to_fit();
+        self.hw_specs = None;
+        self.spectrum_worker.set_enabled(false);
+        self.media_worker.set_enabled(false);
+        self.ping_worker.configure(false, "1.1.1.1");
+        self.net_feed.configure(false, "auto", false, "BTC,NVDA");
+        self.visible_count = 0;
+        self.last_enabled = false;
+        self.last_sync_at = None;
+        self.last_sync_hm = None;
+    }
+
+    pub fn status_json(&self) -> Json {
+        let mut obj = Json::object();
+        obj.set("enabled", self.last_enabled)
+            .set("visible_count", f64::from(self.visible_count))
+            .set("redraw_count", self.redraw_count as f64)
+            .set("audio_reactive_active", self.spectrum_worker.is_active())
+            .set("media_active", self.media_worker.info().active);
+        obj
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync(
+        &mut self,
+        settings: &WidgetsSettings,
+        telemetry: &mut SystemTelemetry,
+        session_blocked: bool,
+        light_theme: bool,
+        wallpaper_fps: f32,
+        wallpaper_state: &str,
+        fg_is_desktop: bool,
+        active_poster: &str,
+        force_redraw: bool,
+    ) {
+        let z_order_refresh = fg_is_desktop != self.last_fg_desktop;
+        self.last_fg_desktop = fg_is_desktop;
+
+        // First drain any user interactions queued by widget window procs
+        self.drain_inputs(settings);
+
+        if !settings.any_active() || session_blocked {
+            self.restore();
+            return;
+        }
+        self.last_enabled = true;
+
+        let active_kinds: HashSet<&str> = settings
+            .widgets
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.kind.as_str())
+            .collect();
+
+        // Fullscreen gate check on primary monitor
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let any_spotlight_active = self.windows.values().any(|w| w.spotlight_active);
+        let is_fs = !any_spotlight_active && monitor_has_fullscreen(HWND::default(), mon, own_pid);
+        if is_fs {
+            for win in self.windows.values_mut() {
+                if win.visible && !win.hwnd.0.is_null() {
+                    unsafe {
+                        let _ = ShowWindow(win.hwnd, SW_HIDE);
+                    }
+                    win.visible = false;
+                }
+            }
+            self.visible_count = 0;
+            self.last_sync_at = Some(Instant::now());
+            return;
+        }
+
+        // Configure lazy background workers strictly for currently enabled widgets
+        let need_weather = active_kinds.contains("nothing_weather") || active_kinds.contains("smart_summary");
+        let weather_city = settings
+            .widgets
+            .iter()
+            .find(|w| w.enabled && (w.kind == "nothing_weather" || w.kind == "smart_summary"))
+            .map(|w| w.param.as_str())
+            .unwrap_or("auto");
+        let need_ticker = active_kinds.contains("nothing_ticker");
+        let ticker_syms = settings
+            .widgets
+            .iter()
+            .find(|w| w.enabled && w.kind == "nothing_ticker")
+            .map(|w| w.param.as_str())
+            .unwrap_or("BTC,NVDA");
+        self.net_feed
+            .configure(need_weather, weather_city, need_ticker, ticker_syms);
+
+        let need_ping = active_kinds.contains("net_speed_ping");
+        let ping_host = settings
+            .widgets
+            .iter()
+            .find(|w| w.enabled && w.kind == "net_speed_ping")
+            .map(|w| w.param.as_str())
+            .unwrap_or("1.1.1.1");
+        self.ping_worker.configure(need_ping, ping_host);
+
+        let need_spectrum = active_kinds.contains("vis_bubble") || active_kinds.contains("monstercat_eq");
+        self.spectrum_worker.set_enabled(need_spectrum);
+
+        let need_media = active_kinds.contains("media_pill") || active_kinds.contains("vis_bubble");
+        self.media_worker.set_enabled(need_media);
+
+        // Poll only the hardware sensors needed by active widgets (shared SystemTelemetry!)
+        let need_cpu = active_kinds.iter().any(|k| {
+            matches!(
+                *k,
+                "glass_pill_clock" | "nothing_twin_dials" | "smart_summary" | "orbital_telemetry"
+                    | "sparkline_graph" | "thermal_power_pill"
+            )
+        });
+        let need_ghz = active_kinds.contains("thermal_power_pill");
+        let need_ram = active_kinds.iter().any(|k| {
+            matches!(
+                *k,
+                "nothing_twin_dials" | "smart_summary" | "orbital_telemetry" | "sparkline_graph"
+            )
+        });
+        let need_gpu = active_kinds
+            .iter()
+            .any(|k| matches!(*k, "nothing_twin_dials" | "orbital_telemetry" | "sparkline_graph"));
+        let need_net = active_kinds.contains("net_speed_ping") || active_kinds.contains("sparkline_graph");
+
+        if (need_cpu || need_ghz || need_ram || need_gpu || need_net)
+            && self
+                .last_sample_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(450))
+        {
+            self.last_sample =
+                telemetry.sample_mask(need_cpu, need_ghz, need_ram, need_gpu, false, need_net, false);
+            self.last_sample_at = Some(Instant::now());
+            if active_kinds.contains("sparkline_graph") {
+                self.sparkline.push(&self.last_sample);
+            }
+        }
+        if active_kinds.contains("hw_spec_card") && self.hw_specs.is_none() {
+            self.hw_specs = Some(read_hardware_specs(telemetry));
+        }
+
+        if let Some(drive_wgt) = settings.widgets.iter().find(|w| w.enabled && w.kind == "drive_vaults") {
+            let filter = drive_wgt.param.clone();
+            if self.drives_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                || self.drives_filter != filter
+            {
+                self.drives_filter = filter.clone();
+                self.drives_cache = scan_fixed_drives(&filter);
+                self.drives_at = Some(Instant::now());
+            }
+        }
+
+        if active_kinds.contains("display_fps_badge")
+            && self.display_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.display_cache = read_primary_display_mode();
+            self.display_at = Some(Instant::now());
+        }
+
+        let need_bt = active_kinds.contains("battery_ring");
+        let need_power = need_bt
+            || active_kinds.contains("glass_pill_clock")
+            || active_kinds.contains("thermal_power_pill")
+            || active_kinds.contains("control_center");
+        if need_power && self.power_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+            self.power_cache = read_power_snapshot(need_bt);
+            self.power_at = Some(Instant::now());
+        }
+
+        if (active_kinds.contains("nothing_toggles") || active_kinds.contains("control_center"))
+            && self.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.brightness.refresh();
+            self.audio_cache = read_audio_and_quick_state(&self.brightness);
+            self.audio_at = Some(Instant::now());
+        }
+
+        // Remove disabled or deleted widget windows
+        let keep_uids: HashSet<String> = settings
+            .widgets
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.uid.clone())
+            .collect();
+        self.windows.retain(|uid, _| keep_uids.contains(uid));
+
+        let lt = unsafe { GetLocalTime() };
+        let st = unsafe { GetSystemTime() };
+        let uptime_secs = system_uptime_secs();
+        let net_info = telemetry.net_adapter_info();
+        let ping_ms = self.ping_worker.last_ms();
+        let media_info = self.media_worker.info();
+        let spec_active = self.spectrum_worker.is_active();
+        let spectrum_bands = if spec_active {
+            self.spectrum_worker.bands()
+        } else {
+            [0.0; SPECTRUM_BANDS]
+        };
+
+        let existing_hwnds: HashSet<isize> =
+            self.windows.values().map(|w| w.hwnd.0 as isize).collect();
+        let insert_after = desktop_insert_after(&existing_hwnds);
+        let mut visible_now = 0u32;
+
+        for inst in &settings.widgets {
+            if !inst.enabled {
+                continue;
+            }
+            let Some(entry) = find_catalog(&inst.kind) else {
+                continue;
+            };
+            let effective_locked = settings.global_locked || inst.locked;
+            let eff_inst = if let Some(ov_param) = self.pending_params.get(&inst.uid) {
+                let mut copy = inst.clone();
+                copy.param = ov_param.clone();
+                copy
+            } else {
+                inst.clone()
+            };
+            let (eff_x, eff_y) = self
+                .pending_positions
+                .get(&eff_inst.uid)
+                .copied()
+                .unwrap_or((eff_inst.x, eff_inst.y));
+
+            if !self.windows.contains_key(&eff_inst.uid) {
+                if let Some(win) = create_widget_window(
+                    &eff_inst.uid,
+                    effective_locked,
+                    entry.interactive,
+                    &self.sink,
+                    i32::from(lt.wYear),
+                    u32::from(lt.wMonth),
+                ) {
+                    self.windows.insert(eff_inst.uid.clone(), win);
+                } else {
+                    continue;
+                }
+            }
+
+            let Some(win) = self.windows.get_mut(&eff_inst.uid) else {
+                continue;
+            };
+
+            // Update atomic flags used inside wndproc
+            if !win.payload.is_null() {
+                unsafe {
+                    (*win.payload).locked.store(effective_locked, Ordering::Release);
+                    (*win.payload)
+                        .interactive
+                        .store(entry.interactive, Ordering::Release);
+                    (*win.payload)
+                        .spotlight_active
+                        .store(win.spotlight_active, Ordering::Release);
+                }
+            }
+            apply_window_ex_style(
+                win.hwnd,
+                effective_locked && !entry.interactive,
+                win.spotlight_active,
+            );
+
+            // Flip clock animation check
+            let hm = (u32::from(lt.wHour), u32::from(lt.wMinute));
+            if eff_inst.kind == "flip_clock" {
+                if let Some(prev) = win.prev_hm {
+                    if prev != hm {
+                        win.flip_started_at = Some(Instant::now());
+                    }
+                }
+                win.prev_hm = Some(hm);
+            }
+            let flip_anim_t = if let Some(started) = win.flip_started_at {
+                let el = started.elapsed().as_secs_f32() / 0.26;
+                if el >= 1.0 {
+                    win.flip_started_at = None;
+                    1.0
+                } else {
+                    el
+                }
+            } else {
+                1.0
+            };
+
+            if !win.cal_custom {
+                win.cal_year = i32::from(lt.wYear);
+                win.cal_month = u32::from(lt.wMonth);
+            }
+
+            // Focus timer computation
+            let focus_elapsed_sec = if win.focus_running {
+                win.focus_accum_sec
+                    + win
+                        .focus_started_at
+                        .map(|t| t.elapsed().as_secs() as u32)
+                        .unwrap_or(0)
+            } else {
+                win.focus_accum_sec
+            };
+
+            // Dock icons & Photo frame caching
+            let mut dock_stills = Vec::new();
+            if eff_inst.kind == "app_dock" {
+                for (i, d) in parse_dock_entries(&eff_inst.param).iter().enumerate() {
+                    let ri = dock_entry_to_radial(i, &d.label, &d.target);
+                    dock_stills.push(self.dock_icons.get_or_load(&ri));
+                }
+            }
+            let (photo_caption, photo_still) = if eff_inst.kind == "photo_frame" {
+                let auto_adv = win
+                    .last_photo_rotate_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(300));
+                if auto_adv || win.photo_advance_requested || win.last_photo_rotate_at.is_none() {
+                    win.last_photo_rotate_at = Some(Instant::now());
+                }
+                let adv = std::mem::take(&mut win.photo_advance_requested) || auto_adv;
+                self.photo_cache
+                    .get_photo(&eff_inst.param, active_poster, adv)
+            } else {
+                (String::new(), None)
+            };
+
+            let wd = self.net_feed.weather(&eff_inst.param);
+            let tickers = if eff_inst.kind == "nothing_ticker" {
+                self.net_feed.tickers(&eff_inst.param)
+            } else {
+                Vec::new()
+            };
+            let hw_ref = self.hw_specs.as_ref();
+            let empty_hw = HardwareSpecs::default();
+
+            let rdata = WidgetRenderData {
+                year: i32::from(lt.wYear),
+                month: u32::from(lt.wMonth),
+                day: u32::from(lt.wDay),
+                dow: u32::from(lt.wDayOfWeek),
+                hour24: u32::from(lt.wHour),
+                minute: u32::from(lt.wMinute),
+                second: u32::from(lt.wSecond),
+                utc_hour24: u32::from(st.wHour),
+                utc_minute: u32::from(st.wMinute),
+                flip_anim_t,
+                sample: &self.last_sample,
+                sparkline: &self.sparkline,
+                hw_specs: hw_ref.unwrap_or(&empty_hw),
+                uptime_secs,
+                net_info: &net_info,
+                ping_ms,
+                drives: &self.drives_cache,
+                display: &self.display_cache,
+                wallpaper_fps,
+                wallpaper_state,
+                power: &self.power_cache,
+                audio: &self.audio_cache,
+                weather: wd.as_ref(),
+                tickers: &tickers,
+                media: &media_info,
+                spectrum: &spectrum_bands,
+                spectrum_active: spec_active,
+                focus_elapsed_sec,
+                focus_running: win.focus_running,
+                cal_year: win.cal_year,
+                cal_month: win.cal_month,
+                photo_caption: &photo_caption,
+                photo_still: photo_still.as_ref(),
+                dock_icons: &dock_stills,
+                spotlight_active: win.spotlight_active,
+                spotlight_query: &win.spotlight_query,
+                spotlight_results: &win.spotlight_results,
+                spotlight_sel: win.spotlight_sel,
+                light_theme,
+                is_hovered: win.hovered,
+                is_dragging: win.drag_start.is_some_and(|d| d.dragging),
+                effective_locked,
+                hover_pt: win.hover_pt,
+            };
+
+            let dpi = dpi_for_window(win.hwnd);
+            win.current_dpi = dpi;
+            win.current_scale_pct = eff_inst.scale_pct;
+            let dpi_scale = dpi as f32 / 96.0;
+            let user_scale = f32::from(eff_inst.scale_pct.clamp(70, 180)) / 100.0;
+            let total_scale = dpi_scale * user_scale;
+            let (base_w, base_h) = base_widget_dimensions(&eff_inst, &rdata);
+            let w_px = (base_w * total_scale).round().max(32.0) as i32;
+            let h_px = (base_h * total_scale).round().max(24.0) as i32;
+
+            let (mut x_px, mut y_px) = if win.drag_start.is_some_and(|d| d.dragging) {
+                let mut rc = RECT::default();
+                let _ = unsafe { GetWindowRect(win.hwnd, &mut rc) };
+                (rc.left, rc.top)
+            } else {
+                (
+                    (eff_x as f32 * dpi_scale).round() as i32,
+                    (eff_y as f32 * dpi_scale).round() as i32,
+                )
+            };
+            let clamped = clamp_to_monitor_work_area(x_px, y_px, w_px, h_px);
+            x_px = clamped.0;
+            y_px = clamped.1;
+
+            let sig = compute_widget_sig(
+                &eff_inst,
+                entry.interactive,
+                &rdata,
+                w_px,
+                h_px,
+                dpi,
+                self.net_feed.generation(),
+                self.ping_worker.generation(),
+                self.media_worker.generation(),
+            );
+
+            let size_changed = win
+                .dib
+                .as_ref()
+                .is_none_or(|d| d.width != w_px || d.height != h_px);
+            let need_redraw = force_redraw || size_changed || !win.visible || sig != win.last_sig;
+
+            if need_redraw {
+                if size_changed {
+                    win.dib = WidgetDib::new(w_px, h_px);
+                }
+                if let Some(dib) = &win.dib {
+                    if self.canvas.begin(dib, total_scale) {
+                        win.hits = render_widget(&mut self.canvas, &eff_inst, base_w, base_h, &rdata);
+                        self.canvas.end();
+
+                        let src_pt = POINT { x: 0, y: 0 };
+                        let dst_pt = POINT { x: x_px, y: y_px };
+                        let sz = SIZE {
+                            cx: w_px,
+                            cy: h_px,
+                        };
+                        let blend = BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: 255,
+                            AlphaFormat: AC_SRC_ALPHA as u8,
+                        };
+                        let _ = unsafe {
+                            UpdateLayeredWindow(
+                                win.hwnd,
+                                None,
+                                Some(&dst_pt),
+                                Some(&sz),
+                                Some(dib.dc),
+                                Some(&src_pt),
+                                COLORREF(0),
+                                Some(&blend),
+                                ULW_ALPHA,
+                            )
+                        };
+                        win.last_sig = sig;
+                        win.last_render_at = Some(Instant::now());
+                        self.redraw_count = self.redraw_count.wrapping_add(1);
+                    }
+                }
+            }
+
+            let px_rect = (x_px, y_px, w_px, h_px);
+            let need_z_or_pos = !win.visible
+                || z_order_refresh
+                || win.last_px_rect != px_rect
+                || win.last_spotlight_z != win.spotlight_active;
+            if need_z_or_pos {
+                let target_z = if win.spotlight_active {
+                    HWND_TOP
+                } else {
+                    insert_after
+                };
+                unsafe {
+                    let _ = SetWindowPos(
+                        win.hwnd,
+                        Some(target_z),
+                        x_px,
+                        y_px,
+                        w_px,
+                        h_px,
+                        SWP_NOACTIVATE | if !win.visible { SWP_SHOWWINDOW } else { Default::default() },
+                    );
+                }
+                win.visible = true;
+                win.last_px_rect = px_rect;
+                win.last_spotlight_z = win.spotlight_active;
+            }
+            visible_now += 1;
+        }
+
+        self.visible_count = visible_now;
+        self.last_sync_at = Some(Instant::now());
+        self.last_sync_hm = Some((lt.wHour, lt.wMinute));
+    }
+
+    pub fn next_deadline(&self, settings: &WidgetsSettings, session_blocked: bool) -> Option<Instant> {
+        if !settings.any_active() || session_blocked {
+            return None;
+        }
+        let Some(base) = self.last_sync_at else {
+            return Some(Instant::now());
+        };
+        if self.visible_count == 0 {
+            return Some(base + Duration::from_millis(1000));
+        }
+
+        let mut min_periodic_ms: Option<u64> = None;
+        let mut push_ms = |ms: u64| {
+            min_periodic_ms = Some(min_periodic_ms.map_or(ms, |cur| cur.min(ms)));
+        };
+        let mut has_minute_aligned = false;
+
+        for w in &settings.widgets {
+            if !w.enabled {
+                continue;
+            }
+            if let Some(win) = self.windows.get(&w.uid) {
+                if win.flip_started_at.is_some() {
+                    push_ms(28);
+                    continue;
+                }
+                if win.focus_running {
+                    push_ms(1000);
+                }
+            }
+            match w.kind.as_str() {
+                "vis_bubble" | "monstercat_eq" => {
+                    if self.spectrum_worker.is_active() {
+                        push_ms(33);
+                    }
+                }
+                "swiss_analog" | "nothing_twin_dials" | "orbital_telemetry" | "sparkline_graph"
+                | "net_speed_ping" | "thermal_power_pill" | "display_fps_badge" | "smart_summary" => {
+                    push_ms(1000);
+                }
+                "media_pill" => {
+                    if self.media_worker.info().playing {
+                        push_ms(900);
+                    } else {
+                        push_ms(2000);
+                    }
+                }
+                "control_center" | "nothing_toggles" => {
+                    push_ms(2000);
+                }
+                "battery_ring" | "hw_spec_card" => {
+                    push_ms(5000);
+                }
+                "drive_vaults" => {
+                    push_ms(30_000);
+                }
+                _ => {
+                    has_minute_aligned = true;
+                }
+            }
+        }
+
+        let mut out = min_periodic_ms.map(|ms| base + Duration::from_millis(ms));
+        if has_minute_aligned {
+            let lt = unsafe { GetLocalTime() };
+            if self.last_sync_hm != Some((lt.wHour, lt.wMinute)) {
+                return Some(Instant::now());
+            }
+            let secs_left = (60u64).saturating_sub(u64::from(lt.wSecond)).max(1);
+            let minute_due = Instant::now() + Duration::from_millis(secs_left * 1000 + 50);
+            out = Some(out.map_or(minute_due, |cur| cur.min(minute_due)));
+        }
+        out
+    }
+
+    fn drain_inputs(&mut self, settings: &WidgetsSettings) {
+        let events: Vec<WidgetWinInput> = {
+            let mut s = self.sink.lock().unwrap();
+            s.events.drain(..).collect()
+        };
+        for ev in events {
+            match ev {
+                WidgetWinInput::MouseMove { uid, x_px, y_px } => {
+                    self.handle_mouse_move(&uid, x_px, y_px);
+                }
+                WidgetWinInput::MouseLeave { uid } => {
+                    if let Some(win) = self.windows.get_mut(&uid) {
+                        win.hovered = false;
+                        win.hover_pt = None;
+                    }
+                }
+                WidgetWinInput::LeftDown { uid, x_px, y_px } => {
+                    let inst = settings.widgets.iter().find(|w| w.uid == uid);
+                    let eff_locked = settings.global_locked || inst.is_some_and(|w| w.locked);
+                    self.handle_left_down(&uid, x_px, y_px, eff_locked);
+                }
+                WidgetWinInput::LeftUp { uid, x_px, y_px } => {
+                    self.handle_left_up(settings, &uid, x_px, y_px);
+                }
+                WidgetWinInput::CaptureChanged { uid } => {
+                    if let Some(win) = self.windows.get_mut(&uid) {
+                        win.drag_start = None;
+                        win.slider_drag = None;
+                    }
+                }
+                WidgetWinInput::KeyDown { uid, vk } => {
+                    self.handle_key_down(&uid, vk);
+                }
+                WidgetWinInput::Char { uid, ch } => {
+                    self.handle_char(&uid, ch);
+                }
+                WidgetWinInput::Deactivated { uid } => {
+                    if let Some(win) = self.windows.get_mut(&uid) {
+                        if win.spotlight_active {
+                            win.spotlight_active = false;
+                            if !win.payload.is_null() {
+                                unsafe {
+                                    (*win.payload).spotlight_active.store(false, Ordering::Release);
+                                }
+                            }
+                            apply_window_ex_style(win.hwnd, false, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn client_px_to_dip(win: &WidgetWindow, x_px: i32, y_px: i32) -> (f32, f32) {
+        let scale = (win.current_dpi.max(96) as f32 / 96.0)
+            * (f32::from(win.current_scale_pct.clamp(70, 180)) / 100.0);
+        (x_px as f32 / scale, y_px as f32 / scale)
+    }
+
+    fn hit_test(win: &WidgetWindow, lx: f32, ly: f32) -> Option<(usize, &HitZone)> {
+        win.hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, hz)| {
+                lx >= hz.rect.left
+                    && ly >= hz.rect.top
+                    && lx < hz.rect.right
+                    && ly < hz.rect.bottom
+            })
+    }
+
+    fn handle_mouse_move(&mut self, uid: &str, x_px: i32, y_px: i32) {
+        let Some(win) = self.windows.get_mut(uid) else {
+            return;
+        };
+        win.hovered = true;
+        let (lx, ly) = Self::client_px_to_dip(win, x_px, y_px);
+        win.hover_pt = Some((lx, ly));
+
+        if let Some(ref act) = win.slider_drag.clone() {
+            if let Some((_, hz)) = win.hits.iter().enumerate().find(|(_, z)| &z.action == act) {
+                let pct = (((lx - hz.rect.left - 10.0) / (hz.rect.right - hz.rect.left - 20.0).max(12.0))
+                    * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                match act {
+                    WidgetAction::SetVolumePct => {
+                        set_master_volume_pct(pct);
+                        self.audio_cache.volume_pct = pct;
+                        self.audio_cache.muted = pct == 0;
+                    }
+                    WidgetAction::SetBrightnessPct => {
+                        self.brightness.set_pct(pct.max(10));
+                        self.audio_cache.brightness_pct = self.brightness.current_pct();
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        if let Some(mut drag) = win.drag_start {
+            let mut cur = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cur) };
+            let dx = cur.x - drag.start_cursor_x;
+            let dy = cur.y - drag.start_cursor_y;
+            if !drag.dragging && (dx.abs() >= 5 || dy.abs() >= 5) {
+                drag.dragging = true;
+            }
+            if drag.dragging {
+                let mut rc = RECT::default();
+                let _ = unsafe { GetWindowRect(win.hwnd, &mut rc) };
+                let (cx, cy) = clamp_to_monitor_work_area(
+                    drag.start_win_x + dx,
+                    drag.start_win_y + dy,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                );
+                unsafe {
+                    let _ = SetWindowPos(
+                        win.hwnd,
+                        None,
+                        cx,
+                        cy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                win.last_px_rect = (cx, cy, rc.right - rc.left, rc.bottom - rc.top);
+            }
+            win.drag_start = Some(drag);
+        }
+    }
+
+    fn handle_left_down(&mut self, uid: &str, x_px: i32, y_px: i32, eff_locked: bool) {
+        let Some(win) = self.windows.get_mut(uid) else {
+            return;
+        };
+        let (lx, ly) = Self::client_px_to_dip(win, x_px, y_px);
+        if let Some((_, hz)) = Self::hit_test(win, lx, ly) {
+            if matches!(
+                hz.action,
+                WidgetAction::SetVolumePct | WidgetAction::SetBrightnessPct
+            ) {
+                let act = hz.action.clone();
+                let pct = (((lx - hz.rect.left - 10.0) / (hz.rect.right - hz.rect.left - 20.0).max(12.0))
+                    * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8;
+                win.slider_drag = Some(act.clone());
+                unsafe {
+                    let _ = SetCapture(win.hwnd);
+                }
+                match act {
+                    WidgetAction::SetVolumePct => {
+                        set_master_volume_pct(pct);
+                        self.audio_cache.volume_pct = pct;
+                        self.audio_cache.muted = pct == 0;
+                    }
+                    WidgetAction::SetBrightnessPct => {
+                        self.brightness.set_pct(pct.max(10));
+                        self.audio_cache.brightness_pct = self.brightness.current_pct();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        if !eff_locked {
+            let mut cur = POINT::default();
+            let mut rc = RECT::default();
+            let _ = unsafe { GetCursorPos(&mut cur) };
+            let _ = unsafe { GetWindowRect(win.hwnd, &mut rc) };
+            win.drag_start = Some(DragState {
+                start_cursor_x: cur.x,
+                start_cursor_y: cur.y,
+                start_win_x: rc.left,
+                start_win_y: rc.top,
+                dragging: false,
+            });
+            unsafe {
+                let _ = SetCapture(win.hwnd);
+            }
+        }
+    }
+
+    fn handle_left_up(&mut self, settings: &WidgetsSettings, uid: &str, x_px: i32, y_px: i32) {
+        let (was_dragging, was_slider, hwnd, lx, ly, action) = {
+            let Some(win) = self.windows.get_mut(uid) else {
+                return;
+            };
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let was_slider = win.slider_drag.take().is_some();
+            let drag = win.drag_start.take();
+            let was_dragging = drag.is_some_and(|d| d.dragging);
+            let (lx, ly) = Self::client_px_to_dip(win, x_px, y_px);
+            let act = if !was_dragging && !was_slider {
+                Self::hit_test(win, lx, ly).map(|(_, hz)| hz.action.clone())
+            } else {
+                None
+            };
+            (was_dragging, was_slider, win.hwnd, lx, ly, act)
+        };
+
+        let _ = (lx, ly);
+
+        if was_dragging {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
+                let dpi_scale = dpi_for_window(hwnd).max(96) as f32 / 96.0;
+                let nx = (rc.left as f32 / dpi_scale).round() as i32;
+                let ny = (rc.top as f32 / dpi_scale).round() as i32;
+                self.pending_positions.insert(uid.to_string(), (nx, ny));
+            }
+            return;
+        }
+        if was_slider {
+            self.audio_at = None;
+            return;
+        }
+        if let Some(act) = action {
+            self.execute_action(settings, uid, act);
+        }
+    }
+
+    fn execute_action(&mut self, settings: &WidgetsSettings, uid: &str, act: WidgetAction) {
+        match act {
+            WidgetAction::WeatherRefresh => {
+                self.net_feed.refresh_weather();
+            }
+            WidgetAction::TickerRefresh => {
+                self.net_feed.refresh_ticker();
+            }
+            WidgetAction::FocusToggle => {
+                if let Some(win) = self.windows.get_mut(uid) {
+                    if win.focus_running {
+                        win.focus_accum_sec += win
+                            .focus_started_at
+                            .map(|t| t.elapsed().as_secs() as u32)
+                            .unwrap_or(0);
+                        win.focus_running = false;
+                        win.focus_started_at = None;
+                    } else {
+                        win.focus_running = true;
+                        win.focus_started_at = Some(Instant::now());
+                    }
+                }
+            }
+            WidgetAction::FocusReset => {
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.focus_running = false;
+                    win.focus_accum_sec = 0;
+                    win.focus_started_at = None;
+                }
+            }
+            WidgetAction::ToggleMute | WidgetAction::ToggleOutputMute => {
+                if let Some(m) = toggle_master_mute() {
+                    self.audio_cache.muted = m;
+                }
+            }
+            WidgetAction::ToggleMic => {
+                if let Some(m) = toggle_mic_mute() {
+                    self.audio_cache.mic_muted = m;
+                }
+            }
+            WidgetAction::TakeScreenshot => {
+                trigger_screenshot();
+            }
+            WidgetAction::SleepDisplay => {
+                trigger_sleep_display();
+            }
+            WidgetAction::ToggleDesktopIcons => {
+                if toggle_desktop_icons() {
+                    self.audio_cache.desktop_icons_visible = !self.audio_cache.desktop_icons_visible;
+                }
+            }
+            WidgetAction::ToggleEcoPower => {
+                if toggle_power_saver_scheme() {
+                    self.power_cache.power_saver = !self.power_cache.power_saver;
+                    self.power_at = None;
+                }
+            }
+            WidgetAction::CalPrev => {
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.cal_custom = true;
+                    if win.cal_month <= 1 {
+                        win.cal_month = 12;
+                        win.cal_year -= 1;
+                    } else {
+                        win.cal_month -= 1;
+                    }
+                }
+            }
+            WidgetAction::CalNext => {
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.cal_custom = true;
+                    if win.cal_month >= 12 {
+                        win.cal_month = 1;
+                        win.cal_year += 1;
+                    } else {
+                        win.cal_month += 1;
+                    }
+                }
+            }
+            WidgetAction::CalToday => {
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.cal_custom = false;
+                }
+            }
+            WidgetAction::PhotoNext => {
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.photo_advance_requested = true;
+                }
+            }
+            WidgetAction::DockLaunch(idx) => {
+                if let Some(inst) = settings.widgets.iter().find(|w| w.uid == uid) {
+                    let entries = parse_dock_entries(&inst.param);
+                    if let Some(entry) = entries.get(idx) {
+                        launch_dock_target(&entry.label, &entry.target, HWND::default());
+                    }
+                }
+            }
+            WidgetAction::MediaPrev => self.media_worker.send_action(MediaAction::Prev),
+            WidgetAction::MediaPlayPause => self.media_worker.send_action(MediaAction::PlayPause),
+            WidgetAction::MediaNext => self.media_worker.send_action(MediaAction::Next),
+            WidgetAction::SparklineCycle => {
+                if let Some(inst) = settings.widgets.iter().find(|w| w.uid == uid) {
+                    let cur = self
+                        .pending_params
+                        .get(uid)
+                        .map(String::as_str)
+                        .unwrap_or(&inst.param);
+                    let next = match cur.to_ascii_lowercase().as_str() {
+                        "cpu" => "gpu",
+                        "gpu" => "ram",
+                        "ram" => "net",
+                        _ => "cpu",
+                    };
+                    self.pending_params.insert(uid.to_string(), next.into());
+                }
+            }
+            WidgetAction::OpenDrive(root) => {
+                let _ = shell_open(HWND::default(), "open", &root, "");
+            }
+            WidgetAction::PingRefresh => {
+                self.ping_worker.trigger_now();
+            }
+            WidgetAction::SpotlightFocus => {
+                let Some(win) = self.windows.get_mut(uid) else {
+                    return;
+                };
+                win.spotlight_active = true;
+                if !win.payload.is_null() {
+                    unsafe {
+                        (*win.payload).spotlight_active.store(true, Ordering::Release);
+                    }
+                }
+                apply_window_ex_style(win.hwnd, false, true);
+                win.spotlight_results = self.spotlight_provider.query(&win.spotlight_query);
+                win.spotlight_sel = 0;
+                unsafe {
+                    let _ = SetForegroundWindow(win.hwnd);
+                    let _ = SetFocus(Some(win.hwnd));
+                }
+            }
+            WidgetAction::SpotlightRun(idx) => {
+                let chosen = self
+                    .windows
+                    .get(uid)
+                    .and_then(|w| w.spotlight_results.get(idx).cloned());
+                if let Some(res) = chosen {
+                    if !res.is_math {
+                        SpotlightProvider::execute(HWND::default(), &res);
+                    }
+                }
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.spotlight_active = false;
+                    win.spotlight_query.clear();
+                    win.spotlight_results.clear();
+                    if !win.payload.is_null() {
+                        unsafe {
+                            (*win.payload).spotlight_active.store(false, Ordering::Release);
+                        }
+                    }
+                    apply_window_ex_style(win.hwnd, false, false);
+                }
+            }
+            WidgetAction::SetVolumePct | WidgetAction::SetBrightnessPct => {}
+        }
+    }
+
+    fn handle_key_down(&mut self, uid: &str, vk: u32) {
+        let Some(win) = self.windows.get_mut(uid) else {
+            return;
+        };
+        if !win.spotlight_active {
+            return;
+        }
+        match vk as u16 {
+            0x1B => {
+                // VK_ESCAPE
+                win.spotlight_active = false;
+                win.spotlight_query.clear();
+                win.spotlight_results.clear();
+                if !win.payload.is_null() {
+                    unsafe {
+                        (*win.payload).spotlight_active.store(false, Ordering::Release);
+                    }
+                }
+                apply_window_ex_style(win.hwnd, false, false);
+            }
+            0x26 => {
+                // VK_UP
+                win.spotlight_sel = win.spotlight_sel.saturating_sub(1);
+            }
+            0x28 => {
+                // VK_DOWN
+                if !win.spotlight_results.is_empty() {
+                    win.spotlight_sel = (win.spotlight_sel + 1).min(win.spotlight_results.len() - 1);
+                }
+            }
+            0x0D => {
+                // VK_RETURN
+                let sel = win.spotlight_sel;
+                if let Some(res) = win.spotlight_results.get(sel).cloned() {
+                    if res.is_math {
+                        if let Some(val) = eval_spotlight_math(&win.spotlight_query) {
+                            win.spotlight_query = format_math_result(val);
+                            win.spotlight_results = self.spotlight_provider.query(&win.spotlight_query);
+                        }
+                        return;
+                    }
+                    SpotlightProvider::execute(HWND::default(), &res);
+                }
+                win.spotlight_active = false;
+                win.spotlight_query.clear();
+                win.spotlight_results.clear();
+                if !win.payload.is_null() {
+                    unsafe {
+                        (*win.payload).spotlight_active.store(false, Ordering::Release);
+                    }
+                }
+                apply_window_ex_style(win.hwnd, false, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_char(&mut self, uid: &str, ch: u16) {
+        let Some(win) = self.windows.get_mut(uid) else {
+            return;
+        };
+        if !win.spotlight_active {
+            return;
+        }
+        if ch == 0x08 {
+            // Backspace
+            win.spotlight_query.pop();
+        } else if ch >= 0x20 && ch != 0x7F {
+            if let Some(c) = char::from_u32(u32::from(ch)) {
+                if win.spotlight_query.len() < 80 {
+                    win.spotlight_query.push(c);
+                }
+            }
+        } else {
+            return;
+        }
+        win.spotlight_results = self.spotlight_provider.query(&win.spotlight_query);
+        win.spotlight_sel = 0;
+    }
+
+    /// Renders all 31 catalog widgets offscreen using live hardware/system data and exports
+    /// individual PNGs + a combined `all_31_contact_sheet.png` for visual verification.
+    pub fn capture_all_widgets(
+        &mut self,
+        dir: &Path,
+        telemetry: &mut SystemTelemetry,
+        wallpaper_fps: f32,
+        wallpaper_state: &str,
+        active_poster: &str,
+    ) -> Result<Json> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| litewall_core::Error::new(format!("create capture dir: {e}")))?;
+
+        self.net_feed.configure(true, "auto", true, "BTC,NVDA");
+        self.ping_worker.configure(true, "1.1.1.1");
+        self.media_worker.set_enabled(true);
+
+        // Two quick samples (120ms apart) so CPU/GPU/Net rates are non-zero real numbers
+        let _ = telemetry.sample_mask(true, true, true, true, true, true, false);
+        std::thread::sleep(Duration::from_millis(150));
+        let sample = telemetry.sample_mask(true, true, true, true, true, true, false);
+        for _ in 0..3 {
+            self.sparkline.cpu.push_back(sample.cpu_pct.max(8.0));
+        }
+        let mut spark = self.sparkline.clone();
+        if spark.cpu.len() < 8 {
+            for v in [12.0, 18.0, 15.0, 26.0, 21.0, 32.0, 24.0, sample.cpu_pct.max(14.0)] {
+                spark.cpu.push_back(v);
+            }
+        }
+        spark.push(&sample);
+
+        // Give async feeds up to 1.4s to finish initial live fetch if needed
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(1400) {
+            if self.net_feed.weather("auto").is_some()
+                && !self.net_feed.tickers("BTC,NVDA").is_empty()
+                && self.ping_worker.last_ms().is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let hw_specs = read_hardware_specs(telemetry);
+        let drives = scan_fixed_drives("");
+        let disp = read_primary_display_mode();
+        let net_info = telemetry.net_adapter_info();
+        let ping_ms = self.ping_worker.last_ms();
+        let pwr = read_power_snapshot(true);
+        self.brightness.refresh();
+        let audio = read_audio_and_quick_state(&self.brightness);
+        let wd = self.net_feed.weather("auto");
+        let tickers = self.net_feed.tickers("BTC,NVDA");
+        let media = self.media_worker.info();
+        let lt = unsafe { GetLocalTime() };
+        let st = unsafe { GetSystemTime() };
+        let uptime_secs = system_uptime_secs();
+
+        // Prepare Spotlight preview query
+        let spot_res = self.spotlight_provider.query("=24*365");
+
+        let scale = 1.25f32;
+        let cols = 4usize;
+        let cell_w = 450i32;
+        let cell_h = 280i32;
+        let rows = WIDGET_CATALOG.len().div_ceil(cols);
+        let sheet_w = (cols as i32) * cell_w;
+        let sheet_h = (rows as i32) * cell_h;
+        let mut sheet = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
+        // Fill sheet background with neutral studio obsidian #070709 (BGRA: 0x09, 0x07, 0x07, 0xFF)
+        for px in sheet.chunks_exact_mut(4) {
+            px[0] = 0x09;
+            px[1] = 0x07;
+            px[2] = 0x07;
+            px[3] = 0xFF;
+        }
+
+        let mut exported = Json::array();
+        for (idx, entry) in WIDGET_CATALOG.iter().enumerate() {
+            let inst = WidgetInstance::from_catalog(entry, format!("cap_{}", entry.number), 0, 0);
+            let mut dock_stills = Vec::new();
+            if entry.slug == "app_dock" {
+                for (i, d) in parse_dock_entries(&inst.param).iter().enumerate() {
+                    let ri = dock_entry_to_radial(i, &d.label, &d.target);
+                    dock_stills.push(self.dock_icons.get_or_load(&ri));
+                }
+            }
+            let (photo_caption, photo_still) = if entry.slug == "photo_frame" {
+                self.photo_cache.get_photo("", active_poster, false)
+            } else {
+                (String::new(), None)
+            };
+
+            let demo_spec = [
+                0.25, 0.42, 0.65, 0.78, 0.55, 0.88, 0.72, 0.48, 0.62, 0.81, 0.90, 0.68, 0.54,
+                0.76, 0.85, 0.60, 0.44, 0.72, 0.66, 0.50, 0.38, 0.62, 0.79, 0.52, 0.41, 0.67,
+                0.55, 0.48, 0.35, 0.46, 0.30, 0.22,
+            ];
+            let show_spot = entry.slug == "spotlight_pill";
+            let rdata = WidgetRenderData {
+                year: i32::from(lt.wYear),
+                month: u32::from(lt.wMonth),
+                day: u32::from(lt.wDay),
+                dow: u32::from(lt.wDayOfWeek),
+                hour24: u32::from(lt.wHour),
+                minute: u32::from(lt.wMinute),
+                second: u32::from(lt.wSecond),
+                utc_hour24: u32::from(st.wHour),
+                utc_minute: u32::from(st.wMinute),
+                flip_anim_t: 1.0,
+                sample: &sample,
+                sparkline: &spark,
+                hw_specs: &hw_specs,
+                uptime_secs,
+                net_info: &net_info,
+                ping_ms,
+                drives: &drives,
+                display: &disp,
+                wallpaper_fps,
+                wallpaper_state,
+                power: &pwr,
+                audio: &audio,
+                weather: wd.as_ref(),
+                tickers: &tickers,
+                media: &media,
+                spectrum: &demo_spec,
+                spectrum_active: true,
+                focus_elapsed_sec: 420,
+                focus_running: true,
+                cal_year: i32::from(lt.wYear),
+                cal_month: u32::from(lt.wMonth),
+                photo_caption: &photo_caption,
+                photo_still: photo_still.as_ref(),
+                dock_icons: &dock_stills,
+                spotlight_active: false,
+                spotlight_query: "=24*365",
+                spotlight_results: if show_spot { &spot_res } else { &[] },
+                spotlight_sel: 0,
+                light_theme: false,
+                is_hovered: false,
+                is_dragging: false,
+                effective_locked: true,
+                hover_pt: None,
+            };
+            let (bw, bh) = base_widget_dimensions(&inst, &rdata);
+            let pw = (bw * scale).round() as i32;
+            let ph = (bh * scale).round() as i32;
+            let Some(dib) = WidgetDib::new(pw, ph) else {
+                continue;
+            };
+            if self.canvas.begin(&dib, scale) {
+                let _ = render_widget(&mut self.canvas, &inst, bw, bh, &rdata);
+                self.canvas.end();
+                let pbgra = dib.copy_bgra();
+                let mut straight = pbgra.clone();
+                unpremultiply_bgra(&mut straight);
+                let out_file = dir.join(format!("widget_{:02}_{}.png", entry.number, entry.slug));
+                let _ = save_png_from_bgra(
+                    &straight,
+                    pw as u32,
+                    ph as u32,
+                    &out_file,
+                    pw as u32,
+                    ph as u32,
+                );
+                exported.push(out_file.to_string_lossy().to_string());
+
+                // Alpha-composite onto contact sheet cell
+                let col = (idx % cols) as i32;
+                let row = (idx / cols) as i32;
+                let ox = col * cell_w + (cell_w - pw).max(0) / 2;
+                let oy = row * cell_h + (cell_h - ph).max(0) / 2;
+                blit_premul_onto(&mut sheet, sheet_w, sheet_h, &pbgra, pw, ph, ox, oy);
+            }
+        }
+
+        let sheet_path = dir.join("all_31_contact_sheet.png");
+        save_png_from_bgra(
+            &sheet,
+            sheet_w as u32,
+            sheet_h as u32,
+            &sheet_path,
+            sheet_w as u32,
+            sheet_h as u32,
+        )?;
+
+        let mut res = Json::object();
+        res.set("ok", true)
+            .set("count", f64::from(WIDGET_CATALOG.len() as u32))
+            .set("contact_sheet", sheet_path.to_string_lossy().to_string())
+            .set("files", exported)
+            .set("weather_ok", wd.is_some())
+            .set("ticker_ok", tickers.iter().any(|t| t.ok))
+            .set("ping_ms", ping_ms.map(f64::from).unwrap_or(-1.0))
+            .set("drives_count", f64::from(drives.len() as u32));
+        Ok(res)
+    }
+}
+
+fn sample_photo_still() -> Arc<crate::imaging::Still> {
+    static SAMPLE: OnceLock<Arc<crate::imaging::Still>> = OnceLock::new();
+    SAMPLE
+        .get_or_init(|| {
+            let w = 96u32;
+            let h = 96u32;
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let fy = y as f32 / h as f32;
+                for x in 0..w {
+                    let fx = x as f32 / w as f32;
+                    let ridge1 = 0.56 + 0.08 * (fx * 5.0).sin() + 0.04 * (fx * 11.0).cos();
+                    let ridge2 = 0.72 + 0.06 * (fx * 3.8 + 1.4).cos();
+                    let sun_dx = fx - 0.68;
+                    let sun_dy = fy - 0.30;
+                    let sun_r = (sun_dx * sun_dx + sun_dy * sun_dy).sqrt();
+                    let (mut r, mut g, mut b) = if fy > ridge2 {
+                        (18.0, 20.0, 25.0)
+                    } else if fy > ridge1 {
+                        (34.0, 38.0, 48.0)
+                    } else {
+                        let t = (fy / 0.65).clamp(0.0, 1.0);
+                        (38.0 + 34.0 * t, 42.0 + 36.0 * t, 56.0 + 42.0 * t)
+                    };
+                    if sun_r < 0.22 {
+                        let glow = (1.0 - sun_r / 0.22).powf(2.0);
+                        r += glow * 95.0;
+                        g += glow * 85.0;
+                        b += glow * 72.0;
+                    }
+                    let i = ((y * w + x) * 4) as usize;
+                    px[i] = b.clamp(0.0, 255.0) as u8;
+                    px[i + 1] = g.clamp(0.0, 255.0) as u8;
+                    px[i + 2] = r.clamp(0.0, 255.0) as u8;
+                    px[i + 3] = 255;
+                }
+            }
+            Arc::new(crate::imaging::Still::new(w, h, px))
+        })
+        .clone()
+}
+
+/// Renders an instant, zero-network, zero-telemetry studio preview Still for any widget
+/// catalog entry or active widget customization state.
+pub fn render_widget_preview_still(
+    entry: &litewall_core::widgets::WidgetCatalogEntry,
+    override_instance: Option<&WidgetInstance>,
+) -> Option<crate::imaging::Still> {
+    use crate::telemetry::NetAdapterInfo;
+    use crate::widget_providers::{
+        DisplayInfo, DriveUsage, HardwareSpecs, MediaSessionInfo, PowerAndBtSnapshot,
+        SparklineHistory, TickerQuote, WeatherData,
+    };
+    use litewall_core::widgets::WeatherGlyphKind;
+
+    let inst = match override_instance {
+        Some(o) => o.clone(),
+        None => WidgetInstance::from_catalog(entry, format!("prev_{}", entry.slug), 0, 0),
+    };
+
+    let sample = TelemetrySample {
+        cpu_pct: 18.0,
+        cpu_ghz: 4.2,
+        ram_pct: 46.0,
+        ram_used_bytes: 14_700_000_000,
+        ram_total_bytes: 32_000_000_000,
+        ram_avail_bytes: 17_300_000_000,
+        gpu_available: true,
+        gpu_pct: 12.0,
+        gpu_vram_used_bytes: 1_800_000_000,
+        gpu_vram_total_bytes: 8_000_000_000,
+        net_down_bps: 5_325_000.0,
+        net_up_bps: 1_425_000.0,
+        ssd_available: true,
+        ssd_read_bps: 185_000_000.0,
+        ssd_write_bps: 42_000_000.0,
+        ssd_active_pct: 9.0,
+    };
+    let mut spark = SparklineHistory::default();
+    for (c, g, r, n) in [
+        (14.0, 9.0, 44.0, 12.0),
+        (22.0, 14.0, 45.0, 18.0),
+        (17.0, 11.0, 45.0, 24.0),
+        (28.0, 16.0, 46.0, 42.0),
+        (24.0, 13.0, 46.0, 35.0),
+        (31.0, 18.0, 47.0, 48.0),
+        (21.0, 12.0, 46.0, 28.0),
+        (18.0, 12.0, 46.0, 42.6),
+    ] {
+        spark.cpu.push_back(c);
+        spark.gpu.push_back(g);
+        spark.ram.push_back(r);
+        spark.net_mbps.push_back(n);
+    }
+    let hw_specs = HardwareSpecs {
+        cpu_name: "Ryzen 9 7950X".into(),
+        cores: 16,
+        threads: 32,
+        gpu_name: "RTX 4070 Studio".into(),
+        gpu_vram_gb: 8.0,
+        ram_total_gb: 32.0,
+        os_label: "Windows 11".into(),
+    };
+    let drives = [
+        DriveUsage {
+            letter: "C:".into(),
+            label: "System".into(),
+            root: "C:\\".into(),
+            used_gb: 482,
+            total_gb: 953,
+            used_pct: 51,
+        },
+        DriveUsage {
+            letter: "D:".into(),
+            label: "Media".into(),
+            root: "D:\\".into(),
+            used_gb: 310,
+            total_gb: 1000,
+            used_pct: 31,
+        },
+    ];
+    let net_info = NetAdapterInfo {
+        kind: "Wi-Fi".into(),
+        link_mbps: 1200,
+    };
+    let disp = DisplayInfo {
+        width: 2560,
+        height: 1440,
+        hz: 165,
+    };
+    let pwr = PowerAndBtSnapshot {
+        ac_online: true,
+        has_battery: true,
+        charging: false,
+        battery_pct: 84,
+        rate_watts: Some(14.2),
+        power_saver: false,
+        bt_name: "AirPods Pro".into(),
+        bt_battery: Some(92),
+    };
+    let audio = AudioState {
+        volume_pct: 64,
+        muted: false,
+        mic_muted: false,
+        output_name: "Studio Speakers".into(),
+        brightness_pct: 82,
+        desktop_icons_visible: true,
+    };
+    let weather = WeatherData {
+        city: "San Francisco".into(),
+        temp_c: 22.0,
+        condition: "PARTLY CLOUDY".into(),
+        glyph: WeatherGlyphKind::PartlyCloudy,
+        uv_index: 4.0,
+        wind_kmh: 11.0,
+        fetched_epoch_s: 1,
+    };
+    let tickers = [
+        TickerQuote {
+            symbol: "BTC".into(),
+            price: 96_420.0,
+            change_pct: 2.4,
+            ok: true,
+        },
+        TickerQuote {
+            symbol: "NVDA".into(),
+            price: 142.80,
+            change_pct: 1.8,
+            ok: true,
+        },
+    ];
+    let media = MediaSessionInfo {
+        active: true,
+        playing: true,
+        title: "Midnight Drive".into(),
+        artist: "Synthwave Collective".into(),
+        progress: 0.42,
+    };
+    let demo_spec = [
+        0.24, 0.38, 0.56, 0.72, 0.64, 0.84, 0.76, 0.52, 0.48, 0.68, 0.88, 0.74, 0.58, 0.71, 0.82,
+        0.62, 0.46, 0.69, 0.65, 0.50, 0.40, 0.58, 0.75, 0.54, 0.43, 0.63, 0.51, 0.44, 0.34, 0.42,
+        0.29, 0.21,
+    ];
+    let spot_res = [SpotlightResult {
+        title: "= 8760".into(),
+        subtitle: "Expression result · 24*365".into(),
+        target: "8760".into(),
+        is_math: true,
+    }];
+    let photo = if entry.slug == "photo_frame" {
+        Some(sample_photo_still())
+    } else {
+        None
+    };
+
+    let rdata = WidgetRenderData {
+        year: 2026,
+        month: 12,
+        day: 14,
+        dow: 1,
+        hour24: 10,
+        minute: 9,
+        second: 24,
+        utc_hour24: 10,
+        utc_minute: 9,
+        flip_anim_t: 1.0,
+        sample: &sample,
+        sparkline: &spark,
+        hw_specs: &hw_specs,
+        uptime_secs: 18_420,
+        net_info: &net_info,
+        ping_ms: Some(12),
+        drives: &drives,
+        display: &disp,
+        wallpaper_fps: 30.0,
+        wallpaper_state: "desktop-tools",
+        power: &pwr,
+        audio: &audio,
+        weather: Some(&weather),
+        tickers: &tickers,
+        media: &media,
+        spectrum: &demo_spec,
+        spectrum_active: true,
+        focus_elapsed_sec: 420,
+        focus_running: true,
+        cal_year: 2026,
+        cal_month: 12,
+        photo_caption: "Kyoto Dusk",
+        photo_still: photo.as_ref(),
+        dock_icons: &[],
+        spotlight_active: false,
+        spotlight_query: "=24*365",
+        spotlight_results: if entry.slug == "spotlight_pill" {
+            &spot_res
+        } else {
+            &[]
+        },
+        spotlight_sel: 0,
+        light_theme: false,
+        is_hovered: false,
+        is_dragging: false,
+        effective_locked: true,
+        hover_pt: None,
+    };
+
+    let (bw, bh) = base_widget_dimensions(&inst, &rdata);
+    let pw = (bw.round() as i32).max(16);
+    let ph = (bh.round() as i32).max(16);
+    let dib = WidgetDib::new(pw, ph)?;
+
+    let ok = PREVIEW_CANVAS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let canvas = slot.get_or_insert_with(PremulWidgetCanvas::new);
+        if canvas.begin(&dib, 1.0) {
+            let _ = render_widget(canvas, &inst, bw, bh, &rdata);
+            canvas.end();
+            true
+        } else {
+            false
+        }
+    });
+    if !ok {
+        return None;
+    }
+
+    let pbgra = dib.copy_bgra();
+    let pad = 10i32;
+    let out_w = pw + pad * 2;
+    let out_h = ph + pad * 2;
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let denom = ((out_w + out_h).max(2) - 2) as f32;
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let diag = ((x + y) as f32 / denom).clamp(0.0, 1.0);
+            let idx = ((y * out_w + x) as usize) * 4;
+            let lum = (20.0 - diag * 9.0).round() as u8;
+            out[idx] = lum;
+            out[idx + 1] = lum;
+            out[idx + 2] = lum;
+            out[idx + 3] = 0xFF;
+        }
+    }
+    blit_premul_onto(&mut out, out_w, out_h, &pbgra, pw, ph, pad, pad);
+    Some(crate::imaging::Still::new(
+        out_w as u32,
+        out_h as u32,
+        out,
+    ))
+}
+
+thread_local! {
+    static PREVIEW_CANVAS: std::cell::RefCell<Option<PremulWidgetCanvas>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Releases the thread-local widget preview D2D canvas caches and drops the
+/// shared D2D software render target on the current thread.
+pub fn release_widget_preview_canvas() {
+    PREVIEW_CANVAS.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    crate::d2d_shared::release_target();
+}
+
+fn unpremultiply_bgra(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let af = f32::from(a) / 255.0;
+            px[0] = (f32::from(px[0]) / af).round().clamp(0.0, 255.0) as u8;
+            px[1] = (f32::from(px[1]) / af).round().clamp(0.0, 255.0) as u8;
+            px[2] = (f32::from(px[2]) / af).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_premul_onto(
+    dst: &mut [u8],
+    dw: i32,
+    dh: i32,
+    src: &[u8],
+    sw: i32,
+    sh: i32,
+    ox: i32,
+    oy: i32,
+) {
+    for sy in 0..sh {
+        let dy = oy + sy;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        for sx in 0..sw {
+            let dx = ox + sx;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let si = ((sy * sw + sx) as usize) * 4;
+            let di = ((dy * dw + dx) as usize) * 4;
+            let a = u16::from(src[si + 3]);
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
+            dst[di] = (u16::from(src[si]) + (u16::from(dst[di]) * inv + 127) / 255).min(255) as u8;
+            dst[di + 1] =
+                (u16::from(src[si + 1]) + (u16::from(dst[di + 1]) * inv + 127) / 255).min(255) as u8;
+            dst[di + 2] =
+                (u16::from(src[si + 2]) + (u16::from(dst[di + 2]) * inv + 127) / 255).min(255) as u8;
+            dst[di + 3] = 0xFF;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_widget_sig(
+    inst: &WidgetInstance,
+    interactive: bool,
+    data: &WidgetRenderData<'_>,
+    w_px: i32,
+    h_px: i32,
+    dpi: u32,
+    net_gen: u64,
+    ping_gen: u64,
+    media_gen: u64,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    inst.uid.hash(&mut h);
+    inst.kind.hash(&mut h);
+    inst.surface.hash(&mut h);
+    inst.opacity_pct.hash(&mut h);
+    inst.accent_rgb.hash(&mut h);
+    inst.scale_pct.hash(&mut h);
+    inst.text_mode.hash(&mut h);
+    inst.param.hash(&mut h);
+    w_px.hash(&mut h);
+    h_px.hash(&mut h);
+    dpi.hash(&mut h);
+    data.light_theme.hash(&mut h);
+    data.effective_locked.hash(&mut h);
+    data.is_dragging.hash(&mut h);
+    if interactive {
+        data.is_hovered.hash(&mut h);
+        if data.is_hovered {
+            if let Some((hx, hy)) = data.hover_pt {
+                ((hx / 4.0).round() as i32).hash(&mut h);
+                ((hy / 4.0).round() as i32).hash(&mut h);
+            }
+        }
+    }
+    data.year.hash(&mut h);
+    data.month.hash(&mut h);
+    data.day.hash(&mut h);
+    data.hour24.hash(&mut h);
+    data.minute.hash(&mut h);
+
+    match inst.kind.as_str() {
+        "swiss_analog" | "nothing_twin_dials" => data.second.hash(&mut h),
+        "flip_clock" => (data.flip_anim_t * 100.0).round().to_bits().hash(&mut h),
+        "glass_pill_clock" => {
+            data.power.battery_pct.hash(&mut h);
+            data.power.charging.hash(&mut h);
+            (data.sample.cpu_pct.round() as i32).hash(&mut h);
+        }
+        "nothing_weather" | "smart_summary" => {
+            net_gen.hash(&mut h);
+            if inst.kind == "smart_summary" {
+                (data.sample.cpu_pct.round() as i32).hash(&mut h);
+                (data.sample.ram_pct.round() as i32).hash(&mut h);
+                data.power.battery_pct.hash(&mut h);
+            }
+        }
+        "nothing_ticker" => net_gen.hash(&mut h),
+        "nothing_uptime" => {
+            (data.uptime_secs / 60).hash(&mut h);
+            data.focus_running.hash(&mut h);
+            data.focus_elapsed_sec.hash(&mut h);
+        }
+        "nothing_toggles" | "control_center" => {
+            data.audio.muted.hash(&mut h);
+            data.audio.mic_muted.hash(&mut h);
+            data.audio.volume_pct.hash(&mut h);
+            data.audio.brightness_pct.hash(&mut h);
+            data.audio.desktop_icons_visible.hash(&mut h);
+            data.audio.output_name.hash(&mut h);
+            data.power.power_saver.hash(&mut h);
+        }
+        "battery_ring" => {
+            data.power.ac_online.hash(&mut h);
+            data.power.charging.hash(&mut h);
+            data.power.battery_pct.hash(&mut h);
+            data.power.bt_name.hash(&mut h);
+            data.power.bt_battery.hash(&mut h);
+        }
+        "month_calendar" => {
+            data.cal_year.hash(&mut h);
+            data.cal_month.hash(&mut h);
+        }
+        "photo_frame" => {
+            data.photo_caption.hash(&mut h);
+            data.photo_still.map(|s| s.id).hash(&mut h);
+        }
+        "spotlight_pill" => {
+            data.spotlight_active.hash(&mut h);
+            data.spotlight_query.hash(&mut h);
+            data.spotlight_results.len().hash(&mut h);
+            data.spotlight_sel.hash(&mut h);
+        }
+        "app_dock" => {
+            data.dock_icons.len().hash(&mut h);
+        }
+        "vis_bubble" | "monstercat_eq" => {
+            media_gen.hash(&mut h);
+            data.spectrum_active.hash(&mut h);
+            if data.spectrum_active {
+                for b in data.spectrum {
+                    ((b * 200.0).round() as i32).hash(&mut h);
+                }
+            }
+        }
+        "media_pill" => {
+            media_gen.hash(&mut h);
+            (data.media.progress * 100.0).round().to_bits().hash(&mut h);
+        }
+        "orbital_telemetry" => {
+            (data.sample.cpu_pct.round() as i32).hash(&mut h);
+            (data.sample.ram_pct.round() as i32).hash(&mut h);
+            (data.sample.gpu_pct.round() as i32).hash(&mut h);
+        }
+        "sparkline_graph" => {
+            data.sparkline.cpu.len().hash(&mut h);
+            (data.sample.cpu_pct.round() as i32).hash(&mut h);
+            (data.sample.gpu_pct.round() as i32).hash(&mut h);
+            (data.sample.ram_pct.round() as i32).hash(&mut h);
+            (data.sample.net_down_bps.round() as u64).hash(&mut h);
+        }
+        "drive_vaults" => {
+            for d in data.drives {
+                d.letter.hash(&mut h);
+                d.used_gb.hash(&mut h);
+                d.used_pct.hash(&mut h);
+            }
+        }
+        "net_speed_ping" => {
+            ping_gen.hash(&mut h);
+            (data.sample.net_down_bps.round() as u64).hash(&mut h);
+            (data.sample.net_up_bps.round() as u64).hash(&mut h);
+            data.net_info.kind.hash(&mut h);
+        }
+        "hw_spec_card" => {
+            (data.uptime_secs / 60).hash(&mut h);
+            data.hw_specs.cpu_name.hash(&mut h);
+        }
+        "thermal_power_pill" => {
+            data.power.ac_online.hash(&mut h);
+            data.power.battery_pct.hash(&mut h);
+            data.power.power_saver.hash(&mut h);
+            (data.sample.cpu_ghz * 100.0).round().to_bits().hash(&mut h);
+            data.power.rate_watts.map(|w| (w * 10.0).round() as i32).hash(&mut h);
+        }
+        "display_fps_badge" => {
+            data.display.width.hash(&mut h);
+            data.display.height.hash(&mut h);
+            data.display.hz.hash(&mut h);
+            data.wallpaper_fps.round().to_bits().hash(&mut h);
+            data.wallpaper_state.hash(&mut h);
+        }
+        _ => {}
+    }
+    h.finish()
+}
+
+fn clamp_to_monitor_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let pt = POINT {
+        x: x + w / 2,
+        y: y + h / 2,
+    };
+    let mon: HMONITOR = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        let rc = mi.rcWork;
+        let cx = x.clamp(rc.left, (rc.right - w).max(rc.left));
+        let cy = y.clamp(rc.top, (rc.bottom - h).max(rc.top));
+        (cx, cy)
+    } else {
+        (x, y)
+    }
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+/// Returns the HWND directly above Explorer's desktop layer (`Progman` / `SHELLDLL_DefView` WorkerW)
+/// so desktop widgets always render above wallpaper & below normal application windows, while
+/// automatically staying visible on `Win+D`.
+fn desktop_insert_after(own_hwnds: &HashSet<isize>) -> HWND {
+    let mut desktop_top: Option<HWND> = None;
+    let mut cur = unsafe { GetTopWindow(None) }.ok();
+    while let Some(hwnd) = cur {
+        if !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let cls = window_class_name(hwnd);
+            if cls == "Progman" {
+                desktop_top = Some(hwnd);
+                break;
+            }
+            if cls == "WorkerW"
+                && unsafe {
+                    FindWindowExW(
+                        Some(hwnd),
+                        None,
+                        windows::core::w!("SHELLDLL_DefView"),
+                        None,
+                    )
+                }
+                .is_ok()
+            {
+                desktop_top = Some(hwnd);
+                break;
+            }
+        }
+        cur = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    }
+
+    let Some(desk) = desktop_top else {
+        return HWND_TOP;
+    };
+
+    let mut scan = unsafe { GetWindow(desk, GW_HWNDPREV) }.ok();
+    while let Some(prev) = scan {
+        if prev.0.is_null() {
+            break;
+        }
+        if unsafe { IsWindowVisible(prev) }.as_bool() && !own_hwnds.contains(&(prev.0 as isize)) {
+            let ex = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } as u32;
+            if (ex & WS_EX_TOPMOST.0) == 0 {
+                return prev;
+            }
+        }
+        scan = unsafe { GetWindow(prev, GW_HWNDPREV) }.ok();
+    }
+    HWND_TOP
+}
+
+fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let mut next = BASE_EX_STYLE;
+    if click_through && !spotlight_active {
+        next |= WS_EX_TRANSPARENT.0;
+    }
+    if spotlight_active {
+        next &= !WS_EX_NOACTIVATE.0;
+    }
+    if current != next {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        }
+    }
+}
+
+fn ensure_widget_class_registered() -> bool {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        let class_w = to_wide(WIDGET_WINDOW_CLASS);
+        let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(widget_wndproc),
+            hInstance: HINSTANCE(hinst.0),
+            hCursor: cursor,
+            lpszClassName: PCWSTR(class_w.as_ptr()),
+            ..Default::default()
+        };
+        unsafe { RegisterClassExW(&wc) != 0 }
+    })
+}
+
+fn create_widget_window(
+    uid: &str,
+    locked: bool,
+    interactive: bool,
+    sink: &Arc<Mutex<SharedEventSink>>,
+    year: i32,
+    month: u32,
+) -> Option<WidgetWindow> {
+    if !ensure_widget_class_registered() {
+        return None;
+    }
+    let class_w = to_wide(WIDGET_WINDOW_CLASS);
+    let title_w = to_wide("");
+    let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+    let ex_style = if locked && !interactive {
+        BASE_EX_STYLE | WS_EX_TRANSPARENT.0
+    } else {
+        BASE_EX_STYLE
+    };
+    let payload = Box::into_raw(Box::new(WindowAtomPayload {
+        uid: uid.to_string(),
+        locked: AtomicBool::new(locked),
+        interactive: AtomicBool::new(interactive),
+        spotlight_active: AtomicBool::new(false),
+        dragging_now: AtomicBool::new(false),
+        last_move_packed: AtomicU64::new(u64::MAX),
+        sink: sink.clone(),
+    }));
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(ex_style),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            Some(HINSTANCE(hinst.0)),
+            Some(payload.cast()),
+        )
+    }) else {
+        unsafe {
+            let _ = Box::from_raw(payload);
+        }
+        return None;
+    };
+    if hwnd.0.is_null() {
+        unsafe {
+            let _ = Box::from_raw(payload);
+        }
+        return None;
+    }
+    Some(WidgetWindow {
+        hwnd,
+        payload,
+        dib: None,
+        hits: Vec::new(),
+        last_sig: 0,
+        last_render_at: None,
+        visible: false,
+        last_px_rect: (0, 0, 0, 0),
+        last_spotlight_z: false,
+        current_dpi: dpi_for_window(hwnd),
+        current_scale_pct: 100,
+        hover_pt: None,
+        hovered: false,
+        drag_start: None,
+        slider_drag: None,
+        prev_hm: None,
+        flip_started_at: None,
+        focus_running: false,
+        focus_accum_sec: 0,
+        focus_started_at: None,
+        cal_year: year,
+        cal_month: month,
+        cal_custom: false,
+        photo_advance_requested: false,
+        last_photo_rotate_at: None,
+        spotlight_active: false,
+        spotlight_query: String::new(),
+        spotlight_results: Vec::new(),
+        spotlight_sel: 0,
+    })
+}
+
+fn push_widget_event(payload: &WindowAtomPayload, ev: WidgetWinInput) {
+    let (target, should_post) = {
+        let mut s = payload.sink.lock().unwrap();
+        let coalesced = if let WidgetWinInput::MouseMove { uid, x_px, y_px } = &ev {
+            if let Some(WidgetWinInput::MouseMove {
+                uid: prev_uid,
+                x_px: px,
+                y_px: py,
+            }) = s.events.back_mut()
+            {
+                if prev_uid == uid {
+                    *px = *x_px;
+                    *py = *y_px;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if coalesced {
+            return;
+        }
+        let was_empty = s.events.is_empty();
+        if s.events.len() < 256 {
+            s.events.push_back(ev);
+        }
+        ((s.notify_hwnd, s.notify_msg), was_empty)
+    };
+    if should_post && target.0 != 0 && target.1 != 0 {
+        let _ = unsafe {
+            PostMessageW(Some(HWND(target.0 as *mut _)), target.1, WPARAM(0), LPARAM(0))
+        };
+    }
+}
+
+unsafe extern "system" fn widget_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(l.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowAtomPayload;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    let payload = &*ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => {
+            if payload.spotlight_active.load(Ordering::Acquire) {
+                DefWindowProcW(hwnd, msg, w, l)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
+        WM_SETCURSOR => {
+            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cursor));
+            LRESULT(1)
+        }
+        WM_MOUSEMOVE => {
+            let x_px = (l.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            let is_down = payload.dragging_now.load(Ordering::Acquire);
+            let packed = ((u64::from(x_px as i16 as u16)) << 16) | u64::from(y_px as i16 as u16);
+            if !is_down && payload.last_move_packed.swap(packed, Ordering::AcqRel) == packed {
+                return LRESULT(0);
+            }
+            if !is_down && !payload.interactive.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            push_widget_event(
+                payload,
+                WidgetWinInput::MouseMove {
+                    uid: payload.uid.clone(),
+                    x_px,
+                    y_px,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            payload.last_move_packed.store(u64::MAX, Ordering::Release);
+            if !payload.interactive.load(Ordering::Acquire) {
+                return LRESULT(0);
+            }
+            push_widget_event(
+                payload,
+                WidgetWinInput::MouseLeave {
+                    uid: payload.uid.clone(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !payload.locked.load(Ordering::Acquire) || payload.interactive.load(Ordering::Acquire)
+            {
+                payload.dragging_now.store(true, Ordering::Release);
+            }
+            let x_px = (l.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            push_widget_event(
+                payload,
+                WidgetWinInput::LeftDown {
+                    uid: payload.uid.clone(),
+                    x_px,
+                    y_px,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            payload.dragging_now.store(false, Ordering::Release);
+            let x_px = (l.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
+            push_widget_event(
+                payload,
+                WidgetWinInput::LeftUp {
+                    uid: payload.uid.clone(),
+                    x_px,
+                    y_px,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            payload.dragging_now.store(false, Ordering::Release);
+            push_widget_event(
+                payload,
+                WidgetWinInput::CaptureChanged {
+                    uid: payload.uid.clone(),
+                },
+            );
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if payload.spotlight_active.load(Ordering::Acquire) {
+                push_widget_event(
+                    payload,
+                    WidgetWinInput::KeyDown {
+                        uid: payload.uid.clone(),
+                        vk: w.0 as u32,
+                    },
+                );
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        WM_CHAR => {
+            if payload.spotlight_active.load(Ordering::Acquire) {
+                push_widget_event(
+                    payload,
+                    WidgetWinInput::Char {
+                        uid: payload.uid.clone(),
+                        ch: w.0 as u16,
+                    },
+                );
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        WM_ACTIVATE => {
+            if (w.0 & 0xFFFF) as u32 == WA_INACTIVE && payload.spotlight_active.load(Ordering::Acquire)
+            {
+                push_widget_event(
+                    payload,
+                    WidgetWinInput::Deactivated {
+                        uid: payload.uid.clone(),
+                    },
+                );
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_all_31_widgets_offscreen_without_panics() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let mut ctrl = DesktopWidgetsController::new();
+        let mut tel = SystemTelemetry::new();
+        let temp_dir = std::env::temp_dir().join("litewall_widgets_unit_cap");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let res = ctrl
+            .capture_all_widgets(&temp_dir, &mut tel, 60.0, "video", "")
+            .expect("capture_all_widgets should succeed");
+        assert_eq!(res.num_field("count"), Some(31.0));
+        let sheet = Path::new(res.str_field("contact_sheet").unwrap());
+        assert!(sheet.is_file());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn renders_preview_still_for_all_31_widgets() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        assert_eq!(WIDGET_CATALOG.len(), 31);
+        for entry in WIDGET_CATALOG {
+            let still = render_widget_preview_still(entry, None)
+                .unwrap_or_else(|| panic!("preview still missing for {}", entry.slug));
+            assert!(still.width > 20 && still.height > 20);
+            assert_eq!(
+                still.pixels.len(),
+                (still.width as usize) * (still.height as usize) * 4
+            );
+            let first = &still.pixels[..4];
+            let has_detail = still.pixels.chunks_exact(4).any(|px| {
+                px[0].abs_diff(first[0]) > 20
+                    || px[1].abs_diff(first[1]) > 20
+                    || px[2].abs_diff(first[2]) > 20
+            });
+            assert!(has_detail, "preview looks uniform for {}", entry.slug);
+        }
+    }
+}

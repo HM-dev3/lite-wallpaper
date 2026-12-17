@@ -164,12 +164,16 @@ impl Admission {
     pub fn revoke_coverage(&self, now: Option<i64>) -> AdmissionRecord {
         let mut inner = self.inner.lock().unwrap();
         Self::expire(&mut inner, Self::time(now));
+        let before_positive = inner.current.lease.positive;
+        let before_gates = inner.current.gates;
         inner.current.lease.positive = false;
         inner.current.gates &= !DESKTOP_COVERED;
         if !inner.accepting {
             inner.current.gates |= INVALID_HOST;
         }
-        inner.current.revision += 1;
+        if before_positive || inner.current.gates != before_gates {
+            inner.current.revision += 1;
+        }
         inner.current.clone()
     }
 

@@ -2,6 +2,7 @@
 //! Every decision here is explicit and evidence-based; nothing is a promise of
 //! measured savings.
 
+use crate::adaptive::{optimizer_caps_for_tier, HardwareTier};
 use crate::json::Json;
 use std::time::{Duration, SystemTime};
 
@@ -71,6 +72,34 @@ fn display_ratio(source: u32, target: u32) -> Ratio {
 pub fn optimizer_target(
     w: u32,
     h: u32,
+    n: u32,
+    d: u32,
+    source_bitrate: u32,
+    mw: u32,
+    mh: u32,
+    refresh: f64,
+    preset: &str,
+    fit: &str,
+) -> OptimizerTarget {
+    optimizer_target_for_tier(
+        w,
+        h,
+        n,
+        d,
+        source_bitrate,
+        mw,
+        mh,
+        refresh,
+        preset,
+        fit,
+        HardwareTier::Modern,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn optimizer_target_for_tier(
+    w: u32,
+    h: u32,
     mut n: u32,
     mut d: u32,
     source_bitrate: u32,
@@ -79,6 +108,7 @@ pub fn optimizer_target(
     refresh: f64,
     preset: &str,
     fit: &str,
+    tier: HardwareTier,
 ) -> OptimizerTarget {
     if n == 0 || d == 0 {
         n = 30;
@@ -89,6 +119,7 @@ pub fn optimizer_target(
     d /= divisor;
     let quality = preset == "quality";
     let efficient = preset == "efficient";
+    let (tier_cap_w, tier_cap_h, tier_fps, tier_factor) = optimizer_caps_for_tier(tier);
     let known = mw > 0 && mh > 0;
     let mut horizontal = Ratio {
         numerator: 1,
@@ -111,7 +142,11 @@ pub fn optimizer_target(
             vertical = uniform;
         }
         if efficient {
-            let (cap_w, cap_h) = if h > w { (1080, 1920) } else { (1920, 1080) };
+            let (cap_w, cap_h) = if h > w {
+                (tier_cap_h, tier_cap_w)
+            } else {
+                (tier_cap_w, tier_cap_h)
+            };
             let source_cap = ratio_min(display_ratio(w, cap_w), display_ratio(h, cap_h));
             horizontal = ratio_min(horizontal, source_cap);
             vertical = ratio_min(vertical, source_cap);
@@ -130,7 +165,7 @@ pub fn optimizer_target(
     let th = axis(h, vertical);
     let ceiling = 60.0_f64.min(if refresh > 0.0 { refresh } else { 60.0 });
     let limit = if efficient {
-        30.0_f64.min(ceiling)
+        tier_fps.min(ceiling)
     } else {
         ceiling
     };
@@ -146,7 +181,7 @@ pub fn optimizer_target(
     }
     let rate = f64::from(n) / f64::from(d);
     let factor = if efficient {
-        0.07
+        tier_factor
     } else if quality {
         0.16
     } else {

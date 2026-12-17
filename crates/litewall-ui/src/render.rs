@@ -1,6 +1,10 @@
 use crate::canvas::Canvas;
-use crate::layout::{Rect, Scene, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT, PAGE_WALLPAPER};
+use crate::layout::{
+    Rect, Scene, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, INSPECTOR_TAB_ADJUST,
+    LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PAGE_WALLPAPER, PAGE_WIDGETS,
+};
 use litewall_core::speed::speed_fraction;
+use litewall_core::widgets::WIDGET_ACCENT_PRESETS;
 use litewall_win::imaging::Still;
 use std::sync::Arc;
 
@@ -36,6 +40,11 @@ pub struct View {
     pub automation_summary: String,
     pub update_version: String,
     pub update_glow: f32,
+    pub taskbar_style: String,
+    pub taskbar_status: String,
+    pub radial_status: String,
+    pub widget_preview: Option<Arc<Still>>,
+    pub widget_preview_summary: String,
 }
 
 impl Default for View {
@@ -70,6 +79,11 @@ impl Default for View {
             automation_summary: String::new(),
             update_version: String::new(),
             update_glow: 0.85,
+            taskbar_style: "shelf".into(),
+            taskbar_status: String::new(),
+            radial_status: String::new(),
+            widget_preview: None,
+            widget_preview_summary: String::new(),
         }
     }
 }
@@ -138,30 +152,35 @@ const PALETTE: &[(&str, u32)] = &[
 ];
 
 fn sunlit_card(c: &mut Canvas, r: Rect, title: &str) {
+    sunlit_card_r(c, r, title, 10.0);
+}
+
+/// Draws a Pixel-style rounded obsidian card with diagonal catch-light rim and optional title.
+fn sunlit_card_r(c: &mut Canvas, r: Rect, title: &str, radius: f32) {
     // Grounded subtle drop shadow opposite the top-left key light
     c.fill_rgba(
         Rect::new(r.x + 1.5, r.y + 3.0, r.w, r.h),
         PURE_BLACK,
         0.38,
-        10.0,
+        radius,
     );
     // Angled obsidian fill (slightly lighter top-left, deeper bottom-right)
-    c.fill_linear(r, 10.0, (SURFACE_TOP, 1.0), (SURFACE_LO, 1.0));
+    c.fill_linear(r, radius, (SURFACE_TOP, 1.0), (SURFACE_LO, 1.0));
     // Sunlit diagonal catch-light rim
     c.border_sunlit(
         r,
-        10.0,
+        radius,
         1.0,
         (WHITE, 0.22),
         (WHITE, 0.08),
         (WHITE, 0.025),
     );
     // Razor-thin top specular sheen
-    c.top_highlight(r, 10.0, 0.16);
+    c.top_highlight(r, radius, 0.16);
     if !title.is_empty() {
         c.label(
             title,
-            Rect::new(r.x + 18.0, r.y + 12.0, r.w - 36.0, 22.0),
+            Rect::new(r.x + 18.0, r.y + 11.0, r.w - 36.0, 22.0),
             13.0,
             TEXT,
             true,
@@ -319,13 +338,28 @@ fn nav_icon(c: &mut Canvas, kind: i32, x: f32, y: f32, size: f32, color: u32) {
             c.dot(x + 2.0, yy, 1.3, color);
             c.line(x + 6.5, yy, x + size, yy, color, 1.3);
         }
-    } else {
+    } else if kind == 2 {
         c.line(x, y + 3.0, x + size, y + 3.0, color, 1.3);
         c.line(x, y + size * 0.5, x + size, y + size * 0.5, color, 1.3);
         c.line(x, y + size - 3.0, x + size, y + size - 3.0, color, 1.3);
         c.dot(x + size * 0.30, y + 3.0, 2.2, color);
         c.dot(x + size * 0.70, y + size * 0.5, 2.2, color);
         c.dot(x + size * 0.40, y + size - 3.0, 2.2, color);
+    } else if kind == 3 {
+        // Desktop Studio: clean 2x2 rounded bento grid over taskbar bar (zero circles)
+        for row in 0..2 {
+            for col in 0..2 {
+                let bx = x + 3.0 + col as f32 * 5.2;
+                let by = y + 1.5 + row as f32 * 5.2;
+                c.fill(Rect::new(bx, by, 3.8, 3.8), color, 1.0);
+            }
+        }
+        c.line(x + 1.0, y + size - 1.8, x + size - 1.0, y + size - 1.8, color, 1.5);
+    } else {
+        // Desktop Widgets: floating bento tiles
+        c.fill(Rect::new(x + 1.0, y + 1.5, 8.0, 5.5), color, 1.5);
+        c.border(Rect::new(x + 10.2, y + 1.5, 3.8, 5.5), color, 1.2, 1.2);
+        c.border(Rect::new(x + 1.0, y + 8.4, 13.0, 5.2), color, 1.2, 1.5);
     }
 }
 
@@ -361,6 +395,133 @@ fn fit_glyph(c: &mut Canvas, r: Rect, label: &str, selected: bool, color: u32) {
             ink,
             1.1,
         );
+    }
+}
+
+/// Draws a miniature schematic preview for Taskbar style tiles (Clear, Pill, Islands, Shelf, Prism).
+fn taskbar_style_glyph(c: &mut Canvas, r: Rect, id: i32, selected: bool, color: u32) {
+    let fw = 44.0f32.min(r.w - 14.0);
+    let fh = 24.0;
+    let fx = r.x + (r.w - fw) / 2.0;
+    let fy = r.y + 8.0;
+    let ink = if selected { WHITE } else { color };
+    let border = if selected { TEXT2 } else { LINE_LIT };
+    c.fill(Rect::new(fx, fy, fw, fh), WELL, 4.0);
+    c.border(Rect::new(fx, fy, fw, fh), border, 1.0, 4.0);
+    match id {
+        402 => {
+            // Clear: floating icons along open transparent bottom bar
+            let iy = fy + fh - 6.0;
+            for i in 0..4 {
+                c.fill(Rect::new(fx + 9.0 + i as f32 * 7.0, iy, 4.0, 3.0), ink, 1.0);
+            }
+        }
+        403 => {
+            // Pill: centered floating rounded capsule
+            c.fill(Rect::new(fx + 8.0, fy + fh - 8.0, fw - 16.0, 6.0), SURFACE_ACTIVE, 3.0);
+            c.border(Rect::new(fx + 8.0, fy + fh - 8.0, fw - 16.0, 6.0), ink, 1.1, 3.0);
+        }
+        404 => {
+            // Islands: split left center pill + right tray capsule
+            c.fill(Rect::new(fx + 5.0, fy + fh - 8.0, 19.0, 6.0), SURFACE_ACTIVE, 3.0);
+            c.border(Rect::new(fx + 5.0, fy + fh - 8.0, 19.0, 6.0), ink, 1.1, 3.0);
+            c.fill(Rect::new(fx + fw - 17.0, fy + fh - 8.0, 12.0, 6.0), SURFACE_ACTIVE, 3.0);
+            c.border(Rect::new(fx + fw - 17.0, fy + fh - 8.0, 12.0, 6.0), ink, 1.1, 3.0);
+        }
+        405 => {
+            // Shelf: full-width sleek glass shelf docked along bottom edge
+            c.fill(Rect::new(fx + 2.0, fy + fh - 8.0, fw - 4.0, 6.0), SURFACE_HI, 2.0);
+            c.line(fx + 3.0, fy + fh - 8.0, fx + fw - 3.0, fy + fh - 8.0, ink, 1.2);
+            for i in 0..3 {
+                c.fill(Rect::new(fx + 14.0 + i as f32 * 6.0, fy + fh - 6.0, 3.0, 2.5), ink, 0.8);
+            }
+        }
+        _ => {
+            // Prism: outlined crystal bar with bright top catchlight edge
+            c.fill(Rect::new(fx + 4.0, fy + fh - 9.0, fw - 8.0, 7.0), SURFACE_ACTIVE, 3.5);
+            c.border(Rect::new(fx + 4.0, fy + fh - 9.0, fw - 8.0, 7.0), ink, 1.3, 3.5);
+            c.line(fx + 7.0, fy + fh - 8.0, fx + fw - 7.0, fy + fh - 8.0, WHITE, 1.0);
+        }
+    }
+}
+
+/// Draws a miniature schematic preview for Start Menu style tiles (Clear, Glass, Prism).
+fn start_menu_style_glyph(c: &mut Canvas, r: Rect, id: i32, selected: bool, color: u32) {
+    let fw = 48.0f32.min(r.w - 16.0);
+    let fh = 24.0;
+    let fx = r.x + (r.w - fw) / 2.0;
+    let fy = r.y + 8.0;
+    let ink = if selected { WHITE } else { color };
+    let border = if selected { TEXT2 } else { LINE_LIT };
+    c.fill(Rect::new(fx, fy, fw, fh), WELL, 4.0);
+    c.border(Rect::new(fx, fy, fw, fh), border, 1.0, 4.0);
+    let pw = 24.0;
+    let px = fx + (fw - pw) / 2.0;
+    let py = fy + 4.0;
+    let ph = fh - 7.0;
+    match id {
+        465 => {
+            // Clear: open floating grid with faint outline
+            c.border(Rect::new(px, py, pw, ph), border, 0.8, 3.0);
+        }
+        466 => {
+            // Glass: frosted translucent card
+            c.fill(Rect::new(px, py, pw, ph), SURFACE_ACTIVE, 3.5);
+            c.border(Rect::new(px, py, pw, ph), ink, 1.0, 3.5);
+        }
+        _ => {
+            // Prism: crisp crystal perimeter + top catchlight
+            c.fill(Rect::new(px, py, pw, ph), SURFACE_HI, 3.5);
+            c.border(Rect::new(px, py, pw, ph), ink, 1.3, 3.5);
+            c.line(px + 3.0, py + 1.5, px + pw - 3.0, py + 1.5, WHITE, 1.0);
+        }
+    }
+    for row in 0..2 {
+        for col in 0..3 {
+            c.fill(
+                Rect::new(px + 4.5 + col as f32 * 5.8, py + 4.5 + row as f32 * 5.0, 3.5, 3.0),
+                ink,
+                0.8,
+            );
+        }
+    }
+}
+
+/// Draws a monochrome 12x12 metric icon next to Live Stats rows.
+fn hud_metric_icon(c: &mut Canvas, kind: i32, x: f32, y: f32, size: f32, color: u32) {
+    match kind {
+        0 => {
+            // CPU square chip + pins
+            c.border(Rect::new(x + 2.0, y + 2.0, size - 4.0, size - 4.0), color, 1.2, 2.0);
+            c.fill(Rect::new(x + 4.5, y + 4.5, size - 9.0, size - 9.0), color, 0.8);
+        }
+        1 => {
+            // RAM vertical memory bars
+            for i in 0..3 {
+                c.fill(Rect::new(x + 1.5 + i as f32 * 3.8, y + 2.0, 2.2, size - 4.0), color, 0.8);
+            }
+        }
+        2 => {
+            // GPU display frame + core dot
+            c.border(Rect::new(x + 1.0, y + 2.0, size - 2.0, size - 4.0), color, 1.2, 2.5);
+            c.dot(x + size * 0.5, y + size * 0.5, 2.0, color);
+        }
+        3 => {
+            // Network up/down arrows
+            let lx = x + size * 0.32;
+            let rx = x + size * 0.68;
+            c.line(lx, y + 2.0, lx, y + size - 2.0, color, 1.3);
+            c.line(lx - 2.0, y + 4.5, lx, y + 2.0, color, 1.2);
+            c.line(lx + 2.0, y + 4.5, lx, y + 2.0, color, 1.2);
+            c.line(rx, y + 2.0, rx, y + size - 2.0, color, 1.3);
+            c.line(rx - 2.0, y + size - 4.5, rx, y + size - 2.0, color, 1.2);
+            c.line(rx + 2.0, y + size - 4.5, rx, y + size - 2.0, color, 1.2);
+        }
+        _ => {
+            // SSD rounded drive + LED dot
+            c.border(Rect::new(x + 1.5, y + 2.5, size - 3.0, size - 5.0), color, 1.2, 2.5);
+            c.dot(x + size - 4.5, y + size * 0.5, 1.2, color);
+        }
     }
 }
 
@@ -589,11 +750,17 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
         "Wallpaper"
     } else if v.page == 1 {
         "Playlists"
+    } else if v.page == PAGE_DESKTOP {
+        "Desktop"
+    } else if v.page == PAGE_WIDGETS {
+        "Widgets"
     } else {
         "Preferences"
     };
     let header_right = s.right.right();
     let pill_w = telemetry_pill_w(&v.telemetry, s, header_right);
+    let wheel_reserve = WHEEL_PILL_W + 8.0;
+    let support_reserve = SUPPORT_PILL_W + 10.0;
     let update_reserve = if v.update_version.is_empty() {
         0.0
     } else {
@@ -604,7 +771,8 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
         Rect::new(
             s.center.x,
             14.0,
-            (header_right - s.center.x - pill_w - update_reserve - 12.0).max(100.0),
+            (header_right - s.center.x - pill_w - wheel_reserve - support_reserve - update_reserve - 12.0)
+                .max(100.0),
             34.0,
         ),
         21.0,
@@ -638,15 +806,101 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View) {
     }
 }
 
+pub const WHEEL_PILL_W: f32 = 86.0;
+pub const SUPPORT_PILL_W: f32 = 104.0;
+
 pub fn telemetry_pill_w(telemetry: &str, s: &Scene, header_right: f32) -> f32 {
     if telemetry.is_empty() {
         0.0
     } else {
         (telemetry.len() as f32 * 5.6 + 28.0).clamp(
-            180.0,
-            (header_right - s.center.x - 290.0).max(180.0),
+            130.0,
+            (header_right - s.center.x - 492.0).max(130.0),
         )
     }
+}
+
+pub fn wheel_pill(c: &mut Canvas, r: Rect, v: &Component) {
+    let hover = v.hover || v.pressed;
+    c.fill_linear(
+        r,
+        13.0,
+        (if hover { SURFACE_ACTIVE } else { SURFACE_HI }, 0.96),
+        (if hover { SURFACE_HI } else { SURFACE }, 0.98),
+    );
+    c.border_sunlit(
+        r,
+        13.0,
+        if v.focus { 1.8 } else { 1.1 },
+        (WHITE, if v.focus { 0.92 } else if hover { 0.80 } else { 0.42 }),
+        (WHITE, if hover { 0.42 } else { 0.18 }),
+        (WHITE, if hover { 0.14 } else { 0.06 }),
+    );
+    let bx = r.x + 11.0;
+    let by = r.y + r.h * 0.5 - 4.4;
+    for row in 0..2 {
+        for col in 0..2 {
+            c.fill(
+                Rect::new(bx + col as f32 * 4.8, by + row as f32 * 4.8, 3.6, 3.6),
+                WHITE,
+                0.9,
+            );
+        }
+    }
+    c.label(
+        "Wheel",
+        Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h),
+        10.5,
+        WHITE,
+        true,
+        true,
+    );
+}
+
+fn coffee_icon(c: &mut Canvas, x: f32, y: f32, color: u32) {
+    c.line(x + 3.2, y + 0.5, x + 3.8, y + 3.0, color, 1.0);
+    c.line(x + 6.4, y + 0.5, x + 7.0, y + 3.0, color, 1.0);
+    c.border(Rect::new(x + 1.5, y + 4.2, 7.2, 5.4), color, 1.2, 1.8);
+    c.border(Rect::new(x + 8.3, y + 5.0, 2.7, 3.2), color, 1.1, 1.2);
+    c.line(x + 0.5, y + 10.6, x + 9.8, y + 10.6, color, 1.2);
+}
+
+pub fn support_pill(c: &mut Canvas, r: Rect, v: &Component) {
+    let hover = v.hover || v.pressed;
+    c.fill_linear(
+        r,
+        13.0,
+        (if hover { SURFACE_ACTIVE } else { SURFACE_HI }, 0.96),
+        (if hover { SURFACE_HI } else { SURFACE }, 0.98),
+    );
+    c.fill_radial_light(
+        r,
+        r.x + r.w * 0.5,
+        r.y + 3.0,
+        r.w * 0.52,
+        r.h * 0.65,
+        (WHITE, if hover { 0.18 } else { 0.11 }),
+        (WHITE, 0.03),
+        (WHITE, 0.0),
+    );
+    c.border_sunlit(
+        r,
+        13.0,
+        if v.focus { 1.8 } else { 1.2 },
+        (WHITE, if v.focus { 0.96 } else if hover { 0.92 } else { 0.50 }),
+        (WHITE, if hover { 0.48 } else { 0.22 }),
+        (WHITE, if hover { 0.16 } else { 0.08 }),
+    );
+    let icon_y = r.y + (r.h - 11.0) * 0.5;
+    coffee_icon(c, r.x + 11.0, icon_y, WHITE);
+    c.label(
+        "Support ↗",
+        Rect::new(r.x + 24.0, r.y, r.w - 29.0, r.h),
+        10.5,
+        WHITE,
+        true,
+        true,
+    );
 }
 
 pub fn update_pill_w(version_short: &str) -> f32 {
@@ -729,13 +983,13 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
         sunlit_card(c, Rect::new(0.0, 0.0, card_w, panel_h), "");
         let pad = 16.0;
         let iw = card_w - 2.0 * pad;
-        recessed_well(c, Rect::new(pad, 14.0, iw, 32.0), 8.0);
-        c.line(pad, 58.0, pad + iw, 58.0, LINE_SOFT, 1.0);
+        recessed_well(c, Rect::new(pad, 11.0, iw, 32.0), 8.0);
+        c.line(pad, 50.0, pad + iw, 50.0, LINE_SOFT, 1.0);
 
         if v.inspector_tab == INSPECTOR_TAB_ADJUST {
             c.label(
                 "Picture",
-                Rect::new(pad, 68.0, iw, 20.0),
+                Rect::new(pad, 62.0, iw, 20.0),
                 12.5,
                 TEXT,
                 true,
@@ -765,29 +1019,29 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
         } else {
             c.label(
                 "Display",
-                Rect::new(pad, 68.0, iw, 20.0),
+                Rect::new(pad, 55.0, iw, 18.0),
                 12.5,
                 TEXT,
                 true,
                 false,
             );
-            eyebrow(c, "TARGET", Rect::new(pad, 94.0, iw, 12.0));
-            eyebrow(c, "MONITOR MODE", Rect::new(pad, 152.0, iw, 12.0));
-            eyebrow(c, "FRAMING", Rect::new(pad, 210.0, iw, 12.0));
+            eyebrow(c, "TARGET", Rect::new(pad, 75.0, iw, 12.0));
+            eyebrow(c, "MONITOR MODE", Rect::new(pad, 123.0, iw, 12.0));
+            eyebrow(c, "FRAMING", Rect::new(pad, 171.0, iw, 12.0));
 
-            c.line(pad, 294.0, pad + iw, 294.0, LINE_SOFT, 1.0);
+            c.line(pad, 240.0, pad + iw, 240.0, LINE_SOFT, 1.0);
             c.label(
                 "Motion",
-                Rect::new(pad, 306.0, iw, 20.0),
+                Rect::new(pad, 248.0, iw, 18.0),
                 12.5,
                 TEXT,
                 true,
                 false,
             );
-            eyebrow(c, "SPEED", Rect::new(pad, 338.0, iw - 116.0, 12.0));
+            eyebrow(c, "SPEED", Rect::new(pad, 272.0, iw - 116.0, 12.0));
             c.label(
                 "0.1×",
-                Rect::new(pad, 390.0, 44.0, 14.0),
+                Rect::new(pad, 320.0, 44.0, 13.0),
                 9.5,
                 MUTED,
                 false,
@@ -795,7 +1049,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             );
             c.label(
                 "1×",
-                Rect::new(pad + iw / 2.0 - 16.0, 390.0, 32.0, 14.0),
+                Rect::new(pad + iw / 2.0 - 16.0, 320.0, 32.0, 13.0),
                 9.5,
                 MUTED,
                 false,
@@ -803,16 +1057,77 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             );
             c.label(
                 "4×",
-                Rect::new(pad + iw - 28.0, 390.0, 28.0, 14.0),
+                Rect::new(pad + iw - 28.0, 320.0, 28.0, 13.0),
                 9.5,
                 MUTED,
                 false,
                 true,
             );
-            eyebrow(c, "FRAME RATE CAP", Rect::new(pad, 412.0, iw, 12.0));
-            c.line(pad, 464.0, pad + iw, 464.0, LINE_SOFT, 1.0);
-            eyebrow(c, "DOWNLOAD LIVE WALLPAPERS", Rect::new(pad, 470.0, iw, 12.0));
+            eyebrow(c, "FRAME RATE CAP", Rect::new(pad, 338.0, iw, 12.0));
+            eyebrow(c, "CROSSFADE TRANSITION", Rect::new(pad, 388.0, iw, 12.0));
+            c.line(pad, 442.0, pad + iw, 442.0, LINE_SOFT, 1.0);
+            eyebrow(c, "DOWNLOAD LIVE WALLPAPERS", Rect::new(pad, 452.0, iw, 12.0));
         }
+    } else if right && v.page == PAGE_DESKTOP {
+        let pad = 18.0;
+        let iw = card_w - 2.0 * pad;
+        let rhalf = (iw - 10.0) / 2.0;
+        sunlit_card_r(c, Rect::new(0.0, 0.0, card_w, 106.0), "Radial App Launcher", 14.0);
+        sunlit_card_r(c, Rect::new(0.0, 112.0, card_w, 188.0), "", 14.0);
+        eyebrow(c, "LAUNCH TRIGGER", Rect::new(pad, 118.0, iw, 12.0));
+        c.line(pad, 196.0, pad + iw, 196.0, LINE_SOFT, 1.0);
+        eyebrow(c, "ANIMATION", Rect::new(pad, 202.0, rhalf, 12.0));
+        eyebrow(
+            c,
+            "SHORTCUT (KEY / MOUSE)",
+            Rect::new(pad + rhalf + 10.0, 202.0, rhalf, 12.0),
+        );
+        sunlit_card_r(c, Rect::new(0.0, 306.0, card_w, 208.0), "", 14.0);
+        eyebrow(c, "LAUNCHER SHORTCUTS", Rect::new(pad, 310.0, iw, 10.0));
+        recessed_well(c, Rect::new(pad, 322.0, iw, 122.0), 10.0);
+    } else if right && v.page == PAGE_WIDGETS {
+        let rpad = 18.0;
+        let riw = card_w - 2.0 * rpad;
+        let rhalf = (riw - 10.0) / 2.0;
+        sunlit_card_r(c, Rect::new(0.0, 0.0, card_w, 172.0), "Widget Preview", 14.0);
+        let stage = Rect::new(rpad, 34.0, riw, 72.0);
+        recessed_well(c, stage, 10.0);
+        if let Some(still) = &v.widget_preview {
+            c.image_fit(
+                still,
+                Rect::new(stage.x + 8.0, stage.y + 6.0, stage.w - 16.0, stage.h - 12.0),
+                "fit",
+            );
+        } else {
+            c.label(
+                "Click any widget to inspect",
+                stage,
+                10.5,
+                MUTED,
+                false,
+                true,
+            );
+        }
+        if !v.widget_preview_summary.is_empty() {
+            c.label(
+                &v.widget_preview_summary,
+                Rect::new(rpad, 126.0, riw, 14.0),
+                9.5,
+                TEXT2,
+                false,
+                false,
+            );
+        }
+        sunlit_card_r(c, Rect::new(0.0, 180.0, card_w, 238.0), "", 14.0);
+        eyebrow(c, "SURFACE STYLE", Rect::new(rpad, 188.0, riw, 12.0));
+        eyebrow(c, "ACCENT COLOR", Rect::new(rpad, 232.0, riw, 12.0));
+        eyebrow(c, "TEXT INK", Rect::new(rpad, 276.0, rhalf, 12.0));
+        eyebrow(
+            c,
+            "SNAP POSITION",
+            Rect::new(rpad + rhalf + 10.0, 276.0, rhalf, 12.0),
+        );
+        sunlit_card_r(c, Rect::new(0.0, 426.0, card_w, 88.0), "", 14.0);
     } else if right && v.page == 2 {
         sunlit_card(c, Rect::new(0.0, 0.0, card_w, 218.0), "Offline Optimizer");
         let pad = 18.0;
@@ -919,9 +1234,12 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 46.0,
                 FAINT,
             );
+            let loading = !no_selection && v.busy && v.error.is_empty();
             c.label(
                 if no_selection {
                     "No wallpaper selected"
+                } else if loading {
+                    "Loading preview…"
                 } else {
                     "Wallpaper unavailable"
                 },
@@ -938,6 +1256,8 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             );
             let detail = if no_selection {
                 "Drop a video, GIF, or image here — or click Add wallpaper."
+            } else if loading {
+                "Refreshing wallpaper preview and inspecting specs…"
             } else if v.error.is_empty() {
                 "The file is missing, moved, or unsupported."
             } else {
@@ -1030,6 +1350,103 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 true,
             );
         }
+    } else if v.page == PAGE_DESKTOP {
+        let pad = 18.0;
+        let iw = card_w - 2.0 * pad;
+        let card_iw = iw - 24.0;
+        recessed_well(c, Rect::new(0.0, 0.0, card_w, 40.0), 12.0);
+        if v.inspector_tab == DESKTOP_TAB_START_MENU {
+            sunlit_card_r(
+                c,
+                Rect::new(0.0, 48.0, card_w, 78.0),
+                "Start Menu (Windows 11)",
+                14.0,
+            );
+            sunlit_card_r(c, Rect::new(0.0, 134.0, card_w, 160.0), "", 14.0);
+            eyebrow(
+                c,
+                "SURFACE & OPACITY",
+                Rect::new(pad + 12.0, 144.0, card_iw, 12.0),
+            );
+            sunlit_card_r(c, Rect::new(0.0, 302.0, card_w, 208.0), "", 14.0);
+            eyebrow(
+                c,
+                "LAYOUT & SECTIONS",
+                Rect::new(pad + 12.0, 312.0, card_iw, 12.0),
+            );
+            c.line(
+                pad + 12.0,
+                436.0,
+                pad + 12.0 + card_iw,
+                436.0,
+                LINE_SOFT,
+                1.0,
+            );
+        } else if v.inspector_tab == DESKTOP_TAB_STATS {
+            sunlit_card_r(
+                c,
+                Rect::new(0.0, 48.0, card_w, 78.0),
+                "Taskbar Live Stats",
+                14.0,
+            );
+            sunlit_card_r(c, Rect::new(0.0, 134.0, card_w, 216.0), "", 14.0);
+            eyebrow(
+                c,
+                "METRICS & UNITS",
+                Rect::new(pad + 12.0, 144.0, card_iw, 12.0),
+            );
+            sunlit_card_r(c, Rect::new(0.0, 358.0, card_w, 118.0), "", 14.0);
+            eyebrow(
+                c,
+                "REFRESH & LAYOUT",
+                Rect::new(pad + 12.0, 368.0, card_iw, 12.0),
+            );
+        } else {
+            sunlit_card_r(c, Rect::new(0.0, 48.0, card_w, 78.0), "Taskbar", 14.0);
+            sunlit_card_r(c, Rect::new(0.0, 134.0, card_w, 160.0), "", 14.0);
+            eyebrow(
+                c,
+                "STYLE & TINT",
+                Rect::new(pad + 12.0, 144.0, card_iw, 12.0),
+            );
+            sunlit_card_r(c, Rect::new(0.0, 302.0, card_w, 194.0), "", 14.0);
+            eyebrow(
+                c,
+                "SHAPE & BEHAVIOR",
+                Rect::new(pad + 12.0, 312.0, card_iw, 12.0),
+            );
+            c.line(
+                pad + 12.0,
+                402.0,
+                pad + 12.0 + card_iw,
+                402.0,
+                LINE_SOFT,
+                1.0,
+            );
+        }
+    } else if v.page == PAGE_WIDGETS {
+        let pad = 18.0;
+        let iw = card_w - 2.0 * pad;
+        sunlit_card_r(
+            c,
+            Rect::new(0.0, 0.0, card_w, 84.0),
+            "Desktop Widgets",
+            14.0,
+        );
+        sunlit_card_r(c, Rect::new(0.0, 92.0, card_w, 254.0), "", 14.0);
+        eyebrow(
+            c,
+            "WIDGET GALLERY · CLICK TO PREVIEW",
+            Rect::new(pad, 102.0, iw, 12.0),
+        );
+        recessed_well(c, Rect::new(pad, 146.0, iw, 166.0), 10.0);
+        sunlit_card_r(c, Rect::new(0.0, 354.0, card_w, 160.0), "", 14.0);
+        eyebrow(
+            c,
+            "ACTIVE ON DESKTOP",
+            Rect::new(pad, 362.0, iw, 12.0),
+        );
+        recessed_well(c, Rect::new(pad, 376.0, iw, 96.0), 10.0);
     } else {
         let pad = 18.0;
         let iw = card_w - 2.0 * pad;
@@ -1245,10 +1662,21 @@ pub fn source_row(c: &mut Canvas, r: Rect, v: &Component, source: &WallpaperSour
 }
 
 pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
-    let nav = (180..=182).contains(&v.id);
+    let nav = (180..=184).contains(&v.id);
     let fit_segment = (245..=247).contains(&v.id) || v.id == 254;
-    let segmented_pill =
-        (196..=198).contains(&v.id) || (256..=259).contains(&v.id) || (270..=271).contains(&v.id);
+    let style_preview_tile = (402..=406).contains(&v.id) || (465..=467).contains(&v.id);
+    let segmented_pill = (196..=198).contains(&v.id)
+        || (256..=259).contains(&v.id)
+        || (270..=271).contains(&v.id)
+        || (432..=434).contains(&v.id)
+        || (460..=461).contains(&v.id)
+        || (470..=472).contains(&v.id)
+        || v.id == 480
+        || (494..=496).contains(&v.id)
+        || v.id == 501
+        || (503..=507).contains(&v.id)
+        || v.id == 539
+        || (518..=521).contains(&v.id);
 
     if nav {
         if v.selected {
@@ -1303,7 +1731,11 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     }
 
     if segmented_pill {
-        let in_well = (256..=259).contains(&v.id);
+        let in_well = (256..=259).contains(&v.id)
+            || v.id == 501
+            || (503..=507).contains(&v.id)
+            || v.id == 539
+            || (518..=521).contains(&v.id);
         let fill = if !v.enabled {
             WELL
         } else if v.selected {
@@ -1337,19 +1769,55 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         return;
     }
 
-    if fit_segment {
+    if (522..=527).contains(&v.id) {
+        let idx = (v.id - 522) as usize;
+        let fill = if !v.enabled {
+            WELL
+        } else if v.selected {
+            SURFACE_ACTIVE
+        } else if v.hover {
+            SURFACE_HI
+        } else {
+            WELL
+        };
+        c.fill(r, fill, 7.0);
+        c.border(
+            r,
+            if v.selected || v.focus {
+                WHITE
+            } else if v.hover {
+                LINE_LIT
+            } else {
+                LINE
+            },
+            if v.selected || v.focus { 1.6 } else { 1.0 },
+            7.0,
+        );
+        let swatch = WIDGET_ACCENT_PRESETS.get(idx).map(|x| x.1).unwrap_or(WHITE);
+        let dot_color = if v.enabled { swatch } else { FAINT };
+        c.dot(
+            r.x + r.w / 2.0,
+            r.y + r.h / 2.0,
+            if v.selected { 7.5 } else { 6.5 },
+            dot_color,
+        );
+        return;
+    }
+
+    if fit_segment || style_preview_tile {
+        let tile_r = if style_preview_tile { 9.0 } else { 7.0 };
         if v.selected {
-            c.fill_linear(r, 7.0, (SURFACE_ACTIVE, 1.0), (SURFACE, 1.0));
+            c.fill_linear(r, tile_r, (SURFACE_ACTIVE, 1.0), (SURFACE, 1.0));
             c.border_sunlit(
                 r,
-                7.0,
+                tile_r,
                 if v.focus { 1.6 } else { 1.2 },
                 (WHITE, 0.72),
                 (WHITE, 0.35),
                 (WHITE, 0.14),
             );
         } else {
-            c.fill(r, if v.hover { SURFACE_HI } else { WELL }, 7.0);
+            c.fill(r, if v.hover { SURFACE_HI } else { WELL }, tile_r);
             c.border(
                 r,
                 if v.focus {
@@ -1360,20 +1828,22 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
                     LINE
                 },
                 1.0,
-                7.0,
+                tile_r,
             );
         }
-        fit_glyph(
-            c,
-            r,
-            &v.label,
-            v.selected,
-            if v.enabled { TEXT2 } else { FAINT },
-        );
+        let tint = if v.enabled { TEXT2 } else { FAINT };
+        if (402..=406).contains(&v.id) {
+            taskbar_style_glyph(c, r, v.id, v.selected, tint);
+        } else if (465..=467).contains(&v.id) {
+            start_menu_style_glyph(c, r, v.id, v.selected, tint);
+        } else {
+            fit_glyph(c, r, &v.label, v.selected, tint);
+        }
+        let label_y = if style_preview_tile { r.y + 34.0 } else { r.y + 30.0 };
         c.label(
             &v.label,
-            Rect::new(r.x + 2.0, r.y + 30.0, r.w - 4.0, r.h - 32.0),
-            9.5,
+            Rect::new(r.x + 2.0, label_y, r.w - 4.0, (r.bottom() - label_y - 2.0).max(14.0)),
+            if style_preview_tile { 10.0 } else { 9.5 },
             if !v.enabled {
                 FAINT
             } else if v.selected {
@@ -1388,7 +1858,12 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     }
 
     if v.toggle {
-        c.fill(r, if v.hover { SURFACE } else { WELL }, 7.0);
+        let radius = if (484..=488).contains(&v.id) || (416..=420).contains(&v.id) {
+            9.0
+        } else {
+            7.0
+        };
+        c.fill(r, if v.hover { SURFACE } else { WELL }, radius);
         c.border(
             r,
             if v.focus {
@@ -1399,11 +1874,24 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
                 LINE_SOFT
             },
             if v.focus { 1.4 } else { 1.0 },
-            7.0,
+            radius,
         );
+        let text_left = if (484..=488).contains(&v.id) {
+            hud_metric_icon(
+                c,
+                v.id - 484,
+                r.x + 11.0,
+                r.y + (r.h - 12.0) / 2.0,
+                12.0,
+                if v.enabled { TEXT2 } else { MUTED },
+            );
+            30.0
+        } else {
+            12.0
+        };
         c.label(
             &v.label,
-            Rect::new(r.x + 12.0, r.y, r.w - 64.0, r.h),
+            Rect::new(r.x + text_left, r.y, r.w - text_left - 52.0, r.h),
             11.5,
             if v.enabled { TEXT } else { MUTED },
             false,
@@ -1744,6 +2232,253 @@ pub fn library_item(c: &mut Canvas, r: Rect, v: &Component, detail: &str, status
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpdateModalLayout {
+    pub card: Rect,
+    pub close: Rect,
+    pub download: Rect,
+    pub later: Rect,
+}
+
+pub fn update_modal_layout(win_w: f32, win_h: f32) -> UpdateModalLayout {
+    let card_w = (win_w - 48.0).clamp(360.0, 580.0);
+    let card_h = (win_h - 48.0).clamp(300.0, 424.0);
+    let x = ((win_w - card_w) * 0.5).max(16.0);
+    let y = ((win_h - card_h) * 0.5).max(16.0);
+    let card = Rect::new(x, y, card_w, card_h);
+    let close = Rect::new(card.right() - 42.0, card.y + 14.0, 28.0, 28.0);
+    let btn_y = card.bottom() - 54.0;
+    let dl_w = 176.0f32.min((card_w - 64.0) * 0.56);
+    let later_w = 92.0f32.min((card_w - 64.0) - dl_w - 10.0);
+    let download = Rect::new(card.right() - 22.0 - dl_w, btn_y, dl_w, 34.0);
+    let later = Rect::new(download.x - 10.0 - later_w, btn_y, later_w, 34.0);
+    UpdateModalLayout {
+        card,
+        close,
+        download,
+        later,
+    }
+}
+
+/// Returns:
+/// - `1` = Download button
+/// - `2` = Later button
+/// - `3` = Close button
+/// - `0` = Inside card body (non-interactive)
+/// - `-1` = Outside card backdrop
+pub fn update_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
+    let m = update_modal_layout(win_w, win_h);
+    if m.download.contains(x, y) {
+        1
+    } else if m.later.contains(x, y) {
+        2
+    } else if m.close.contains(x, y) {
+        3
+    } else if m.card.contains(x, y) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn update_modal(
+    c: &mut Canvas,
+    win_w: f32,
+    win_h: f32,
+    info: &litewall_core::updates::UpdateInfo,
+    hover_hit: i32,
+    pressed_hit: i32,
+) {
+    let m = update_modal_layout(win_w, win_h);
+    c.offset(0.0, 0.0);
+    c.fill_rgba(Rect::new(0.0, 0.0, win_w, win_h), PURE_BLACK, 0.74, 0.0);
+    c.fill_rgba(
+        Rect::new(m.card.x + 2.0, m.card.y + 8.0, m.card.w, m.card.h),
+        PURE_BLACK,
+        0.65,
+        14.0,
+    );
+    c.fill_linear(m.card, 12.0, (SURFACE_TOP, 0.99), (BG, 0.99));
+    c.fill_radial_light(
+        m.card,
+        m.card.x + m.card.w * 0.5,
+        m.card.y + 18.0,
+        m.card.w * 0.65,
+        160.0,
+        (WHITE, 0.09),
+        (WHITE, 0.02),
+        (WHITE, 0.0),
+    );
+    c.border_sunlit(
+        m.card,
+        12.0,
+        1.2,
+        (WHITE, 0.52),
+        (WHITE, 0.22),
+        (WHITE, 0.08),
+    );
+
+    let pad_x = m.card.x + 24.0;
+    let content_w = m.card.w - 48.0;
+    let short = litewall_core::updates::short_version(&info.version);
+
+    c.label(
+        "NEW RELEASE AVAILABLE",
+        Rect::new(pad_x, m.card.y + 18.0, content_w - 40.0, 14.0),
+        10.0,
+        MUTED,
+        true,
+        false,
+    );
+    c.label(
+        &format!("Lite Wallpaper {short} is ready"),
+        Rect::new(pad_x, m.card.y + 34.0, content_w - 40.0, 30.0),
+        19.0,
+        WHITE,
+        true,
+        false,
+    );
+
+    let close_active = pressed_hit == 3 || hover_hit == 3;
+    c.fill(
+        m.close,
+        if pressed_hit == 3 {
+            SURFACE_ACTIVE
+        } else if hover_hit == 3 {
+            SURFACE_HI
+        } else {
+            SURFACE
+        },
+        7.0,
+    );
+    c.border(
+        m.close,
+        if close_active { LINE_LIT } else { LINE },
+        1.0,
+        7.0,
+    );
+    c.label("×", m.close, 15.0, TEXT, false, true);
+
+    let lead = if info.notes.trim().is_empty() {
+        "A newer official release of Lite Wallpaper is available on GitHub."
+    } else {
+        info.notes.trim()
+    };
+    c.label(
+        lead,
+        Rect::new(pad_x, m.card.y + 70.0, content_w, 42.0),
+        12.0,
+        TEXT,
+        false,
+        false,
+    );
+
+    let div_y = m.card.y + 120.0;
+    c.line(pad_x, div_y, m.card.right() - 24.0, div_y, LINE, 1.0);
+    c.label(
+        "WHAT'S NEW & FIXED",
+        Rect::new(pad_x, div_y + 12.0, content_w, 16.0),
+        10.0,
+        MUTED,
+        true,
+        false,
+    );
+
+    let footer_div_y = m.card.bottom() - 68.0;
+    let list_top = div_y + 34.0;
+    let fallback_detail = [
+        "Download the latest installer or portable build cleanly from GitHub Releases."
+            .to_string(),
+    ];
+    let items: &[String] = if info.details.is_empty() {
+        &fallback_detail
+    } else {
+        &info.details
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let row_y = list_top + idx as f32 * 28.0;
+        if row_y + 24.0 > footer_div_y - 6.0 {
+            break;
+        }
+        c.fill(
+            Rect::new(pad_x + 2.0, row_y + 9.0, 4.0, 4.0),
+            if idx == 0 { WHITE } else { TEXT2 },
+            1.0,
+        );
+        c.label(
+            item,
+            Rect::new(pad_x + 14.0, row_y, content_w - 14.0, 22.0),
+            11.5,
+            if idx == 0 { TEXT } else { TEXT2 },
+            false,
+            false,
+        );
+    }
+
+    c.line(
+        pad_x,
+        footer_div_y,
+        m.card.right() - 24.0,
+        footer_div_y,
+        LINE,
+        1.0,
+    );
+    let hint_w = (m.later.x - pad_x - 12.0).max(0.0);
+    if hint_w >= 80.0 {
+        c.label(
+            "Opens official GitHub Release",
+            Rect::new(pad_x, m.download.y, hint_w, m.download.h),
+            10.0,
+            MUTED,
+            false,
+            false,
+        );
+    }
+
+    c.fill(
+        m.later,
+        if pressed_hit == 2 {
+            SURFACE_ACTIVE
+        } else if hover_hit == 2 {
+            SURFACE_HI
+        } else {
+            SURFACE
+        },
+        7.0,
+    );
+    c.border(
+        m.later,
+        if hover_hit == 2 || pressed_hit == 2 {
+            LINE_LIT
+        } else {
+            LINE
+        },
+        1.0,
+        7.0,
+    );
+    c.label("Later", m.later, 11.5, TEXT, false, true);
+
+    c.fill(
+        m.download,
+        if pressed_hit == 1 {
+            WHITE_PRESS
+        } else if hover_hit == 1 {
+            WHITE_HI
+        } else {
+            WHITE
+        },
+        7.0,
+    );
+    c.label(
+        "Download Update ↗",
+        m.download,
+        11.5,
+        INK_DARK,
+        true,
+        true,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::PALETTE;
@@ -1774,6 +2509,32 @@ mod tests {
                 r == g && g == b,
                 "{name} (0x{color:06X}) is not pure achromatic black & white"
             );
+        }
+    }
+
+    #[test]
+    fn update_modal_layout_fits_and_separates_hit_zones() {
+        for &(w, h) in &[(1100.0, 660.0), (1440.0, 860.0)] {
+            let m = super::update_modal_layout(w, h);
+            assert!(m.card.x >= 16.0 && m.card.y >= 16.0);
+            assert!(m.card.right() <= w - 16.0 && m.card.bottom() <= h - 16.0);
+            assert!(m.card.contains(m.download.x + 1.0, m.download.y + 1.0));
+            assert!(m.card.contains(m.later.x + 1.0, m.later.y + 1.0));
+            assert!(m.card.contains(m.close.x + 1.0, m.close.y + 1.0));
+            assert!(m.later.right() < m.download.x);
+            assert_eq!(
+                super::update_modal_hit(m.download.x + 5.0, m.download.y + 5.0, w, h),
+                1
+            );
+            assert_eq!(
+                super::update_modal_hit(m.later.x + 5.0, m.later.y + 5.0, w, h),
+                2
+            );
+            assert_eq!(
+                super::update_modal_hit(m.close.x + 5.0, m.close.y + 5.0, w, h),
+                3
+            );
+            assert_eq!(super::update_modal_hit(2.0, 2.0, w, h), -1);
         }
     }
 }

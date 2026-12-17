@@ -231,9 +231,9 @@ impl Canvas {
         true
     }
 
-    pub fn end(&mut self) {
+    pub fn end(&mut self) -> bool {
         let Some(target) = &self.target else {
-            return;
+            return true;
         };
         if unsafe { target.EndDraw(None, None) }.is_err() {
             self.failures += 1;
@@ -241,7 +241,9 @@ impl Canvas {
             self.stops.clear();
             self.brush = None;
             self.target = None;
+            return false;
         }
+        true
     }
 
     pub fn offset(&mut self, x: f32, y: f32) {
@@ -782,6 +784,17 @@ impl Canvas {
 
     pub fn prune_images(&mut self, keep: impl Fn(u64) -> bool) {
         self.images.retain(|id, _| keep(*id));
+    }
+
+    pub fn remove_image(&mut self, id: u64) {
+        self.images.remove(&id);
+    }
+
+    pub fn release_render_target(&mut self) {
+        self.images.clear();
+        self.stops.clear();
+        self.brush = None;
+        self.target = None;
     }
 
     pub fn clear_images(&mut self) {

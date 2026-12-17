@@ -982,11 +982,11 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litewall-core"
-version = "2.0.0"
+version = "3.0.0"
 
 [[package]]
 name = "litewall-linux"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "dirs-next",
  "image",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-linux-player"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "libc",
  "litewall-core",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-linux-runtime"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "libc",
  "litewall-core",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-linux-ui"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "cosmic-text",
  "image",

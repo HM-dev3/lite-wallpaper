@@ -14,6 +14,7 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     SetLastError, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WIN32_ERROR, WPARAM,
 };
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -26,9 +27,9 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, GetWindowDpiAwarenessContext, PhysicalToLogicalPointForPerMonitorDPI,
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+use crate::dpi::{
+    dpi_for_window, physical_to_logical_point_for_per_monitor_dpi,
+    set_thread_dpi_awareness_context, window_dpi_awareness_context,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, GetClassNameW,
@@ -155,7 +156,7 @@ unsafe extern "system" fn count_monitors(
 }
 
 fn cover(bounds: Rect, window: RECT) -> bool {
-    const TOL: i32 = 4;
+    const TOL: i32 = 8;
     window.left <= bounds.left + TOL
         && window.top <= bounds.top + TOL
         && window.right >= bounds.right - TOL
@@ -216,16 +217,14 @@ struct DpiContextGuard(DPI_AWARENESS_CONTEXT);
 
 impl DpiContextGuard {
     fn push(ctx: DPI_AWARENESS_CONTEXT) -> Self {
-        Self(unsafe { SetThreadDpiAwarenessContext(ctx) })
+        Self(set_thread_dpi_awareness_context(ctx))
     }
 }
 
 impl Drop for DpiContextGuard {
     fn drop(&mut self) {
         if !self.0 .0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(self.0);
-            }
+            let _ = set_thread_dpi_awareness_context(self.0);
         }
     }
 }
@@ -549,7 +548,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
                 break;
             }
         }
-        if worker.0.is_null() && !progman_noredir {
+        if worker.0.is_null() {
             unsafe {
                 let _ = SendMessageTimeoutW(
                     topology.progman,
@@ -680,7 +679,7 @@ impl DesktopHost {
             Ok(p) if !p.0.is_null() => p,
             _ => return false,
         };
-        let _dpi_guard = DpiContextGuard::push(unsafe { GetWindowDpiAwarenessContext(parent) });
+        let _dpi_guard = DpiContextGuard::push(window_dpi_awareness_context(parent));
         let physical = [
             POINT {
                 x: bounds.left,
@@ -692,10 +691,9 @@ impl DesktopHost {
             },
         ];
         let mut points = physical;
-        let converted = unsafe {
-            PhysicalToLogicalPointForPerMonitorDPI(Some(parent), &mut points[0]).as_bool()
-                && PhysicalToLogicalPointForPerMonitorDPI(Some(parent), &mut points[1]).as_bool()
-        } && {
+        let converted = physical_to_logical_point_for_per_monitor_dpi(Some(parent), &mut points[0])
+            && physical_to_logical_point_for_per_monitor_dpi(Some(parent), &mut points[1])
+            && {
             unsafe { SetLastError(WIN32_ERROR(0)) };
             let result = unsafe {
                 windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut points)
@@ -782,8 +780,7 @@ impl DesktopHost {
             ));
         }
         let window = {
-            let _dpi_guard =
-                DpiContextGuard::push(unsafe { GetWindowDpiAwarenessContext(topology.host_parent) });
+            let _dpi_guard = DpiContextGuard::push(window_dpi_awareness_context(topology.host_parent));
             let physical = [
                 POINT {
                     x: output.bounds.left,
@@ -795,15 +792,13 @@ impl DesktopHost {
                 },
             ];
             let mut points = physical;
-            let converted = unsafe {
-                PhysicalToLogicalPointForPerMonitorDPI(Some(topology.host_parent), &mut points[0])
-                    .as_bool()
-                    && PhysicalToLogicalPointForPerMonitorDPI(
-                        Some(topology.host_parent),
-                        &mut points[1],
-                    )
-                    .as_bool()
-            };
+            let converted = physical_to_logical_point_for_per_monitor_dpi(
+                Some(topology.host_parent),
+                &mut points[0],
+            ) && physical_to_logical_point_for_per_monitor_dpi(
+                Some(topology.host_parent),
+                &mut points[1],
+            );
             let mapped = if converted {
                 unsafe { SetLastError(WIN32_ERROR(0)) };
                 let result = unsafe {
@@ -1078,8 +1073,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
     {
         return result;
     }
-    let dpi_context =
-        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let dpi_context = set_thread_dpi_awareness_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let mut frame = RECT::default();
     let frame_ok = unsafe {
         DwmGetWindowAttribute(
@@ -1093,9 +1087,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         && valid_rect(frame);
     if !frame_ok && unsafe { GetWindowRect(window, &mut frame) }.is_err() {
         if !dpi_context.0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(dpi_context);
-            }
+            let _ = set_thread_dpi_awareness_context(dpi_context);
         }
         return result;
     }
@@ -1108,9 +1100,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         || !unsafe { GetMonitorInfoW(monitor_handle, &mut monitor) }.as_bool()
     {
         if !dpi_context.0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(dpi_context);
-            }
+            let _ = set_thread_dpi_awareness_context(dpi_context);
         }
         return result;
     }
@@ -1134,7 +1124,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
     result.monitor = monitor.rcMonitor;
     result.work = monitor.rcWork;
     let to_rect = |value: RECT| Rect::new(value.left, value.top, value.right, value.bottom);
-    let dpi = unsafe { GetDpiForWindow(window) };
+    let dpi = dpi_for_window(window);
     let tolerance = std::cmp::max(2, (4 * dpi as i32 + 48) / 96);
     let geometry = geometry(
         to_rect(frame),
@@ -1147,9 +1137,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
     result.fullscreen = geometry.fullscreen;
     result.maximized = geometry.maximized;
     if !dpi_context.0.is_null() {
-        unsafe {
-            SetThreadDpiAwarenessContext(dpi_context);
-        }
+        let _ = set_thread_dpi_awareness_context(dpi_context);
     }
     result
 }
@@ -1166,3 +1154,42 @@ pub fn is_remote_session() -> bool {
 /// filter and the control app cannot drift.
 pub const CONTROL_CLASS: &str = "LiteWallpaperControl";
 pub const CONTROLLER_CLASS: &str = "QuietWallRuntimeController";
+
+#[cfg(test)]
+mod tests {
+    use super::cover;
+    use litewall_core::coverage::Rect;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn cover_tolerance_handles_mixed_dpi_rounding() {
+        let bounds = Rect::new(0, 0, 3840, 2160);
+        assert!(cover(
+            bounds,
+            RECT {
+                left: 8,
+                top: 8,
+                right: 3832,
+                bottom: 2152,
+            }
+        ));
+        assert!(!cover(
+            bounds,
+            RECT {
+                left: 9,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            }
+        ));
+        assert!(!cover(
+            bounds,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 3831,
+                bottom: 2160,
+            }
+        ));
+    }
+}

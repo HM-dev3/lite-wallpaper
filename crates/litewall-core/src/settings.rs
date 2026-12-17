@@ -14,6 +14,10 @@ impl VisualSettings {
     }
 }
 
+pub const DEFAULT_TRANSITION_MS: u32 = 500;
+pub const MAX_TRANSITION_MS: u32 = 2000;
+pub const TRANSITION_PRESETS_MS: [u32; 4] = [0, 300, 500, 1000];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BehaviorSettings {
     pub fullscreen: String,
@@ -33,6 +37,8 @@ pub struct BehaviorSettings {
     pub night_poster: String,
     pub day_hour: u8,
     pub night_hour: u8,
+    pub transition_ms: u32,
+    pub adaptive_mode: String,
 }
 
 impl Default for BehaviorSettings {
@@ -42,19 +48,25 @@ impl Default for BehaviorSettings {
             focus: "keep".into(),
             covered: "pause".into(),
             power: "reduce".into(),
-            hotkeys: true,
+            hotkeys: false,
             hotkey_pause: String::new(),
             hotkey_mute: String::new(),
             hotkey_next: String::new(),
             hotkey_prev: String::new(),
-            pause_apps: Vec::new(),
+            pause_apps: vec![
+                "code.exe".into(),
+                "devenv.exe".into(),
+                "obs64.exe".into(),
+            ],
             auto_switch_mode: "off".into(),
             day_path: String::new(),
             day_poster: String::new(),
             night_path: String::new(),
             night_poster: String::new(),
-            day_hour: 7,
-            night_hour: 19,
+            day_hour: 6,
+            night_hour: 18,
+            transition_ms: DEFAULT_TRANSITION_MS,
+            adaptive_mode: "auto".into(),
         }
     }
 }
@@ -193,6 +205,8 @@ pub fn sync_global_behavior(dst: &mut BehaviorSettings, src: &BehaviorSettings) 
     dst.night_poster = src.night_poster.clone();
     dst.day_hour = src.day_hour;
     dst.night_hour = src.night_hour;
+    dst.transition_ms = src.transition_ms;
+    dst.adaptive_mode = src.adaptive_mode.clone();
 }
 
 pub fn auto_switch_signature(
@@ -402,7 +416,11 @@ impl PlaybackSettings {
             .set("focus", self.behavior.focus.clone())
             .set("covered", self.behavior.covered.clone())
             .set("power", self.behavior.power.clone())
-            .set("hotkeys", self.behavior.hotkeys);
+            .set("hotkeys", self.behavior.hotkeys)
+            .set("transition_ms", f64::from(self.behavior.transition_ms));
+        if self.behavior.adaptive_mode != "auto" {
+            behavior.set("adaptive_mode", self.behavior.adaptive_mode.clone());
+        }
         if !self.behavior.hotkey_pause.is_empty() {
             behavior.set("hotkey_pause", self.behavior.hotkey_pause.clone());
         }
@@ -415,18 +433,16 @@ impl PlaybackSettings {
         if !self.behavior.hotkey_prev.is_empty() {
             behavior.set("hotkey_prev", self.behavior.hotkey_prev.clone());
         }
-        if !self.behavior.pause_apps.is_empty() {
-            let mut arr = Json::array();
-            for app in &self.behavior.pause_apps {
-                arr.push(app.clone());
-            }
-            behavior.set("pause_apps", arr);
+        let mut arr = Json::array();
+        for app in &self.behavior.pause_apps {
+            arr.push(app.clone());
         }
+        behavior.set("pause_apps", arr);
         if self.behavior.auto_switch_mode != "off"
             || !self.behavior.day_path.is_empty()
             || !self.behavior.night_path.is_empty()
-            || self.behavior.day_hour != 7
-            || self.behavior.night_hour != 19
+            || self.behavior.day_hour != 6
+            || self.behavior.night_hour != 18
         {
             behavior
                 .set("auto_switch_mode", self.behavior.auto_switch_mode.clone())
@@ -525,12 +541,15 @@ impl PlaybackSettings {
                     "night_poster",
                     "day_hour",
                     "night_hour",
+                    "transition_ms",
+                    "adaptive_mode",
                 ],
             )?;
             settings.behavior.fullscreen = field(behavior, "fullscreen", "pause")?;
             settings.behavior.focus = field(behavior, "focus", "keep")?;
             settings.behavior.covered = field(behavior, "covered", "pause")?;
             settings.behavior.power = field(behavior, "power", "reduce")?;
+            settings.behavior.adaptive_mode = field(behavior, "adaptive_mode", "auto")?;
             if let Some(hotkeys) = behavior.get("hotkeys") {
                 settings.behavior.hotkeys = hotkeys
                     .as_bool()
@@ -550,6 +569,7 @@ impl PlaybackSettings {
                 }
             }
             if let Some(apps) = behavior.get("pause_apps") {
+                settings.behavior.pause_apps.clear();
                 let array = apps
                     .as_array()
                     .ok_or_else(|| crate::Error::new("invalid pause_apps setting"))?;
@@ -588,6 +608,19 @@ impl PlaybackSettings {
                 }
                 settings.behavior.night_hour = x as u8;
             }
+            if let Some(ms) = behavior.get("transition_ms") {
+                let x = ms
+                    .as_f64()
+                    .ok_or_else(|| crate::Error::new("invalid transition_ms"))?;
+                if !x.is_finite()
+                    || x != x.round()
+                    || x < 0.0
+                    || x > f64::from(MAX_TRANSITION_MS)
+                {
+                    return Err(crate::Error::new("invalid transition_ms"));
+                }
+                settings.behavior.transition_ms = x as u32;
+            }
             if !matches!(
                 settings.behavior.fullscreen.as_str(),
                 "pause" | "keep" | "release"
@@ -600,6 +633,10 @@ impl PlaybackSettings {
                 || !matches!(
                     settings.behavior.auto_switch_mode.as_str(),
                     "off" | "theme" | "schedule"
+                )
+                || !matches!(
+                    settings.behavior.adaptive_mode.as_str(),
+                    "auto" | "quality" | "eco"
                 )
             {
                 return Err(crate::Error::new("invalid behavior setting"));
@@ -650,9 +687,14 @@ pub fn performance_preset(name: &str) -> Result<PlaybackSettings> {
         "efficiency" => {
             settings.behavior.fullscreen = "release".into();
             settings.behavior.power = "pause".into();
+            settings.behavior.adaptive_mode = "eco".into();
         }
         "balanced" => {
             settings.behavior.power = "reduce".into();
+            settings.behavior.adaptive_mode = "auto".into();
+        }
+        "quality" => {
+            settings.behavior.adaptive_mode = "quality".into();
         }
         "always" => {
             settings.behavior = BehaviorSettings {
@@ -660,6 +702,7 @@ pub fn performance_preset(name: &str) -> Result<PlaybackSettings> {
                 focus: "keep".into(),
                 covered: "keep".into(),
                 power: "normal".into(),
+                adaptive_mode: "quality".into(),
                 ..BehaviorSettings::default()
             };
         }

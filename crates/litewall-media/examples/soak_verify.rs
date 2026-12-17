@@ -1004,7 +1004,18 @@ fn main() -> Result<()> {
     // Feature checks: GlobalHotkeys, APP_RULE, Auto-Switch
     {
         let mut hk = GlobalHotkeys::new();
-        hk.register(control.0);
+        let mut specs = ["", "", "", ""];
+        hk.register_bindings(control.0, specs);
+        if hk.active_count() == 0 {
+            // Live runtime already owns default hotkeys on this desktop; test isolated bindings.
+            specs = [
+                "Ctrl+Alt+Shift+F9",
+                "Ctrl+Alt+Shift+F10",
+                "Ctrl+Alt+Shift+F11",
+                "Ctrl+Alt+Shift+F12",
+            ];
+            hk.register_bindings(control.0, specs);
+        }
         let registered = hk.active_count();
         let hk_json = hk.json().dump();
         assert!(
@@ -1013,7 +1024,7 @@ fn main() -> Result<()> {
         );
 
         let mut hk_conflict = GlobalHotkeys::new();
-        hk_conflict.register(host1.0);
+        hk_conflict.register_bindings(host1.0, specs);
         assert_eq!(
             hk_conflict.active_count(),
             0,
@@ -1023,7 +1034,7 @@ fn main() -> Result<()> {
         hk.unregister();
         assert_eq!(hk.active_count(), 0);
 
-        hk_conflict.register(host1.0);
+        hk_conflict.register_bindings(host1.0, specs);
         assert_eq!(
             hk_conflict.active_count(),
             registered,

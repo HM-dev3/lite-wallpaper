@@ -36,6 +36,15 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForMultipleObje
 use windows::Win32::System::Variant::VT_I8;
 
 const AUDCLNT_E_DEVICE_INVALIDATED_HR: i32 = 0x8889_0004u32 as i32;
+const OUT_CHANNELS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadAudioOutcome {
+    Samples,
+    SamplesAndEos,
+    EndOfStream,
+    Empty,
+}
 
 pub fn is_system_sounds_hr(hr: windows::core::HRESULT) -> bool {
     hr == S_OK
@@ -395,7 +404,7 @@ fn audio_thread_main(
             atomics.no_audio_stream.store(true, Ordering::Release);
             return;
         };
-        let out_channels = src_channels.clamp(1, 2);
+        let out_channels = OUT_CHANNELS;
         let wasapi_sample_rate = src_sample_rate.max(8000);
         let resume_pts = atomics.current_pts_100ns.load(Ordering::Acquire);
         if resume_pts > 0 {
@@ -451,6 +460,84 @@ fn audio_thread_main(
         let mut resample_phase = 0.0f64;
         let mut paused_since: Option<Instant> = None;
         let pause_grace = Duration::from_millis(2500);
+
+        // Prefill the initial render buffer before starting the WASAPI stream.
+        if let Ok(initial_padding) = unsafe { client.GetCurrentPadding() } {
+            let initial_avail = buffer_frames.saturating_sub(initial_padding);
+            if initial_avail > 0 {
+                let playback_active = atomics.playback_active.load(Ordering::Acquire);
+                let vol = atomics.volume.load(Ordering::Acquire);
+                let init_muted = !playback_active
+                    || atomics.muted.load(Ordering::Acquire)
+                    || vol <= 0
+                    || (atomics.auto_mute_fullscreen.load(Ordering::Acquire)
+                        && atomics.fullscreen_active.load(Ordering::Acquire));
+                let init_gain = if init_muted {
+                    0.0f32
+                } else {
+                    (vol as f32 / 100.0).clamp(0.0, 1.0).powf(1.5)
+                };
+                if !init_muted {
+                    let raw_rate = atomics.rate_milli.load(Ordering::Acquire).clamp(100, 4000);
+                    let eff_rate = ((f64::from(raw_rate) * f64::from(src_sample_rate))
+                        / f64::from(wasapi_sample_rate))
+                    .round()
+                    .clamp(100.0, 8000.0) as i32;
+                    let speed = f64::from(eff_rate) / 1000.0;
+                    let needed_frames =
+                        ((f64::from(initial_avail) * speed).ceil() as usize + 2).max(1);
+                    let needed_floats = needed_frames * (out_channels as usize);
+                    while pcm_queue.len() < needed_floats
+                        && pcm_queue.len() < max_queue_floats
+                        && !eos
+                    {
+                        match read_next_audio_floats(
+                            &reader,
+                            &mut src_channels,
+                            &mut src_sample_rate,
+                            &mut pcm_queue,
+                        ) {
+                            ReadAudioOutcome::Samples => {}
+                            ReadAudioOutcome::SamplesAndEos | ReadAudioOutcome::EndOfStream => {
+                                eos = true;
+                            }
+                            ReadAudioOutcome::Empty => break,
+                        }
+                    }
+                }
+                if let Ok(buf_ptr) = unsafe { render.GetBuffer(initial_avail) } {
+                    let out_len = (initial_avail as usize) * (out_channels as usize);
+                    if init_muted || pcm_queue.is_empty() {
+                        let _ = unsafe {
+                            render.ReleaseBuffer(initial_avail, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
+                        };
+                    } else {
+                        let raw_rate = atomics.rate_milli.load(Ordering::Acquire).clamp(100, 4000);
+                        let eff_rate = ((f64::from(raw_rate) * f64::from(src_sample_rate))
+                            / f64::from(wasapi_sample_rate))
+                        .round()
+                        .clamp(100.0, 8000.0) as i32;
+                        let out = unsafe {
+                            std::slice::from_raw_parts_mut(buf_ptr as *mut f32, out_len)
+                        };
+                        let consumed = consume_resampled_frames(
+                            &mut pcm_queue,
+                            out_channels as usize,
+                            out,
+                            &mut resample_phase,
+                            eff_rate,
+                            init_gain,
+                        );
+                        if consumed > 0 {
+                            let delta = (consumed as i64 * 10_000_000)
+                                / i64::from(src_sample_rate.max(1));
+                            atomics.current_pts_100ns.fetch_add(delta, Ordering::AcqRel);
+                        }
+                        let _ = unsafe { render.ReleaseBuffer(initial_avail, 0) };
+                    }
+                }
+            }
+        }
 
         if unsafe { client.Start() }.is_err() {
             continue;
@@ -514,13 +601,17 @@ fn audio_thread_main(
                 let needed_frames = ((f64::from(available) * speed).ceil() as usize + 2).max(1);
                 let needed_floats = needed_frames * (out_channels as usize);
                 while pcm_queue.len() < needed_floats && pcm_queue.len() < max_queue_floats && !eos {
-                    if !read_next_audio_floats(
+                    match read_next_audio_floats(
                         &reader,
                         &mut src_channels,
                         &mut src_sample_rate,
                         &mut pcm_queue,
                     ) {
-                        eos = true;
+                        ReadAudioOutcome::Samples => {}
+                        ReadAudioOutcome::SamplesAndEos | ReadAudioOutcome::EndOfStream => {
+                            eos = true;
+                        }
+                        ReadAudioOutcome::Empty => break,
                     }
                 }
                 match unsafe { render.GetBuffer(available) } {
@@ -611,7 +702,15 @@ fn downmix_to_stereo(samples: &[f32], src_channels: usize, queue: &mut VecDeque<
     if src_channels == 0 {
         return;
     }
-    if src_channels <= 2 {
+    if src_channels == 1 {
+        for &s in samples {
+            let clamped = s.clamp(-1.0, 1.0);
+            queue.push_back(clamped);
+            queue.push_back(clamped);
+        }
+        return;
+    }
+    if src_channels == 2 {
         queue.extend(samples.iter().copied());
         return;
     }
@@ -742,7 +841,7 @@ fn read_next_audio_floats(
     src_channels: &mut u32,
     src_sample_rate: &mut u32,
     queue: &mut VecDeque<f32>,
-) -> bool {
+) -> ReadAudioOutcome {
     for _ in 0..8 {
         let mut flags = 0u32;
         let mut sample = None;
@@ -758,7 +857,7 @@ fn read_next_audio_floats(
         }
         .is_err()
         {
-            return false;
+            return ReadAudioOutcome::EndOfStream;
         }
         if flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
             if let Ok(actual) =
@@ -769,31 +868,36 @@ fn read_next_audio_floats(
                 *src_sample_rate = rate;
             }
         }
+        let hit_eos = flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0;
         if let Some(sample) = sample {
             let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
-                return false;
+                return ReadAudioOutcome::EndOfStream;
             };
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut len = 0u32;
             if unsafe { buffer.Lock(&mut ptr, None, Some(&mut len)) }.is_err() || ptr.is_null() {
-                return false;
+                return ReadAudioOutcome::EndOfStream;
             }
             let count = (len as usize) / 4;
             let floats = unsafe { std::slice::from_raw_parts(ptr as *const f32, count) };
+            let before = queue.len();
             downmix_to_stereo(floats, *src_channels as usize, queue);
             unsafe {
                 let _ = buffer.Unlock();
             }
-            if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-                // Keep queued floats intact; EOF will signal cleanly on the next read if needed.
+            if hit_eos {
+                return ReadAudioOutcome::SamplesAndEos;
             }
-            return true;
+            if queue.len() > before {
+                return ReadAudioOutcome::Samples;
+            }
+            continue;
         }
-        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            return false;
+        if hit_eos {
+            return ReadAudioOutcome::EndOfStream;
         }
     }
-    true
+    ReadAudioOutcome::Empty
 }
 
 fn seek_audio_reader(reader: &IMFSourceReader, pts_100ns: i64) {
@@ -890,11 +994,22 @@ mod tests {
     #[test]
     fn downmix_and_resampling_preserve_audio_across_speeds() {
         let mut q = VecDeque::new();
+        // Mono duplicates cleanly to interleaved stereo L/R so mid-stream channel changes stay aligned.
+        downmix_to_stereo(&[0.25, -0.5], 1, &mut q);
+        assert_eq!(q.len(), 4);
+        assert_eq!(q[0], 0.25);
+        assert_eq!(q[1], 0.25);
+        assert_eq!(q[2], -0.5);
+        assert_eq!(q[3], -0.5);
+        q.clear();
         // 5.1 frame: FL=0.2, FR=0.4, FC=0.5, LFE=0.9, SL=0.1, SR=0.3
         downmix_to_stereo(&[0.2, 0.4, 0.5, 0.9, 0.1, 0.3], 6, &mut q);
         assert_eq!(q.len(), 2);
         assert!((q[0] - (0.2 + 0.5 * 0.707 + 0.1 * 0.5)).abs() < 1e-4);
         assert!((q[1] - (0.4 + 0.5 * 0.707 + 0.3 * 0.5)).abs() < 1e-4);
+        // Switching back to 2ch stereo appends cleanly in the same stereo queue
+        downmix_to_stereo(&[0.1, 0.9], 2, &mut q);
+        assert_eq!(q.len(), 4);
 
         let mut fast_q = VecDeque::from(vec![
             0.0, 0.0, 0.2, 0.2, 0.4, 0.4, 0.6, 0.6, 0.8, 0.8, 1.0, 1.0,

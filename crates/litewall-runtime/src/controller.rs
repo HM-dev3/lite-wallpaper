@@ -2,6 +2,10 @@
 //! leases, event-driven media admission, tray, IPC commands and diagnostics.
 
 use crate::playlists;
+use litewall_core::adaptive::{
+    compute_adaptive_profile, is_effectively_covered, AdaptiveGovernor, AdaptiveMode,
+    AdaptiveProfile, HardwareTier,
+};
 use litewall_core::blocker::{playback_blocker, BlockerInput};
 use litewall_core::build;
 use litewall_core::config::{infer_media_kind, Command, Config, OutputAssignment};
@@ -20,16 +24,21 @@ use litewall_core::policy::{
     LOCKED, PAUSED, REMOTE, SAVER, STOPPING, SUSPENDING,
 };
 use litewall_core::presenters::{OutputIdentity, OutputRecord};
+use litewall_core::radial::{parse_trigger_binding, RadialSettings};
 use litewall_core::resource_gate::ResourceGate;
 use litewall_core::session_gate::SessionGate;
 use litewall_core::settings::{auto_switch_signature, sync_global_behavior};
+use litewall_core::start_menu::StartMenuSettings;
 use litewall_core::startup_trace::{startup_trace, Stage};
+use litewall_core::taskbar::TaskbarSettings;
+use litewall_core::taskbar_hud::TaskbarHudSettings;
+use litewall_core::widgets::WidgetsSettings;
 use litewall_core::trace::RENEWAL_LEAD_US;
 use litewall_core::updates::UpdateInfo;
 use litewall_core::{now_us, Error, Json, Result};
 use litewall_media::{
-    Binding, VideoSession, VIDEO_FAILED_MESSAGE, VIDEO_READY_MESSAGE, VIDEO_RETIRED_MESSAGE,
-    VIDEO_WAITING_MESSAGE,
+    Binding, MediaSwapRequest, VideoSession, WallpaperPreloader, VIDEO_FAILED_MESSAGE,
+    VIDEO_READY_MESSAGE, VIDEO_RETIRED_MESSAGE, VIDEO_WAITING_MESSAGE,
 };
 use litewall_win::coverage::{CoverageClassifier, CoverageSnapshot};
 use litewall_win::desktop::{
@@ -41,18 +50,25 @@ use litewall_win::handles::OwnedHandle;
 use litewall_win::hotkeys::{GlobalHotkeys, HotkeyAction, WM_HOTKEY_MSG};
 use litewall_win::ipc::PipeServer;
 use litewall_win::qos::{QosMode, ThreadQos};
+use litewall_win::radial::RadialOverlay;
 use litewall_win::session::{
     is_remote_session, local_hour_minute, power_snapshot, read_session, system_uses_light_theme,
 };
+use litewall_win::start_menu::StartMenuController;
 use litewall_win::strings::to_wide;
+use litewall_win::taskbar::{TapStatus, TaskbarController};
+use litewall_win::taskbar_hud::{HudTaskbarContext, TaskbarHudController};
+use litewall_win::telemetry::SystemTelemetry;
 use litewall_win::tray::{Action as TrayAction, RuntimeTray, TRAY_CALLBACK};
+use litewall_win::trigger::{GlobalMouseTrigger, WM_RADIAL_MOUSE_TRIGGER};
+use litewall_win::widgets::DesktopWidgetsController;
 use litewall_win::{fileio, imaging, paths, strings, wallpaper};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     CreateMemoryResourceNotification, HighMemoryResourceNotification, LowMemoryResourceNotification,
@@ -67,14 +83,16 @@ use windows::Win32::System::SystemServices::{
     GUID_ACDC_POWER_SOURCE, GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, SetPriorityClass,
+    HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    RegisterClassExW,
     RegisterWindowMessageW, ShowWindow, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
     QS_ALLINPUT, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
@@ -88,6 +106,7 @@ const COVERAGE_MESSAGE: u32 = WM_APP + 8;
 const STARTUP_HOUSEKEEPING_MESSAGE: u32 = WM_APP + 11;
 const INBOX_WAKE_MESSAGE: u32 = WM_APP + 12;
 const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
+const WIDGETS_EVENT_MESSAGE: u32 = WM_APP + 46;
 
 #[derive(Clone, Debug)]
 enum QueuedPower {
@@ -109,11 +128,13 @@ enum QueuedMsg {
     TrayCallback { lparam: isize },
     TrayCommand { id: u32 },
     Hotkey { id: i32 },
+    RadialMouseTrigger,
     ThemeChanged,
     Power(QueuedPower),
     WtsSessionChange,
     DisplayChange,
     DeviceChange { event_type: u32 },
+    WidgetsEvent,
     UpdateCheckDone { info: Option<UpdateInfo> },
     Shutdown,
 }
@@ -137,6 +158,7 @@ enum AutoSwitchTrigger {
 struct CallbackInbox {
     hwnd: isize,
     taskbar_message: u32,
+    wake_posted: bool,
     msgs: VecDeque<QueuedMsg>,
     events: VecDeque<QueuedWinEvent>,
 }
@@ -204,6 +226,7 @@ pub struct Controller {
     directory: std::path::PathBuf,
     targets: Vec<Target>,
     media: Option<VideoSession>,
+    preloader: WallpaperPreloader,
     last_video: Json,
     completed_counters: Json,
     shell_process: Option<OwnedHandle>,
@@ -231,6 +254,7 @@ pub struct Controller {
     resource_retry_at: Option<Instant>,
     resource_retry_attempts: u32,
     visibility_dirty: bool,
+    coverage_msg_posted: bool,
     gate_dirty: bool,
     foreground: HWND,
     notifications_sent: u32,
@@ -239,6 +263,8 @@ pub struct Controller {
     recovery_count: u64,
     last_ready_at: Option<Instant>,
     hotkeys: GlobalHotkeys,
+    mouse_trigger: GlobalMouseTrigger,
+    radial_capturing: bool,
     foreground_app: String,
     paused_by_app_rule: bool,
     auto_switch_slot: String,
@@ -248,16 +274,70 @@ pub struct Controller {
     available_update: Option<UpdateInfo>,
     last_update_spawn: Option<Instant>,
     update_check_in_flight: bool,
+    taskbar_settings: TaskbarSettings,
+    taskbar: TaskbarController,
+    taskbar_hud_settings: TaskbarHudSettings,
+    taskbar_hud: TaskbarHudController,
+    taskbar_hud_dirty: bool,
+    telemetry: SystemTelemetry,
+    widgets_settings: WidgetsSettings,
+    widgets: DesktopWidgetsController,
+    widgets_dirty: bool,
+    wallpaper_fps_sample: Option<(u64, Instant)>,
+    last_wallpaper_fps: f32,
+    start_menu_settings: StartMenuSettings,
+    start_menu: StartMenuController,
+    radial_settings: RadialSettings,
+    radial: RadialOverlay,
+    taskbar_dirty: bool,
+    taskbar_dirty_at: Option<Instant>,
+    taskbar_last_eval: Option<Instant>,
+    taskbar_recheck_until: Option<Instant>,
+    taskbar_status_sig: (bool, TapStatus, u32, u8),
+    taskbar_recreate_times: VecDeque<Instant>,
+    start_menu_dirty: bool,
+    start_menu_last_eval: Option<Instant>,
+    start_menu_recheck_until: Option<Instant>,
+    start_menu_status_sig: (bool, TapStatus, u32, u8),
+    visibility_dirty_at: Option<Instant>,
+    last_fullscreen_active: bool,
+    last_ui_notify: Option<Instant>,
+    last_status_persist: Option<Instant>,
+    boot_boost_until: Option<Instant>,
+    hibernated: bool,
+    hibernate_due_at: Option<Instant>,
+    hibernated_count: u64,
+    adaptive_tier: HardwareTier,
+    adaptive_tier_verified: bool,
+    adaptive_governor: AdaptiveGovernor,
+    adaptive_profile: AdaptiveProfile,
+    last_gov_sample_at: Option<Instant>,
+    last_gov_cpu_100ns: u64,
+    last_gov_drops: u64,
+    logical_cpus: u32,
 }
 
 impl Controller {
     pub fn create() -> Result<Box<Self>> {
         let directory = paths::data_directory()?;
+        let (logical_cpus_raw, total_ram_mb) = litewall_win::session::system_cpu_and_ram();
+        let logical_cpus = logical_cpus_raw.max(1);
+        let preliminary_tier =
+            if logical_cpus <= 2 || (total_ram_mb > 0 && total_ram_mb < 4096) {
+                HardwareTier::Legacy
+            } else if logical_cpus <= 4 || (total_ram_mb > 0 && total_ram_mb < 8192) {
+                HardwareTier::Standard
+            } else {
+                HardwareTier::Modern
+            };
+        let initial_adaptive_profile =
+            compute_adaptive_profile(preliminary_tier, AdaptiveMode::Auto, 0, false);
         SHUTDOWN_SIGNALED.store(false, Ordering::Release);
         {
             let mut box_q = inbox().lock().unwrap();
             box_q.msgs.clear();
             box_q.events.clear();
+            box_q.wake_posted = false;
             box_q.hwnd = 0;
             box_q.taskbar_message = 0;
         }
@@ -287,6 +367,7 @@ impl Controller {
             directory,
             targets: Vec::new(),
             media: None,
+            preloader: WallpaperPreloader::new(),
             last_video: Json::object(),
             completed_counters: Json::object(),
             shell_process: None,
@@ -314,6 +395,7 @@ impl Controller {
             resource_retry_at: None,
             resource_retry_attempts: 0,
             visibility_dirty: true,
+            coverage_msg_posted: false,
             gate_dirty: false,
             foreground: HWND::default(),
             notifications_sent: 0,
@@ -322,6 +404,8 @@ impl Controller {
             recovery_count: 0,
             last_ready_at: None,
             hotkeys: GlobalHotkeys::new(),
+            mouse_trigger: GlobalMouseTrigger::new(),
+            radial_capturing: false,
             foreground_app: String::new(),
             paused_by_app_rule: false,
             auto_switch_slot: String::new(),
@@ -331,6 +415,47 @@ impl Controller {
             available_update: litewall_win::updates::load_state().available,
             last_update_spawn: None,
             update_check_in_flight: false,
+            taskbar_settings: TaskbarSettings::default(),
+            taskbar: TaskbarController::new(),
+            taskbar_hud_settings: TaskbarHudSettings::default(),
+            taskbar_hud: TaskbarHudController::new(),
+            taskbar_hud_dirty: false,
+            telemetry: SystemTelemetry::new(),
+            widgets_settings: WidgetsSettings::default(),
+            widgets: DesktopWidgetsController::new(),
+            widgets_dirty: false,
+            wallpaper_fps_sample: None,
+            last_wallpaper_fps: 0.0,
+            start_menu_settings: StartMenuSettings::default(),
+            start_menu: StartMenuController::new(),
+            radial_settings: RadialSettings::default(),
+            radial: RadialOverlay::new(),
+            taskbar_dirty: false,
+            taskbar_dirty_at: None,
+            taskbar_last_eval: None,
+            taskbar_recheck_until: None,
+            taskbar_status_sig: (false, TapStatus::Disabled, 0, 0),
+            taskbar_recreate_times: VecDeque::new(),
+            start_menu_dirty: false,
+            start_menu_last_eval: None,
+            start_menu_recheck_until: None,
+            start_menu_status_sig: (false, TapStatus::Disabled, 0, 0),
+            visibility_dirty_at: None,
+            last_fullscreen_active: false,
+            last_ui_notify: None,
+            last_status_persist: None,
+            boot_boost_until: None,
+            hibernated: false,
+            hibernate_due_at: None,
+            hibernated_count: 0,
+            adaptive_tier: preliminary_tier,
+            adaptive_tier_verified: false,
+            adaptive_governor: AdaptiveGovernor::new(),
+            adaptive_profile: initial_adaptive_profile,
+            last_gov_sample_at: None,
+            last_gov_cpu_100ns: 0,
+            last_gov_drops: 0,
+            logical_cpus,
         });
         controller.initialize()?;
         Ok(controller)
@@ -438,24 +563,404 @@ impl Controller {
             self.hooks.push(hook);
         }
         self.session_snapshot(false);
+        self.widgets
+            .set_notify_target(self.window, WIDGETS_EVENT_MESSAGE);
+        self.load_desktop_tools();
         Ok(())
     }
 
-    fn sync_hotkeys(&mut self) {
-        if self.config.settings.behavior.hotkeys && !self.window.0.is_null() {
-            let b = &self.config.settings.behavior;
-            self.hotkeys.register_bindings(
-                self.window,
-                [
-                    b.hotkey_pause.as_str(),
-                    b.hotkey_mute.as_str(),
-                    b.hotkey_next.as_str(),
-                    b.hotkey_prev.as_str(),
-                ],
-            );
-        } else {
-            self.hotkeys.unregister();
+    fn load_desktop_tools(&mut self) {
+        let tb_path = self.directory.join("taskbar.json");
+        if tb_path.is_file() {
+            if let Ok(parsed) =
+                fileio::read_json(&tb_path, fileio::MESSAGE_LIMIT).and_then(|v| TaskbarSettings::parse(&v))
+            {
+                self.taskbar_settings = parsed;
+            }
         }
+        let sm_path = self.directory.join("start-menu.json");
+        if sm_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&sm_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| StartMenuSettings::parse(&v))
+            {
+                self.start_menu_settings = parsed;
+            }
+        }
+        let rad_path = self.directory.join("radial-wheel.json");
+        if rad_path.is_file() {
+            if let Ok(parsed) =
+                fileio::read_json(&rad_path, fileio::MESSAGE_LIMIT).and_then(|v| RadialSettings::parse(&v))
+            {
+                self.radial_settings = parsed;
+            }
+        }
+        let hud_path = self.directory.join("taskbar-hud.json");
+        if hud_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&hud_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TaskbarHudSettings::parse(&v))
+            {
+                self.taskbar_hud_settings = parsed;
+            }
+        }
+        let wgt_path = self.directory.join("widgets.json");
+        if wgt_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&wgt_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| WidgetsSettings::parse(&v))
+            {
+                self.widgets_settings = parsed;
+            }
+        }
+        let _ = self.radial.init(self.window, &self.radial_settings);
+        if self.taskbar_settings.enabled {
+            self.taskbar.apply(&self.taskbar_settings);
+            self.taskbar_last_eval = Some(Instant::now());
+            self.taskbar_status_sig = self.taskbar.status_signature();
+            self.taskbar_recheck_until = if self.taskbar_status_sig.2 == 0 {
+                Some(Instant::now() + Duration::from_secs(20))
+            } else {
+                None
+            };
+        }
+        if self.taskbar_hud_settings.enabled {
+            self.taskbar_hud_dirty = true;
+        }
+        if self.widgets_settings.any_active() {
+            self.widgets_dirty = true;
+        }
+        if self.start_menu_settings.enabled {
+            self.start_menu.apply(&self.start_menu_settings);
+            self.start_menu_last_eval = Some(Instant::now());
+            self.start_menu_status_sig = self.start_menu.status_signature();
+            self.start_menu_recheck_until = if self.start_menu_status_sig.2 == 0 {
+                Some(Instant::now() + Duration::from_secs(15))
+            } else {
+                None
+            };
+        }
+        self.sync_hotkeys();
+    }
+
+    fn hud_context(&self) -> HudTaskbarContext {
+        let effective_style = if self.taskbar_settings.enabled {
+            self.taskbar.effective_style().to_string()
+        } else {
+            "normal".to_string()
+        };
+        HudTaskbarContext {
+            taskbar_enabled: self.taskbar_settings.enabled,
+            effective_style,
+            opacity: self.taskbar_settings.opacity,
+            floating: self.taskbar_settings.floating,
+            corner_radius: self.taskbar_settings.corner_radius.min(24) as u8,
+            margin_x: self.taskbar_settings.margin_x.min(120) as u8,
+            margin_y: self.taskbar_settings.margin_y.min(24) as u8,
+            all_monitors: self.taskbar_settings.all_monitors,
+            session_blocked: self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF),
+        }
+    }
+
+    fn build_adaptive_directive(
+        profile: &AdaptiveProfile,
+        boot_boost: bool,
+    ) -> litewall_media::session::AdaptiveDirective {
+        litewall_media::session::AdaptiveDirective {
+            render_scale_pct: profile.render_scale_pct,
+            max_swapchain_size: profile.max_swapchain_size,
+            adaptive_fps_cap: profile.adaptive_fps_cap,
+            allow_crossfade: profile.allow_crossfade,
+            media_eco_qos: profile.media_eco_qos,
+            boot_boost,
+        }
+    }
+
+    fn effective_hud_settings_for(
+        settings: &TaskbarHudSettings,
+        profile: &AdaptiveProfile,
+    ) -> TaskbarHudSettings {
+        let mut out = settings.clone();
+        if profile.hud_min_refresh_ms > 0 {
+            let min_ms = u16::try_from(profile.hud_min_refresh_ms).unwrap_or(u16::MAX);
+            out.refresh_ms = out.refresh_ms.max(min_ms);
+        }
+        out
+    }
+
+    fn effective_hud_settings(&self) -> TaskbarHudSettings {
+        Self::effective_hud_settings_for(&self.taskbar_hud_settings, &self.adaptive_profile)
+    }
+
+    fn recompute_adaptive_profile(&mut self, push_to_media: bool) {
+        if let Some(tier) = self
+            .media
+            .as_ref()
+            .and_then(|media| media.detected_hardware_tier())
+        {
+            self.adaptive_tier = tier;
+            self.adaptive_tier_verified = true;
+        }
+        let mode = AdaptiveMode::parse(&self.config.settings.behavior.adaptive_mode);
+        if mode == AdaptiveMode::Quality {
+            self.adaptive_governor.reset();
+        }
+        let next = compute_adaptive_profile(
+            self.adaptive_tier,
+            mode,
+            self.adaptive_governor.level(),
+            self.conserving(),
+        );
+        let threshold_changed =
+            next.partial_occlusion_pct != self.adaptive_profile.partial_occlusion_pct;
+        self.adaptive_profile = next;
+        if threshold_changed {
+            self.invalidate_all_coverage();
+        }
+        if push_to_media {
+            if let Some(media) = &self.media {
+                media.set_adaptive_directive(Self::build_adaptive_directive(
+                    &self.adaptive_profile,
+                    self.boot_boost_until.is_some(),
+                ));
+            }
+        }
+    }
+
+    fn governor_sampling_active(&self) -> bool {
+        self.media.is_some()
+            && !self.shutdown
+            && !self.hibernated
+            && matches!(self.config.kind.as_str(), "video" | "gif")
+            && self.boot_boost_until.is_none()
+            && self.policy.eligible()
+            && self
+                .targets
+                .iter()
+                .any(|t| t.dynamic && !t.released && t.ready)
+    }
+
+    fn service_adaptive_governor(&mut self) {
+        if !self.adaptive_tier_verified
+            && self
+                .media
+                .as_ref()
+                .and_then(|media| media.detected_hardware_tier())
+                .is_some()
+        {
+            self.recompute_adaptive_profile(true);
+        }
+        if !self.governor_sampling_active() {
+            self.last_gov_sample_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let Some(prev_at) = self.last_gov_sample_at else {
+            self.last_gov_sample_at = Some(now);
+            self.last_gov_cpu_100ns = litewall_win::process::current_cpu_100ns();
+            self.last_gov_drops = self
+                .media
+                .as_ref()
+                .map(|media| media.governor_metrics().0)
+                .unwrap_or(0);
+            return;
+        };
+        let dt = now.duration_since(prev_at);
+        if dt < Duration::from_secs(4) {
+            return;
+        }
+        let cpu_100ns = litewall_win::process::current_cpu_100ns();
+        let (drops, sw_decode) = self
+            .media
+            .as_ref()
+            .map(|media| media.governor_metrics())
+            .unwrap_or((0, false));
+        let wall_100ns = (dt.as_nanos() / 100).max(1) as f64;
+        let cpu_delta = cpu_100ns.saturating_sub(self.last_gov_cpu_100ns) as f64;
+        let process_cpu_pct =
+            ((cpu_delta / (wall_100ns * f64::from(self.logical_cpus.max(1)))) * 100.0) as f32;
+        let drop_delta = drops.saturating_sub(self.last_gov_drops);
+        self.last_gov_sample_at = Some(now);
+        self.last_gov_cpu_100ns = cpu_100ns;
+        self.last_gov_drops = drops;
+
+        let mode = AdaptiveMode::parse(&self.config.settings.behavior.adaptive_mode);
+        let prev_level = self.adaptive_governor.level();
+        let next_level = self.adaptive_governor.observe(
+            process_cpu_pct,
+            drop_delta,
+            sw_decode,
+            self.adaptive_tier,
+            mode,
+        );
+        if next_level != prev_level {
+            self.recompute_adaptive_profile(true);
+            self.notify_ui();
+        }
+    }
+
+    fn sync_taskbar_hud(&mut self, poll: bool) {
+        self.taskbar_hud_dirty = false;
+        if self.shutdown {
+            return;
+        }
+        let ctx = self.hud_context();
+        let effective = self.effective_hud_settings();
+        self.taskbar_hud.sync_with_telemetry(
+            &effective,
+            &ctx,
+            &mut self.telemetry,
+            poll,
+        );
+    }
+
+    fn current_wallpaper_fps(&mut self) -> f32 {
+        if self.state != "video" || self.policy.has(PAUSED | SUSPENDING | LOCKED | FULLSCREEN) {
+            self.wallpaper_fps_sample = None;
+            self.last_wallpaper_fps = 0.0;
+            return 0.0;
+        }
+        if let Some(ref media) = self.media {
+            let snap = media.snapshot(false);
+            let presents = snap
+                .get("counters")
+                .and_then(|c| c.num_field("presents"))
+                .unwrap_or(0.0) as u64;
+            let now = Instant::now();
+            if let Some((prev_p, prev_t)) = self.wallpaper_fps_sample {
+                let dt = now.duration_since(prev_t).as_secs_f32();
+                if dt >= 0.4 {
+                    if presents >= prev_p {
+                        self.last_wallpaper_fps = ((presents - prev_p) as f32 / dt).clamp(0.0, 240.0);
+                    }
+                    self.wallpaper_fps_sample = Some((presents, now));
+                }
+            } else {
+                self.wallpaper_fps_sample = Some((presents, now));
+                let cap = self.config.settings.fps_cap;
+                self.last_wallpaper_fps = if cap > 0 { cap as f32 } else { 60.0 };
+            }
+            self.last_wallpaper_fps
+        } else {
+            0.0
+        }
+    }
+
+    fn foreground_is_desktop(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            return true;
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(fg, &mut class) };
+        if len <= 0 {
+            return false;
+        }
+        let cname = strings::to_utf8_lossy(&class[..len as usize]);
+        matches!(cname.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView")
+    }
+
+    fn active_poster_path(&self) -> String {
+        if !self.config.poster.is_empty() {
+            return self.config.poster.clone();
+        }
+        self.config
+            .assignments
+            .first()
+            .map(|a| a.poster.clone())
+            .unwrap_or_default()
+    }
+
+    fn sync_widgets(&mut self, force_redraw: bool) {
+        self.widgets_dirty = false;
+        if self.shutdown {
+            return;
+        }
+        let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
+        let light_theme = system_uses_light_theme();
+        let fps = self.current_wallpaper_fps();
+        let fg_desk = self.foreground_is_desktop();
+        let poster = self.active_poster_path();
+        self.widgets.sync(
+            &self.widgets_settings,
+            &mut self.telemetry,
+            session_blocked,
+            light_theme,
+            fps,
+            &self.state,
+            fg_desk,
+            &poster,
+            force_redraw,
+        );
+        if self.widgets.take_updates(&mut self.widgets_settings) {
+            let _ = fileio::write_json(
+                &self.directory.join("widgets.json"),
+                &self.widgets_settings.json(),
+            );
+            self.notify_ui();
+            self.persist_status_throttled();
+        }
+    }
+
+    fn sync_taskbar(&mut self) {
+        self.taskbar_dirty = false;
+        if self.shutdown {
+            return;
+        }
+        self.taskbar.apply(&self.taskbar_settings);
+        self.taskbar_last_eval = Some(Instant::now());
+        let sig = self.taskbar.status_signature();
+        if sig.2 > 0 || !self.taskbar_settings.enabled {
+            self.taskbar_recheck_until = None;
+        }
+        if sig != self.taskbar_status_sig {
+            self.taskbar_status_sig = sig;
+            self.notify_ui();
+            self.persist_status_throttled();
+        }
+        if self.taskbar_hud_settings.enabled {
+            self.sync_taskbar_hud(false);
+        }
+    }
+
+    fn sync_start_menu(&mut self) {
+        self.start_menu_dirty = false;
+        if self.shutdown {
+            return;
+        }
+        self.start_menu.apply(&self.start_menu_settings);
+        self.start_menu_last_eval = Some(Instant::now());
+        let sig = self.start_menu.status_signature();
+        if sig.2 > 0 || !self.start_menu_settings.enabled {
+            self.start_menu_recheck_until = None;
+        }
+        if sig != self.start_menu_status_sig {
+            self.start_menu_status_sig = sig;
+            self.notify_ui();
+            self.persist_status_throttled();
+        }
+    }
+
+    fn sync_hotkeys(&mut self) {
+        if self.window.0.is_null() {
+            self.hotkeys.unregister();
+            self.mouse_trigger.unregister();
+            return;
+        }
+        let wallpaper_hk = self.config.settings.behavior.hotkeys;
+        let b = &self.config.settings.behavior;
+        let radial_spec = (!self.radial_capturing && self.radial_settings.enabled)
+            .then_some(self.radial_settings.hotkey.as_str());
+        self.hotkeys.register_bindings_with_radial(
+            self.window,
+            wallpaper_hk,
+            [
+                b.hotkey_pause.as_str(),
+                b.hotkey_mute.as_str(),
+                b.hotkey_next.as_str(),
+                b.hotkey_prev.as_str(),
+            ],
+            radial_spec,
+        );
+        let mouse_binding = radial_spec.and_then(parse_trigger_binding);
+        self.mouse_trigger.sync(self.window, mouse_binding.as_ref());
     }
 
     fn ensure_topology_outputs(&self) -> Vec<OutputMapping> {
@@ -549,6 +1054,7 @@ impl Controller {
             HotkeyAction::MuteToggle => self.tray_action(TrayAction::MuteToggle as u32),
             HotkeyAction::NextWallpaper => self.tray_action(TrayAction::Next as u32),
             HotkeyAction::PrevWallpaper => self.tray_action(TrayAction::Previous as u32),
+            HotkeyAction::RadialMenu => self.radial.toggle_at_cursor(),
         }
     }
 
@@ -790,11 +1296,18 @@ impl Controller {
     }
 
     fn notify_ui(&mut self) {
+        if self
+            .last_ui_notify
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+        {
+            return;
+        }
         let name = to_wide(CONTROL_CLASS);
         if let Ok(window) = unsafe { FindWindowW(PCWSTR(name.as_ptr()), None) } {
             if !window.0.is_null() {
                 let _ =
                     unsafe { PostMessageW(Some(window), UI_REFRESH_MESSAGE, WPARAM(0), LPARAM(0)) };
+                self.last_ui_notify = Some(Instant::now());
                 self.notifications_sent = self.notifications_sent.wrapping_add(1);
             }
         }
@@ -891,6 +1404,8 @@ impl Controller {
         let mut any_app_rule = false;
         let mut unblock_occlusion = false;
         let mut became_visible = false;
+        let mut changed = false;
+        let prev_paused_by_app_rule = self.paused_by_app_rule;
         let mut releases = Vec::new();
         for index in 0..self.targets.len() {
             let target = &self.targets[index];
@@ -940,38 +1455,265 @@ impl Controller {
             }
             if target.dynamic {
                 if let Some(media) = &self.media {
+                    let old_mask = target.notified_mask;
                     let gates = target.media.admission.read(false, None).gates;
                     if gates == 0 && target.media.presentation_blocked() {
                         unblock_occlusion = true;
                     }
-                    if gates == 0 && target.ready && target.notified_mask != 0 {
+                    if gates == 0 && target.ready && old_mask != 0 {
                         became_visible = true;
                     }
-                    let result = media.set_output_gates(target.media.identity, gates, acknowledge);
-                    if let Err(error) = result {
-                        self.error = error.to_string();
+                    if gates == 0 && old_mask != 0 && old_mask != u32::MAX {
+                        target.coalescer.discover(now_us());
+                    }
+                    if acknowledge || target.notified_mask != gates {
+                        let result =
+                            media.set_output_gates(target.media.identity, gates, acknowledge);
+                        if let Err(error) = result {
+                            self.error = error.to_string();
+                        }
                     }
                     if target.notified_mask != gates {
                         target.notified_mask = gates;
-                        self.notifications_sent = self.notifications_sent.wrapping_add(1);
+                        changed = true;
                     }
                 }
             }
         }
+        if self.hibernated && self.targets.is_empty() {
+            if !fg_exe.is_empty()
+                && litewall_core::settings::matches_pause_app(
+                    &self.config.settings.behavior.pause_apps,
+                    &fg_exe,
+                )
+            {
+                any_app_rule = true;
+            }
+            for assignment in &self.config.assignments {
+                if !fg_exe.is_empty()
+                    && litewall_core::settings::matches_pause_app(
+                        &assignment.settings.behavior.pause_apps,
+                        &fg_exe,
+                    )
+                {
+                    any_app_rule = true;
+                    break;
+                }
+            }
+            for output in &self.topology.outputs {
+                let obs = observe_foreground(foreground, output.bounds_rect(), own_pid);
+                if obs.inhibits() || (exclusive_fs && (!multi_target || obs.valid)) {
+                    any_fullscreen = true;
+                    break;
+                }
+            }
+        }
         self.paused_by_app_rule = any_app_rule;
+        if any_app_rule != prev_paused_by_app_rule {
+            changed = true;
+        }
+        if any_fullscreen != self.last_fullscreen_active {
+            self.last_fullscreen_active = any_fullscreen;
+            if let Some(media) = &self.media {
+                media.set_fullscreen_active(any_fullscreen);
+            }
+            changed = true;
+        }
         if let Some(media) = &self.media {
-            media.set_fullscreen_active(any_fullscreen);
             if unblock_occlusion {
                 media.presentation_changed();
             }
         }
+        let had_releases = !releases.is_empty();
         for index in releases {
             self.release_target(index);
         }
         if became_visible {
             self.ensure_hosts_attached();
         }
-        self.notify_ui();
+        if changed || had_releases {
+            self.notify_ui();
+        }
+    }
+
+    /// Checks whether the foreground window is maximized/covering all desktop outputs while hibernated.
+    fn foreground_covers_all_outputs(&self, foreground: HWND, own_pid: u32) -> bool {
+        if exclusive_d3d_fullscreen_active() {
+            return true;
+        }
+        if !self.foreground_app_focused(foreground) || self.topology.outputs.is_empty() {
+            return false;
+        }
+        let mut fg_rect = RECT::default();
+        let have_rect = unsafe { GetWindowRect(foreground, &mut fg_rect) }.is_ok();
+        let zoomed = unsafe { IsZoomed(foreground) }.as_bool();
+        self.topology.outputs.iter().all(|output| {
+            if observe_foreground(foreground, output.bounds_rect(), own_pid).inhibits() {
+                return true;
+            }
+            if !zoomed || !have_rect {
+                return false;
+            }
+            let ob = output.bounds_rect();
+            let ix0 = fg_rect.left.max(ob.left);
+            let iy0 = fg_rect.top.max(ob.top);
+            let ix1 = fg_rect.right.min(ob.right);
+            let iy1 = fg_rect.bottom.min(ob.bottom);
+            let iw = i64::from((ix1 - ix0).max(0));
+            let ih = i64::from((iy1 - iy0).max(0));
+            let ow = i64::from((ob.right - ob.left).max(1));
+            let oh = i64::from((ob.bottom - ob.top).max(1));
+            (iw * ih * 100) >= (ow * oh * 85)
+        })
+    }
+
+    fn config_fullscreen_pauses(config: &Config) -> bool {
+        if !config.assignments.is_empty() {
+            config
+                .assignments
+                .iter()
+                .all(|a| a.settings.behavior.fullscreen != "keep")
+        } else {
+            config.settings.behavior.fullscreen != "keep"
+        }
+    }
+
+    fn config_covered_pauses(config: &Config) -> bool {
+        if !config.assignments.is_empty() {
+            config
+                .assignments
+                .iter()
+                .all(|a| a.settings.behavior.covered != "keep")
+        } else {
+            config.settings.behavior.covered != "keep"
+        }
+    }
+
+    fn fullscreen_pauses_playback(&self) -> bool {
+        if !self.targets.is_empty() {
+            let dynamic: Vec<_> = self
+                .targets
+                .iter()
+                .filter(|t| t.dynamic && !t.released)
+                .collect();
+            return !dynamic.is_empty()
+                && dynamic
+                    .iter()
+                    .all(|t| t.assignment.settings.behavior.fullscreen != "keep");
+        }
+        Self::config_fullscreen_pauses(&self.config)
+    }
+
+    fn covered_pauses_playback(&self) -> bool {
+        Self::config_covered_pauses(&self.config)
+    }
+
+    fn hibernation_condition(&self) -> Option<Duration> {
+        if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif") {
+            return None;
+        }
+        if self.policy.has(policy::DISPLAY_OFF | SAVER) {
+            return Some(Duration::from_secs(3));
+        }
+        if self.policy.has(LOCKED) {
+            return Some(Duration::from_secs(120));
+        }
+        if self.paused_by_app_rule {
+            return Some(Duration::from_secs(60));
+        }
+        if (self.policy.has(FULLSCREEN) || self.last_fullscreen_active)
+            && self.fullscreen_pauses_playback()
+        {
+            return Some(Duration::from_secs(60));
+        }
+        if !self.targets.is_empty() {
+            let dynamic: Vec<_> = self
+                .targets
+                .iter()
+                .filter(|t| t.dynamic && !t.released)
+                .collect();
+            if !dynamic.is_empty()
+                && dynamic.iter().all(|t| {
+                    t.assignment.settings.behavior.covered != "keep"
+                        && t.ready
+                        && !t.certificate.positive
+                        && ((t.notified_mask & DESKTOP_COVERED) != 0
+                            || t.coalescer.state == CoverageState::Covered)
+                })
+            {
+                return Some(Duration::from_secs(60));
+            }
+            return None;
+        }
+        if self.hibernated && self.covered_pauses_playback() {
+            let fg = unsafe { GetForegroundWindow() };
+            let own_pid = unsafe { GetCurrentProcessId() };
+            if self.foreground_covers_all_outputs(fg, own_pid) {
+                return Some(Duration::from_secs(60));
+            }
+        }
+        None
+    }
+
+    /// Stops GPU decoder/swapchain domains after sustained occlusion or fullscreen to drop VRAM to 0 MB.
+    fn service_hibernation(&mut self) {
+        if self.shutdown || self.policy.has(SUSPENDING | REMOTE | policy::RESOURCE_PRESSURE) {
+            self.hibernate_due_at = None;
+            return;
+        }
+        let cond = self.hibernation_condition();
+        if self.media.is_some() {
+            if let Some(grace) = cond {
+                let due = *self
+                    .hibernate_due_at
+                    .get_or_insert_with(|| Instant::now() + grace);
+                if Instant::now() >= due {
+                    let posters: Vec<(OutputMapping, OutputAssignment)> = self
+                        .targets
+                        .iter()
+                        .map(|t| (t.mapping.clone(), t.assignment.clone()))
+                        .collect();
+                    self.stop_domain();
+                    for (mapping, assignment) in posters {
+                        let _ = self.poster_for(&mapping, &assignment);
+                    }
+                    self.hibernated = true;
+                    self.hibernate_due_at = None;
+                    self.hibernated_count = self.hibernated_count.saturating_add(1);
+                    self.state = "quiescent-hibernated".into();
+                    if !self.radial.is_open() {
+                        self.radial.release_surface_caches();
+                    }
+                    if !self.taskbar_hud_settings.enabled && !self.widgets_settings.any_active() {
+                        litewall_win::d2d_shared::release_target();
+                    }
+                    litewall_win::process::trim_working_set();
+                    self.persist_status();
+                    self.notify_ui();
+                }
+            } else {
+                self.hibernate_due_at = None;
+            }
+            return;
+        }
+        if self.hibernated
+            && cond.is_none()
+            && self.config.active
+            && matches!(self.config.kind.as_str(), "video" | "gif")
+            && !self.policy.has(PAUSED)
+        {
+            self.hibernated = false;
+            self.hibernate_due_at = None;
+            if let Err(error) = self.start_domain() {
+                let reason = capability_message(&error);
+                if Self::is_resource_pressure_reason(&reason) {
+                    self.enter_resource_fallback(&reason);
+                } else {
+                    self.fallback_internal(&reason);
+                    let _ = self.schedule_auto_recovery("Automatic hibernation resume", &reason);
+                }
+            }
+        }
     }
 
     fn release_target(&mut self, index: usize) {
@@ -1004,6 +1746,263 @@ impl Controller {
         self.notify_ui();
     }
 
+    fn library_media_entries() -> Vec<(String, String)> {
+        let Ok(library) = playlists::read_library() else {
+            return Vec::new();
+        };
+        let Some(items) = library.get("items").and_then(Json::as_array) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let Some(path) = item.get("path").and_then(Json::as_str) else {
+                continue;
+            };
+            if path.is_empty() || path.starts_with(r"\\") {
+                continue;
+            }
+            let file = std::path::Path::new(path);
+            if !file.is_file() {
+                continue;
+            }
+            let poster = item
+                .get("poster")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string();
+            if infer_media_kind(path) == "video"
+                && (poster.is_empty() || !std::path::Path::new(&poster).is_file())
+            {
+                continue;
+            }
+            if !entries
+                .iter()
+                .any(|(existing, _): &(String, String)| existing.eq_ignore_ascii_case(path))
+            {
+                entries.push((path.to_string(), poster));
+            }
+        }
+        entries
+    }
+
+    pub fn cycle_library_items(
+        entries: &[(String, String)],
+        current_path: &str,
+        direction: i32,
+    ) -> Option<(String, String)> {
+        if entries.is_empty() {
+            return None;
+        }
+        if let Some(pos) = entries
+            .iter()
+            .position(|(p, _)| p.eq_ignore_ascii_case(current_path))
+        {
+            if entries.len() <= 1 {
+                return None;
+            }
+            let len = entries.len() as isize;
+            let step = if direction < 0 { -1 } else { 1 };
+            let next = (pos as isize + step).rem_euclid(len) as usize;
+            return Some(entries[next].clone());
+        }
+        if direction < 0 {
+            entries.last().cloned()
+        } else {
+            entries.first().cloned()
+        }
+    }
+
+    pub fn collect_preload_neighbors(
+        items: &[String],
+        current_path: &str,
+    ) -> Vec<(String, String)> {
+        if items.len() <= 1 {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        let push_item = |out: &mut Vec<(String, String)>, path: &str| {
+            if path.is_empty()
+                || path.eq_ignore_ascii_case(current_path)
+                || path.starts_with(r"\\")
+                || out.iter().any(|(e, _)| e.eq_ignore_ascii_case(path))
+            {
+                return;
+            }
+            out.push((path.to_string(), infer_media_kind(path).into()));
+        };
+        if let Some(pos) = items
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(current_path))
+        {
+            let next = &items[(pos + 1) % items.len()];
+            let prev = &items[(pos + items.len() - 1) % items.len()];
+            push_item(&mut out, next);
+            push_item(&mut out, prev);
+        } else {
+            push_item(&mut out, &items[0]);
+            if items.len() > 1 {
+                push_item(&mut out, &items[items.len() - 1]);
+            }
+        }
+        out.truncate(litewall_media::preloader::MAX_PRELOAD_ITEMS);
+        out
+    }
+
+    fn schedule_neighbor_preload(&mut self) {
+        if !self.config.active
+            || self.hibernated
+            || self.conserving()
+            || self.policy.has(
+                PAUSED | policy::RESOURCE_PRESSURE | SUSPENDING | LOCKED | SAVER | REMOTE | policy::DISPLAY_OFF,
+            )
+        {
+            self.preloader.clear();
+            return;
+        }
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Some((monitor, rotation)) = self.rotations.iter().next() {
+            let cur_path = self
+                .targets
+                .iter()
+                .find(|t| &t.mapping.monitor == monitor)
+                .map(|t| t.assignment.path.as_str())
+                .unwrap_or(self.config.path.as_str());
+            candidates = Self::collect_preload_neighbors(&rotation.playlist.items, cur_path);
+        } else {
+            let library = Self::library_media_entries();
+            if library.len() > 1 {
+                let paths: Vec<String> = library.into_iter().map(|(p, _)| p).collect();
+                let cur_path = self
+                    .targets
+                    .iter()
+                    .find(|t| t.dynamic && t.mapping.primary)
+                    .or_else(|| self.targets.iter().find(|t| t.dynamic))
+                    .map(|t| t.assignment.path.as_str())
+                    .unwrap_or(self.config.path.as_str());
+                candidates = Self::collect_preload_neighbors(&paths, cur_path);
+            }
+        }
+        self.preloader.request(candidates);
+    }
+
+    fn try_hot_swap_media(&mut self) -> bool {
+        if self.media.is_none()
+            || self.targets.is_empty()
+            || !self.targets.iter().any(|t| t.dynamic)
+            || self.needs_rebuild
+            || self.hibernated
+            || self.policy.has(policy::RESOURCE_PRESSURE)
+            || !self.topology.qualified()
+            || self.topology.outputs.is_empty()
+        {
+            return false;
+        }
+        let outputs_snapshot = self.topology.outputs.clone();
+        if heal_config_assignments(&mut self.config, &outputs_snapshot) {
+            self.persist_config();
+        }
+        let resolved = resolve_outputs(&self.config, &self.topology.outputs);
+        let conserving = self.conserving();
+        let transition_ms = self.config.settings.behavior.transition_ms;
+        let mut updated_assignments: Vec<(usize, OutputAssignment)> = Vec::new();
+        let mut requests: Vec<MediaSwapRequest> = Vec::new();
+
+        for (idx, target) in self.targets.iter().enumerate() {
+            let assignment = if self.config.monitor_mode == "per-monitor" {
+                resolved.concrete.assignment(&target.mapping.monitor)
+            } else {
+                OutputAssignment {
+                    monitor: target.mapping.monitor.clone(),
+                    path: self.config.path.clone(),
+                    poster: self.config.poster.clone(),
+                    fit: self.config.fit.clone(),
+                    playlist: String::new(),
+                    identity: target.mapping.stable_identity.clone(),
+                    settings: self.config.settings.clone(),
+                    playlist_index: 0,
+                }
+            };
+            let should_be_dynamic = target.mapping.supported
+                && !assignment.path.is_empty()
+                && !assignment.path.starts_with(r"\\")
+                && std::path::Path::new(&assignment.path).is_file();
+            if target.dynamic != should_be_dynamic {
+                return false;
+            }
+            if !target.dynamic {
+                continue;
+            }
+            let changed = target.assignment.path != assignment.path
+                || target.assignment.fit != assignment.fit
+                || target.assignment.settings != assignment.settings;
+            if changed {
+                let mut asset = self.config.clone();
+                asset.kind = infer_media_kind(&assignment.path).into();
+                asset.assignments.clear();
+                asset.path = assignment.path.clone();
+                asset.poster = assignment.poster.clone();
+                asset.fit = assignment.fit.clone();
+                asset.settings = assignment.settings.clone();
+                let preloaded = self.preloader.take(&assignment.path);
+                requests.push(MediaSwapRequest {
+                    output: target.media.identity,
+                    assignment: asset,
+                    fit: assignment.fit.clone(),
+                    effective_rate: assignment.settings.effective_rate(conserving),
+                    transition_ms,
+                    preloaded,
+                });
+            }
+            updated_assignments.push((idx, assignment));
+        }
+
+        if let Some(ref media) = self.media {
+            if !requests.is_empty() && media.swap_media(requests).is_err() {
+                return false;
+            }
+            if self.config.monitor_mode == "span" {
+                let crops = self.compute_span_crops();
+                if !crops.is_empty() {
+                    media.set_span_crops(crops);
+                }
+            }
+        } else {
+            return false;
+        }
+
+        self.unresolved_outputs = resolved.unresolved;
+        for (idx, assignment) in updated_assignments {
+            let mapping = self.targets[idx].mapping.clone();
+            let poster_changed = self.targets[idx].assignment.poster != assignment.poster
+                || self.targets[idx].assignment.fit != assignment.fit;
+            self.targets[idx].assignment = assignment.clone();
+            if poster_changed {
+                if let Err(err) = self.poster_for(&mapping, &assignment) {
+                    self.targets[idx].poster_error = capability_message(&err);
+                } else {
+                    self.targets[idx].poster_verified = true;
+                    self.targets[idx].poster_error.clear();
+                }
+            }
+        }
+        self.state = if self.config.kind == "image" {
+            "static-gpu".into()
+        } else {
+            "video".into()
+        };
+        self.error.clear();
+        self.recovery_reason.clear();
+        self.publish_policy(false);
+        self.attach_tray();
+        self.sync_hotkeys();
+        if self.rotations.is_empty() {
+            self.load_rotations();
+        }
+        self.schedule_neighbor_preload();
+        self.notify_ui();
+        true
+    }
+
     fn poster_for(&self, mapping: &OutputMapping, assignment: &OutputAssignment) -> Result<()> {
         let poster = std::path::Path::new(&assignment.poster);
         let image = imaging::compose_output_poster(poster, mapping, &assignment.fit, None)?;
@@ -1019,26 +2018,45 @@ impl Controller {
         if index >= self.targets.len() {
             return;
         }
-        let now = now_us();
-        let token = self.coverage_token(index);
         let global = self.global_mask();
         let target = &mut self.targets[index];
-        target.certificate.revoke();
+        if !target.certificate.positive && target.coalescer.dirty && !immediate {
+            return;
+        }
+        let now = now_us();
+        let prev_record = target.media.admission.read(false, None);
+        let had_positive = target.certificate.positive
+            || prev_record.lease.positive
+            || (prev_record.gates & litewall_core::policy::DESKTOP_COVERED) != 0;
+        if target.certificate.positive {
+            target.certificate.revoke();
+        }
         target.coalescer.invalidate(now, immediate);
+        let token = self.coverage_token(index);
+        let target = &mut self.targets[index];
         target.proof = token;
         target.media.admission.scope(token);
         target
             .media
             .admission
             .set_policy_gates(global | target.local_mask, None);
-        target.media.admission.revoke_coverage(None);
+        if had_positive {
+            target.media.admission.revoke_coverage(None);
+        }
+        let mut notify = false;
         if target.dynamic {
             if let Some(media) = &self.media {
                 let gates = target.media.admission.read(false, None).gates;
-                let _ = media.set_output_gates(target.media.identity, gates, false);
+                if gates != target.notified_mask {
+                    target.notified_mask = gates;
+                    let _ = media.set_output_gates(target.media.identity, gates, false);
+                    notify = true;
+                }
             }
         }
-        self.notify_ui();
+        if notify {
+            self.notify_ui();
+        }
     }
 
     fn coverage_token(&self, index: usize) -> Token {
@@ -1073,11 +2091,19 @@ impl Controller {
             return;
         }
         let own_pid = unsafe { GetCurrentProcessId() };
+        let threshold_pct = self.adaptive_profile.partial_occlusion_pct;
         for index in 0..self.targets.len() {
             if !self.targets[index].dynamic
                 || self.targets[index].released
                 || self.targets[index].assignment.settings.behavior.covered == "keep"
             {
+                continue;
+            }
+            if !self.targets[index].certificate.positive
+                && (self.global_mask() | self.targets[index].local_mask) != 0
+            {
+                self.targets[index].coalescer.dirty = false;
+                self.targets[index].coalescer.deadline = i64::MAX;
                 continue;
             }
             let now = now_us();
@@ -1096,7 +2122,7 @@ impl Controller {
                     let target_bounds = self.targets[index].mapping.bounds;
                     let valid = self.targets[index]
                         .classifier
-                        .validate(&self.topology, host, target_bounds);
+                        .validate_with_threshold(&self.topology, host, target_bounds, threshold_pct);
                     let drained = !self.messages_pending();
                     let token = self.coverage_token(index);
                     let accepted = valid
@@ -1145,17 +2171,19 @@ impl Controller {
             }
             let host = self.targets[index].host.window();
             let target_bounds = self.targets[index].mapping.bounds;
-            let snapshot: CoverageSnapshot = self.targets[index].classifier.snapshot(
+            let snapshot: CoverageSnapshot = self.targets[index].classifier.snapshot_with_threshold(
                 &self.topology,
                 host,
                 own_pid,
                 target_bounds,
+                threshold_pct,
             );
             let drained = !self.messages_pending();
             let token = self.coverage_token(index);
             self.targets[index].proof = token;
             self.targets[index].media.admission.scope(token);
-            let covered = drained && snapshot.result.state == CoverageState::Covered;
+            let covered =
+                drained && is_effectively_covered(snapshot.result, threshold_pct);
             let witnesses = self.targets[index].classifier.witness_count();
             let issued = self.targets[index].certificate.issue(
                 token,
@@ -1180,12 +2208,24 @@ impl Controller {
                     .flatten()
                     .unwrap_or(false);
             if !accepted {
-                self.targets[index].certificate.revoke();
+                let has_cov = self.targets[index].certificate.positive
+                    || (self.targets[index]
+                        .media
+                        .admission
+                        .read(false, None)
+                        .gates
+                        & litewall_core::policy::DESKTOP_COVERED)
+                        != 0;
+                if self.targets[index].certificate.positive {
+                    self.targets[index].certificate.revoke();
+                }
                 self.targets[index].media.admission.set_policy_gates(
                     self.global_mask() | self.targets[index].local_mask,
                     None,
                 );
-                self.targets[index].media.admission.revoke_coverage(None);
+                if has_cov {
+                    self.targets[index].media.admission.revoke_coverage(None);
+                }
             }
             let events = self.targets[index].coalescer.event_generation;
             let leases = self.targets[index].coalescer.lease_generation;
@@ -1194,7 +2234,7 @@ impl Controller {
                 events,
                 leases,
                 if accepted {
-                    snapshot.result.state
+                    CoverageState::Covered
                 } else {
                     CoverageState::Unknown
                 },
@@ -1278,6 +2318,7 @@ impl Controller {
                 }
             }
         }
+        self.recompute_adaptive_profile(true);
     }
 
     fn reconcile_transient(&mut self) {
@@ -1302,6 +2343,7 @@ impl Controller {
     }
 
     fn stop_domain(&mut self) {
+        self.preloader.clear();
         if let Some(mut media) = self.media.take() {
             let snapshot = media.snapshot(false);
             accumulate_counters(&mut self.completed_counters, &snapshot);
@@ -1365,11 +2407,11 @@ impl Controller {
         };
         startup_trace().mark(Stage::Mapping);
         if !self.topology.qualified() || self.topology.outputs.is_empty() {
-            let reason = if self.topology.reason.is_empty() {
-                "desktop host structure is not ready or unsupported".to_string()
-            } else {
-                self.topology.reason.clone()
-            };
+            let reason = Self::host_fallback_reason(
+                self.topology.qualified(),
+                self.topology.outputs.is_empty(),
+                &self.topology.reason,
+            );
             self.fallback_internal(&reason);
             self.attach_tray();
             self.sync_hotkeys();
@@ -1567,6 +2609,8 @@ impl Controller {
                     }
                 }
                 self.media = Some(media);
+                self.last_gov_sample_at = None;
+                self.recompute_adaptive_profile(true);
                 startup_trace().mark(Stage::Host);
                 self.state = if self.config.kind == "image" {
                     "static-gpu".into()
@@ -1579,6 +2623,7 @@ impl Controller {
                 self.attach_tray();
                 self.sync_hotkeys();
                 self.load_rotations();
+                self.schedule_neighbor_preload();
                 self.notify_ui();
                 Ok(())
             }
@@ -1675,6 +2720,20 @@ impl Controller {
             || lower.contains("allocation budget")
     }
 
+    fn host_fallback_reason(
+        qualified: bool,
+        outputs_empty: bool,
+        topology_reason: &str,
+    ) -> String {
+        if qualified && outputs_empty {
+            "display output mapping is not ready yet".to_string()
+        } else if topology_reason.is_empty() {
+            "desktop host structure is not ready or unsupported".to_string()
+        } else {
+            topology_reason.to_string()
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     fn is_transient_gpu_reason(reason: &str) -> bool {
         let lower = reason.to_ascii_lowercase();
@@ -1708,10 +2767,10 @@ impl Controller {
 
     fn fast_host_wait_delay(attempt: u32) -> Duration {
         let ms = match attempt {
-            0 => 50,
-            1 => 100,
-            2 => 200,
-            _ => 500,
+            0..=15 => 15,
+            16..=30 => 30,
+            31..=45 => 75,
+            _ => 150,
         };
         Duration::from_millis(ms)
     }
@@ -1828,6 +2887,7 @@ impl Controller {
     }
 
     fn enter_resource_fallback(&mut self, reason: &str) {
+        self.preloader.clear();
         self.resource_snapshot(true);
         let is_media_kind = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
         self.resource_restore |= self.config.active && is_media_kind;
@@ -2163,6 +3223,17 @@ impl Controller {
     fn persist_status(&mut self) {
         let status = self.snapshot(false);
         let _ = fileio::write_json(&self.directory.join("last-status.json"), &status);
+        self.last_status_persist = Some(Instant::now());
+    }
+
+    fn persist_status_throttled(&mut self) {
+        if self
+            .last_status_persist
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.persist_status();
     }
 
     pub fn execute(&mut self, command: Command, restored: Option<&Config>) -> Json {
@@ -2264,6 +3335,8 @@ impl Controller {
                 }
                 next.active = true;
                 self.clear_resource_restore();
+                self.hibernated = false;
+                self.hibernate_due_at = None;
                 self.needs_rebuild = false;
                 self.rebuild_at = None;
                 self.recovery_attempts = 0;
@@ -2275,7 +3348,9 @@ impl Controller {
                 self.generations.media_changed();
                 self.session_snapshot(true);
                 self.publish_policy(true);
-                self.start_domain()?;
+                if !self.try_hot_swap_media() {
+                    self.start_domain()?;
+                }
                 self.record_recent();
                 self.persist_status();
                 Ok(self.snapshot(false))
@@ -2515,6 +3590,7 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "pause" => {
+                self.preloader.clear();
                 self.policy.set(PAUSED, true);
                 self.publish_policy(true);
                 self.state = if self.media.is_some() {
@@ -2556,6 +3632,8 @@ impl Controller {
             }
             "stop" | "restore" => {
                 self.suspended_restore = false;
+                self.hibernated = false;
+                self.hibernate_due_at = None;
                 self.clear_resource_restore();
                 self.needs_rebuild = false;
                 self.rebuild_at = None;
@@ -2564,6 +3642,8 @@ impl Controller {
                 self.rotations.clear();
                 self.shutdown = true;
                 self.policy.set(STOPPING, true);
+                self.taskbar_hud.restore();
+                self.widgets.restore();
                 self.stop_domain();
                 self.state = "stopped".into();
                 let mut value = self.snapshot(false);
@@ -2577,24 +3657,57 @@ impl Controller {
                 Ok(value)
             }
             "start" | "autostart" => {
+                self.hibernated = false;
+                self.hibernate_due_at = None;
+                self.boot_boost_until = Some(Instant::now() + Duration::from_secs(8));
                 let candidate = match restored {
                     Some(config) => config.clone(),
-                    None => Config::parse(&fileio::read_json(
-                        &self.directory.join("config.json"),
-                        fileio::MESSAGE_LIMIT,
-                    )?)?,
+                    None => {
+                        let cfg_path = self.directory.join("config.json");
+                        if cfg_path.is_file() {
+                            Config::parse(&fileio::read_json(&cfg_path, fileio::MESSAGE_LIMIT)?)?
+                        } else {
+                            Config::default()
+                        }
+                    }
                 };
-                if command.verb == "autostart" && !candidate.active {
+                if command.verb == "autostart"
+                    && !candidate.active
+                    && !self.taskbar_settings.enabled
+                    && !self.start_menu_settings.enabled
+                    && !self.radial_settings.enabled
+                    && !self.taskbar_hud_settings.enabled
+                    && !self.widgets_settings.any_active()
+                {
                     self.config = candidate;
                     self.state = "stopped".into();
                     self.shutdown = true;
+                    return Ok(self.snapshot(false));
+                }
+                self.config = candidate;
+                if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif" | "image") {
+                    self.state = "desktop-tools".into();
+                    self.attach_tray();
+                    self.sync_hotkeys();
+                    if self.taskbar_settings.enabled {
+                        self.sync_taskbar();
+                    }
+                    if self.start_menu_settings.enabled {
+                        self.sync_start_menu();
+                    }
+                    if self.taskbar_hud_settings.enabled {
+                        self.sync_taskbar_hud(true);
+                    }
+                    if self.widgets_settings.any_active() {
+                        self.sync_widgets(true);
+                    }
+                    self.persist_status();
                     return Ok(self.snapshot(false));
                 }
                 self.clear_resource_restore();
                 self.needs_rebuild = false;
                 self.rebuild_at = None;
                 self.recovery_attempts = 0;
-                self.config = candidate;
                 let topology = inspect_topology(true);
                 if self.heal_current_config(&topology.outputs) {
                     self.persist_config();
@@ -2607,6 +3720,194 @@ impl Controller {
                 self.start_domain_with_options(Some(topology), false)?;
                 self.record_recent();
                 self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "taskbar-config" => {
+                let next = TaskbarSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("taskbar.json"), &next.json());
+                self.taskbar_settings = next;
+                self.taskbar.apply(&self.taskbar_settings);
+                self.taskbar_last_eval = Some(Instant::now());
+                self.taskbar_dirty = false;
+                self.taskbar_dirty_at = None;
+                let tb_sig = self.taskbar.status_signature();
+                self.taskbar_status_sig = tb_sig;
+                self.taskbar_recheck_until = if self.taskbar_status_sig.2 == 0 {
+                    Some(Instant::now() + Duration::from_secs(20))
+                } else {
+                    None
+                };
+                self.attach_tray();
+                if self.taskbar_hud_settings.enabled {
+                    self.sync_taskbar_hud(false);
+                }
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "taskbar-restore" => {
+                self.taskbar_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("taskbar.json"),
+                    &self.taskbar_settings.json(),
+                );
+                self.taskbar.restore_live();
+                self.taskbar_dirty = false;
+                self.taskbar_dirty_at = None;
+                self.taskbar_recheck_until = None;
+                self.taskbar_status_sig = self.taskbar.status_signature();
+                if self.taskbar_hud_settings.enabled {
+                    self.sync_taskbar_hud(false);
+                }
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "taskbar-hud-config" => {
+                let next = TaskbarHudSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("taskbar-hud.json"), &next.json());
+                self.taskbar_hud_settings = next;
+                self.sync_taskbar_hud(true);
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "taskbar-hud-restore" => {
+                self.taskbar_hud_settings = TaskbarHudSettings {
+                    enabled: false,
+                    ..TaskbarHudSettings::default()
+                };
+                let _ = fileio::write_json(
+                    &self.directory.join("taskbar-hud.json"),
+                    &self.taskbar_hud_settings.json(),
+                );
+                self.taskbar_hud.restore();
+                self.taskbar_hud_dirty = false;
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "widgets-config" => {
+                let next = WidgetsSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("widgets.json"), &next.json());
+                self.widgets_settings = next;
+                self.sync_widgets(true);
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "widgets-restore" => {
+                self.widgets_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("widgets.json"),
+                    &self.widgets_settings.json(),
+                );
+                self.widgets.restore();
+                self.widgets_dirty = false;
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "widgets-capture" => {
+                let dir = command
+                    .payload
+                    .str_field("dir")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.directory.join("widget-captures"));
+                let fps = self.current_wallpaper_fps();
+                let poster = self.active_poster_path();
+                let report = self.widgets.capture_all_widgets(
+                    &dir,
+                    &mut self.telemetry,
+                    fps,
+                    &self.state,
+                    &poster,
+                )?;
+                Ok(report)
+            }
+            "start-menu-config" => {
+                let next = StartMenuSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("start-menu.json"), &next.json());
+                self.start_menu_settings = next;
+                self.start_menu.apply(&self.start_menu_settings);
+                self.start_menu_last_eval = Some(Instant::now());
+                self.start_menu_dirty = false;
+                let sm_sig = self.start_menu.status_signature();
+                self.start_menu_status_sig = sm_sig;
+                self.start_menu_recheck_until = if self.start_menu_status_sig.2 == 0 {
+                    Some(Instant::now() + Duration::from_secs(15))
+                } else {
+                    None
+                };
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "start-menu-restore" => {
+                self.start_menu_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("start-menu.json"),
+                    &self.start_menu_settings.json(),
+                );
+                self.start_menu.restore_live();
+                self.start_menu_dirty = false;
+                self.start_menu_recheck_until = None;
+                self.start_menu_status_sig = self.start_menu.status_signature();
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "radial-config" => {
+                let next = RadialSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("radial-wheel.json"), &next.json());
+                self.radial_settings = next;
+                self.radial.apply_settings(&self.radial_settings);
+                self.sync_hotkeys();
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "radial-open" => {
+                self.attach_tray();
+                self.sync_hotkeys();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.radial.open_at_cursor();
+                Ok(self.snapshot(false))
+            }
+            "radial-close" => {
+                self.radial.begin_close();
+                Ok(self.snapshot(false))
+            }
+            "radial-toggle" => {
+                self.attach_tray();
+                self.sync_hotkeys();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.radial.toggle_at_cursor();
+                Ok(self.snapshot(false))
+            }
+            "radial-capture" => {
+                let capturing = command
+                    .payload
+                    .get("capturing")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                self.radial_capturing = capturing;
+                self.sync_hotkeys();
                 Ok(self.snapshot(false))
             }
             "hotkey" => {
@@ -2632,6 +3933,7 @@ impl Controller {
 
     fn execute_selection(&mut self, command: &Command, _restore: bool) -> Result<()> {
         let previous_poster = self.config.poster.clone();
+        let previous_config = self.config.clone();
         let mut candidate = Config::default();
         candidate.kind = match command.verb.as_str() {
             "set-video" => "video".into(),
@@ -2679,8 +3981,27 @@ impl Controller {
             imaging::validate_image(&absolute)?;
             candidate.poster = candidate.path.clone();
         }
+        let can_hot_swap = self.media.is_some()
+            && candidate.monitor_mode == previous_config.monitor_mode
+            && candidate.output == previous_config.output;
+        if can_hot_swap {
+            candidate.active = true;
+            self.config = candidate.clone();
+            if self.try_hot_swap_media() {
+                self.persist_config();
+                self.sync_hotkeys();
+                self.record_manual_auto_switch_slot();
+                self.retire_previous_poster(&previous_poster);
+                self.record_recent();
+                self.persist_status();
+                return Ok(());
+            }
+            self.config = previous_config;
+        }
         self.stop_domain();
         self.clear_resource_restore();
+        self.hibernated = false;
+        self.hibernate_due_at = None;
         self.needs_rebuild = false;
         self.rebuild_at = None;
         self.recovery_attempts = 0;
@@ -2772,39 +4093,56 @@ impl Controller {
                     },
                 );
             } else {
-                let playlist_id = self
+                let direction = if command.verb == "next" { 1 } else { -1 };
+                if let Some(playlist_id) = self
                     .rotations
                     .get(&assignment.monitor)
                     .map(|rotation| rotation.playlist.id.clone())
-                    .ok_or_else(|| Error::new("No playlist on this output"))?;
-                let playlist = lists
-                    .iter()
-                    .find(|playlist| playlist.id == playlist_id)
-                    .cloned()
-                    .ok_or_else(|| Error::new("Playlist was deleted; apply another wallpaper"))?;
-                let direction = if command.verb == "next" { 1 } else { -1 };
-                let mut chosen = None;
                 {
-                    let rotation = self.rotations.get_mut(&assignment.monitor).unwrap();
-                    if playlist.json().dump() != rotation.playlist.json().dump() {
-                        rotation.playlist = playlist.clone();
-                        let mut cursor = PlaylistCursor::default();
-                        cursor.reset(&playlist, assignment.playlist_index, &mut self.rng);
-                        rotation.cursor = cursor;
+                    let playlist = lists
+                        .iter()
+                        .find(|playlist| playlist.id == playlist_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            Error::new("Playlist was deleted; apply another wallpaper")
+                        })?;
+                    let mut chosen = None;
+                    {
+                        let rotation = self.rotations.get_mut(&assignment.monitor).unwrap();
+                        if playlist.json().dump() != rotation.playlist.json().dump() {
+                            rotation.playlist = playlist.clone();
+                            let mut cursor = PlaylistCursor::default();
+                            cursor.reset(&playlist, assignment.playlist_index, &mut self.rng);
+                            rotation.cursor = cursor;
+                        }
+                        if let Some(index) = rotation.cursor.move_(&playlist, direction) {
+                            rotation.eligible = false;
+                            rotation.due = None;
+                            chosen = Some(index);
+                        } else {
+                            rotation.playlist.seconds = 0;
+                            rotation.due = None;
+                        }
                     }
-                    if let Some(index) = rotation.cursor.move_(&playlist, direction) {
-                        rotation.eligible = false;
-                        rotation.due = None;
-                        chosen = Some(index);
-                    } else {
-                        rotation.playlist.seconds = 0;
-                        rotation.due = None;
-                    }
+                    let Some(index) = chosen else {
+                        continue;
+                    };
+                    self.select_playlist_item(assignment, &playlist, index)?;
+                } else {
+                    let library = Self::library_media_entries();
+                    let (next_path, next_poster) =
+                        Self::cycle_library_items(&library, &assignment.path, direction)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    "No playlist or additional library wallpaper on this output",
+                                )
+                            })?;
+                    assignment.path = next_path;
+                    assignment.poster = next_poster;
+                    assignment.playlist.clear();
+                    assignment.playlist_index = 0;
+                    *assignment = self.validate_assignment(assignment.clone())?;
                 }
-                let Some(index) = chosen else {
-                    continue;
-                };
-                self.select_playlist_item(assignment, &playlist, index)?;
             }
         }
         playlists::save_playlists(&lists)?;
@@ -3182,17 +4520,19 @@ impl Controller {
             value.set("qos_transitions", t);
         }
         let mut attribution = Json::object();
-        if let Some(video) = value.get("video") {
-            for key in [
-                "gpu_memory",
-                "retained_distinct_frames",
-                "surface_budget",
-                "producer_count",
-                "adapter_domain_count",
-                "format",
-            ] {
-                if let Some(item) = video.get(key) {
-                    attribution.set(key, item.clone());
+        if self.media.is_some() {
+            if let Some(video) = value.get("video") {
+                for key in [
+                    "gpu_memory",
+                    "retained_distinct_frames",
+                    "surface_budget",
+                    "producer_count",
+                    "adapter_domain_count",
+                    "format",
+                ] {
+                    if let Some(item) = video.get(key) {
+                        attribution.set(key, item.clone());
+                    }
                 }
             }
         }
@@ -3225,7 +4565,54 @@ impl Controller {
             "limitations",
             "guarded beta: detected raised Progman or classic WorkerW, at most two unambiguous SDR outputs, <=4K pixel budget each, independent saved assignments; no cross-adapter surface sharing; physical multi-monitor qualification remains a release gate",
         );
+        value.set("hibernated", self.hibernated);
+        value.set("hibernated_count", self.hibernated_count as f64);
         value.set("notifications_sent", f64::from(self.notifications_sent));
+        value.set("taskbar", self.taskbar.status_json());
+        value.set("taskbar_hud", self.taskbar_hud.status_json());
+        value.set("widgets", self.widgets.status_json());
+        value.set("start_menu", self.start_menu.status_json());
+        value.set("radial", self.radial.status_json());
+        let mut adaptive = Json::object();
+        adaptive
+            .set("tier", self.adaptive_tier.as_str())
+            .set("tier_verified", self.adaptive_tier_verified)
+            .set(
+                "mode",
+                AdaptiveMode::parse(&self.config.settings.behavior.adaptive_mode).as_str(),
+            )
+            .set(
+                "governor_level",
+                f64::from(self.adaptive_governor.level()),
+            )
+            .set("last_cpu_pct", f64::from(self.adaptive_governor.last_cpu_pct()))
+            .set(
+                "render_scale_pct",
+                f64::from(self.adaptive_profile.render_scale_pct),
+            )
+            .set(
+                "max_swapchain_width",
+                f64::from(self.adaptive_profile.max_swapchain_size.0),
+            )
+            .set(
+                "max_swapchain_height",
+                f64::from(self.adaptive_profile.max_swapchain_size.1),
+            )
+            .set(
+                "adaptive_fps_cap",
+                f64::from(self.adaptive_profile.adaptive_fps_cap),
+            )
+            .set("allow_crossfade", self.adaptive_profile.allow_crossfade)
+            .set(
+                "partial_occlusion_pct",
+                f64::from(self.adaptive_profile.partial_occlusion_pct),
+            )
+            .set(
+                "hud_min_refresh_ms",
+                f64::from(self.adaptive_profile.hud_min_refresh_ms),
+            )
+            .set("media_eco_qos", self.adaptive_profile.media_eco_qos);
+        value.set("adaptive", adaptive);
         if self.state == "video" && startup_trace().presented() {
             if let Some(startup) = value.get_mut("startup") {
                 if let Some(object) = startup.as_object_mut() {
@@ -3259,6 +4646,36 @@ impl Controller {
                 count += 1;
             }
             self.drain_inbox();
+            if self.radial.service() {
+                let _ = self.open_ui();
+            }
+            if self.taskbar_dirty
+                || self.taskbar_dirty_at.is_some_and(|at| Instant::now() >= at)
+            {
+                self.taskbar_dirty_at = None;
+                self.sync_taskbar();
+            }
+            if self.start_menu_dirty {
+                self.sync_start_menu();
+            }
+            let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
+            let effective_hud = self.effective_hud_settings();
+            let hud_due = self
+                .taskbar_hud
+                .next_deadline(&effective_hud, session_blocked)
+                .is_some_and(|at| Instant::now() >= at);
+            if hud_due {
+                self.sync_taskbar_hud(true);
+            } else if self.taskbar_hud_dirty {
+                self.sync_taskbar_hud(false);
+            }
+            let widgets_due = self
+                .widgets
+                .next_deadline(&self.widgets_settings, session_blocked)
+                .is_some_and(|at| Instant::now() >= at);
+            if widgets_due || self.widgets_dirty {
+                self.sync_widgets(false);
+            }
             self.reconcile_transient();
             self.check_terminate_gates();
             if self.needs_rebuild && self.rebuild_at.is_some_and(|at| Instant::now() >= at) {
@@ -3275,8 +4692,13 @@ impl Controller {
                     }
                 }
             }
-            if self.visibility_dirty {
+            if self.visibility_dirty
+                || self
+                    .visibility_dirty_at
+                    .is_some_and(|at| Instant::now() >= at)
+            {
                 self.visibility_dirty = false;
+                self.visibility_dirty_at = None;
                 self.publish_policy(false);
             }
             if self.gate_dirty {
@@ -3284,9 +4706,11 @@ impl Controller {
                 self.publish_policy(false);
             }
             self.service_coverage();
+            self.service_hibernation();
             self.service_rotations();
             self.service_auto_switch(AutoSwitchTrigger::Periodic);
             self.service_update_check();
+            self.service_adaptive_governor();
             if self
                 .run_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -3299,30 +4723,41 @@ impl Controller {
             if self.shutdown && !pipe.writing() {
                 break;
             }
-            let mut waits = Vec::new();
-            waits.push(pipe.event());
-            if let Some(shell) = &self.shell_process {
-                waits.push(shell.get());
-            }
+            let mut waits = [HANDLE::default(); 3];
+            let mut wait_count = 0usize;
+            waits[wait_count] = pipe.event();
+            wait_count += 1;
+            let shell_index = if let Some(shell) = &self.shell_process {
+                let idx = wait_count;
+                waits[wait_count] = shell.get();
+                wait_count += 1;
+                Some(idx)
+            } else {
+                None
+            };
             let memory_char = if self.kernel_memory_low || self.memory_low_active {
                 self.memory_high.as_ref()
             } else {
                 self.memory_low.as_ref()
             };
-            if self.memory_query_ok {
+            let memory_index = if self.memory_query_ok {
                 if let Some(memory_char) = memory_char {
-                    waits.push(memory_char.get());
+                    let idx = wait_count;
+                    waits[wait_count] = memory_char.get();
+                    wait_count += 1;
+                    Some(idx)
+                } else {
+                    None
                 }
-            }
-            let shell_index = self.shell_process.as_ref().map(|_| 1usize);
-            let memory_index = if self.memory_query_ok && memory_char.is_some() {
-                Some(waits.len() - 1)
             } else {
                 None
             };
             let mut deadline: Option<Instant> = None;
             if let Some(run) = self.run_deadline {
                 deadline = Some(deadline.map_or(run, |value| value.min(run)));
+            }
+            if let Some(hib_at) = self.hibernate_due_at {
+                deadline = Some(deadline.map_or(hib_at, |value| value.min(hib_at)));
             }
             if let Some(pipe_deadline) = pipe.deadline() {
                 deadline = Some(deadline.map_or(pipe_deadline, |value| value.min(pipe_deadline)));
@@ -3341,6 +4776,102 @@ impl Controller {
             }
             if let Some(soft_at) = self.soft_memory_recheck_at {
                 deadline = Some(deadline.map_or(soft_at, |value| value.min(soft_at)));
+            }
+            if let Some(radial_due) = self.radial.next_frame_deadline() {
+                deadline = Some(deadline.map_or(radial_due, |value| value.min(radial_due)));
+            }
+            if let Some(vis_at) = self.visibility_dirty_at {
+                deadline = Some(deadline.map_or(vis_at, |value| value.min(vis_at)));
+            }
+            let tap_fast_ms = if self.boot_boost_until.is_some() {
+                20
+            } else {
+                50
+            };
+            if self.taskbar_settings.enabled {
+                let circuit_paused = self.taskbar_recreate_times.len() >= 2
+                    && self.taskbar_dirty_at.is_some_and(|at| Instant::now() < at);
+                if let Some(tb_at) = self.taskbar_dirty_at {
+                    deadline = Some(deadline.map_or(tb_at, |value| value.min(tb_at)));
+                }
+                let sig = self.taskbar.status_signature();
+                let tap = sig.1;
+                let fills = sig.2;
+                if !circuit_paused && sig != self.taskbar_status_sig {
+                    self.taskbar_dirty = true;
+                } else if !circuit_paused
+                    && (tap == TapStatus::Pending
+                        || (tap == TapStatus::Attached
+                            && fills == 0
+                            && self.taskbar_recheck_until.is_some_and(|d| Instant::now() < d)))
+                {
+                    let tap_poll = self
+                        .taskbar_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(tap_fast_ms);
+                    if Instant::now() >= tap_poll {
+                        self.taskbar_dirty = true;
+                    } else {
+                        deadline = Some(deadline.map_or(tap_poll, |value| value.min(tap_poll)));
+                    }
+                } else if !circuit_paused && self.taskbar.is_fullscreen_paused() {
+                    let fs_poll = self
+                        .taskbar_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(250);
+                    if Instant::now() >= fs_poll {
+                        self.taskbar_dirty = true;
+                    } else {
+                        deadline = Some(deadline.map_or(fs_poll, |value| value.min(fs_poll)));
+                    }
+                }
+                if self.taskbar_dirty {
+                    deadline = Some(Instant::now());
+                }
+            }
+            if self.start_menu_settings.enabled {
+                let sm_poll_ms = if self.boot_boost_until.is_some() {
+                    20
+                } else {
+                    80
+                };
+                let sig = self.start_menu.status_signature();
+                let tap = sig.1;
+                let surfaces = sig.2;
+                if sig != self.start_menu_status_sig {
+                    self.start_menu_dirty = true;
+                } else if tap == TapStatus::Pending
+                    || (tap == TapStatus::Attached
+                        && surfaces == 0
+                        && self.start_menu_recheck_until.is_some_and(|d| Instant::now() < d))
+                {
+                    let tap_poll = self
+                        .start_menu_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(sm_poll_ms);
+                    if Instant::now() >= tap_poll {
+                        self.start_menu_dirty = true;
+                    } else {
+                        deadline = Some(deadline.map_or(tap_poll, |value| value.min(tap_poll)));
+                    }
+                }
+                if self.start_menu_dirty {
+                    deadline = Some(Instant::now());
+                }
+            }
+            let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
+            let effective_hud = self.effective_hud_settings();
+            if let Some(hud_due) = self
+                .taskbar_hud
+                .next_deadline(&effective_hud, session_blocked)
+            {
+                deadline = Some(deadline.map_or(hud_due, |value| value.min(hud_due)));
+            }
+            if let Some(wgt_due) = self
+                .widgets
+                .next_deadline(&self.widgets_settings, session_blocked)
+            {
+                deadline = Some(deadline.map_or(wgt_due, |value| value.min(wgt_due)));
             }
             for target in &self.targets {
                 if target.dynamic {
@@ -3372,22 +4903,64 @@ impl Controller {
                     + Duration::from_micros(resource_due.saturating_sub(now_us()).max(0) as u64);
                 deadline = Some(deadline.map_or(due, |value| value.min(due)));
             }
+            if self.governor_sampling_active() {
+                let gov_due = self
+                    .last_gov_sample_at
+                    .map_or_else(Instant::now, |at| at + Duration::from_secs(4));
+                deadline = Some(deadline.map_or(gov_due, |value| value.min(gov_due)));
+            }
             let timeout = deadline
                 .map(|deadline| {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX)
                 })
                 .unwrap_or(u32::MAX);
-            // Controller is a low-frequency control/event thread: stay on EcoQoS
-            // except while an active rebuild/command is running.
-            self.qos.set(if self.needs_rebuild {
+            // Controller stays on EcoQoS when settled, boosting temporarily only during active
+            // rebuilds or early boot/startup initialization until taskbar + wallpaper are live.
+            let taskbar_settled = !self.taskbar_settings.enabled
+                || self.taskbar_status_sig.2 > 0
+                || self.taskbar_recheck_until.is_none();
+            let start_menu_settled = !self.start_menu_settings.enabled
+                || self.start_menu_status_sig.1 != TapStatus::Pending
+                || self.start_menu_recheck_until.is_none();
+            let wallpaper_settled = !self.config.active
+                || !matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+                || (!self.targets.is_empty()
+                    && self
+                        .targets
+                        .iter()
+                        .all(|t| !t.dynamic || t.ready || t.released));
+            let boot_boost_active = if let Some(until) = self.boot_boost_until {
+                if (taskbar_settled && start_menu_settled && wallpaper_settled)
+                    || Instant::now() >= until
+                {
+                    self.boot_boost_until = None;
+                    unsafe {
+                        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+                    }
+                    if self.taskbar_hud_settings.enabled {
+                        self.taskbar_hud_dirty = true;
+                    }
+                    if self.widgets_settings.any_active() {
+                        self.widgets_dirty = true;
+                    }
+                    litewall_win::process::trim_working_set();
+                    self.recompute_adaptive_profile(true);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            self.qos.set(if self.needs_rebuild || boot_boost_active {
                 QosMode::Deadline
             } else {
                 QosMode::Eco
             });
             let result = unsafe {
                 MsgWaitForMultipleObjectsEx(
-                    Some(&waits),
+                    Some(&waits[..wait_count]),
                     timeout,
                     QS_ALLINPUT,
                     windows::Win32::UI::WindowsAndMessaging::MWMO_INPUTAVAILABLE,
@@ -3414,6 +4987,7 @@ impl Controller {
                     pipe.respond(&litewall_core::ipc::bounded_reply(response));
                 }
             } else if Some(index) == shell_index.map(|value| base + value) {
+                self.shell_process = None;
                 self.invalidate_all_coverage();
                 self.policy.set(INVALID_HOST, true);
                 self.publish_policy(false);
@@ -3424,6 +4998,11 @@ impl Controller {
             pipe.expire();
         }
         self.stop_domain();
+        self.taskbar_hud.restore();
+        self.widgets.restore();
+        self.taskbar.restore();
+        self.start_menu.restore();
+        self.radial.destroy();
         self.state = "stopped".into();
         self.persist_status();
         Ok(0)
@@ -3432,6 +5011,7 @@ impl Controller {
     fn drain_inbox(&mut self) {
         let (msgs, events) = {
             let mut q = inbox().lock().unwrap();
+            q.wake_posted = false;
             (
                 q.msgs.drain(..).collect::<Vec<_>>(),
                 q.events.drain(..).collect::<Vec<_>>(),
@@ -3471,6 +5051,57 @@ impl Controller {
                 } else {
                     self.attach_tray();
                 }
+                let now = Instant::now();
+                self.taskbar_recreate_times.push_back(now);
+                while self
+                    .taskbar_recreate_times
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(45))
+                {
+                    self.taskbar_recreate_times.pop_front();
+                }
+                if self.taskbar_settings.enabled {
+                    self.taskbar.reset_tap_retries();
+                    self.taskbar.mark_force_reapply();
+                    self.taskbar_recheck_until = Some(now + Duration::from_secs(15));
+                    if self.taskbar_recreate_times.len() >= 3 {
+                        if self.taskbar_settings.style != "clear" || self.taskbar_settings.floating {
+                            self.taskbar_settings.style = "clear".into();
+                            self.taskbar_settings.floating = false;
+                            let _ = fileio::write_json(
+                                &self.directory.join("taskbar.json"),
+                                &self.taskbar_settings.json(),
+                            );
+                            self.error = "Recovered taskbar to Clear after Explorer restarts.".into();
+                        } else {
+                            self.taskbar_settings.enabled = false;
+                            self.taskbar.restore_live();
+                            self.error =
+                                "Paused taskbar customization after repeated Explorer restarts."
+                                    .into();
+                        }
+                        self.persist_status();
+                        if self.taskbar_settings.enabled {
+                            self.taskbar_dirty_at = Some(now + Duration::from_secs(8));
+                        }
+                    } else if self.taskbar_recreate_times.len() == 2 {
+                        self.taskbar_dirty_at = Some(now + Duration::from_secs(3));
+                    } else {
+                        self.taskbar_dirty = true;
+                    }
+                }
+                if self.start_menu_settings.enabled {
+                    self.start_menu.reset_tap_retries();
+                    self.start_menu.mark_force_reapply();
+                    self.start_menu_recheck_until = Some(now + Duration::from_secs(15));
+                    self.start_menu_dirty = true;
+                }
+                if self.taskbar_hud_settings.enabled {
+                    self.taskbar_hud_dirty = true;
+                }
+                if self.widgets_settings.any_active() {
+                    self.widgets_dirty = true;
+                }
                 self.invalidate_all_coverage();
                 self.request_rebuild("Deskband/Taskbar recreated");
             }
@@ -3505,6 +5136,7 @@ impl Controller {
                     self.recovery_attempts = 0;
                     self.clear_resource_restore();
                     self.last_ready_at = Some(Instant::now());
+                    self.recompute_adaptive_profile(true);
                     self.notify_ui();
                 }
             }
@@ -3546,6 +5178,7 @@ impl Controller {
                 self.visibility_dirty = true;
             }
             QueuedMsg::Coverage => {
+                self.coverage_msg_posted = false;
                 self.service_coverage();
             }
             QueuedMsg::TrayCallback { lparam } => {
@@ -3584,7 +5217,30 @@ impl Controller {
                     self.handle_hotkey_action(action);
                 }
             }
+            QueuedMsg::RadialMouseTrigger => {
+                if !self.radial_capturing && self.radial_settings.enabled {
+                    self.radial.toggle_at_cursor();
+                }
+            }
             QueuedMsg::ThemeChanged => {
+                if self.taskbar_settings.enabled {
+                    self.taskbar.reset_tap_retries();
+                    self.taskbar.mark_force_reapply();
+                    self.taskbar_recheck_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.taskbar_dirty = true;
+                }
+                if self.start_menu_settings.enabled {
+                    self.start_menu.reset_tap_retries();
+                    self.start_menu.mark_force_reapply();
+                    self.start_menu_recheck_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.start_menu_dirty = true;
+                }
+                if self.taskbar_hud_settings.enabled {
+                    self.taskbar_hud_dirty = true;
+                }
+                if self.widgets_settings.any_active() {
+                    self.widgets_dirty = true;
+                }
                 self.service_auto_switch(AutoSwitchTrigger::SystemEvent);
             }
             QueuedMsg::Power(pwr) => match pwr {
@@ -3593,10 +5249,27 @@ impl Controller {
                     let is_media = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
                     self.suspended_restore |= active && self.config.active && is_media;
                     self.policy.set(SUSPENDING, true);
+                    self.taskbar_hud.restore();
+                    self.widgets.restore();
                     self.publish_policy(false);
                 }
                 QueuedPower::Resume => {
                     self.policy.set(SUSPENDING, false);
+                    if self.taskbar_settings.enabled {
+                        self.taskbar.mark_force_reapply();
+                        self.taskbar_dirty = true;
+                    }
+                    if self.start_menu_settings.enabled {
+                        self.start_menu.mark_force_reapply();
+                        self.start_menu_dirty = true;
+                    }
+                    if self.taskbar_hud_settings.enabled {
+                        self.taskbar_hud_dirty = true;
+                    }
+                    if self.widgets_settings.any_active() {
+                        self.widgets.invalidate_hardware_caches();
+                        self.widgets_dirty = true;
+                    }
                     self.session_snapshot(true);
                     self.publish_policy(false);
                     if let Some(media) = &self.media {
@@ -3610,11 +5283,30 @@ impl Controller {
                     if guid == GUID_CONSOLE_DISPLAY_STATE {
                         self.policy.set(policy::DISPLAY_OFF, value == 0);
                         display_restored = value != 0;
+                        if value == 0 {
+                            self.taskbar_hud.restore();
+                            self.widgets.restore();
+                        } else {
+                            if self.taskbar_hud_settings.enabled {
+                                self.taskbar_hud_dirty = true;
+                            }
+                            if self.widgets_settings.any_active() {
+                                self.widgets_dirty = true;
+                            }
+                        }
                     } else if guid == GUID_POWER_SAVING_STATUS {
                         self.saver_active = value != 0;
                         self.energy_saver_active = self.saver_active;
+                        if self.widgets_settings.any_active() {
+                            self.widgets.invalidate_hardware_caches();
+                            self.widgets_dirty = true;
+                        }
                     } else if guid == GUID_ACDC_POWER_SOURCE {
                         self.ac_dc = value as u8;
+                        if self.widgets_settings.any_active() {
+                            self.widgets.invalidate_hardware_caches();
+                            self.widgets_dirty = true;
+                        }
                     }
                     self.resource_snapshot(true);
                     self.power_policy();
@@ -3629,8 +5321,35 @@ impl Controller {
                 }
             },
             QueuedMsg::WtsSessionChange => {
+                self.session_snapshot(true);
+                if !self.policy.has(LOCKED) {
+                    self.boot_boost_until = Some(Instant::now() + Duration::from_secs(3));
+                    unsafe {
+                        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+                    }
+                }
+                self.recompute_adaptive_profile(true);
+                if self.taskbar_settings.enabled {
+                    self.taskbar.reset_tap_retries();
+                    self.taskbar.mark_force_reapply();
+                    self.taskbar_recheck_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.taskbar_dirty = true;
+                }
+                if self.start_menu_settings.enabled {
+                    self.start_menu.reset_tap_retries();
+                    self.start_menu.mark_force_reapply();
+                    self.start_menu_recheck_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.start_menu_dirty = true;
+                }
                 self.invalidate_all_coverage();
                 self.session_snapshot(true);
+                if self.taskbar_hud_settings.enabled {
+                    self.taskbar_hud_dirty = true;
+                }
+                if self.widgets_settings.any_active() {
+                    self.widgets.invalidate_hardware_caches();
+                    self.widgets_dirty = true;
+                }
                 self.publish_policy(false);
                 if let Some(media) = &self.media {
                     media.presentation_changed();
@@ -3638,12 +5357,50 @@ impl Controller {
                 self.ensure_hosts_attached();
             }
             QueuedMsg::DisplayChange => {
+                if self.taskbar_settings.enabled {
+                    self.taskbar.reset_tap_retries();
+                    self.taskbar.mark_force_reapply();
+                    self.taskbar_recheck_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.taskbar_dirty = true;
+                }
+                if self.start_menu_settings.enabled {
+                    self.start_menu.reset_tap_retries();
+                    self.start_menu.mark_force_reapply();
+                    self.start_menu_recheck_until = Some(Instant::now() + Duration::from_secs(15));
+                    self.start_menu_dirty = true;
+                }
+                if self.radial_settings.enabled && self.radial_settings.floating_button {
+                    self.radial.apply_settings(&self.radial_settings);
+                }
+                if self.taskbar_hud_settings.enabled {
+                    self.taskbar_hud_dirty = true;
+                }
+                if self.widgets_settings.any_active() {
+                    self.widgets.invalidate_hardware_caches();
+                    self.widgets_dirty = true;
+                }
                 self.request_rebuild("display topology changed");
             }
             QueuedMsg::DeviceChange { event_type } => {
                 // Filter out non-display USB/storage device storms (0x0007 = DBT_DEVNODES_CHANGED).
+                if event_type == 0x0007 && self.widgets_settings.any_active() {
+                    self.widgets.invalidate_hardware_caches();
+                    self.widgets_dirty = true;
+                }
                 if event_type == 0x0007 && self.display_topology_changed() {
+                    if self.taskbar_settings.enabled {
+                        self.taskbar.mark_force_reapply();
+                        self.taskbar_dirty = true;
+                    }
+                    if self.taskbar_hud_settings.enabled {
+                        self.taskbar_hud_dirty = true;
+                    }
                     self.request_rebuild("display topology changed");
+                }
+            }
+            QueuedMsg::WidgetsEvent => {
+                if self.widgets_settings.any_active() {
+                    self.widgets_dirty = true;
                 }
             }
             QueuedMsg::UpdateCheckDone { info } => {
@@ -3653,7 +5410,8 @@ impl Controller {
                     let mut st = litewall_win::updates::load_state();
                     if st.last_notified_version != update.version && self.tray.registered() {
                         let short = litewall_core::updates::short_version(&update.version);
-                        self.tray.notify_update(&short, &update.notes);
+                        self.tray
+                            .notify_update(&short, &update.notes, &update.details);
                         st.last_notified_version = update.version.clone();
                         litewall_win::updates::save_state(&st);
                     }
@@ -3691,7 +5449,17 @@ impl Controller {
                 let _ = self.execute_inner(command, None);
             }
             x if x == TrayAction::Next as u32 || x == TrayAction::Previous as u32 => {
-                if let Some(monitor) = self.rotations.keys().next().cloned() {
+                let target_monitor = self.rotations.keys().next().cloned().or_else(|| {
+                    self.config.active.then(|| {
+                        self.targets
+                            .iter()
+                            .find(|t| t.dynamic && t.mapping.primary)
+                            .or_else(|| self.targets.iter().find(|t| t.dynamic))
+                            .map(|t| t.mapping.monitor.clone())
+                            .unwrap_or_default()
+                    })
+                });
+                if let Some(monitor) = target_monitor {
                     let mut command = Command::default();
                     command.verb = if x == TrayAction::Next as u32 {
                         "next".into()
@@ -3709,6 +5477,25 @@ impl Controller {
             }
             x if x == TrayAction::OpenUpdate as u32 => {
                 self.open_update_url();
+            }
+            x if x == TrayAction::OpenWheel as u32 => {
+                self.radial.open_at_cursor();
+            }
+            x if x == TrayAction::ToggleTaskbar as u32 => {
+                self.taskbar_settings.enabled = !self.taskbar_settings.enabled;
+                let _ = fileio::write_json(
+                    &self.directory.join("taskbar.json"),
+                    &self.taskbar_settings.json(),
+                );
+                if self.taskbar_settings.enabled {
+                    self.sync_taskbar();
+                } else {
+                    self.taskbar.restore_live();
+                }
+                if self.taskbar_hud_settings.enabled {
+                    self.sync_taskbar_hud(false);
+                }
+                self.notify_ui();
             }
             _ => {}
         }
@@ -3773,6 +5560,12 @@ impl Drop for Controller {
             box_q.events.clear();
         }
         self.hotkeys.unregister();
+        self.mouse_trigger.unregister();
+        self.taskbar_hud.restore();
+        self.widgets.restore();
+        self.taskbar.restore();
+        self.start_menu.restore();
+        self.radial.destroy();
         self.tray.remove();
         self.policy.set(STOPPING, true);
         self.stop_domain();
@@ -3830,13 +5623,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         Some(QueuedMsg::TrayCallback { lparam: l.0 })
     } else if message == WM_COMMAND {
         let id = (w.0 as u32) & 0xFFFF;
-        if (TrayAction::Open as u32..=TrayAction::OpenUpdate as u32).contains(&id) {
+        if (TrayAction::Open as u32..=TrayAction::ToggleTaskbar as u32).contains(&id) {
             Some(QueuedMsg::TrayCommand { id })
         } else {
             None
         }
     } else if message == WM_HOTKEY_MSG {
         Some(QueuedMsg::Hotkey { id: w.0 as i32 })
+    } else if message == WM_RADIAL_MOUSE_TRIGGER {
+        Some(QueuedMsg::RadialMouseTrigger)
     } else if message == 0x001E {
         // WM_TIMECHANGE: re-evaluate schedule slot immediately on clock/timezone changes.
         Some(QueuedMsg::ThemeChanged)
@@ -3852,6 +5647,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 }
                 let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                 text.eq_ignore_ascii_case("ImmersiveColorSet")
+                    || text.eq_ignore_ascii_case("WindowsThemeElement")
             }
         } else {
             false
@@ -3886,6 +5682,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         Some(QueuedMsg::DeviceChange {
             event_type: w.0 as u32,
         })
+    } else if message == WIDGETS_EVENT_MESSAGE {
+        Some(QueuedMsg::WidgetsEvent)
     } else if message == WM_QUERYENDSESSION || message == WM_ENDSESSION || message == WM_CLOSE {
         SHUTDOWN_SIGNALED.store(true, Ordering::Release);
         Some(QueuedMsg::Shutdown)
@@ -3919,6 +5717,11 @@ unsafe extern "system" fn event_proc(
     if SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
         return;
     }
+    if hwnd.0.is_null()
+        || (event >= 0x8000 && (child != 0 || (object != 0 && !(event == 0x8004 && object == -4))))
+    {
+        return;
+    }
     let wake_hwnd = {
         let mut q = inbox().lock().unwrap();
         if q.hwnd == 0 {
@@ -3932,9 +5735,25 @@ unsafe extern "system" fn event_proc(
                 child,
             });
         }
+        if q.wake_posted {
+            return;
+        }
+        q.wake_posted = true;
         q.hwnd
     };
     let _ = unsafe { PostMessageW(Some(HWND(wake_hwnd as *mut _)), INBOX_WAKE_MESSAGE, WPARAM(0), LPARAM(0)) };
+}
+
+fn is_control_ui_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) };
+    if len <= 0 {
+        return false;
+    }
+    strings::to_utf8_lossy(&class[..len as usize]) == CONTROL_CLASS
 }
 
 impl Controller {
@@ -3942,14 +5761,77 @@ impl Controller {
         if self.shutdown {
             return;
         }
-        if event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
-            || (object == 0
-                && (hwnd == self.foreground || hwnd == unsafe { GetForegroundWindow() }))
+        let own_ui_hwnd = is_control_ui_window(hwnd);
+        if self.taskbar_settings.enabled
+            && !(own_ui_hwnd
+                && matches!(
+                    event,
+                    litewall_win::event_hooks::EVENT_OBJECT_LOCATIONCHANGE
+                        | litewall_win::event_hooks::EVENT_OBJECT_STATECHANGE
+                        | litewall_win::event_hooks::EVENT_OBJECT_REORDER
+                ))
+            && (matches!(
+                event,
+                litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MOVESIZEEND
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZESTART
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
+                    | litewall_win::event_hooks::EVENT_OBJECT_DESTROY
+            ) || (object == 0
+                && (matches!(
+                    event,
+                    litewall_win::event_hooks::EVENT_OBJECT_LOCATIONCHANGE
+                        | litewall_win::event_hooks::EVENT_OBJECT_SHOW
+                        | litewall_win::event_hooks::EVENT_OBJECT_HIDE
+                        | litewall_win::event_hooks::EVENT_OBJECT_CLOAKED
+                        | litewall_win::event_hooks::EVENT_OBJECT_UNCLOAKED
+                ) || (self.taskbar_settings.maximized_style != "same"
+                    && matches!(
+                        event,
+                        litewall_win::event_hooks::EVENT_OBJECT_STATECHANGE
+                            | litewall_win::event_hooks::EVENT_OBJECT_REORDER
+                    )))))
         {
+            self.taskbar_dirty_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(80));
+        }
+        if self.start_menu_settings.enabled
+            && event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+        {
+            self.start_menu_dirty = true;
+        }
+        if self.taskbar_hud_settings.enabled
+            && matches!(
+                event,
+                litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
+                    | litewall_win::event_hooks::EVENT_OBJECT_DESTROY
+                    | litewall_win::event_hooks::EVENT_OBJECT_HIDE
+                    | litewall_win::event_hooks::EVENT_OBJECT_CLOAKED
+            )
+        {
+            self.taskbar_hud_dirty = true;
+        }
+        if self.widgets_settings.any_active()
+            && !own_ui_hwnd
+            && matches!(
+                event,
+                litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
+                    | litewall_win::event_hooks::EVENT_OBJECT_DESTROY
+            )
+        {
+            self.widgets_dirty = true;
+        }
+        if event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND {
             self.visibility_dirty = true;
-            let _ = unsafe {
-                PostMessageW(Some(self.window), VISIBILITY_MESSAGE, WPARAM(0), LPARAM(0))
-            };
+            self.visibility_dirty_at = None;
+        } else if !own_ui_hwnd
+            && object == 0
+            && (hwnd == self.foreground || hwnd == unsafe { GetForegroundWindow() })
+        {
+            self.visibility_dirty_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(60));
         }
         if event == litewall_win::event_hooks::EVENT_OBJECT_DESTROY
             && (hwnd == self.topology.progman
@@ -3969,8 +5851,14 @@ impl Controller {
             self.ensure_hosts_attached();
         }
         let mut wake = false;
+        let global = self.global_mask();
         for index in 0..self.targets.len() {
             if !self.targets[index].dynamic {
+                continue;
+            }
+            if !self.targets[index].certificate.positive
+                && (global | self.targets[index].local_mask) != 0
+            {
                 continue;
             }
             let host = self.targets[index].host.window();
@@ -3997,7 +5885,8 @@ impl Controller {
                 litewall_core::coverage::EventAction::Ignore => {}
             }
         }
-        if wake {
+        if wake && !self.coverage_msg_posted {
+            self.coverage_msg_posted = true;
             let _ =
                 unsafe { PostMessageW(Some(self.window), COVERAGE_MESSAGE, WPARAM(0), LPARAM(0)) };
         }
@@ -4194,5 +6083,180 @@ mod tests {
             Controller::auto_switch_slot_name(&behavior, true, 10),
             "night"
         );
+    }
+
+    #[test]
+    fn hibernation_respects_keep_for_fullscreen_and_covered() {
+        let mut cfg = super::Config::default();
+        cfg.settings.behavior.fullscreen = "pause".into();
+        cfg.settings.behavior.covered = "pause".into();
+        assert!(Controller::config_fullscreen_pauses(&cfg));
+        assert!(Controller::config_covered_pauses(&cfg));
+
+        cfg.settings.behavior.fullscreen = "keep".into();
+        cfg.settings.behavior.covered = "keep".into();
+        assert!(!Controller::config_fullscreen_pauses(&cfg));
+        assert!(!Controller::config_covered_pauses(&cfg));
+
+        let mut a_keep = super::OutputAssignment::default();
+        a_keep.settings.behavior.fullscreen = "keep".into();
+        a_keep.settings.behavior.covered = "keep".into();
+        let mut a_pause = super::OutputAssignment::default();
+        a_pause.settings.behavior.fullscreen = "pause".into();
+        a_pause.settings.behavior.covered = "pause".into();
+
+        // Assignments override root settings: any "keep" prevents pausing/hibernating all outputs.
+        cfg.settings.behavior.fullscreen = "pause".into();
+        cfg.settings.behavior.covered = "pause".into();
+        cfg.assignments = vec![a_keep, a_pause.clone()];
+        assert!(!Controller::config_fullscreen_pauses(&cfg));
+        assert!(!Controller::config_covered_pauses(&cfg));
+
+        cfg.assignments = vec![a_pause];
+        assert!(Controller::config_fullscreen_pauses(&cfg));
+        assert!(Controller::config_covered_pauses(&cfg));
+    }
+
+    #[test]
+    fn host_fallback_reason_reports_unready_output_mapping_distinctly() {
+        assert_eq!(
+            Controller::host_fallback_reason(true, true, "detected Explorer host structure"),
+            "display output mapping is not ready yet"
+        );
+        assert_eq!(
+            Controller::host_fallback_reason(false, false, ""),
+            "desktop host structure is not ready or unsupported"
+        );
+        assert_eq!(
+            Controller::host_fallback_reason(
+                false,
+                false,
+                "desktop icon layer does not cover virtual screen bounds"
+            ),
+            "desktop icon layer does not cover virtual screen bounds"
+        );
+    }
+
+    #[test]
+    fn cycle_library_items_wraps_forward_and_backward() {
+        let entries = vec![
+            ("C:/wall1.mp4".into(), "C:/p1.png".into()),
+            ("C:/wall2.jpg".into(), "C:/wall2.jpg".into()),
+            ("C:/wall3.gif".into(), "C:/wall3.gif".into()),
+        ];
+        assert_eq!(
+            Controller::cycle_library_items(&entries, "c:/WALL1.mp4", 1),
+            Some(("C:/wall2.jpg".into(), "C:/wall2.jpg".into()))
+        );
+        assert_eq!(
+            Controller::cycle_library_items(&entries, "C:/wall3.gif", 1),
+            Some(("C:/wall1.mp4".into(), "C:/p1.png".into()))
+        );
+        assert_eq!(
+            Controller::cycle_library_items(&entries, "C:/wall1.mp4", -1),
+            Some(("C:/wall3.gif".into(), "C:/wall3.gif".into()))
+        );
+        assert_eq!(
+            Controller::cycle_library_items(&entries, "C:/missing.mp4", 1),
+            Some(("C:/wall1.mp4".into(), "C:/p1.png".into()))
+        );
+        assert_eq!(
+            Controller::cycle_library_items(&entries, "C:/missing.mp4", -1),
+            Some(("C:/wall3.gif".into(), "C:/wall3.gif".into()))
+        );
+        assert!(Controller::cycle_library_items(&[], "C:/a.mp4", 1).is_none());
+        assert!(Controller::cycle_library_items(&entries[..1], "C:/wall1.mp4", 1).is_none());
+    }
+
+    #[test]
+    fn collect_preload_neighbors_selects_adjacent_unique_items() {
+        let items = vec![
+            "C:/a.mp4".into(),
+            "C:/b.jpg".into(),
+            "C:/c.gif".into(),
+            "C:/d.png".into(),
+        ];
+        let neighbors = Controller::collect_preload_neighbors(&items, "c:/b.jpg");
+        assert_eq!(
+            neighbors,
+            vec![
+                ("C:/c.gif".into(), "gif".into()),
+                ("C:/a.mp4".into(), "video".into()),
+            ]
+        );
+        // Wrap-around on 2-item list yields only 1 unique neighbor (not self).
+        let two = vec!["C:/x.mp4".into(), "C:/y.png".into()];
+        assert_eq!(
+            Controller::collect_preload_neighbors(&two, "C:/x.mp4"),
+            vec![("C:/y.png".into(), "image".into())]
+        );
+        assert!(Controller::collect_preload_neighbors(&two[..1], "C:/x.mp4").is_empty());
+    }
+
+    #[test]
+    fn effective_hud_refresh_scales_under_adaptive_profile() {
+        let mut settings = super::TaskbarHudSettings::default();
+        settings.refresh_ms = 1000;
+
+        let modern_profile = super::compute_adaptive_profile(
+            super::HardwareTier::Modern,
+            super::AdaptiveMode::Auto,
+            0,
+            false,
+        );
+        assert_eq!(
+            Controller::effective_hud_settings_for(&settings, &modern_profile).refresh_ms,
+            1000
+        );
+
+        let standard_profile = super::compute_adaptive_profile(
+            super::HardwareTier::Standard,
+            super::AdaptiveMode::Auto,
+            0,
+            false,
+        );
+        assert_eq!(
+            Controller::effective_hud_settings_for(&settings, &standard_profile).refresh_ms,
+            3000
+        );
+
+        let legacy_profile = super::compute_adaptive_profile(
+            super::HardwareTier::Legacy,
+            super::AdaptiveMode::Auto,
+            0,
+            false,
+        );
+        assert_eq!(
+            Controller::effective_hud_settings_for(&settings, &legacy_profile).refresh_ms,
+            5000
+        );
+
+        let quality_legacy = super::compute_adaptive_profile(
+            super::HardwareTier::Legacy,
+            super::AdaptiveMode::Quality,
+            0,
+            false,
+        );
+        assert_eq!(
+            Controller::effective_hud_settings_for(&settings, &quality_legacy).refresh_ms,
+            1000
+        );
+    }
+
+    #[test]
+    fn adaptive_directive_reflects_profile_and_boot_boost() {
+        let profile = super::compute_adaptive_profile(
+            super::HardwareTier::Legacy,
+            super::AdaptiveMode::Auto,
+            2,
+            false,
+        );
+        let d = Controller::build_adaptive_directive(&profile, true);
+        assert_eq!(d.render_scale_pct, profile.render_scale_pct);
+        assert_eq!(d.max_swapchain_size, (1280, 720));
+        assert_eq!(d.adaptive_fps_cap, profile.adaptive_fps_cap);
+        assert!(!d.allow_crossfade);
+        assert!(d.media_eco_qos);
+        assert!(d.boot_boost);
     }
 }

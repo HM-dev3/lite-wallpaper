@@ -2,6 +2,7 @@
 //! and the regression suites. No Windows API is used here.
 
 pub mod adapter_domains;
+pub mod adaptive;
 pub mod admission;
 pub mod blocker;
 pub mod build;
@@ -21,18 +22,23 @@ pub mod policy;
 pub mod poster;
 pub mod presenters;
 pub mod producer;
+pub mod radial;
 pub mod resource_gate;
 pub mod restore_journal;
 pub mod session_gate;
 pub mod settings;
 pub mod speed;
+pub mod start_menu;
 pub mod startup_mapping;
 pub mod startup_trace;
 pub mod status;
+pub mod taskbar;
+pub mod taskbar_hud;
 pub mod time;
 pub mod trace;
 pub mod traits;
 pub mod updates;
+pub mod widgets;
 
 pub use config::{Command, Config, OutputAssignment};
 pub use error::Error;

@@ -19,13 +19,13 @@ use crate::layout::{
     ID_PREF_NIGHT_CLEAR, ID_PREF_NIGHT_HR_MINUS, ID_PREF_NIGHT_HR_PLUS, ID_PREF_NIGHT_USE_SEL,
     ID_PREF_PLASMA_REATTACH, ID_PREF_PLASMA_RESTORE, ID_PREF_PRESET_ALWAYS, ID_PREF_PRESET_BAL,
     ID_PREF_PRESET_EFF, ID_PREF_PWR_BASE, ID_RESTORE_BTN, ID_SEARCH_INPUT, ID_SOCIAL_LINK_BASE,
-    ID_SORT_BTN, ID_SPEED_SLIDER, ID_SOURCE_LINK_BASE, ID_TAB_ADJUST, ID_TAB_PLAYBACK,
-    ID_TARGET_MONITOR, ID_UTIL_FAV, ID_UTIL_OPTIMIZE, ID_UTIL_PIN, ID_UTIL_REMOVE,
-    ID_UTIL_REVEAL, ID_VOLUME_SLIDER, INSPECTOR_ADJUST, INSPECTOR_PLAYBACK, PAGE_PLAYLISTS,
-    PAGE_PREFERENCES, PAGE_WALLPAPER,
+    ID_SORT_BTN, ID_SPEED_SLIDER, ID_SOURCE_LINK_BASE, ID_SUPPORT_BTN, ID_TAB_ADJUST,
+    ID_TAB_PLAYBACK, ID_TARGET_MONITOR, ID_UTIL_FAV, ID_UTIL_OPTIMIZE, ID_UTIL_PIN,
+    ID_UTIL_REMOVE, ID_UTIL_REVEAL, ID_VOLUME_SLIDER, INSPECTOR_ADJUST, INSPECTOR_PLAYBACK,
+    PAGE_PLAYLISTS, PAGE_PREFERENCES, PAGE_WALLPAPER,
 };
 use crate::render::{render_ui, LibraryRowView, PlaylistRowView, RenderModel};
-use crate::social_links::{SocialLinks, WallpaperSources};
+use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK};
 use litewall_core::build::safe_link;
 use litewall_core::config::{infer_media_kind, Command, Config};
 use litewall_core::playlist::Playlist;
@@ -836,6 +836,9 @@ impl App {
             }
             ID_PREF_PLASMA_RESTORE => {
                 let _ = self.worker_tx.send(WorkerTask::RestoreDesktop);
+            }
+            ID_SUPPORT_BTN => {
+                open_external_url(SUPPORT_LINK.url);
             }
             id if (ID_SOURCE_LINK_BASE..ID_SOURCE_LINK_BASE + 2).contains(&id) => {
                 let url = WallpaperSources::all[(id - ID_SOURCE_LINK_BASE) as usize].url;

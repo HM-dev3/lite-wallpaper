@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.0.0 — Adaptive Hardware Engine, Desktop Tools, 31 Widgets, Smooth Crossfade & All Fixes
+
+- **Adaptive Hardware Efficiency Engine & Pre-Unlock Boot Priming:** Closed-loop `AdaptiveGovernor` measures host capabilities and real-time CPU load/frame cadence across Modern, Standard, and Legacy hardware profiles (`Auto / Eco / Quality / Custom`), automatically throttling HUD polling and scaling internal swapchain resolution (`compute_scaled_swapchain_size`) without quality loss on modern desktops — while pre-unlock frame-0 priming ensures your live wallpaper is already ready behind the lock screen at Windows boot.
+- **Desktop Tools — Glass Taskbar, Compact Start Menu & Live HUD:** Customize the Windows 11/10 taskbar (**Clear**, **Pill**, **Split**, **Shelf**, **Prism HUD**) alongside a translucent Liquid-Glass / Prism **Start Menu** (now safely clamped across all Windows 11 builds and small screens so right-side controls never clip) and a hardware-monitored **Taskbar Live Stats HUD** (CPU, RAM, GPU, Network, SSD).
+- **Liquid-Glass Radial App Wheel (`Ctrl+Alt+Space` / customizable key or mouse):** Frameless spring-animated shortcut ring with crisp native 48px Windows shell icons, shipping out of the box with 5 universal Windows defaults (**This PC**, **Browser**, **Task Manager**, **Drive D**, **Settings**).
+- **31 Native Direct2D Desktop Widgets:** Analog/digital Clocks, Nothing OS dot-matrix widgets, Liquid Glass cards, Audio spectrum/controls, and live System telemetry widgets with draggable positioning, opacity/scale/accent controls, and curated 5-widget starter pack.
+- **Smooth Wallpaper Crossfade Transitions & Preloader (#9):** Precompiled HLSL `PS_NV12_CROSSFADE` and `PS_BGRA_CROSSFADE` quintic transitions (`Off`, `300ms`, `500ms`, `1s`), bounded background `WallpaperPreloader` (max 2 items / 64 MB ceiling), and zero-stutter hot media swap across videos, GIFs, and static images.
+- **Rich Update Changelog Notifications:** Clicking the glowing `Update X.Y ↗` studio pill opens a monochrome **"What's New & Fixed"** summary modal detailing every highlight and fix alongside the enhanced tray update toast.
+- **Community Bug Fixes & Packaging Hardening (#1–#9):**
+  - **#1 Desktop Host:** Classic `WorkerW` fallback under `raised-progman` without direct icons, mixed-DPI `TOL = 8` tolerance, unconditional `0x052C` fallback, and explicit unready-output diagnostics.
+  - **#2 / #8 AV False-Positive Mitigation & Startup Task Ownership (#5):** Replaced child `icacls.exe` spawns with in-process `.NET` ACL APIs, removed hidden window launch flags, embedded `VERSIONINFO` resources on `LiteWallpaper.TaskbarTap.dll`, hardened Setup Wizard flags (`/highentropyva+ /debug- /subsystemversion:6.01`), fixed Task Scheduler SID/domain/`.\` user matching & **Start with Windows** toggle sync, and updated `SECURITY.md` verification guidance.
+  - **#3 / #4 Multi-Monitor & Audio:** Fixed single-monitor `PRIMARY_TARGET` selection, enforced stereo WASAPI prefill & clean EOS draining, and added `audio_domain` reconciliation.
+  - **#6 / #7 Legacy WDDM 1.x GPU & Resource Budget:** Bypassed unsupported WDDM 1.x budget HRESULT `2209436776` (`0x8876086A`), added `Present` fallback for unsupported flip flags, and reopened software `RGB32` readers cleanly without `MF_SOURCE_READER_D3D_MANAGER`.
+
 ## 2.1.0 — Linux KDE Plasma, Update Notifications & Faster Previews
 
 - **Linux KDE Plasma is here:** Native Linux port for KDE Plasma 6 / 5 (Wayland + X11) with the same pure-Rust core, the monochrome studio UI, KGlobalAccel hotkeys, PipeWire/PulseAudio auto-mute and a tray icon. Ships as a Debian/Ubuntu `.deb` and a portable `.tar.gz` (x86_64). **Note:** due to limited resources the Linux version has not been tested as thoroughly as Windows; we would appreciate your feedback via GitHub Issues.

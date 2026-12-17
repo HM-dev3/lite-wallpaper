@@ -279,6 +279,28 @@ pub fn read_memory_pressure(low_handle: windows::Win32::Foundation::HANDLE) -> M
     }
 }
 
+pub fn system_cpu_and_ram() -> (u32, u64) {
+    let mut info = windows::Win32::System::SystemInformation::SYSTEM_INFO::default();
+    unsafe { windows::Win32::System::SystemInformation::GetSystemInfo(&mut info) };
+    let logical_cpus = info.dwNumberOfProcessors.max(1);
+    let mut mem = windows::Win32::System::SystemInformation::MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<
+            windows::Win32::System::SystemInformation::MEMORYSTATUSEX,
+        >() as u32,
+        ..Default::default()
+    };
+    let total_ram_mb = if unsafe {
+        windows::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut mem)
+    }
+    .is_ok()
+    {
+        mem.ullTotalPhys / (1024 * 1024)
+    } else {
+        0
+    };
+    (logical_cpus, total_ram_mb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::MemoryPressure;

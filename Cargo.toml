@@ -6,11 +6,12 @@ members = [
     "crates/litewall-win",
     "crates/litewall-media",
     "crates/litewall-runtime",
+    "crates/litewall-taskbar-tap",
     "crates/litewall-ui",
 ]
 
 [workspace.package]
-version = "2.1.0"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = ""

@@ -2,7 +2,9 @@
 //! handles, checked results and plain data.
 
 pub mod coverage;
+pub mod d2d_shared;
 pub mod desktop;
+pub mod dpi;
 pub mod error;
 pub mod event_hooks;
 pub mod fileio;
@@ -15,12 +17,22 @@ pub mod mapping;
 pub mod paths;
 pub mod process;
 pub mod qos;
+pub mod radial;
 pub mod session;
+pub mod shell_icons;
+pub mod start_menu;
 pub mod startup_task;
 pub mod strings;
+pub mod taskbar;
+pub mod taskbar_hud;
+pub mod telemetry;
 pub mod tray;
+pub mod trigger;
 pub mod updates;
 pub mod wallpaper;
+pub mod widget_providers;
+pub mod widget_render;
+pub mod widgets;
 
 pub use error::{check_hr, hr, last_error, require, win32_error};
 pub use handles::{Event, OwnedHandle};

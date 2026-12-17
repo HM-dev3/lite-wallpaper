@@ -115,6 +115,7 @@ pub const ID_PREF_HK_BIND_BASE: i32 = 725; // 4 bindings
 pub const ID_PREF_PLASMA_REATTACH: i32 = 735;
 pub const ID_PREF_PLASMA_RESTORE: i32 = 736;
 
+pub const ID_SUPPORT_BTN: i32 = 190;
 pub const ID_SOURCE_LINK_BASE: i32 = 750;
 pub const ID_SOCIAL_LINK_BASE: i32 = 760;
 
@@ -265,6 +266,8 @@ pub fn build_scene(width: f32, height: f32, page: i32, inspector_tab: i32) -> Sc
             38.0,
         ),
     );
+
+    s.put(ID_SUPPORT_BTN, Rect::new(s.right.right() - 114.0, 11.0, 114.0, 28.0));
 
     // Page-specific layout
     match page {
@@ -549,5 +552,36 @@ fn layout_preferences_page(s: &mut Scene) {
             ID_SOCIAL_LINK_BASE + i,
             Rect::new(rx + col as f32 * (social_w + 6.0), ry + row as f32 * 40.0, social_w, 34.0),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_scene, Rect, ID_SOCIAL_LINK_BASE, ID_SUPPORT_BTN, INSPECTOR_PLAYBACK,
+        PAGE_PLAYLISTS, PAGE_PREFERENCES, PAGE_WALLPAPER,
+    };
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    #[test]
+    fn support_button_is_visible_in_header_on_all_pages_and_separate_from_social_links() {
+        for page in [PAGE_WALLPAPER, PAGE_PLAYLISTS, PAGE_PREFERENCES] {
+            let scene = build_scene(1100.0, 680.0, page, INSPECTOR_PLAYBACK);
+            let sup = scene.rect(ID_SUPPORT_BTN);
+            assert!(sup.w > 0.0 && sup.h > 0.0, "page {page} missing support button");
+            assert!(sup.bottom() <= 48.0, "support button outside top header on page {page}");
+            if page == PAGE_PREFERENCES {
+                for i in 0..6 {
+                    let soc = scene.rect(ID_SOCIAL_LINK_BASE + i);
+                    assert!(
+                        !overlaps(sup, soc),
+                        "support button overlapped social link {i}"
+                    );
+                }
+            }
+        }
     }
 }

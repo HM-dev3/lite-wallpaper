@@ -24,6 +24,8 @@ pub enum Action {
     Exit = 41006,
     MuteToggle = 41007,
     OpenUpdate = 41008,
+    OpenWheel = 41009,
+    ToggleTaskbar = 41010,
 }
 
 pub struct RuntimeTray {
@@ -133,16 +135,12 @@ impl RuntimeTray {
         );
     }
 
-    pub fn notify_update(&mut self, version_short: &str, notes: &str) {
+    pub fn notify_update(&mut self, version_short: &str, notes: &str, details: &[String]) {
         if !self.registered || self.icon.hWnd.0.is_null() {
             return;
         }
         let title = format!("Lite Wallpaper {version_short} is available");
-        let body = if notes.trim().is_empty() {
-            "Click to download the new release.".to_string()
-        } else {
-            format!("{} — Click to download.", notes.trim())
-        };
+        let body = format_update_balloon(notes, details);
         set_wide_buf(&mut self.icon.szInfoTitle, &title);
         set_wide_buf(&mut self.icon.szInfo, &body);
         self.icon.dwInfoFlags = NIIF_INFO;
@@ -200,9 +198,10 @@ impl RuntimeTray {
             };
         };
         add("Open Lite Wallpaper", Action::Open, true);
+        add("Open App Wheel", Action::OpenWheel, true);
         if let Some(version) = update_version {
             add(
-                &format!("Update available (v{version})..."),
+                &format!("Update available (v{version}) — What's new..."),
                 Action::OpenUpdate,
                 true,
             );
@@ -316,9 +315,65 @@ pub fn is_balloon_click_event(lparam: LPARAM) -> bool {
     event == 1029 // NIN_BALLOONUSERCLICK
 }
 
+pub(crate) fn format_update_balloon(notes: &str, details: &[String]) -> String {
+    const MAX_LEN: usize = 248;
+    const FOOTER: &str = "\nClick to see changes & update.";
+    let lead = notes.trim();
+    if lead.is_empty() && details.is_empty() {
+        return "Click to see what's new & update.".to_string();
+    }
+    let mut body = String::new();
+    if !lead.is_empty() {
+        body.push_str(lead);
+    }
+    for item in details.iter().take(2) {
+        let item = item.trim();
+        if item.is_empty() || item.eq_ignore_ascii_case(lead) {
+            continue;
+        }
+        let line = if body.is_empty() {
+            format!("• {item}")
+        } else {
+            format!("\n• {item}")
+        };
+        if body.encode_utf16().count() + line.encode_utf16().count() + FOOTER.len() <= MAX_LEN {
+            body.push_str(&line);
+        }
+    }
+    if body.encode_utf16().count() + FOOTER.len() <= MAX_LEN {
+        body.push_str(FOOTER);
+        return body;
+    }
+    let max_lead = MAX_LEN.saturating_sub(FOOTER.len() + 3);
+    let mut clipped: String = lead.chars().take(max_lead).collect();
+    if let Some(sp) = clipped.rfind(' ') {
+        if sp >= max_lead / 2 {
+            clipped.truncate(sp);
+        }
+    }
+    format!(
+        "{}...{FOOTER}",
+        clipped.trim_end_matches([' ', '.', ',', ';', ':'])
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_update_balloon_stays_bounded_and_includes_highlights() {
+        let msg = format_update_balloon(
+            "Major performance & visual upgrade!",
+            &[
+                "Adaptive Engine reduces CPU on older devices".into(),
+                "Smooth GPU Crossfade & 31 Widgets".into(),
+            ],
+        );
+        assert!(msg.encode_utf16().count() <= 255);
+        assert!(msg.contains("Adaptive Engine"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
 
     #[test]
     fn version4_tray_events_do_not_double_fire() {

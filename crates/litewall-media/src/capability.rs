@@ -1,11 +1,18 @@
 //! Codec, color-space and decoder capability gates.
 
+use litewall_core::adaptive::{classify_hardware, HardwareFacts, HardwareTier};
 use litewall_core::{Error, Result};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{Interface, GUID};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_9_1, D3D_FEATURE_LEVEL_9_2,
+    D3D_FEATURE_LEVEL_9_3,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11VideoDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_SDK_VERSION, D3D11_VIDEO_DECODER_DESC,
+    D3D11CreateDevice, ID3D11Device, ID3D11VideoDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_VIDEO_DECODER_DESC,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::{
@@ -299,6 +306,7 @@ pub fn error_hint(status: u32) -> &'static str {
         0xC00D6D76 => "The display adapter or driver does not support hardware decoding for this file. Update the GPU driver or choose an H.264 copy.",
         0xC00D6D72 => "The display adapter does not expose the required video decoder.",
         0xC00D36BB => "The file has no video stream.",
+        0x8876086A | 2209436776 => "The display adapter or legacy WDDM 1.x driver does not expose DXGI video memory budget queries; update the GPU driver or rely on software/static fallback.",
         0x887A0004 => "The display adapter or driver does not support a required video feature for this file.",
         0x887A0005 => "The graphics driver was reset or removed. Update the GPU driver and press Apply to restart playback.",
         0x887A0006 => "The graphics driver stopped responding. Update the GPU driver and try again.",
@@ -328,6 +336,147 @@ pub fn describe(error: &Error) -> String {
     } else {
         format!("{error} {hint}")
     }
+}
+
+pub fn system_cpu_and_ram() -> (u32, u64) {
+    litewall_win::session::system_cpu_and_ram()
+}
+
+pub fn feature_level_parts(level: D3D_FEATURE_LEVEL) -> (u8, u8) {
+    if level == D3D_FEATURE_LEVEL_11_1 {
+        (11, 1)
+    } else if level == D3D_FEATURE_LEVEL_11_0 {
+        (11, 0)
+    } else if level == D3D_FEATURE_LEVEL_10_1 {
+        (10, 1)
+    } else if level == D3D_FEATURE_LEVEL_10_0 {
+        (10, 0)
+    } else if level == D3D_FEATURE_LEVEL_9_3 {
+        (9, 3)
+    } else if level == D3D_FEATURE_LEVEL_9_2 {
+        (9, 2)
+    } else if level == D3D_FEATURE_LEVEL_9_1 {
+        (9, 1)
+    } else if level.0 >= 0xC000 {
+        (12, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn probe_hw_h264_1080p(video_device: &Option<ID3D11VideoDevice>) -> bool {
+    let Some(video) = video_device.as_ref() else {
+        return false;
+    };
+    let profile = decoder_profile(&MFVideoFormat_H264);
+    let supported = match unsafe { video.CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12) } {
+        Ok(supported) => supported,
+        Err(_) => return false,
+    };
+    if !supported.as_bool() {
+        return false;
+    }
+    let description = D3D11_VIDEO_DECODER_DESC {
+        Guid: profile,
+        SampleWidth: 1920,
+        SampleHeight: 1080,
+        OutputFormat: DXGI_FORMAT_NV12,
+    };
+    matches!(unsafe { video.GetVideoDecoderConfigCount(&description) }, Ok(count) if count > 0)
+}
+
+pub fn probe_system_hardware_tier(adapter_id: u64) -> (HardwareTier, HardwareFacts) {
+    static CACHE: OnceLock<Mutex<HashMap<u64, (HardwareTier, HardwareFacts)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&adapter_id) {
+            return *hit;
+        }
+    }
+
+    let (logical_cpus, total_ram_mb) = system_cpu_and_ram();
+    let computed = (|| -> Option<(HardwareTier, HardwareFacts)> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let mut chosen: Option<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = None;
+        for index in 0..16u32 {
+            let Ok(candidate) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { candidate.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let identity = litewall_win::mapping::luid(desc.AdapterLuid);
+            if adapter_id == 0 || adapter_id == identity {
+                chosen = Some((candidate, desc));
+                break;
+            }
+        }
+        let Some((adapter, desc)) = chosen else {
+            let facts = HardwareFacts {
+                logical_cpus,
+                total_ram_mb,
+                is_warp: true,
+                ..Default::default()
+            };
+            return Some((classify_hardware(&facts), facts));
+        };
+        let adapter_base: windows::Win32::Graphics::Dxgi::IDXGIAdapter = adapter.cast().ok()?;
+        let mut is_warp = false;
+        let (device, _ctx, level) = crate::d3d::create_d3d_device_for_adapter(
+            &adapter_base,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        )
+        .or_else(|_| {
+            crate::d3d::create_d3d_device_for_adapter(
+                &adapter_base,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            )
+        })
+        .or_else(|_| {
+            is_warp = true;
+            crate::d3d::create_warp_d3d_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+        })
+        .ok()?;
+        let (fl_major, fl_minor) = feature_level_parts(level);
+        let video_device: Option<ID3D11VideoDevice> = device.cast().ok();
+        let hw_h264_1080p = probe_hw_h264_1080p(&video_device);
+        let supports_nv12_srv = crate::d3d::probe_nv12_srv(&device, level);
+        let adapter_luid = litewall_win::mapping::luid(desc.AdapterLuid);
+        let supports_dcomp_nv12 = if is_warp {
+            false
+        } else {
+            crate::d3d::probe_dcomp_nv12_cached(adapter_luid, &adapter, &device, level)
+        };
+        let facts = HardwareFacts {
+            logical_cpus,
+            total_ram_mb,
+            dedicated_vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+            shared_mem_mb: (desc.SharedSystemMemory as u64) / (1024 * 1024),
+            feature_level_major: fl_major,
+            feature_level_minor: fl_minor,
+            is_warp,
+            supports_dcomp_nv12,
+            supports_nv12_srv,
+            hw_h264_1080p,
+        };
+        Some((classify_hardware(&facts), facts))
+    })();
+
+    let pair = computed.unwrap_or_else(|| {
+        let facts = HardwareFacts {
+            logical_cpus,
+            total_ram_mb,
+            ..Default::default()
+        };
+        (classify_hardware(&facts), facts)
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(adapter_id, pair);
+    }
+    pair
 }
 
 pub fn adapter_desc(adapter: &IDXGIAdapter1) -> Option<DXGI_ADAPTER_DESC1> {
@@ -403,5 +552,13 @@ mod tests {
         assert!(!super::valid_frame_rate(0, 1));
         assert!(!super::valid_frame_rate(30, 0));
         assert!(!super::valid_frame_rate(241, 1));
+    }
+
+    #[test]
+    fn error_hint_handles_legacy_wddm_budget_errors() {
+        let desc = super::describe(&litewall_core::Error::new("allocation budget HRESULT=2289436778"));
+        assert!(desc.contains("WDDM 1.x"), "{desc}");
+        let desc_alt = super::describe(&litewall_core::Error::new("allocation budget HRESULT=2209436776"));
+        assert!(desc_alt.contains("WDDM 1.x"), "{desc_alt}");
     }
 }

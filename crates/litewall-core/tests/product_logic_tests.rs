@@ -6,8 +6,10 @@ use litewall_core::host::{
 use litewall_core::ipc::bounded_reply;
 use litewall_core::json::Json;
 use litewall_core::library_logic::relink_library_entries;
+use litewall_core::adaptive::HardwareTier;
 use litewall_core::optimizer::{
-    optimizer_actions, optimizer_target, partial_copy_name, stale_partial_copy, AssetEvidence,
+    optimizer_actions, optimizer_target, optimizer_target_for_tier, partial_copy_name,
+    stale_partial_copy, AssetEvidence,
 };
 use litewall_core::output_selection::{
     enrich_output_identity, merge_assignment, resolve_outputs, resolve_target, PRIMARY_TARGET,
@@ -30,6 +32,24 @@ fn playback_settings_validation_and_round_trip() {
         fresh.behavior,
         performance_preset("balanced").unwrap().behavior
     );
+    assert!(!fresh.behavior.hotkeys);
+    assert_eq!(
+        fresh.behavior.pause_apps,
+        vec![
+            "code.exe".to_string(),
+            "devenv.exe".to_string(),
+            "obs64.exe".to_string()
+        ]
+    );
+    assert_eq!(fresh.behavior.day_hour, 6);
+    assert_eq!(fresh.behavior.night_hour, 18);
+    let mut cleared_apps = fresh.clone();
+    cleared_apps.behavior.pause_apps.clear();
+    assert!(PlaybackSettings::parse(&cleared_apps.json())
+        .unwrap()
+        .behavior
+        .pause_apps
+        .is_empty());
     assert_eq!(fresh.rate_milli, 1000);
     assert!(fresh.visual.neutral());
     let mut customized = fresh.json();
@@ -1191,6 +1211,12 @@ fn deep_audit_core_fixes_and_automation_logic() {
         litewall_core::config::command_from_args(&["--fix-fit".into()], &mut read_none).unwrap();
     assert_eq!(fix_only.verb, "fix-fit");
 
+    for verb in ["register-startup", "unregister-startup", "query-startup"] {
+        let arg = format!("--{verb}");
+        let cmd = litewall_core::config::command_from_args(&[arg], &mut read_none).unwrap();
+        assert_eq!(cmd.verb, verb);
+    }
+
     // 10. Status, bare HRESULT stripping, APP_RULE, pause apps & auto-switch helpers
     assert_eq!(output_status(&Json::object(), APP_RULE, false), "Suspended: app rule");
     assert_eq!(
@@ -1398,6 +1424,8 @@ fn custom_hotkey_bindings_parse_roundtrip_and_default_omission() {
     assert!(parse_hotkey_binding("Ctrl++P").is_none());
     assert!(parse_hotkey_binding("Ctrl+F13").is_none());
 
+    // Pause apps default list should serialize cleanly even before customization.
+    assert!(behavior_obj.get("pause_apps").is_some());
     let mut custom = PlaybackSettings::default();
     custom.behavior.hotkey_pause = "ctrl+shift+p".into();
     custom.behavior.hotkey_next = "win+alt+right".into();
@@ -1477,9 +1505,15 @@ fn single_monitor_primary_target_switches_repeatedly_even_without_primary_flag()
     assert!(resolve_target(PRIMARY_TARGET, "", &sole_unflagged, false).is_none());
 
     let mut cfg = Config::default();
-    for step in ["C:/first.mp4", "C:/second.mp4", "C:/third.mp4"] {
+    let targets = [
+        (PRIMARY_TARGET, "C:/first.mp4"),
+        (PRIMARY_TARGET, "C:/second.mp4"),
+        (r"\\?\DISPLAY#SINGLE#0001", "C:/third.mp4"),
+        (PRIMARY_TARGET, "C:/fourth.mp4"),
+    ];
+    for (target_key, step) in targets {
         let mut next = OutputAssignment {
-            monitor: PRIMARY_TARGET.into(),
+            monitor: target_key.into(),
             path: step.into(),
             poster: format!("{step}.png"),
             fit: "fill".into(),
@@ -1495,4 +1529,153 @@ fn single_monitor_primary_target_switches_repeatedly_even_without_primary_flag()
         assert_eq!(res.concrete.assignments.len(), 1);
         assert_eq!(res.concrete.assignments[0].path, step);
     }
+}
+
+#[test]
+fn transition_duration_defaults_roundtrips_syncs_and_validates() {
+    use litewall_core::settings::{
+        sync_global_behavior, BehaviorSettings, DEFAULT_TRANSITION_MS, MAX_TRANSITION_MS,
+    };
+
+    let defaults = PlaybackSettings::default();
+    assert_eq!(defaults.behavior.transition_ms, DEFAULT_TRANSITION_MS);
+    assert_eq!(DEFAULT_TRANSITION_MS, 500);
+
+    // Omitting transition_ms in legacy JSON falls back to DEFAULT_TRANSITION_MS.
+    let legacy = Json::parse(r#"{"behavior":{"fullscreen":"pause"}}"#).unwrap();
+    assert_eq!(
+        PlaybackSettings::parse(&legacy).unwrap().behavior.transition_ms,
+        DEFAULT_TRANSITION_MS
+    );
+
+    for ms in [0u32, 300, 500, 1000, MAX_TRANSITION_MS] {
+        let mut s = PlaybackSettings::default();
+        s.behavior.transition_ms = ms;
+        let round = PlaybackSettings::parse(&s.json()).unwrap();
+        assert_eq!(round.behavior.transition_ms, ms);
+    }
+
+    for bad in [
+        r#"{"behavior":{"transition_ms":-1}}"#,
+        r#"{"behavior":{"transition_ms":2001}}"#,
+        r#"{"behavior":{"transition_ms":12.5}}"#,
+        r#"{"behavior":{"transition_ms":"300"}}"#,
+    ] {
+        assert!(
+            PlaybackSettings::parse(&Json::parse(bad).unwrap()).is_err(),
+            "{bad}"
+        );
+    }
+
+    let mut src = BehaviorSettings::default();
+    src.transition_ms = 1000;
+    let mut dst = BehaviorSettings::default();
+    dst.transition_ms = 0;
+    sync_global_behavior(&mut dst, &src);
+    assert_eq!(dst.transition_ms, 1000);
+}
+
+#[test]
+fn adaptive_mode_roundtrips_syncs_validates_and_scales_optimizer_by_tier() {
+    use litewall_core::settings::{sync_global_behavior, BehaviorSettings};
+
+    let defaults = PlaybackSettings::default();
+    assert_eq!(defaults.behavior.adaptive_mode, "auto");
+    assert_eq!(
+        performance_preset("quality").unwrap().behavior.adaptive_mode,
+        "quality"
+    );
+    assert_eq!(
+        performance_preset("efficiency")
+            .unwrap()
+            .behavior
+            .adaptive_mode,
+        "eco"
+    );
+    assert_eq!(
+        performance_preset("balanced")
+            .unwrap()
+            .behavior
+            .adaptive_mode,
+        "auto"
+    );
+
+    for mode in ["auto", "quality", "eco"] {
+        let mut s = PlaybackSettings::default();
+        s.behavior.adaptive_mode = mode.into();
+        let parsed = PlaybackSettings::parse(&s.json()).unwrap();
+        assert_eq!(parsed.behavior.adaptive_mode, mode);
+    }
+    assert!(PlaybackSettings::parse(
+        &Json::parse(r#"{"behavior":{"adaptive_mode":"turbo"}}"#).unwrap()
+    )
+    .is_err());
+
+    let mut src = BehaviorSettings::default();
+    src.adaptive_mode = "eco".into();
+    let mut dst = BehaviorSettings::default();
+    sync_global_behavior(&mut dst, &src);
+    assert_eq!(dst.adaptive_mode, "eco");
+
+    // 16:9 4K60 source scaled by HardwareTier in efficient preset
+    let modern = optimizer_target_for_tier(
+        3840,
+        2160,
+        60,
+        1,
+        40_000_000,
+        1920,
+        1080,
+        60.0,
+        "efficient",
+        "fill",
+        HardwareTier::Modern,
+    );
+    let standard = optimizer_target_for_tier(
+        3840,
+        2160,
+        60,
+        1,
+        40_000_000,
+        1920,
+        1080,
+        60.0,
+        "efficient",
+        "fill",
+        HardwareTier::Standard,
+    );
+    let legacy = optimizer_target_for_tier(
+        3840,
+        2160,
+        60,
+        1,
+        40_000_000,
+        1920,
+        1080,
+        60.0,
+        "efficient",
+        "fill",
+        HardwareTier::Legacy,
+    );
+    assert_eq!((modern.width, modern.height), (1920, 1080));
+    assert_eq!((standard.width, standard.height), (1600, 900));
+    assert_eq!((legacy.width, legacy.height), (1280, 720));
+    assert_eq!((legacy.numerator, legacy.denominator), (60, 3));
+    assert!(legacy.bitrate < standard.bitrate && standard.bitrate < modern.bitrate);
+
+    // 9:16 portrait 4K60 source keeps portrait orientation per tier
+    let legacy_portrait = optimizer_target_for_tier(
+        2160,
+        3840,
+        60,
+        1,
+        40_000_000,
+        1080,
+        1920,
+        60.0,
+        "efficient",
+        "fill",
+        HardwareTier::Legacy,
+    );
+    assert_eq!((legacy_portrait.width, legacy_portrait.height), (720, 1280));
 }

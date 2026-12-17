@@ -1,0 +1,619 @@
+//! Platform-independent configuration and formatters for the Left-Side Taskbar Telemetry HUD.
+//! No Windows API is used here so formatting, validation, and unit selection are 100% unit-tested.
+
+use crate::json::Json;
+use crate::{Error, Result};
+
+pub const CPU_UNITS: &[(&str, &str)] = &[("pct", "Percent (%)"), ("ghz", "Clock (GHz)")];
+pub const RAM_UNITS: &[(&str, &str)] = &[
+    ("pct", "Percent (%)"),
+    ("gb", "Used (GB)"),
+    ("used_total", "Used / Total"),
+    ("free", "Free (GB)"),
+];
+pub const GPU_UNITS: &[(&str, &str)] = &[
+    ("pct", "Usage (%)"),
+    ("vram_gb", "VRAM (GB)"),
+    ("vram_pct", "VRAM (%)"),
+];
+pub const NET_UNITS: &[(&str, &str)] = &[
+    ("bytes", "Auto (B/s)"),
+    ("bits", "Bits (bps)"),
+    ("total", "Total (B/s)"),
+];
+pub const SSD_UNITS: &[(&str, &str)] = &[
+    ("speed", "Speed (B/s)"),
+    ("rw", "Read / Write"),
+    ("pct", "Active (%)"),
+];
+pub const REFRESH_RATES: &[(u16, &str)] = &[
+    (500, "Fast · 0.5s"),
+    (1000, "Normal · 1s"),
+    (2000, "Eco · 2s"),
+];
+
+pub const ACCENT_CPU: u8 = 0;
+pub const ACCENT_RAM: u8 = 1;
+pub const ACCENT_GPU: u8 = 2;
+pub const ACCENT_NET: u8 = 3;
+pub const ACCENT_SSD: u8 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskbarHudSettings {
+    pub enabled: bool,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub show_gpu: bool,
+    pub show_net: bool,
+    pub show_ssd: bool,
+    pub cpu_unit: String,
+    pub ram_unit: String,
+    pub gpu_unit: String,
+    pub net_unit: String,
+    pub ssd_unit: String,
+    pub refresh_ms: u16,
+    pub compact: bool,
+    pub avoid_widgets: bool,
+}
+
+impl Default for TaskbarHudSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_cpu: true,
+            show_ram: true,
+            show_gpu: true,
+            show_net: true,
+            show_ssd: true,
+            cpu_unit: "pct".into(),
+            ram_unit: "pct".into(),
+            gpu_unit: "pct".into(),
+            net_unit: "bytes".into(),
+            ssd_unit: "speed".into(),
+            refresh_ms: 2000,
+            compact: false,
+            avoid_widgets: false,
+        }
+    }
+}
+
+fn normalize_unit(raw: &str, allowed: &[(&str, &str)], fallback: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if allowed.iter().any(|&(id, _)| id == lower) {
+        lower
+    } else {
+        fallback.into()
+    }
+}
+
+pub fn normalize_refresh_ms(ms: u16) -> u16 {
+    if ms <= 750 {
+        500
+    } else if ms >= 1500 {
+        2000
+    } else {
+        1000
+    }
+}
+
+fn parse_bool(value: &Json, key: &str, current: &mut bool) -> Result<()> {
+    if let Some(v) = value.get(key) {
+        *current = v
+            .as_bool()
+            .ok_or_else(|| Error::new(format!("invalid taskbar_hud {key}")))?;
+    }
+    Ok(())
+}
+
+impl TaskbarHudSettings {
+    pub fn any_metric_enabled(&self) -> bool {
+        self.show_cpu || self.show_ram || self.show_gpu || self.show_net || self.show_ssd
+    }
+
+    pub fn json(&self) -> Json {
+        let mut value = Json::object();
+        value
+            .set("schema", 1)
+            .set("enabled", self.enabled)
+            .set("show_cpu", self.show_cpu)
+            .set("show_ram", self.show_ram)
+            .set("show_gpu", self.show_gpu)
+            .set("show_net", self.show_net)
+            .set("show_ssd", self.show_ssd)
+            .set("cpu_unit", self.cpu_unit.clone())
+            .set("ram_unit", self.ram_unit.clone())
+            .set("gpu_unit", self.gpu_unit.clone())
+            .set("net_unit", self.net_unit.clone())
+            .set("ssd_unit", self.ssd_unit.clone())
+            .set("refresh_ms", f64::from(self.refresh_ms))
+            .set("compact", self.compact)
+            .set("avoid_widgets", self.avoid_widgets);
+        value
+    }
+
+    pub fn parse(value: &Json) -> Result<Self> {
+        let mut out = Self::default();
+        if !value.is_object() {
+            return Err(Error::new("taskbar_hud settings must be an object"));
+        }
+        parse_bool(value, "enabled", &mut out.enabled)?;
+        parse_bool(value, "show_cpu", &mut out.show_cpu)?;
+        parse_bool(value, "show_ram", &mut out.show_ram)?;
+        parse_bool(value, "show_gpu", &mut out.show_gpu)?;
+        parse_bool(value, "show_net", &mut out.show_net)?;
+        parse_bool(value, "show_ssd", &mut out.show_ssd)?;
+        parse_bool(value, "compact", &mut out.compact)?;
+        parse_bool(value, "avoid_widgets", &mut out.avoid_widgets)?;
+
+        if let Some(s) = value.str_field("cpu_unit") {
+            out.cpu_unit = normalize_unit(s, CPU_UNITS, "pct");
+        }
+        if let Some(s) = value.str_field("ram_unit") {
+            out.ram_unit = normalize_unit(s, RAM_UNITS, "pct");
+        }
+        if let Some(s) = value.str_field("gpu_unit") {
+            out.gpu_unit = normalize_unit(s, GPU_UNITS, "pct");
+        }
+        if let Some(s) = value.str_field("net_unit") {
+            out.net_unit = normalize_unit(s, NET_UNITS, "bytes");
+        }
+        if let Some(s) = value.str_field("ssd_unit") {
+            out.ssd_unit = normalize_unit(s, SSD_UNITS, "speed");
+        }
+        if let Some(v) = value.get("refresh_ms") {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| Error::new("invalid taskbar_hud refresh_ms"))?;
+            if !n.is_finite() || n < 0.0 || n > 60_000.0 {
+                return Err(Error::new("invalid taskbar_hud refresh_ms range"));
+            }
+            out.refresh_ms = normalize_refresh_ms(n.round() as u16);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TelemetrySample {
+    pub cpu_pct: f32,
+    pub cpu_ghz: f32,
+    pub ram_pct: f32,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub ram_avail_bytes: u64,
+    pub gpu_available: bool,
+    pub gpu_pct: f32,
+    pub gpu_vram_used_bytes: u64,
+    pub gpu_vram_total_bytes: u64,
+    pub net_down_bps: f64,
+    pub net_up_bps: f64,
+    pub ssd_available: bool,
+    pub ssd_read_bps: f64,
+    pub ssd_write_bps: f64,
+    pub ssd_active_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudMetricCell {
+    pub label: String,
+    pub value: String,
+    pub compact_text: String,
+    pub load_ratio: f32,
+    pub accent_kind: u8,
+}
+
+/// Formats bytes/sec into ultra-compact human-readable throughput (`0B`, `420B`, `12K`, `1.4M`, `1.2G`).
+pub fn format_rate_bytes(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.5 {
+        return "0B".into();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bps < KB {
+        format!("{}B", bps.round().clamp(1.0, 1023.0) as u64)
+    } else if bps < MB {
+        let kb = bps / KB;
+        if kb < 10.0 {
+            format!("{kb:.1}K")
+        } else {
+            format!("{}K", kb.round().min(999.0) as u64)
+        }
+    } else if bps < GB {
+        let mb = bps / MB;
+        if mb < 100.0 {
+            format!("{mb:.1}M")
+        } else {
+            format!("{}M", mb.round().min(999.0) as u64)
+        }
+    } else {
+        let gb = bps / GB;
+        if gb < 100.0 {
+            format!("{gb:.1}G")
+        } else {
+            format!("{}G", gb.round() as u64)
+        }
+    }
+}
+
+/// Formats bytes/sec as bits/sec (`0b`, `84Kb`, `12Mb`, `1.2Gb`).
+pub fn format_rate_bits(bps: f64) -> String {
+    if !bps.is_finite() || bps <= 0.125 {
+        return "0b".into();
+    }
+    let bits = bps * 8.0;
+    const KB: f64 = 1000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    if bits < KB {
+        format!("{}b", bits.round().clamp(1.0, 999.0) as u64)
+    } else if bits < MB {
+        let kb = bits / KB;
+        if kb < 10.0 {
+            format!("{kb:.1}Kb")
+        } else {
+            format!("{}Kb", kb.round().min(999.0) as u64)
+        }
+    } else if bits < GB {
+        let mb = bits / MB;
+        if mb < 100.0 {
+            format!("{mb:.1}Mb")
+        } else {
+            format!("{}Mb", mb.round().min(999.0) as u64)
+        }
+    } else {
+        let gb = bits / GB;
+        if gb < 100.0 {
+            format!("{gb:.1}Gb")
+        } else {
+            format!("{}Gb", gb.round() as u64)
+        }
+    }
+}
+
+/// Formats gigabytes concisely (`0.0G`, `8.4G`, `16G`).
+pub fn format_gb(bytes: u64) -> String {
+    let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if !gb.is_finite() || gb <= 0.0 {
+        "0G".into()
+    } else if gb < 10.0 {
+        format!("{gb:.1}G")
+    } else {
+        format!("{}G", gb.round() as u64)
+    }
+}
+
+fn format_gb_num(bytes: u64) -> String {
+    let gb = (bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    if !gb.is_finite() || gb <= 0.0 {
+        "0".into()
+    } else if gb < 10.0 {
+        format!("{gb:.1}")
+    } else {
+        format!("{}", gb.round() as u64)
+    }
+}
+
+pub fn format_cpu(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> HudMetricCell {
+    let pct = sample.cpu_pct.clamp(0.0, 100.0);
+    let value = match settings.cpu_unit.as_str() {
+        "ghz" => {
+            if sample.cpu_ghz > 0.05 {
+                format!("{:.1}G", sample.cpu_ghz.min(9.9))
+            } else {
+                "--".into()
+            }
+        }
+        _ => format!("{}%", pct.round() as u32),
+    };
+    let compact_text = format!("CPU {value}");
+    HudMetricCell {
+        label: "CPU".into(),
+        value,
+        compact_text,
+        load_ratio: (pct / 100.0).clamp(0.0, 1.0),
+        accent_kind: ACCENT_CPU,
+    }
+}
+
+pub fn format_ram(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> HudMetricCell {
+    let pct = sample.ram_pct.clamp(0.0, 100.0);
+    let (label, value) = match settings.ram_unit.as_str() {
+        "gb" => ("RAM".to_string(), format_gb(sample.ram_used_bytes)),
+        "used_total" => (
+            "RAM".to_string(),
+            format!(
+                "{}/{}",
+                format_gb_num(sample.ram_used_bytes),
+                format_gb(sample.ram_total_bytes)
+            ),
+        ),
+        "free" => ("FREE".to_string(), format_gb(sample.ram_avail_bytes)),
+        _ => ("RAM".to_string(), format!("{}%", pct.round() as u32)),
+    };
+    let compact_text = format!("{label} {value}");
+    HudMetricCell {
+        label,
+        value,
+        compact_text,
+        load_ratio: (pct / 100.0).clamp(0.0, 1.0),
+        accent_kind: ACCENT_RAM,
+    }
+}
+
+pub fn format_gpu(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> HudMetricCell {
+    if !sample.gpu_available {
+        let label = if settings.gpu_unit.starts_with("vram") {
+            "VRAM"
+        } else {
+            "GPU"
+        };
+        return HudMetricCell {
+            label: label.into(),
+            value: "--".into(),
+            compact_text: format!("{label} --"),
+            load_ratio: 0.0,
+            accent_kind: ACCENT_GPU,
+        };
+    }
+    let pct = sample.gpu_pct.clamp(0.0, 100.0);
+    let vram_pct = if sample.gpu_vram_total_bytes > 0 {
+        ((sample.gpu_vram_used_bytes as f64 / sample.gpu_vram_total_bytes as f64) * 100.0)
+            .clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    };
+    let (label, value, ratio) = match settings.gpu_unit.as_str() {
+        "vram_gb" => (
+            "VRAM".to_string(),
+            if sample.gpu_vram_total_bytes > 0 {
+                format_gb(sample.gpu_vram_used_bytes)
+            } else {
+                "--".into()
+            },
+            (vram_pct / 100.0).clamp(0.0, 1.0),
+        ),
+        "vram_pct" => (
+            "VRAM".to_string(),
+            if sample.gpu_vram_total_bytes > 0 {
+                format!("{}%", vram_pct.round() as u32)
+            } else {
+                "--".into()
+            },
+            (vram_pct / 100.0).clamp(0.0, 1.0),
+        ),
+        _ => (
+            "GPU".to_string(),
+            format!("{}%", pct.round() as u32),
+            (pct / 100.0).clamp(0.0, 1.0),
+        ),
+    };
+    let compact_text = format!("{label} {value}");
+    HudMetricCell {
+        label,
+        value,
+        compact_text,
+        load_ratio: ratio,
+        accent_kind: ACCENT_GPU,
+    }
+}
+
+pub fn format_net(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> HudMetricCell {
+    let down = sample.net_down_bps.max(0.0);
+    let up = sample.net_up_bps.max(0.0);
+    let (label, value, compact_text) = match settings.net_unit.as_str() {
+        "bits" => {
+            let d = format!("↓{}", format_rate_bits(down));
+            let u = format!("↑{}", format_rate_bits(up));
+            let c = format!("{d} {u}");
+            (d, u, c)
+        }
+        "total" => {
+            let t = format_rate_bytes(down + up);
+            ("NET".to_string(), t.clone(), format!("NET {t}"))
+        }
+        _ => {
+            let d = format!("↓{}", format_rate_bytes(down));
+            let u = format!("↑{}", format_rate_bytes(up));
+            let c = format!("{d} {u}");
+            (d, u, c)
+        }
+    };
+    // Highlight sustained high bandwidth (>100 MB/s) subtly without triggering error tint at low idle.
+    let load_ratio = (((down + up) / (125.0 * 1024.0 * 1024.0)) as f32).clamp(0.0, 1.0);
+    HudMetricCell {
+        label,
+        value,
+        compact_text,
+        load_ratio,
+        accent_kind: ACCENT_NET,
+    }
+}
+
+pub fn format_ssd(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> HudMetricCell {
+    if !sample.ssd_available {
+        return HudMetricCell {
+            label: "SSD".into(),
+            value: "--".into(),
+            compact_text: "SSD --".into(),
+            load_ratio: 0.0,
+            accent_kind: ACCENT_SSD,
+        };
+    }
+    let read = sample.ssd_read_bps.max(0.0);
+    let write = sample.ssd_write_bps.max(0.0);
+    let active = sample.ssd_active_pct.clamp(0.0, 100.0);
+    let (label, value, compact_text, load_ratio) = match settings.ssd_unit.as_str() {
+        "rw" => {
+            let r = format!("R {}", format_rate_bytes(read));
+            let w = format!("W {}", format_rate_bytes(write));
+            let c = format!("R{} W{}", format_rate_bytes(read), format_rate_bytes(write));
+            (r, w, c, (active / 100.0).clamp(0.0, 1.0))
+        }
+        "pct" => {
+            let v = format!("{}%", active.round() as u32);
+            (
+                "SSD".to_string(),
+                v.clone(),
+                format!("SSD {v}"),
+                (active / 100.0).clamp(0.0, 1.0),
+            )
+        }
+        _ => {
+            let total = format_rate_bytes(read + write);
+            (
+                "SSD".to_string(),
+                total.clone(),
+                format!("SSD {total}"),
+                (active / 100.0).clamp(0.0, 1.0),
+            )
+        }
+    };
+    HudMetricCell {
+        label,
+        value,
+        compact_text,
+        load_ratio,
+        accent_kind: ACCENT_SSD,
+    }
+}
+
+pub fn build_hud_cells(
+    settings: &TaskbarHudSettings,
+    sample: &TelemetrySample,
+) -> Vec<HudMetricCell> {
+    let mut cells = Vec::with_capacity(5);
+    if settings.show_cpu {
+        cells.push(format_cpu(settings, sample));
+    }
+    if settings.show_ram {
+        cells.push(format_ram(settings, sample));
+    }
+    if settings.show_gpu {
+        cells.push(format_gpu(settings, sample));
+    }
+    if settings.show_net {
+        cells.push(format_net(settings, sample));
+    }
+    if settings.show_ssd {
+        cells.push(format_ssd(settings, sample));
+    }
+    cells
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_fixture() -> TelemetrySample {
+        TelemetrySample {
+            cpu_pct: 14.4,
+            cpu_ghz: 3.42,
+            ram_pct: 53.6,
+            ram_used_bytes: 8_912_896_000,   // ~8.30 GB
+            ram_total_bytes: 17_179_869_184, // 16.0 GB
+            ram_avail_bytes: 8_266_973_184,  // ~7.70 GB
+            gpu_available: true,
+            gpu_pct: 8.2,
+            gpu_vram_used_bytes: 2_254_857_830,  // ~2.10 GB
+            gpu_vram_total_bytes: 8_589_934_592, // 8.0 GB
+            net_down_bps: 1.4 * 1024.0 * 1024.0,
+            net_up_bps: 120.0 * 1024.0,
+            ssd_available: true,
+            ssd_read_bps: 12.0 * 1024.0 * 1024.0,
+            ssd_write_bps: 2.1 * 1024.0 * 1024.0,
+            ssd_active_pct: 4.4,
+        }
+    }
+
+    #[test]
+    fn settings_parse_roundtrip_and_normalization() {
+        let mut s = TaskbarHudSettings::default();
+        assert_eq!(s.refresh_ms, 2000);
+        s.cpu_unit = "ghz".into();
+        s.ram_unit = "used_total".into();
+        s.gpu_unit = "vram_gb".into();
+        s.net_unit = "bits".into();
+        s.ssd_unit = "rw".into();
+        s.refresh_ms = 500;
+        s.compact = true;
+        s.avoid_widgets = true;
+        let round = TaskbarHudSettings::parse(&s.json()).unwrap();
+        assert_eq!(round, s);
+
+        let noisy = Json::parse(
+            r#"{"enabled":true,"cpu_unit":"BOGUS","ram_unit":"FREE","refresh_ms":250,"show_gpu":false}"#,
+        )
+        .unwrap();
+        let norm = TaskbarHudSettings::parse(&noisy).unwrap();
+        assert_eq!(norm.cpu_unit, "pct");
+        assert_eq!(norm.ram_unit, "free");
+        assert_eq!(norm.refresh_ms, 500);
+        assert!(!norm.show_gpu);
+        assert!(norm.any_metric_enabled());
+    }
+
+    #[test]
+    fn byte_and_bit_rate_formatters_cover_all_scales() {
+        assert_eq!(format_rate_bytes(0.0), "0B");
+        assert_eq!(format_rate_bytes(420.0), "420B");
+        assert_eq!(format_rate_bytes(12.0 * 1024.0), "12K");
+        assert_eq!(format_rate_bytes(1.4 * 1024.0 * 1024.0), "1.4M");
+        assert_eq!(format_rate_bytes(1.2 * 1024.0 * 1024.0 * 1024.0), "1.2G");
+
+        assert_eq!(format_rate_bits(0.0), "0b");
+        assert_eq!(format_rate_bits(10_500.0), "84Kb");
+        assert_eq!(format_rate_bits(1_500_000.0), "12.0Mb");
+        assert_eq!(format_rate_bits(150_000_000.0), "1.2Gb");
+    }
+
+    #[test]
+    fn build_hud_cells_respects_toggles_and_units() {
+        let sample = sample_fixture();
+        let def = TaskbarHudSettings::default();
+        let cells = build_hud_cells(&def, &sample);
+        assert_eq!(cells.len(), 5);
+        assert_eq!((cells[0].label.as_str(), cells[0].value.as_str()), ("CPU", "14%"));
+        assert_eq!((cells[1].label.as_str(), cells[1].value.as_str()), ("RAM", "54%"));
+        assert_eq!((cells[2].label.as_str(), cells[2].value.as_str()), ("GPU", "8%"));
+        assert_eq!((cells[3].label.as_str(), cells[3].value.as_str()), ("↓1.4M", "↑120K"));
+        assert_eq!((cells[4].label.as_str(), cells[4].value.as_str()), ("SSD", "14.1M"));
+
+        let alt = TaskbarHudSettings {
+            show_net: false,
+            cpu_unit: "ghz".into(),
+            ram_unit: "used_total".into(),
+            gpu_unit: "vram_gb".into(),
+            ssd_unit: "rw".into(),
+            ..TaskbarHudSettings::default()
+        };
+        let cells = build_hud_cells(&alt, &sample);
+        assert_eq!(cells.len(), 4);
+        assert_eq!(cells[0].value, "3.4G");
+        assert_eq!(cells[1].value, "8.3/16G");
+        assert_eq!((cells[2].label.as_str(), cells[2].value.as_str()), ("VRAM", "2.1G"));
+        assert_eq!((cells[3].label.as_str(), cells[3].value.as_str()), ("R 12.0M", "W 2.1M"));
+
+        let free_ram = TaskbarHudSettings {
+            ram_unit: "free".into(),
+            net_unit: "total".into(),
+            ssd_unit: "pct".into(),
+            gpu_unit: "vram_pct".into(),
+            ..TaskbarHudSettings::default()
+        };
+        let cells = build_hud_cells(&free_ram, &sample);
+        assert_eq!((cells[1].label.as_str(), cells[1].value.as_str()), ("FREE", "7.7G"));
+        assert_eq!((cells[2].label.as_str(), cells[2].value.as_str()), ("VRAM", "26%"));
+        assert_eq!((cells[3].label.as_str(), cells[3].value.as_str()), ("NET", "1.5M"));
+        assert_eq!((cells[4].label.as_str(), cells[4].value.as_str()), ("SSD", "4%"));
+    }
+
+    #[test]
+    fn unavailable_sensors_render_safely() {
+        let sample = TelemetrySample::default();
+        let def = TaskbarHudSettings::default();
+        let cells = build_hud_cells(&def, &sample);
+        assert_eq!(cells[2].value, "--");
+        assert_eq!(cells[4].value, "--");
+    }
+}

@@ -1,21 +1,20 @@
-# Lite Wallpaper 2.1.0 — Release Notes
+# Lite Wallpaper 3.0.0 — Release Notes
 
-Pure native Rust (`Win32 + Direct3D 11 + Media Foundation + WASAPI + Direct2D`) live wallpaper engine compiled with the static MSVC C runtime (`LiteWallpaper.exe` and `LiteWallpaper.Runtime.exe`) — zero C++ dependencies, zero external DLLs, zero WebView/Electron overhead.
+Pure native Rust (`Win32 + Direct3D 11 + Media Foundation + WASAPI + Direct2D`) live wallpaper engine compiled with the static MSVC C runtime (`LiteWallpaper.exe`, `LiteWallpaper.Runtime.exe`, and `LiteWallpaper.TaskbarTap.dll`) — zero C++ dependencies, zero external runtime DLLs, zero WebView/Electron overhead.
 
 ## What Is Included
 
-- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D control app (3 aligned pages: **Wallpaper**, **Playlists**, **Preferences**). Exits completely when closed.
-- `LiteWallpaper.Runtime.exe` — Headless live wallpaper runtime (hardware DXVA NV12 & D3D11 BGRA pipeline, DXGI flip swapchains, occlusion coverage governor, WASAPI audio, system tray, Task Scheduler `--autostart`).
-- `LiteWallpaper-2.1.0-Setup.exe` — Guided monochrome Setup Wizard embedding the SHA-256 verified portable package, customizable install directory, shortcut toggles, and shell icon-cache refresh.
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app across 5 aligned pages (**Wallpaper**, **Playlists**, **Preferences**, **Desktop**, **Widgets**), featuring the interactive **"What's New & Fixed"** update changelog modal. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime (Adaptive Hardware Engine, pre-unlock frame-0 priming, smooth GPU crossfade shaders, Desktop Tools, 31 Desktop Widgets, WASAPI audio, occlusion governor, system tray, Task Scheduler `--autostart`).
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (with full PE `VERSIONINFO` resources) for Taskbar & Start Menu glass/prism styling with safe width clamping across small displays.
+- `LiteWallpaper-3.0.0-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified portable package with in-process `.NET` verification/ACLs (zero child `icacls` or hidden PowerShell spawns).
 
-## Highlights in 2.1.0
+## Highlights in 3.0.0
 
-- **Linux KDE Plasma is here:** Native Linux port for KDE Plasma 6 / 5 (Wayland + X11) with the same pure-Rust core, the monochrome studio UI, KGlobalAccel hotkeys, PipeWire/PulseAudio auto-mute and a tray icon. Ships as a Debian/Ubuntu `.deb` and a portable `.tar.gz` (x86_64). **Note:** due to limited resources the Linux version has not been tested as thoroughly as Windows; we would appreciate your feedback via GitHub Issues.
-- **Built-in update notifications (Windows):** The runtime checks GitHub Releases at startup and every 6 hours using the built-in WinHTTP stack (no extra dependencies). A new version shows a one-time tray notification, an "Update available" tray menu item, and a small glowing `Update X.Y ↗` pill in the studio header. Nothing is downloaded or installed automatically.
-- **Faster previews, less memory:** Wallpaper previews load about 17× faster and use about 97% less preview RAM compared with 2.0.0.
-- **Cold start in about 37 ms** (37.44 ms median measured on the Linux runtime).
-- **New and improved controls:** Global hotkeys, per-app smart pause (pause wallpaper when chosen apps are in front), light/dark auto-switch by time of day, and cleaner synchronized audio.
-- **Bug fixes:** Community-reported issues #1–#5 and other Windows/Linux audio, setup and policy problems resolved.
-- **Version display:** The studio sidebar now shows the real build version (`2.1`) taken from the build identity instead of a hard-coded label.
+- **Adaptive Hardware Efficiency Engine & Pre-Unlock Priming:** Closed-loop `AdaptiveGovernor` adapts render resolution and HUD telemetry cadence automatically on older CPUs/iGPUs (`Auto / Eco / Quality / Custom`) while keeping your live wallpaper ready behind the lock screen before logon unlock.
+- **Desktop Tools & 31 Native Widgets:** Custom Glass/Shelf/Clear Taskbar, Translucent Start Menu, Live CPU/RAM/GPU/NET/SSD Taskbar HUD, 31 Direct2D Desktop Widgets, and Liquid-Glass Radial App Wheel defaulting to **This PC**, **Browser**, **Task Manager**, **Drive D**, and **Settings**.
+- **Smooth GPU Crossfade Transitions (#9):** Precompiled HLSL `PS_NV12_CROSSFADE` and `PS_BGRA_CROSSFADE` quintic transitions (`Off / 300ms / 500ms / 1s`) with bounded background preloading.
+- **Rich Update Notifications:** Both the Windows tray balloon toast and the glowing studio `Update X.Y ↗` pill surface release highlights and fixes clearly before you click through to GitHub Releases.
+- **All Open & Community Issues Resolved (#1–#9):** Classic `WorkerW` host recovery (#1), AV heuristic hardening & metadata (#2/#8), single-monitor switching (#3), clean stereo WASAPI audio (#4), Task Scheduler SID/domain ownership & startup toggle fix (#5), and legacy WDDM 1.x HRESULT `2209436776` compatibility (#6/#7).
 
-Everything from 2.0.0 is retained: pure-Rust Win32 + Direct3D 11 + Media Foundation + Direct2D, hardware DXVA decode, `Fill`/`Fit`/`Stretch`/`Center` framing, `Per-Monitor`/`Duplicate`/`Span`, FPS caps, speed `0.10×`–`4.00×`, hardware color controls, WASAPI audio and occlusion-based auto-pause.
+Everything from 2.x is retained: pure-Rust Win32 + Direct3D 11 + Media Foundation + Direct2D, Linux KDE Plasma port in `linux/`, `Fill`/`Fit`/`Stretch`/`Center` framing, `Per-Monitor`/`Duplicate`/`Span`, FPS caps, speed `0.10×`–`4.00×`, hardware color controls, and occlusion-based auto-pause.

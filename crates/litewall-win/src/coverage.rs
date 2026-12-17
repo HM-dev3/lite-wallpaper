@@ -309,6 +309,16 @@ impl CoverageClassifier {
     }
 
     pub fn validate(&mut self, topology: &Topology, host: HWND, target_bounds: Rect) -> bool {
+        self.validate_with_threshold(topology, host, target_bounds, 100)
+    }
+
+    pub fn validate_with_threshold(
+        &mut self,
+        topology: &Topology,
+        host: HWND,
+        target_bounds: Rect,
+        threshold_pct: u32,
+    ) -> bool {
         if self.witnesses.is_empty() || !self.anchor(topology, host) {
             return false;
         }
@@ -360,7 +370,10 @@ impl CoverageClassifier {
         }
         self.anchor(topology, host)
             && area(target_bounds) > 0
-            && classify(&rectangles, target_bounds, false, true).state == State::Covered
+            && litewall_core::adaptive::is_effectively_covered(
+                classify(&rectangles, target_bounds, false, true),
+                threshold_pct,
+            )
     }
 
     pub fn event_action(
@@ -447,6 +460,17 @@ impl CoverageClassifier {
         host: HWND,
         own_pid: u32,
         target_bounds: Rect,
+    ) -> CoverageSnapshot {
+        self.snapshot_with_threshold(topology, host, own_pid, target_bounds, 100)
+    }
+
+    pub fn snapshot_with_threshold(
+        &mut self,
+        topology: &Topology,
+        host: HWND,
+        own_pid: u32,
+        target_bounds: Rect,
+        threshold_pct: u32,
     ) -> CoverageSnapshot {
         self.clear_witnesses();
         self.visited.clear();
@@ -677,8 +701,14 @@ impl CoverageClassifier {
         } else if out.reason == "uninitialized" {
             out.reason = "raced-or-failed-metadata".into();
         }
-        if out.result.state == State::Covered {
-            let selected = sufficient(&self.rectangles[..count], target);
+        if litewall_core::adaptive::is_effectively_covered(out.result, threshold_pct) {
+            let selected: Vec<usize> = if out.result.state == State::Covered {
+                sufficient(&self.rectangles[..count], target)
+            } else {
+                (0..count)
+                    .filter(|&i| area(clip(self.rectangles[i], target)) > 0)
+                    .collect()
+            };
             let mut valid = !selected.is_empty();
             if valid {
                 self.witnesses.clear();
@@ -744,7 +774,7 @@ impl CoverageClassifier {
                     }
                 }
             }
-            if !valid || !self.validate(topology, host, target) {
+            if !valid || !self.validate_with_threshold(topology, host, target, threshold_pct) {
                 self.clear_witnesses();
                 out.result.state = State::Unknown;
                 out.reason = "certificate-identity-or-proof-failure".into();

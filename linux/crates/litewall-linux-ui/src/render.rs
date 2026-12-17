@@ -18,11 +18,11 @@ use crate::layout::{
     ID_PREF_NIGHT_USE_SEL, ID_PREF_PLASMA_REATTACH, ID_PREF_PLASMA_RESTORE,
     ID_PREF_PRESET_ALWAYS, ID_PREF_PRESET_BAL, ID_PREF_PRESET_EFF, ID_PREF_PWR_BASE,
     ID_RESTORE_BTN, ID_SEARCH_INPUT, ID_SOCIAL_LINK_BASE, ID_SORT_BTN, ID_SPEED_SLIDER,
-    ID_SOURCE_LINK_BASE, ID_TAB_ADJUST, ID_TAB_PLAYBACK, ID_TARGET_MONITOR, ID_UTIL_FAV,
-    ID_UTIL_OPTIMIZE, ID_UTIL_PIN, ID_UTIL_REMOVE, ID_UTIL_REVEAL, ID_VOLUME_SLIDER,
+    ID_SOURCE_LINK_BASE, ID_SUPPORT_BTN, ID_TAB_ADJUST, ID_TAB_PLAYBACK, ID_TARGET_MONITOR,
+    ID_UTIL_FAV, ID_UTIL_OPTIMIZE, ID_UTIL_PIN, ID_UTIL_REMOVE, ID_UTIL_REVEAL, ID_VOLUME_SLIDER,
     INSPECTOR_PLAYBACK, PAGE_PLAYLISTS, PAGE_WALLPAPER,
 };
-use crate::social_links::{SocialLinks, WallpaperSources};
+use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK};
 use litewall_core::settings::PlaybackSettings;
 use std::path::Path;
 use std::sync::Arc;
@@ -225,6 +225,45 @@ fn draw_pill(
         TEXT2
     };
     c.label(text, r, 11.5, selected, fg, 1.0, TextAlign::Center);
+}
+
+fn draw_coffee_icon(c: &mut Canvas, x: f32, y: f32) {
+    c.line(x + 3.2, y + 0.5, x + 3.8, y + 3.0, WHITE, 1.0, 1.0);
+    c.line(x + 6.4, y + 0.5, x + 7.0, y + 3.0, WHITE, 1.0, 1.0);
+    c.border_rgba(Rect::new(x + 1.5, y + 4.2, 7.2, 5.4), WHITE, 1.0, 1.8, 1.2);
+    c.border_rgba(Rect::new(x + 8.3, y + 5.0, 2.7, 3.2), WHITE, 1.0, 1.2, 1.1);
+    c.line(x + 0.5, y + 10.6, x + 9.8, y + 10.6, WHITE, 1.0, 1.2);
+}
+
+fn draw_support_pill(c: &mut Canvas, r: Rect, hover: bool, pressed: bool) {
+    let (top, bot) = if pressed {
+        (SURFACE, SURFACE_LO)
+    } else if hover {
+        (SURFACE_ACTIVE, SURFACE_HI)
+    } else {
+        (SURFACE_HI, SURFACE)
+    };
+    c.fill_linear(r, 14.0, (top, 0.96), (bot, 0.98));
+    c.border_sunlit(
+        r,
+        14.0,
+        1.2,
+        (WHITE, if hover { 0.88 } else { 0.50 }),
+        (WHITE, if hover { 0.45 } else { 0.22 }),
+        (WHITE, if hover { 0.16 } else { 0.08 }),
+    );
+    c.top_highlight(r, 14.0, if hover { 0.28 } else { 0.16 });
+    let icon_y = r.y + (r.h - 11.0) * 0.5;
+    draw_coffee_icon(c, r.x + 11.0, icon_y);
+    c.label(
+        SUPPORT_LINK.label,
+        Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h),
+        10.5,
+        true,
+        WHITE,
+        1.0,
+        TextAlign::Center,
+    );
 }
 
 fn draw_input(
@@ -502,12 +541,20 @@ pub fn render_ui(c: &mut Canvas, m: &RenderModel) -> Scene {
     );
 
     // Error banner if any
+    let support_r = scene.rect(ID_SUPPORT_BTN);
     if !m.error_banner.is_empty() {
-        let er = Rect::new(scene.right.x, 12.0, scene.right.w, 26.0);
+        let banner_w = (support_r.x - 10.0 - scene.right.x).max(80.0);
+        let er = Rect::new(scene.right.x, 12.0, banner_w, 26.0);
         c.fill_rgba(er, SURFACE_HI, 1.0, 6.0);
         c.border_rgba(er, WHITE, 0.45, 6.0, 1.0);
         c.label(&m.error_banner, er, 11.0, false, WHITE, 1.0, TextAlign::Center);
     }
+    draw_support_pill(
+        c,
+        support_r,
+        m.hover_id == Some(ID_SUPPORT_BTN),
+        m.pressed_id == Some(ID_SUPPORT_BTN),
+    );
 
     match m.page {
         PAGE_WALLPAPER => render_wallpaper_page(c, &scene, m),

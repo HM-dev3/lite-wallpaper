@@ -1,0 +1,1510 @@
+//! Style-matched Left-Side Taskbar Telemetry HUD (`Clear`, `Pill`, `Islands`, `Shelf`, `Prism`, `Normal`).
+//! Renders with software Direct2D (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`) + DirectWrite into a tiny
+//! 32bpp premultiplied DIB pushed via `UpdateLayeredWindow`. Uses ZERO GPU 3D engine, ZERO VRAM,
+//! ZERO timer wakeups / DIB memory when hidden or disabled, and ZERO cross-process `SetParent`.
+
+use crate::session::windows_build;
+use crate::strings::to_wide;
+use crate::taskbar::{
+    dpi_for_window, enum_taskbars, monitor_has_fullscreen, read_system_uses_light_theme,
+};
+use crate::telemetry::SystemTelemetry;
+use litewall_core::taskbar_hud::{
+    build_hud_cells, HudMetricCell, TaskbarHudSettings, TelemetrySample,
+};
+use litewall_core::Json;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush, ID2D1PathGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_SMALL, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect,
+    RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GW_HWNDPREV, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NCHITTEST,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+const HTTRANSPARENT: isize = -1;
+const HUD_WINDOW_CLASS: &str = "LiteWallTaskbarHud";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HudTaskbarContext {
+    pub taskbar_enabled: bool,
+    pub effective_style: String,
+    pub opacity: u8,
+    pub floating: bool,
+    pub corner_radius: u8,
+    pub margin_x: u8,
+    pub margin_y: u8,
+    pub all_monitors: bool,
+    pub session_blocked: bool,
+}
+
+impl Default for HudTaskbarContext {
+    fn default() -> Self {
+        Self {
+            taskbar_enabled: false,
+            effective_style: "normal".into(),
+            opacity: 0,
+            floating: false,
+            corner_radius: 0,
+            margin_x: 12,
+            margin_y: 4,
+            all_monitors: true,
+            session_blocked: false,
+        }
+    }
+}
+
+struct LayeredDib {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl LayeredDib {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.0.is_null() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bitmap) = (unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) })
+        else {
+            unsafe {
+                let _ = DeleteDC(dc);
+            }
+            return None;
+        };
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+            }
+            return None;
+        }
+        let old_obj = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        Some(Self {
+            dc,
+            bitmap,
+            old_obj,
+            width,
+            height,
+        })
+    }
+
+    fn bounds_rect(&self) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        }
+    }
+}
+
+impl Drop for LayeredDib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.0.is_null() {
+                if !self.old_obj.0.is_null() {
+                    let _ = SelectObject(self.dc, self.old_obj);
+                }
+                if !self.bitmap.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                }
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+struct PremulHudCanvas {
+    factory: Option<ID2D1Factory>,
+    dwrite: Option<IDWriteFactory>,
+    target: Option<ID2D1DCRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    fonts: HashMap<(i32, u8), IDWriteTextFormat>,
+    win11: bool,
+}
+
+impl PremulHudCanvas {
+    fn new() -> Self {
+        Self {
+            factory: None,
+            dwrite: None,
+            target: None,
+            brush: None,
+            fonts: HashMap::new(),
+            win11: windows_build() >= 22000,
+        }
+    }
+
+    fn release_surface_caches(&mut self) {
+        self.brush = None;
+        self.target = None;
+    }
+
+    fn ensure_resources(&mut self) -> bool {
+        let Some((factory, dwrite, target, brush, _gen)) = crate::d2d_shared::acquire() else {
+            return false;
+        };
+        self.factory = Some(factory);
+        self.dwrite = Some(dwrite);
+        self.target = Some(target);
+        self.brush = Some(brush);
+        true
+    }
+
+    fn get_font(&mut self, size: f32, weight: u8) -> Option<IDWriteTextFormat> {
+        let key = ((size * 10.0).round() as i32, weight);
+        if let Some(fmt) = self.fonts.get(&key) {
+            return Some(fmt.clone());
+        }
+        let dw = self.dwrite.as_ref()?;
+        let family = to_wide(if self.win11 {
+            "Segoe UI Variable Text"
+        } else {
+            "Segoe UI"
+        });
+        let locale = to_wide("en-US");
+        let w = match weight {
+            2 => DWRITE_FONT_WEIGHT_BOLD,
+            1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            _ => DWRITE_FONT_WEIGHT_NORMAL,
+        };
+        let fmt = unsafe {
+            dw.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                w,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                PCWSTR(locale.as_ptr()),
+            )
+        }
+        .ok()?;
+        unsafe {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = fmt.SetTrimming(&trimming, None);
+        }
+        self.fonts.insert(key, fmt.clone());
+        Some(fmt)
+    }
+
+    fn measure_text_width(&mut self, text: &str, size: f32, weight: u8) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        if self.dwrite.is_none() {
+            self.dwrite = crate::d2d_shared::dwrite_factory();
+        }
+        let Some(fmt) = self.get_font(size, weight) else {
+            return (text.chars().count() as f32) * size * 0.6;
+        };
+        let Some(dw) = &self.dwrite else {
+            return (text.chars().count() as f32) * size * 0.6;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let Ok(layout) = (unsafe { dw.CreateTextLayout(&wide, &fmt, 512.0, 48.0) }) else {
+            return (text.chars().count() as f32) * size * 0.6;
+        };
+        let mut metrics = Default::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
+            metrics.widthIncludingTrailingWhitespace.max(0.0)
+        } else {
+            (text.chars().count() as f32) * size * 0.6
+        }
+    }
+
+    fn begin(&mut self, dib: &LayeredDib, scale: f32) -> bool {
+        if !self.ensure_resources() {
+            return false;
+        }
+        let Some(t) = &self.target else {
+            return false;
+        };
+        let bounds = dib.bounds_rect();
+        if unsafe { t.BindDC(dib.dc, &bounds) }.is_err() {
+            self.release_surface_caches();
+            crate::d2d_shared::invalidate_target();
+            return false;
+        }
+        let transform = Matrix3x2 {
+            M11: scale,
+            M22: scale,
+            ..Default::default()
+        };
+        unsafe {
+            t.SetTransform(&transform);
+            t.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            t.BeginDraw();
+            t.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        true
+    }
+
+    fn end(&mut self) {
+        if let Some(t) = &self.target {
+            if unsafe { t.EndDraw(None, None) }.is_err() {
+                self.release_surface_caches();
+                crate::d2d_shared::invalidate_target();
+            }
+        }
+    }
+
+    fn rgba(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
+            g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
+            b: (rgb & 0xFF) as f32 / 255.0,
+            a: alpha.clamp(0.0, 1.0),
+        }
+    }
+
+    fn argb(argb: u32, alpha_mul: f32) -> D2D1_COLOR_F {
+        let a = (((argb >> 24) & 0xFF) as f32 / 255.0) * alpha_mul;
+        Self::rgba(argb & 0x00FF_FFFF, a)
+    }
+
+    fn create_vgrad_brush(
+        &self,
+        y0: f32,
+        y1: f32,
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let t = self.target.as_ref()?;
+        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(pos, col)| D2D1_GRADIENT_STOP {
+                position: pos,
+                color: col,
+            })
+            .collect();
+        let coll = unsafe {
+            t.CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        }
+        .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: 0.0, Y: y0 },
+            endPoint: Vector2 { X: 0.0, Y: y1 },
+        };
+        unsafe { t.CreateLinearGradientBrush(&props, None, &coll) }.ok()
+    }
+
+    fn fill_rounded_rect_grad(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        let Some(t) = &self.target else {
+            return;
+        };
+        let Some(grad) = self.create_vgrad_brush(y, y + h, stops) else {
+            return;
+        };
+        let brush: ID2D1Brush = grad.into();
+        unsafe {
+            t.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    },
+                    radiusX: rad,
+                    radiusY: rad,
+                },
+                &brush,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_rounded_rect_grad(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        stroke_w: f32,
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        let Some(t) = &self.target else {
+            return;
+        };
+        let Some(grad) = self.create_vgrad_brush(y, y + h, stops) else {
+            return;
+        };
+        let brush: ID2D1Brush = grad.into();
+        unsafe {
+            t.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    },
+                    radiusX: rad,
+                    radiusY: rad,
+                },
+                &brush,
+                stroke_w,
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
+    }
+
+    fn shelf_body_geometry(&self, x: f32, y: f32, w: f32, h: f32, rad: f32) -> Option<ID2D1PathGeometry> {
+        let f = self.factory.as_ref()?;
+        let geom = unsafe { f.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geom.Open() }.ok()?;
+        let r = rad.min(w * 0.45).min(h - 1.0).max(2.0);
+        unsafe {
+            sink.BeginFigure(Vector2 { X: x, Y: y + h }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { X: x, Y: y + r });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x + r, Y: y },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 {
+                X: x + w - r,
+                Y: y,
+            });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 {
+                    X: x + w,
+                    Y: y + r,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 {
+                X: x + w,
+                Y: y + h,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+        }
+        Some(geom)
+    }
+
+    fn shelf_rim_geometry(&self, x: f32, y: f32, w: f32, h: f32, rad: f32) -> Option<ID2D1PathGeometry> {
+        let f = self.factory.as_ref()?;
+        let geom = unsafe { f.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geom.Open() }.ok()?;
+        let r = rad.min(w * 0.45).min(h - 1.0).max(2.0);
+        unsafe {
+            sink.BeginFigure(Vector2 { X: x, Y: y + h }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(Vector2 { X: x, Y: y + r });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x + r, Y: y },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 {
+                X: x + w - r,
+                Y: y,
+            });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 {
+                    X: x + w,
+                    Y: y + r,
+                },
+                size: D2D_SIZE_F {
+                    width: r,
+                    height: r,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 {
+                X: x + w,
+                Y: y + h,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+        }
+        Some(geom)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shelf_shell(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        fill_stops: &[(f32, D2D1_COLOR_F)],
+        rim_stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        let Some(t) = &self.target else {
+            return;
+        };
+        if let (Some(geom), Some(fill)) = (
+            self.shelf_body_geometry(x, y, w, h, rad),
+            self.create_vgrad_brush(y, y + h, fill_stops),
+        ) {
+            let brush: ID2D1Brush = fill.into();
+            unsafe { t.FillGeometry(&geom, &brush, None::<&ID2D1Brush>) };
+        }
+        if let (Some(rim_geom), Some(rim)) = (
+            self.shelf_rim_geometry(x + 0.5, y + 0.75, w - 1.0, h - 0.75, rad),
+            self.create_vgrad_brush(y, y + h, rim_stops),
+        ) {
+            let brush: ID2D1Brush = rim.into();
+            unsafe { t.DrawGeometry(&rim_geom, &brush, 1.5, None::<&ID2D1StrokeStyle>) };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, rgb: u32, alpha: f32, width: f32) {
+        let (Some(t), Some(b)) = (&self.target, &self.brush) else {
+            return;
+        };
+        unsafe {
+            b.SetColor(&Self::rgba(rgb, alpha));
+            t.DrawLine(
+                Vector2 { X: x1, Y: y1 },
+                Vector2 { X: x2, Y: y2 },
+                b,
+                width,
+                None::<&ID2D1StrokeStyle>,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn label(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size: f32,
+        rgb: u32,
+        alpha: f32,
+        weight: u8,
+        shadow_alpha: f32,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(fmt) = self.get_font(size, weight) else {
+            return;
+        };
+        let (Some(t), Some(b)) = (&self.target, &self.brush) else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if shadow_alpha > 0.01 {
+            unsafe {
+                b.SetColor(&Self::rgba(0x000000, shadow_alpha));
+                t.DrawText(
+                    &wide,
+                    &fmt,
+                    &D2D_RECT_F {
+                        left: x,
+                        top: y + 1.0,
+                        right: x + w,
+                        bottom: y + h + 1.0,
+                    },
+                    b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        unsafe {
+            b.SetColor(&Self::rgba(rgb, alpha));
+            t.DrawText(
+                &wide,
+                &fmt,
+                &D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenderSignature {
+    cells: Vec<(String, String, String)>,
+    style: String,
+    opacity: u8,
+    corner_radius: u8,
+    compact: bool,
+    light_theme: bool,
+    w_px: i32,
+    h_px: i32,
+    dpi: u32,
+}
+
+struct HudMonitorWindow {
+    hwnd: HWND,
+    dib: Option<LayeredDib>,
+    visible: bool,
+    last_rect: Option<RECT>,
+    last_sig: Option<RenderSignature>,
+}
+
+impl Drop for HudMonitorWindow {
+    fn drop(&mut self) {
+        self.dib = None;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
+pub struct TaskbarHudController {
+    telemetry: Option<SystemTelemetry>,
+    last_sample: TelemetrySample,
+    last_sample_at: Option<Instant>,
+    last_sample_us: u32,
+    canvas: PremulHudCanvas,
+    windows: HashMap<isize, HudMonitorWindow>,
+    visible_monitors: u32,
+    redraw_count: u64,
+    last_enabled: bool,
+    last_cells: Vec<HudMetricCell>,
+    last_style: String,
+    cached_left_aligned: bool,
+    cached_light_theme: bool,
+    last_shell_probe: Option<Instant>,
+}
+
+impl Default for TaskbarHudController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskbarHudController {
+    pub fn new() -> Self {
+        Self {
+            telemetry: None,
+            last_sample: TelemetrySample::default(),
+            last_sample_at: None,
+            last_sample_us: 0,
+            canvas: PremulHudCanvas::new(),
+            windows: HashMap::new(),
+            visible_monitors: 0,
+            redraw_count: 0,
+            last_enabled: false,
+            last_cells: Vec::new(),
+            last_style: "normal".into(),
+            cached_left_aligned: false,
+            cached_light_theme: false,
+            last_shell_probe: None,
+        }
+    }
+
+    pub fn apply_settings(&mut self, settings: &TaskbarHudSettings, ctx: &HudTaskbarContext) {
+        self.last_shell_probe = None;
+        let mut owned = self.telemetry.take().unwrap_or_default();
+        self.refresh_internal(settings, ctx, &mut owned, false);
+        self.telemetry = Some(owned);
+    }
+
+    pub fn service(&mut self, settings: &TaskbarHudSettings, ctx: &HudTaskbarContext) {
+        let mut owned = self.telemetry.take().unwrap_or_default();
+        let should_poll = if let Some(last) = self.last_sample_at {
+            last.elapsed() >= Duration::from_millis(u64::from(settings.refresh_ms))
+        } else {
+            true
+        };
+        self.refresh_internal(settings, ctx, &mut owned, should_poll);
+        self.telemetry = Some(owned);
+    }
+
+    pub fn sync_with_telemetry(
+        &mut self,
+        settings: &TaskbarHudSettings,
+        ctx: &HudTaskbarContext,
+        telemetry: &mut SystemTelemetry,
+        poll_if_due: bool,
+    ) {
+        let should_poll = poll_if_due
+            && self
+                .last_sample_at
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(u64::from(settings.refresh_ms)));
+        self.refresh_internal(settings, ctx, telemetry, should_poll);
+    }
+
+    pub fn next_deadline(
+        &self,
+        settings: &TaskbarHudSettings,
+        session_blocked: bool,
+    ) -> Option<Instant> {
+        if !settings.enabled || !settings.any_metric_enabled() || session_blocked {
+            return None;
+        }
+        let interval = Duration::from_millis(u64::from(settings.refresh_ms));
+        Some(match self.last_sample_at {
+            Some(prev) => prev + interval,
+            None => Instant::now(),
+        })
+    }
+
+    pub fn restore(&mut self) {
+        self.windows.clear();
+        self.canvas.release_surface_caches();
+        self.visible_monitors = 0;
+        self.last_enabled = false;
+        self.last_sample_at = None;
+        self.last_shell_probe = None;
+        self.last_cells.clear();
+        self.last_style = "normal".into();
+    }
+
+    pub fn status_json(&self) -> Json {
+        let summary = if self.last_cells.is_empty() {
+            "Taskbar stats off".to_string()
+        } else {
+            self.last_cells
+                .iter()
+                .map(|c| c.compact_text.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let mut out = Json::object();
+        out.set("enabled", self.last_enabled)
+            .set("visible_monitors", f64::from(self.visible_monitors))
+            .set("style", self.last_style.clone())
+            .set("status_note", summary)
+            .set("cpu_pct", f64::from(self.last_sample.cpu_pct))
+            .set("cpu_ghz", f64::from(self.last_sample.cpu_ghz))
+            .set("ram_pct", f64::from(self.last_sample.ram_pct))
+            .set("gpu_pct", f64::from(self.last_sample.gpu_pct))
+            .set("net_down_bps", self.last_sample.net_down_bps)
+            .set("net_up_bps", self.last_sample.net_up_bps)
+            .set(
+                "ssd_bps",
+                self.last_sample.ssd_read_bps + self.last_sample.ssd_write_bps,
+            )
+            .set("ssd_active_pct", f64::from(self.last_sample.ssd_active_pct))
+            .set("sample_us", f64::from(self.last_sample_us))
+            .set("redraw_count", self.redraw_count as f64);
+        out
+    }
+
+    fn refresh_internal(
+        &mut self,
+        settings: &TaskbarHudSettings,
+        ctx: &HudTaskbarContext,
+        telemetry: &mut SystemTelemetry,
+        force_poll: bool,
+    ) {
+        if !settings.enabled || !settings.any_metric_enabled() || ctx.session_blocked {
+            self.restore();
+            return;
+        }
+        self.last_enabled = settings.enabled;
+
+        let need_sample = force_poll
+            || self.last_sample_at.is_none_or(|prev| {
+                prev.elapsed() >= Duration::from_millis(u64::from(settings.refresh_ms))
+            });
+        if need_sample {
+            let t0 = Instant::now();
+            self.last_sample = telemetry.sample(settings);
+            self.last_sample_us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+            self.last_sample_at = Some(Instant::now());
+        }
+
+        let cells = build_hud_cells(settings, &self.last_sample);
+        self.last_cells = cells.clone();
+        let active_style = if ctx.taskbar_enabled {
+            ctx.effective_style.as_str()
+        } else {
+            "normal"
+        };
+        self.last_style = active_style.to_string();
+
+        let build = windows_build();
+        let probe_due = self
+            .last_shell_probe
+            .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(5));
+        if probe_due {
+            self.cached_left_aligned = read_taskbar_left_aligned(build);
+            self.cached_light_theme = read_system_uses_light_theme();
+            self.last_shell_probe = Some(Instant::now());
+        }
+        let left_aligned = self.cached_left_aligned;
+        let light_theme = self.cached_light_theme;
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let bars = enum_taskbars(ctx.all_monitors);
+
+        let keep_keys: HashSet<isize> = bars.iter().map(|b| b.hwnd.0 as isize).collect();
+        self.windows.retain(|k, _| keep_keys.contains(k));
+
+        let mut visible_now = 0u32;
+
+        for bar in bars {
+            let key = bar.hwnd.0 as isize;
+            let bar_w = bar.rect.right - bar.rect.left;
+            let bar_h = bar.rect.bottom - bar.rect.top;
+            let is_horizontal = bar_w >= bar_h && bar_h >= 24;
+            let auto_hidden = taskbar_is_auto_hidden(bar.monitor, &bar.rect);
+            let is_fs = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
+
+            if !is_horizontal || auto_hidden || is_fs {
+                if let Some(win) = self.windows.get_mut(&key) {
+                    if win.visible && !win.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = ShowWindow(win.hwnd, SW_HIDE);
+                        }
+                        win.visible = false;
+                        win.dib = None;
+                        win.last_sig = None;
+                    }
+                }
+                continue;
+            }
+
+            let dpi = dpi_for_window(bar.hwnd);
+            let scale = dpi as f32 / 96.0;
+            let bar_w_dip = bar_w as f32 / scale;
+            let bar_h_dip = bar_h as f32 / scale;
+
+            let (hud_w_dip, col_widths) =
+                compute_hud_layout(&mut self.canvas, &cells, active_style, settings.compact);
+
+            let (pad_top_dip, pad_bottom_dip) = match active_style {
+                "islands" => (3.0f32, 5.0f32),
+                "shelf" => (2.0f32, 0.0f32),
+                "pill" => (
+                    if ctx.margin_y > 4 {
+                        f32::from(ctx.margin_y.clamp(4, 12))
+                    } else {
+                        3.0
+                    },
+                    if ctx.margin_y > 4 {
+                        f32::from(ctx.margin_y.clamp(4, 12))
+                    } else {
+                        5.0
+                    },
+                ),
+                "prism" => {
+                    if ctx.corner_radius > 0 {
+                        (4.0f32, 6.0f32)
+                    } else {
+                        (5.0f32, 3.0f32)
+                    }
+                }
+                _ => (3.0f32, 3.0f32),
+            };
+            let hud_h_dip = (bar_h_dip - pad_top_dip - pad_bottom_dip).max(24.0);
+
+            let (hud_x_px, hud_w_px) = compute_hud_x_bounds(
+                bar.hwnd,
+                bar.rect,
+                bar_w_dip,
+                scale,
+                hud_w_dip,
+                active_style,
+                ctx,
+                settings.avoid_widgets,
+                left_aligned,
+            );
+            let hud_y_px = bar.rect.top + (pad_top_dip * scale).round() as i32;
+            let hud_h_px = (hud_h_dip * scale).round().max(24.0) as i32;
+            let target_rect = RECT {
+                left: hud_x_px,
+                top: hud_y_px,
+                right: hud_x_px + hud_w_px,
+                bottom: hud_y_px + hud_h_px,
+            };
+
+            if hud_w_px < 48 {
+                if let Some(win) = self.windows.get_mut(&key) {
+                    if win.visible && !win.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = ShowWindow(win.hwnd, SW_HIDE);
+                        }
+                        win.visible = false;
+                    }
+                }
+                continue;
+            }
+
+            let sig = RenderSignature {
+                cells: cells
+                    .iter()
+                    .map(|c| (c.label.clone(), c.value.clone(), c.compact_text.clone()))
+                    .collect(),
+                style: active_style.to_string(),
+                opacity: ctx.opacity,
+                corner_radius: ctx.corner_radius,
+                compact: settings.compact,
+                light_theme,
+                w_px: hud_w_px,
+                h_px: hud_h_px,
+                dpi,
+            };
+
+            let entry = self.windows.entry(key).or_insert_with(|| HudMonitorWindow {
+                hwnd: create_hud_window().unwrap_or_default(),
+                dib: None,
+                visible: false,
+                last_rect: None,
+                last_sig: None,
+            });
+            if entry.hwnd.0.is_null() {
+                entry.hwnd = create_hud_window().unwrap_or_default();
+                if entry.hwnd.0.is_null() {
+                    continue;
+                }
+            }
+
+            let need_redraw = entry.last_sig.as_ref() != Some(&sig)
+                || entry.last_rect != Some(target_rect)
+                || !entry.visible;
+
+            if need_redraw {
+                let recreate_dib = entry
+                    .dib
+                    .as_ref()
+                    .is_none_or(|d| d.width != hud_w_px || d.height != hud_h_px);
+                if recreate_dib {
+                    entry.dib = LayeredDib::new(hud_w_px, hud_h_px);
+                }
+                if let Some(dib) = &entry.dib {
+                    let render_w_dip = hud_w_px as f32 / scale;
+                    let render_h_dip = hud_h_px as f32 / scale;
+                    let fitted_cols = if render_w_dip + 0.5 < hud_w_dip && !col_widths.is_empty() {
+                        let has_shell = matches!(active_style, "islands" | "shelf");
+                        let inner_pad = if has_shell { 13.0 } else { 4.0 };
+                        let prism_stripe = if active_style == "prism" { 9.0 } else { 0.0 };
+                        let gap = if settings.compact { 8.0 } else { 6.0 };
+                        let cols_sum: f32 = col_widths.iter().sum();
+                        let gaps_w = gap * (col_widths.len().saturating_sub(1)) as f32;
+                        let avail = (render_w_dip - inner_pad * 2.0 - prism_stripe - gaps_w)
+                            .max(12.0 * col_widths.len() as f32);
+                        let factor = (avail / cols_sum.max(1.0)).clamp(0.35, 1.0);
+                        col_widths.iter().map(|&w| w * factor).collect()
+                    } else {
+                        col_widths.clone()
+                    };
+                    draw_hud_scene(
+                        &mut self.canvas,
+                        dib,
+                        scale,
+                        render_w_dip,
+                        render_h_dip,
+                        &cells,
+                        &fitted_cols,
+                        active_style,
+                        ctx,
+                        settings.compact,
+                        light_theme,
+                    );
+                    let dst = POINT {
+                        x: hud_x_px,
+                        y: hud_y_px,
+                    };
+                    let sz = SIZE {
+                        cx: hud_w_px,
+                        cy: hud_h_px,
+                    };
+                    let src = POINT { x: 0, y: 0 };
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    let ok = unsafe {
+                        UpdateLayeredWindow(
+                            entry.hwnd,
+                            None,
+                            Some(&dst),
+                            Some(&sz),
+                            Some(dib.dc),
+                            Some(&src),
+                            COLORREF(0),
+                            Some(&blend),
+                            ULW_ALPHA,
+                        )
+                    }
+                    .is_ok();
+                    if ok {
+                        self.redraw_count += 1;
+                    }
+                }
+                entry.last_sig = Some(sig);
+                entry.last_rect = Some(target_rect);
+            }
+
+            if !entry.visible || is_bar_above_hud(bar.hwnd, entry.hwnd) {
+                unsafe {
+                    let _ = SetWindowPos(
+                        entry.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                entry.visible = true;
+            }
+            visible_now += 1;
+        }
+
+        self.visible_monitors = visible_now;
+    }
+}
+
+impl Drop for TaskbarHudController {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn compute_hud_layout(
+    canvas: &mut PremulHudCanvas,
+    cells: &[HudMetricCell],
+    style: &str,
+    compact: bool,
+) -> (f32, Vec<f32>) {
+    let mut col_widths = Vec::with_capacity(cells.len());
+    let has_shell = matches!(style, "islands" | "shelf");
+    let inner_pad = if has_shell { 13.0 } else { 4.0 };
+    let prism_stripe = if style == "prism" { 9.0 } else { 0.0 };
+    let gap = if compact { 8.0 } else { 6.0 };
+
+    let mut total_w = inner_pad * 2.0 + prism_stripe;
+    for (idx, cell) in cells.iter().enumerate() {
+        let w = if compact {
+            let measured = canvas.measure_text_width(&cell.compact_text, 10.5, 1);
+            let floor_w = if cell.compact_text.contains('↓') || cell.compact_text.contains('/') {
+                86.0
+            } else {
+                54.0
+            };
+            (measured + 8.0).max(floor_w)
+        } else {
+            let top_w = canvas.measure_text_width(&cell.label, 9.0, 1);
+            let bot_w = canvas.measure_text_width(&cell.value, 11.5, 2);
+            let floor_w = if cell.label.len() >= 4 || cell.value.contains('/') {
+                50.0
+            } else {
+                41.0
+            };
+            (top_w.max(bot_w) + 6.0).max(floor_w)
+        };
+        if idx > 0 {
+            total_w += gap;
+        }
+        total_w += w;
+        col_widths.push(w);
+    }
+    (total_w, col_widths)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_hud_x_bounds(
+    bar_hwnd: HWND,
+    bar_rect: RECT,
+    bar_w_dip: f32,
+    scale: f32,
+    hud_w_dip: f32,
+    style: &str,
+    ctx: &HudTaskbarContext,
+    avoid_widgets: bool,
+    left_aligned: bool,
+) -> (i32, i32) {
+    if !left_aligned {
+        let base_left_dip = match style {
+            "islands" | "shelf" => 12.0,
+            "pill" => f32::from(ctx.margin_x.clamp(12, 120)) + 16.0,
+            "prism" => {
+                if ctx.corner_radius > 0 {
+                    20.0
+                } else {
+                    12.0
+                }
+            }
+            "clear" => (if ctx.floating { f32::from(ctx.margin_x) } else { 0.0 }) + 14.0,
+            _ => 14.0,
+        };
+        let widgets_shift = if avoid_widgets { 158.0 } else { 0.0 };
+        let left_dip = base_left_dip + widgets_shift;
+        // Never intrude into the centered Start/Search cluster.
+        let max_hud_dip = (bar_w_dip * 0.40 - left_dip).max(120.0);
+        let clamped_w_dip = hud_w_dip.min(max_hud_dip);
+        let x_px = bar_rect.left + (left_dip * scale).round() as i32;
+        let w_px = (clamped_w_dip * scale).round() as i32;
+        return (x_px, w_px);
+    }
+
+    // Left-aligned taskbar (Windows 10 or Win11 TaskbarAl=0): dock right next to the system tray.
+    let tray_cls = to_wide("TrayNotifyWnd");
+    let tray_hwnd = unsafe { FindWindowExW(Some(bar_hwnd), None, PCWSTR(tray_cls.as_ptr()), None) }
+        .ok()
+        .filter(|h| !h.0.is_null());
+    let tray_left_px = tray_hwnd
+        .and_then(|h| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(h, &mut r) }.ok().map(|_| r.left)
+        })
+        .unwrap_or_else(|| bar_rect.right - (270.0 * scale).round() as i32);
+
+    let min_left_px = bar_rect.left + (220.0 * scale).round() as i32;
+    let right_margin_px = (8.0 * scale).round() as i32;
+    let avail_w_px = (tray_left_px - right_margin_px - min_left_px).max(96);
+    let desired_w_px = ((hud_w_dip * scale).round() as i32).min(avail_w_px);
+    let x_px = (tray_left_px - right_margin_px - desired_w_px).max(min_left_px);
+    (x_px, desired_w_px)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hud_scene(
+    canvas: &mut PremulHudCanvas,
+    dib: &LayeredDib,
+    scale: f32,
+    w: f32,
+    h: f32,
+    cells: &[HudMetricCell],
+    col_widths: &[f32],
+    style: &str,
+    ctx: &HudTaskbarContext,
+    compact: bool,
+    light_theme: bool,
+) {
+    if !canvas.begin(dib, scale) {
+        return;
+    }
+
+    let t = f32::from(ctx.opacity.min(100)) / 100.0;
+    let gap = if compact { 8.0 } else { 6.0 };
+
+    match style {
+        "islands" => {
+            let rad = if ctx.corner_radius > 0 {
+                f32::from(ctx.corner_radius)
+            } else {
+                15.0
+            }
+            .min(h * 0.49);
+            let top_a = (0.34 + 0.50 * t).clamp(0.28, 0.90);
+            let bot_a = (0.44 + 0.48 * t).clamp(0.36, 0.94);
+            canvas.fill_rounded_rect_grad(
+                0.5,
+                0.5,
+                w - 1.0,
+                h - 1.0,
+                rad,
+                &[
+                    (0.0, PremulHudCanvas::rgba(0x162030, top_a)),
+                    (0.45, PremulHudCanvas::rgba(0x121926, (top_a + bot_a) * 0.5)),
+                    (1.0, PremulHudCanvas::rgba(0x0E1420, bot_a)),
+                ],
+            );
+            canvas.stroke_rounded_rect_grad(
+                0.5,
+                0.5,
+                w - 1.0,
+                h - 1.0,
+                rad,
+                1.0,
+                &[
+                    (0.0, PremulHudCanvas::argb(0x9CFF_FFFF, 1.0)),
+                    (0.35, PremulHudCanvas::argb(0x30FF_FFFF, 1.0)),
+                    (0.70, PremulHudCanvas::argb(0x16FF_FFFF, 1.0)),
+                    (1.0, PremulHudCanvas::argb(0x4EFF_FFFF, 1.0)),
+                ],
+            );
+        }
+        "shelf" => {
+            let rad = if ctx.corner_radius > 0 {
+                f32::from(ctx.corner_radius)
+            } else {
+                20.0
+            }
+            .min(h - 2.0);
+            let top_a = (0.46 + 0.44 * t).clamp(0.40, 0.92);
+            let bot_a = (0.58 + 0.36 * t).clamp(0.50, 0.95);
+            canvas.draw_shelf_shell(
+                0.5,
+                0.5,
+                w - 1.0,
+                h - 0.5,
+                rad,
+                &[
+                    (0.0, PremulHudCanvas::rgba(0x101726, top_a)),
+                    (0.55, PremulHudCanvas::rgba(0x0C111D, (top_a + bot_a) * 0.5)),
+                    (1.0, PremulHudCanvas::rgba(0x090D16, bot_a)),
+                ],
+                &[
+                    (0.0, PremulHudCanvas::argb(0xDCFF_FFFF, 1.0)),
+                    (0.35, PremulHudCanvas::argb(0x58DC_E8FF, 1.0)),
+                    (0.75, PremulHudCanvas::argb(0x1CFF_FFFF, 1.0)),
+                    (1.0, PremulHudCanvas::argb(0x08FF_FFFF, 1.0)),
+                ],
+            );
+        }
+        "prism" => {
+            // Crisp prismatic accent rail on the left inside the Prism bar (no awkward box-in-box).
+            canvas.fill_rounded_rect_grad(
+                2.0,
+                7.0,
+                2.5,
+                (h - 14.0).max(12.0),
+                1.25,
+                &[
+                    (0.0, PremulHudCanvas::rgba(0x5CE6FF, 0.96)),
+                    (0.5, PremulHudCanvas::rgba(0xF2F7FF, 0.95)),
+                    (1.0, PremulHudCanvas::rgba(0xB888FF, 0.94)),
+                ],
+            );
+        }
+        _ => {}
+    }
+
+    let has_shell = matches!(style, "islands" | "shelf");
+    let inner_pad = if has_shell { 13.0 } else { 4.0 };
+    let prism_stripe = if style == "prism" { 9.0 } else { 0.0 };
+
+    let (base_lbl_rgb, base_val_rgb, shadow_a, lbl_alpha) =
+        if matches!(style, "normal" | "opaque") && light_theme {
+            (0x4E5866, 0x161B22, 0.0, 0.88)
+        } else if style == "prism" {
+            (0x7CE8FF, 0xF7FBFF, 0.45, 0.94)
+        } else if style == "clear" {
+            (0xDCE7F4, 0xFFFFFF, 0.68, 0.90)
+        } else if style == "pill" {
+            (0xBCCBDD, 0xF7FAFE, 0.52, 0.88)
+        } else {
+            (0x9FB1C8, 0xF4F7FC, 0.35, 0.88)
+        };
+
+    let mut cur_x = inner_pad + prism_stripe;
+    let mid_y = h * 0.5;
+    for (idx, (cell, &cw)) in cells.iter().zip(col_widths.iter()).enumerate() {
+        if idx > 0 && !has_shell {
+            let sep_x = cur_x - gap * 0.5;
+            let (sep_rgb, sep_a) = if light_theme && matches!(style, "normal" | "opaque") {
+                (0x000000, 0.14)
+            } else if style == "prism" {
+                (0x60DCFF, 0.24)
+            } else {
+                (0xFFFFFF, 0.16)
+            };
+            canvas.line(sep_x, 8.0, sep_x, (h - 8.0).max(10.0), sep_rgb, sep_a, 1.0);
+        }
+
+        let val_rgb = if cell.load_ratio >= 0.92 {
+            if light_theme && matches!(style, "normal" | "opaque") {
+                0xC62828
+            } else {
+                0xFF7575
+            }
+        } else if cell.load_ratio >= 0.80 {
+            if light_theme && matches!(style, "normal" | "opaque") {
+                0xB26A00
+            } else {
+                0xFFC466
+            }
+        } else {
+            base_val_rgb
+        };
+
+        if compact {
+            canvas.label(
+                &cell.compact_text,
+                cur_x,
+                1.0,
+                cw,
+                h - 2.0,
+                10.5,
+                val_rgb,
+                0.96,
+                1,
+                shadow_a,
+            );
+        } else {
+            let is_split = cell.label.starts_with('↓') || cell.label.starts_with("R ");
+            let top_rgb = if is_split { val_rgb } else { base_lbl_rgb };
+            let top_alpha = if is_split { 0.92 } else { lbl_alpha };
+            let top_size = if is_split { 9.8 } else { 8.6 };
+            canvas.label(
+                &cell.label,
+                cur_x,
+                (mid_y - 16.0).max(1.0),
+                cw,
+                13.0,
+                top_size,
+                top_rgb,
+                top_alpha,
+                1,
+                shadow_a,
+            );
+            canvas.label(
+                &cell.value,
+                cur_x,
+                mid_y - 2.0,
+                cw,
+                16.0,
+                if is_split { 9.8 } else { 11.4 },
+                val_rgb,
+                0.98,
+                if is_split { 1 } else { 2 },
+                shadow_a,
+            );
+        }
+        cur_x += cw + gap;
+    }
+
+    canvas.end();
+}
+
+fn read_taskbar_left_aligned(build: u32) -> bool {
+    if build < 22000 {
+        return true;
+    }
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    let value = to_wide("TaskbarAl");
+    let mut dword = 1u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut dword as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status.0 == 0 && dword == 0
+}
+
+fn taskbar_is_auto_hidden(mon: HMONITOR, bar_rect: &RECT) -> bool {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        return false;
+    }
+    let vis_l = bar_rect.left.max(mi.rcMonitor.left);
+    let vis_t = bar_rect.top.max(mi.rcMonitor.top);
+    let vis_r = bar_rect.right.min(mi.rcMonitor.right);
+    let vis_b = bar_rect.bottom.min(mi.rcMonitor.bottom);
+    (vis_r - vis_l) <= 8 || (vis_b - vis_t) <= 8
+}
+
+fn is_bar_above_hud(bar_hwnd: HWND, hud_hwnd: HWND) -> bool {
+    let mut cur = unsafe { GetWindow(hud_hwnd, GW_HWNDPREV) }.ok();
+    for _ in 0..48 {
+        let Some(w) = cur.filter(|h| !h.0.is_null()) else {
+            break;
+        };
+        if w == bar_hwnd {
+            return true;
+        }
+        cur = unsafe { GetWindow(w, GW_HWNDPREV) }.ok();
+    }
+    false
+}
+
+fn create_hud_window() -> Option<HWND> {
+    let cls = to_wide(HUD_WINDOW_CLASS);
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(hud_proc),
+        hInstance: HINSTANCE(module.0),
+        lpszClassName: PCWSTR(cls.as_ptr()),
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 && crate::error::last_error() != 1410 {
+        return None;
+    }
+    let title = to_wide("Lite Wallpaper Taskbar Stats");
+    unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED
+                | WS_EX_TOPMOST
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            40,
+            None,
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        )
+    }
+    .ok()
+    .filter(|h| !h.0.is_null())
+}
+
+unsafe extern "system" fn hud_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_offscreen_for_every_style_without_panic() {
+        let mut canvas = PremulHudCanvas::new();
+        let settings = TaskbarHudSettings::default();
+        let sample = TelemetrySample {
+            cpu_pct: 14.0,
+            ram_pct: 52.0,
+            gpu_available: true,
+            gpu_pct: 8.0,
+            net_down_bps: 1.5 * 1024.0 * 1024.0,
+            net_up_bps: 120.0 * 1024.0,
+            ssd_available: true,
+            ssd_read_bps: 24.0 * 1024.0 * 1024.0,
+            ssd_write_bps: 4.0 * 1024.0 * 1024.0,
+            ssd_active_pct: 9.0,
+            ..TelemetrySample::default()
+        };
+        let cells = build_hud_cells(&settings, &sample);
+        for style in ["clear", "pill", "islands", "shelf", "prism", "opaque", "normal"] {
+            let (w_dip, col_widths) = compute_hud_layout(&mut canvas, &cells, style, false);
+            assert!(w_dip > 100.0);
+            let scale = 1.5f32;
+            let dib = LayeredDib::new((w_dip * scale).round() as i32, 60).unwrap();
+            let ctx = HudTaskbarContext {
+                taskbar_enabled: style != "normal",
+                effective_style: style.into(),
+                opacity: 20,
+                ..HudTaskbarContext::default()
+            };
+            draw_hud_scene(
+                &mut canvas,
+                &dib,
+                scale,
+                w_dip,
+                40.0,
+                &cells,
+                &col_widths,
+                style,
+                &ctx,
+                false,
+                false,
+            );
+        }
+    }
+}

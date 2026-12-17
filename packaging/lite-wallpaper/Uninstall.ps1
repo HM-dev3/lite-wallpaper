@@ -20,7 +20,7 @@ if ($owners.Count) {
     if (-not (Test-Path -LiteralPath $engine)) {
         throw 'Stop/restore wallpaper before uninstalling'
     }
-    $client = Start-Process -FilePath $engine -ArgumentList '--restore' -WindowStyle Hidden -PassThru
+    $client = Start-Process -FilePath $engine -ArgumentList '--restore' -PassThru
     if (-not $client.WaitForExit(15000) -or $client.ExitCode -ne 0) {
         throw 'Stop/restore wallpaper before uninstalling'
     }

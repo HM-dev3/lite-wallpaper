@@ -6,15 +6,16 @@ use crate::strings::{eq_ignore_case, to_utf8_lossy, to_wide};
 use litewall_core::{Error, Result};
 use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::VARIANT_BOOL;
-use windows::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows::Win32::Security::{LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::TaskScheduler::{
-    IAction, IExecAction, ILogonTrigger, IRegisteredTask, ITaskFolder, ITaskService,
-    TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_LUA,
-    TASK_TRIGGER_LOGON,
+    IAction, IExecAction, ILogonTrigger, IRegisteredTask, ITaskDefinition, ITaskFolder,
+    ITaskService, TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+    TASK_RUNLEVEL_LUA, TASK_TRIGGER_LOGON,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 
@@ -119,8 +120,35 @@ impl Store {
             unsafe { principal.UserId(&mut owner) },
             "startup principal user",
         )?;
-        Ok(source == TASK_SOURCE && same_user(&owner.to_string(), &self.user))
+        let source_text = source.to_string();
+        let source_matches = source_text == TASK_SOURCE
+            || (source_text.trim().is_empty() && definition_exec_is_ours(&definition));
+        Ok(source_matches && same_user(&owner.to_string(), &self.user))
     }
+}
+
+fn definition_exec_is_ours(definition: &ITaskDefinition) -> bool {
+    let Ok(actions) = (unsafe { definition.Actions() }) else {
+        return false;
+    };
+    let mut count = 0i32;
+    if unsafe { actions.Count(&mut count) }.is_err() || count != 1 {
+        return false;
+    }
+    let Ok(action) = (unsafe { actions.get_Item(1) }) else {
+        return false;
+    };
+    let Ok(exec) = action.cast::<IExecAction>() else {
+        return false;
+    };
+    let mut file = BSTR::new();
+    let mut args = BSTR::new();
+    if unsafe { exec.Path(&mut file) }.is_err()
+        || unsafe { exec.Arguments(&mut args) }.is_err()
+    {
+        return false;
+    }
+    is_our_runtime_exec(&file.to_string(), &args.to_string())
 }
 
 fn lookup_sid(account: &str) -> Option<String> {
@@ -184,16 +212,121 @@ fn lookup_sid(account: &str) -> Option<String> {
     Some(value)
 }
 
-fn same_user(name: &str, expected: &str) -> bool {
+fn lookup_sid_account(sid_str: &str) -> Option<String> {
+    let wide = to_wide(sid_str.trim());
+    let mut psid = PSID::default();
+    if unsafe { ConvertStringSidToSidW(windows::core::PCWSTR(wide.as_ptr()), &mut psid) }.is_err()
+        || psid.0.is_null()
+    {
+        return None;
+    }
+    struct SidGuard(PSID);
+    impl Drop for SidGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(self.0 .0),
+                ));
+            }
+        }
+    }
+    let _guard = SidGuard(psid);
+    let mut name_len = 0u32;
+    let mut dom_len = 0u32;
+    let mut kind = SID_NAME_USE::default();
+    let _ = unsafe {
+        LookupAccountSidW(
+            windows::core::PCWSTR::null(),
+            psid,
+            None,
+            &mut name_len,
+            None,
+            &mut dom_len,
+            &mut kind,
+        )
+    };
+    if name_len == 0 || name_len > 32768 || dom_len > 32768 {
+        return None;
+    }
+    let mut name_buf = vec![0u16; name_len as usize + 1];
+    let mut dom_buf = vec![0u16; dom_len as usize + 1];
+    if unsafe {
+        LookupAccountSidW(
+            windows::core::PCWSTR::null(),
+            psid,
+            Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+            &mut name_len,
+            Some(windows::core::PWSTR(dom_buf.as_mut_ptr())),
+            &mut dom_len,
+            &mut kind,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let account = to_utf8_lossy(&name_buf[..name_len as usize]);
+    let domain = to_utf8_lossy(&dom_buf[..dom_len as usize]);
+    if account.is_empty() {
+        None
+    } else if domain.is_empty() {
+        Some(account)
+    } else {
+        Some(format!("{domain}\\{account}"))
+    }
+}
+
+fn is_current_user_name(name: &str) -> bool {
+    let name = name.trim();
     if name.is_empty() {
+        return false;
+    }
+    let Ok(user) = std::env::var("USERNAME") else {
+        return false;
+    };
+    let user = user.trim();
+    if user.is_empty() {
+        return false;
+    }
+    if eq_ignore_case(name, user) || eq_ignore_case(name, &format!(".\\{user}")) {
+        return true;
+    }
+    for var in ["USERDOMAIN", "COMPUTERNAME"] {
+        if let Ok(prefix) = std::env::var(var) {
+            let prefix = prefix.trim();
+            if !prefix.is_empty() && eq_ignore_case(name, &format!("{prefix}\\{user}")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn same_user(name: &str, expected: &str) -> bool {
+    let name = name.trim();
+    let expected = expected.trim();
+    if name.is_empty() || expected.is_empty() {
         return false;
     }
     if eq_ignore_case(name, expected) {
         return true;
     }
+    let expanded_dot = name.strip_prefix(".\\").and_then(|bare| {
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .or_else(|| std::env::var("USERDOMAIN").ok())
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("{p}\\{bare}"))
+    });
     // Task Scheduler returns canonical or bare account names even when registered by SID.
     if lookup_sid(name).is_some_and(|sid| eq_ignore_case(&sid, expected)) {
         return true;
+    }
+    if let Some(ref qualified) = expanded_dot {
+        if lookup_sid(qualified).is_some_and(|sid| eq_ignore_case(&sid, expected)) {
+            return true;
+        }
     }
     if !name.contains('\\') && !name.contains('@') {
         for var in ["USERDOMAIN", "COMPUTERNAME"] {
@@ -208,27 +341,79 @@ fn same_user(name: &str, expected: &str) -> bool {
             }
         }
     }
+    if let Some(canonical) = lookup_sid_account(expected) {
+        if eq_ignore_case(&canonical, name)
+            || expanded_dot
+                .as_deref()
+                .is_some_and(|q| eq_ignore_case(&canonical, q))
+            || (!name.contains('\\')
+                && !name.contains('@')
+                && canonical
+                    .rsplit('\\')
+                    .next()
+                    .is_some_and(|bare| eq_ignore_case(bare, name)))
+        {
+            return true;
+        }
+    }
+    if is_current_user_name(name)
+        && crate::ipc::task_user_sid().is_ok_and(|sid| eq_ignore_case(&sid, expected))
+    {
+        return true;
+    }
     false
+}
+
+fn is_our_runtime_filename(name: &str) -> bool {
+    eq_ignore_case(name, "LiteWallpaper.Runtime.exe")
+        || eq_ignore_case(name, "LiteWallpaperRuntime.exe")
+        || eq_ignore_case(name, "QuietWall.Runtime.exe")
+        || eq_ignore_case(name, "quietwall-runtime.exe")
+}
+
+fn is_autostart_arg(args: &str) -> bool {
+    eq_ignore_case(args.trim(), "--autostart")
+}
+
+fn clean_exec_path(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn is_our_runtime_exec(path: &str, args: &str) -> bool {
+    let clean = clean_exec_path(path);
+    let name = std::path::Path::new(clean)
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    is_our_runtime_filename(&name) && is_autostart_arg(args)
+}
+
+fn same_exec_action(actual_path: &str, actual_args: &str, expected_path: &str) -> bool {
+    eq_ignore_case(clean_exec_path(actual_path), clean_exec_path(expected_path))
+        && is_autostart_arg(actual_args)
 }
 
 fn ours(command: &str) -> bool {
     let text = command.trim_end_matches([' ', '\t']);
-    let Some(stem) = text.strip_suffix(" --autostart") else {
+    let suffix = " --autostart";
+    if text.len() < suffix.len() {
         return false;
-    };
-    let stem = if stem.len() > 1 && stem.starts_with('"') && stem.ends_with('"') {
-        &stem[1..stem.len() - 1]
-    } else {
-        stem
-    };
+    }
+    let split = text.len() - suffix.len();
+    if !text.is_char_boundary(split) || !eq_ignore_case(&text[split..], suffix) {
+        return false;
+    }
+    let stem = clean_exec_path(&text[..split]);
     let name = std::path::Path::new(stem)
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
         .unwrap_or_default();
-    eq_ignore_case(&name, "LiteWallpaper.Runtime.exe")
-        || eq_ignore_case(&name, "LiteWallpaperRuntime.exe")
-        || eq_ignore_case(&name, "QuietWall.Runtime.exe")
-        || eq_ignore_case(&name, "quietwall-runtime.exe")
+    is_our_runtime_filename(&name)
 }
 
 fn legacy(remove: bool) -> bool {
@@ -375,7 +560,7 @@ fn verify(store: &Store, task: &IRegisteredTask, path: &str) -> Result<()> {
         "verify runtime arguments",
     )?;
     require(
-        eq_ignore_case(&file.to_string(), path) && arguments == "--autostart",
+        same_exec_action(&file.to_string(), &arguments.to_string(), path),
         "startup runtime action mismatch",
     )?;
     let settings = hr(unsafe { definition.Settings() }, "verify startup settings")?;
@@ -412,10 +597,12 @@ pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Resul
     }
     if !enabled {
         if prior.is_some() {
-            hr(
-                unsafe { store.folder.DeleteTask(&BSTR::from(TASK_NAME), 0) },
-                "disable startup task",
-            )?;
+            if let Err(error) = unsafe { store.folder.DeleteTask(&BSTR::from(TASK_NAME), 0) } {
+                let code = error.code().0 as u32;
+                if code != 0x8007_0002 && code != 0x8007_0003 {
+                    hr(Err(error), "disable startup task")?;
+                }
+            }
         }
         let _ = legacy(true);
         return Ok(());
@@ -573,23 +760,104 @@ pub fn task_source() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::same_user;
+    use super::{is_our_runtime_exec, ours, same_exec_action, same_user};
+
+    #[test]
+    fn same_exec_action_handles_quotes_spaces_and_case() {
+        let path_with_space = r"C:\Program Files\Lite Wallpaper\LiteWallpaper.Runtime.exe";
+        assert!(same_exec_action(
+            path_with_space,
+            "--autostart",
+            path_with_space
+        ));
+        assert!(same_exec_action(
+            &format!("\"{path_with_space}\""),
+            " --AutoStart ",
+            &path_with_space.to_ascii_lowercase()
+        ));
+        assert!(same_exec_action(
+            r"C:\Program Files\LiteWallpaper\LiteWallpaper.Runtime.exe",
+            "--autostart",
+            r"c:\program files\litewallpaper\litewallpaper.runtime.exe"
+        ));
+        assert!(!same_exec_action(
+            r"C:\Program Files\Other\Other.exe",
+            "--autostart",
+            path_with_space
+        ));
+        assert!(!same_exec_action(path_with_space, "--start", path_with_space));
+    }
+
+    #[test]
+    fn is_our_runtime_exec_accepts_known_binaries_and_rejects_foreign() {
+        for exe in [
+            r"D:\LiteWallpaper\LiteWallpaper.Runtime.exe",
+            r#""C:\Program Files\Lite Wallpaper\LiteWallpaperRuntime.exe""#,
+            r"C:\Apps\QuietWall.Runtime.exe",
+            r"C:\Apps\quietwall-runtime.exe",
+        ] {
+            assert!(is_our_runtime_exec(exe, "--autostart"), "expected {exe}");
+            assert!(is_our_runtime_exec(exe, " --AutoStart "), "expected {exe}");
+        }
+        assert!(!is_our_runtime_exec(
+            r"D:\LiteWallpaper\LiteWallpaper.Runtime.exe",
+            "--start"
+        ));
+        assert!(!is_our_runtime_exec(
+            r"C:\Windows\System32\cmd.exe",
+            "--autostart"
+        ));
+    }
+
+    #[test]
+    fn ours_matches_legacy_run_commands_case_insensitively() {
+        assert!(ours(
+            r#""C:\Program Files\Lite Wallpaper\LiteWallpaper.Runtime.exe" --autostart"#
+        ));
+        assert!(ours(
+            r"D:\LiteWallpaper\LiteWallpaperRuntime.exe --AutoStart  "
+        ));
+        assert!(ours(r#""D:\QuietWall\QuietWall.Runtime.exe" --autostart"#));
+        assert!(!ours(r#""C:\Other\app.exe" --autostart"#));
+        assert!(!ours(
+            r#""D:\LiteWallpaper\LiteWallpaper.Runtime.exe" --start"#
+        ));
+    }
 
     #[test]
     fn same_user_accepts_sid_bare_username_and_domain_forms() {
         let sid = crate::ipc::task_user_sid().unwrap();
         assert!(same_user(&sid, &sid));
+        assert!(same_user(&format!("  {}  ", sid.to_ascii_lowercase()), &sid));
+        if let Some(canonical) = super::lookup_sid_account(&sid) {
+            assert!(same_user(&canonical, &sid));
+            assert!(same_user(&canonical.to_ascii_uppercase(), &sid));
+            assert!(same_user(&format!("  {canonical}  "), &sid));
+            if let Some(bare) = canonical.rsplit('\\').next() {
+                assert!(same_user(bare, &sid));
+                assert!(same_user(&format!(" {bare} "), &sid));
+            }
+        }
         if let Ok(user) = std::env::var("USERNAME") {
-            if !user.trim().is_empty() {
-                assert!(same_user(&user, &sid));
-                if let Ok(domain) = std::env::var("USERDOMAIN") {
-                    if !domain.trim().is_empty() {
-                        assert!(same_user(&format!("{domain}\\{user}"), &sid));
+            let user = user.trim();
+            if !user.is_empty() {
+                assert!(same_user(user, &sid));
+                assert!(same_user(&format!(".\\{user}"), &sid));
+                assert!(same_user(&user.to_ascii_uppercase(), &sid));
+                assert!(!same_user(user, "S-1-5-21-0-0-0-99999"));
+                for var in ["USERDOMAIN", "COMPUTERNAME"] {
+                    if let Ok(prefix) = std::env::var(var) {
+                        let prefix = prefix.trim();
+                        if !prefix.is_empty() {
+                            assert!(same_user(&format!("{prefix}\\{user}"), &sid));
+                        }
                     }
                 }
             }
         }
+        assert!(!same_user("NT AUTHORITY\\SYSTEM", &sid));
         assert!(!same_user("nonexistent_litewall_test_user_99999", &sid));
         assert!(!same_user("", &sid));
+        assert!(!same_user("   ", &sid));
     }
 }

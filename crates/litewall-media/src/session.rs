@@ -25,7 +25,7 @@ use litewall_win::handles::{Event, OwnedHandle};
 use litewall_win::qos::{QosMode, ThreadQos};
 use litewall_win::strings::to_wide;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::core::{implement, Interface, HRESULT};
@@ -476,6 +476,8 @@ struct DomainState {
     closed_reads: u64,
     closed_decoded: u64,
     closed_high_water: usize,
+    sw_fallback_attempted: bool,
+    post_warmup_trimmed: bool,
 }
 
 struct PresenterRecord {
@@ -494,13 +496,51 @@ struct PresenterRecord {
     rendered: bool,
     previous_present_us: i64,
     last_submit_ticks: i64,
+    next_cap_due_ticks: i64,
     last_occlusion_probe: i64,
     submitted_at: i64,
     presents: u64,
     width: u32,
     height: u32,
+    fit: String,
+    transition_last_sample: Option<SamplePayload>,
+    transition_complete: Option<windows::Win32::Graphics::Direct3D11::ID3D11Query>,
+    transition_next_tick: i64,
     traced_revision: u64,
     retired: bool,
+    preunlock_priming: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveDirective {
+    pub render_scale_pct: u32,
+    pub max_swapchain_size: (u32, u32),
+    pub adaptive_fps_cap: u32,
+    pub allow_crossfade: bool,
+    pub media_eco_qos: bool,
+    pub boot_boost: bool,
+}
+
+impl Default for AdaptiveDirective {
+    fn default() -> Self {
+        Self {
+            render_scale_pct: 100,
+            max_swapchain_size: (0, 0),
+            adaptive_fps_cap: 0,
+            allow_crossfade: true,
+            media_eco_qos: false,
+            boot_boost: false,
+        }
+    }
+}
+
+pub struct MediaSwapRequest {
+    pub output: OutputIdentity,
+    pub assignment: Config,
+    pub fit: String,
+    pub effective_rate: i32,
+    pub transition_ms: u32,
+    pub preloaded: Option<crate::preloader::PreloadedAsset>,
 }
 
 struct MediaShared {
@@ -523,12 +563,20 @@ struct MediaShared {
     force_software_decode: AtomicBool,
     settings_dirty: AtomicBool,
     live_dirty: AtomicBool,
+    swap_dirty: AtomicBool,
+    adaptive_dirty: AtomicBool,
+    adaptive: Mutex<AdaptiveDirective>,
+    detected_tier: AtomicU8,
+    sw_decode_active: AtomicBool,
     bindings: Mutex<Vec<Arc<BindingControl>>>,
     last_outputs: Mutex<HashMap<u64, OutputIdentity>>,
     settings: Mutex<SettingsRequest>,
     fit_updates: Mutex<Vec<(Option<OutputIdentity>, String)>>,
     span_crops: Mutex<Vec<(OutputIdentity, Option<windows::Win32::Foundation::RECT>)>>,
     resizes: Mutex<Vec<(OutputIdentity, u32, u32)>>,
+    swap_requests: Mutex<Vec<MediaSwapRequest>>,
+    swap_done: Event,
+    swap_result: Mutex<Result<()>>,
     info: Mutex<Json>,
     error: Mutex<String>,
     output_errors: Mutex<HashMap<u64, (OutputIdentity, String)>>,
@@ -580,6 +628,49 @@ pub struct VideoSession {
     owner: Option<JoinHandle<()>>,
 }
 
+struct MediaApartment {
+    initialized: bool,
+}
+
+impl MediaApartment {
+    fn new() -> Result<Self> {
+        let status = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        if status.is_err() && status != HRESULT(0x8001_0106u32 as i32) {
+            return Err(Error::new(format!("media COM HRESULT={}", status.0 as u32)));
+        }
+        if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
+            if status.is_ok() {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+            return Err(Error::new(format!(
+                "MF startup HRESULT={}",
+                error.code().0 as u32
+            )));
+        }
+        Ok(Self {
+            initialized: status.is_ok(),
+        })
+    }
+}
+
+impl Drop for MediaApartment {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            if self.initialized {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 impl VideoSession {
     pub fn new(
         control: windows::Win32::Foundation::HWND,
@@ -592,6 +683,7 @@ impl VideoSession {
         let changed = Event::new(false, false)?;
         let ack = Event::new(false, false)?;
         let snapshot_done = Event::new(false, false)?;
+        let swap_done = Event::new(true, false)?;
         let owner_done = Event::new(true, false)?;
         let mut controls: Vec<Arc<BindingControl>> = Vec::new();
         let mut last_outputs = HashMap::new();
@@ -640,6 +732,11 @@ impl VideoSession {
             force_software_decode: AtomicBool::new(false),
             settings_dirty: AtomicBool::new(false),
             live_dirty: AtomicBool::new(false),
+            swap_dirty: AtomicBool::new(false),
+            adaptive_dirty: AtomicBool::new(false),
+            adaptive: Mutex::new(AdaptiveDirective::default()),
+            detected_tier: AtomicU8::new(0),
+            sw_decode_active: AtomicBool::new(false),
             bindings: Mutex::new(controls),
             last_outputs: Mutex::new(last_outputs),
             settings: Mutex::new(SettingsRequest {
@@ -651,6 +748,9 @@ impl VideoSession {
             fit_updates: Mutex::new(Vec::new()),
             span_crops: Mutex::new(Vec::new()),
             resizes: Mutex::new(Vec::new()),
+            swap_requests: Mutex::new(Vec::new()),
+            swap_done,
+            swap_result: Mutex::new(Ok(())),
             info: Mutex::new(Json::object()),
             error: Mutex::new(String::new()),
             output_errors: Mutex::new(HashMap::new()),
@@ -669,30 +769,64 @@ impl VideoSession {
         let owner = std::thread::Builder::new()
             .name("litewallpaper-media".into())
             .spawn(move || {
-                let mut owner = MediaOwner::new(owner_shared.clone());
-                if let Err(error) = owner.run() {
-                    let message = capability::describe(&error);
-                    *owner_shared.error.lock().unwrap() = message.clone();
-                    owner_shared
-                        .info
-                        .lock()
-                        .unwrap()
-                        .set("error", message.clone());
-                    let controls = owner_shared.bindings();
-                    let mut errors = owner_shared.output_errors.lock().unwrap();
-                    for control in &controls {
-                        control.binding.output.admission.close();
-                        errors.insert(
-                            control.binding.output.identity.id,
-                            (control.binding.output.identity, message.clone()),
-                        );
+                match MediaApartment::new() {
+                    Ok(_apartment) => {
+                        let mut owner = MediaOwner::new(owner_shared.clone());
+                        if let Err(error) = owner.run() {
+                            let message = capability::describe(&error);
+                            *owner_shared.error.lock().unwrap() = message.clone();
+                            owner_shared
+                                .info
+                                .lock()
+                                .unwrap()
+                                .set("error", message.clone());
+                            let controls = owner_shared.bindings();
+                            let mut errors = owner_shared.output_errors.lock().unwrap();
+                            for control in &controls {
+                                control.binding.output.admission.close();
+                                errors.insert(
+                                    control.binding.output.identity.id,
+                                    (control.binding.output.identity, message.clone()),
+                                );
+                            }
+                            drop(errors);
+                            for control in &controls {
+                                owner_shared.post(VIDEO_FAILED_MESSAGE, &control.binding.output);
+                            }
+                        }
+                        owner.finish();
                     }
-                    drop(errors);
-                    for control in &controls {
-                        owner_shared.post(VIDEO_FAILED_MESSAGE, &control.binding.output);
+                    Err(error) => {
+                        let message = capability::describe(&error);
+                        *owner_shared.error.lock().unwrap() = message.clone();
+                        owner_shared
+                            .info
+                            .lock()
+                            .unwrap()
+                            .set("error", message.clone());
+                        owner_shared.finished.store(true, Ordering::Relaxed);
+                        let controls = owner_shared.bindings();
+                        let mut errors = owner_shared.output_errors.lock().unwrap();
+                        for control in &controls {
+                            control.alive.store(false, Ordering::Relaxed);
+                            control.retired.store(true, Ordering::Relaxed);
+                            control.binding.output.admission.close();
+                            errors.insert(
+                                control.binding.output.identity.id,
+                                (control.binding.output.identity, message.clone()),
+                            );
+                        }
+                        drop(errors);
+                        for control in &controls {
+                            if !control.retirement_notified.swap(true, Ordering::Relaxed) {
+                                owner_shared.post(VIDEO_FAILED_MESSAGE, &control.binding.output);
+                            }
+                        }
                     }
                 }
-                owner.finish();
+                owner_shared.owner_done.set();
+                owner_shared.ack.set();
+                owner_shared.snapshot_done.set();
             })
             .map_err(|error| Error::new(format!("media owner: {error}")))?;
         Ok(Self {
@@ -902,8 +1036,9 @@ impl VideoSession {
         };
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.changed.set();
-        let _ = unsafe { WaitForSingleObject(self.shared.owner_done.get(), 5000) };
-        if owner.is_finished() {
+        let signaled =
+            unsafe { WaitForSingleObject(self.shared.owner_done.get(), 5000) } == WAIT_OBJECT_0;
+        if signaled || owner.is_finished() {
             let _ = owner.join();
         }
     }
@@ -932,6 +1067,26 @@ impl VideoSession {
             .push((output, width, height));
         self.shared.live_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
+    }
+
+    pub fn swap_media(&self, requests: Vec<MediaSwapRequest>) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        if self.shared.stop.load(Ordering::Relaxed)
+            || self.owner.as_ref().is_none_or(JoinHandle::is_finished)
+        {
+            return Err(Error::new("media session stopped"));
+        }
+        self.shared.swap_done.reset();
+        *self.shared.swap_requests.lock().unwrap() = requests;
+        *self.shared.swap_result.lock().unwrap() = Ok(());
+        self.shared.swap_dirty.store(true, Ordering::Release);
+        self.shared.changed.set();
+        if unsafe { WaitForSingleObject(self.shared.swap_done.get(), 4000) } != WAIT_OBJECT_0 {
+            return Err(Error::new("media swap timeout"));
+        }
+        std::mem::replace(&mut *self.shared.swap_result.lock().unwrap(), Ok(()))
     }
 
     pub fn set_fullscreen_active(&self, fullscreen: bool) {
@@ -1047,6 +1202,30 @@ impl VideoSession {
             .filter(|(identity, _)| *identity == output)
             .map(|(_, message)| message.clone())
             .unwrap_or_default()
+    }
+
+    pub fn set_adaptive_directive(&self, directive: AdaptiveDirective) {
+        let mut guard = self.shared.adaptive.lock().unwrap();
+        if *guard == directive {
+            return;
+        }
+        *guard = directive;
+        drop(guard);
+        self.shared.adaptive_dirty.store(true, Ordering::Release);
+        self.shared.changed.set();
+    }
+
+    pub fn detected_hardware_tier(&self) -> Option<litewall_core::adaptive::HardwareTier> {
+        litewall_core::adaptive::HardwareTier::from_u8(
+            self.shared.detected_tier.load(Ordering::Acquire),
+        )
+    }
+
+    pub fn governor_metrics(&self) -> (u64, bool) {
+        let drops = self.shared.counters.late.load(Ordering::Relaxed)
+            + self.shared.counters.stale.load(Ordering::Relaxed);
+        let sw = self.shared.sw_decode_active.load(Ordering::Relaxed);
+        (drops, sw)
     }
 
     pub fn settings(&self, settings: &PlaybackSettings, rate: i32) {
@@ -1199,6 +1378,145 @@ fn propvariant_i64(value: i64) -> PROPVARIANT {
     }
 }
 
+const MF_E_INVALIDREQUEST_HR: u32 = 0xC00D_36B2;
+
+fn retry_mf_invalid_request<F>(mut op: F) -> windows::core::Result<()>
+where
+    F: FnMut() -> windows::core::Result<()>,
+{
+    let mut last = Ok(());
+    for attempt in 0..12 {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.code().0 as u32 == MF_E_INVALIDREQUEST_HR => {
+                last = Err(err);
+                if attempt < 4 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    last
+}
+
+fn open_video_reader(wide: &[u16], native: &AdapterDomain, hw: bool) -> Result<(Reader, VideoFormat)> {
+    let callback_shared = CallbackShared::new()?;
+    let callback_interface: IMFSourceReaderCallback = ReaderCallback {
+        shared: callback_shared.clone(),
+    }
+    .into();
+    let mut attributes: Option<IMFAttributes> = None;
+    hr(
+        unsafe { MFCreateAttributes(&mut attributes, 4) },
+        "MF attributes",
+    )?;
+    let attributes = attributes.ok_or_else(|| Error::new("MF attributes"))?;
+    let callback_unknown: windows::core::IUnknown =
+        callback_interface.cast().map_err(|error| {
+            Error::new(format!("async callback HRESULT={}", error.code().0 as u32))
+        })?;
+    hr(
+        unsafe { attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback_unknown) },
+        "async callback",
+    )?;
+    if hw {
+        let manager = native
+            .manager
+            .as_ref()
+            .ok_or_else(|| Error::new("D3D11 DXGI device manager unavailable"))?;
+        let manager_unknown: windows::core::IUnknown = manager.cast().map_err(|error| {
+            Error::new(format!("same GPU manager HRESULT={}", error.code().0 as u32))
+        })?;
+        hr(
+            unsafe { attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager_unknown) },
+            "same GPU manager",
+        )?;
+    }
+    hr(
+        unsafe {
+            attributes.SetUINT32(
+                &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                if hw { 1 } else { 0 },
+            )
+        },
+        "hardware transforms",
+    )?;
+    hr(
+        unsafe {
+            attributes.SetUINT32(
+                &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+                if hw { 0 } else { 1 },
+            )
+        },
+        "video processing mode",
+    )?;
+    let reader = hr(
+        unsafe {
+            MFCreateSourceReaderFromURL(windows::core::PCWSTR(wide.as_ptr()), &attributes)
+        },
+        "open local video",
+    )?;
+    let format = crate::d3d::configure_reader(&reader, native, hw)?;
+    if hw && format.is_software() && native.manager.is_some() {
+        drop(reader);
+        return open_video_reader(wide, native, false);
+    }
+    Ok((
+        Reader {
+            reader: Some(reader),
+            callback_interface: Some(callback_interface),
+            callback: Some(callback_shared),
+            pending: false,
+            flushing: false,
+            closed: false,
+        },
+        format,
+    ))
+}
+
+fn build_producer_compatibility(
+    native: &AdapterDomain,
+    asset: AssetRevision,
+    format: &VideoFormat,
+    timeline: u64,
+    epoch: u64,
+    rate: i32,
+) -> ProducerCompatibility {
+    ProducerCompatibility {
+        adapter: native.identity,
+        device: Interface::as_raw(&native.device) as usize as u64,
+        asset,
+        format: DecodeProfile {
+            width: format.width,
+            height: format.height,
+            rate: format.rate,
+            denominator: format.denominator,
+            codec: format.codec.data1,
+            profile: format.profile,
+            subtype: if format.is_bgra {
+                MFVideoFormat_RGB32.data1
+            } else {
+                MFVideoFormat_NV12.data1
+            },
+            aperture: litewall_core::coverage::Rect::new(
+                format.source.left,
+                format.source.top,
+                format.source.right,
+                format.source.bottom,
+            ),
+            color: (format.yuv_matrix << 8) | format.nominal_range,
+            stream: MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+        },
+        timeline,
+        epoch,
+        suspension: 1,
+        rate_milli: rate as u32,
+    }
+}
+
 struct MediaOwner {
     shared: Arc<MediaShared>,
     domains: Vec<DomainState>,
@@ -1210,7 +1528,9 @@ struct MediaOwner {
     armed_due: Option<i64>,
     qos: ThreadQos,
     audio: crate::audio::AudioController,
+    audio_domain: Option<usize>,
     fps_cap: u32,
+    adaptive: AdaptiveDirective,
     initial_info: bool,
     was_active: bool,
     waits: OwnerWaitSet,
@@ -1222,6 +1542,7 @@ impl MediaOwner {
         let cfg_audio = shared.config.settings.audio.clone();
         let cfg_rate = shared.config.settings.rate_milli;
         let fps_cap = shared.config.settings.fps_cap;
+        let adaptive = *shared.adaptive.lock().unwrap();
         audio.set_settings(&cfg_audio, cfg_rate);
         Self {
             shared,
@@ -1234,7 +1555,9 @@ impl MediaOwner {
             armed_due: None,
             qos: ThreadQos::new(),
             audio,
+            audio_domain: None,
             fps_cap,
+            adaptive,
             initial_info: true,
             was_active: false,
             waits: OwnerWaitSet::new(),
@@ -1243,6 +1566,9 @@ impl MediaOwner {
 
     fn finish(&mut self) {
         self.audio.stop_worker();
+        self.presenters.clear();
+        self.domains.clear();
+        self.timer = None;
         self.shared.finished.store(true, Ordering::Relaxed);
         for control in self.shared.bindings() {
             control.alive.store(false, Ordering::Relaxed);
@@ -1252,53 +1578,9 @@ impl MediaOwner {
                     .post(VIDEO_RETIRED_MESSAGE, &control.binding.output);
             }
         }
-        self.shared.owner_done.set();
-        self.shared.ack.set();
-        self.shared.snapshot_done.set();
     }
 
     fn run(&mut self) -> Result<()> {
-        struct Apartment {
-            initialized: bool,
-        }
-        impl Apartment {
-            fn new() -> Result<Self> {
-                let status = unsafe {
-                    windows::Win32::System::Com::CoInitializeEx(
-                        None,
-                        windows::Win32::System::Com::COINIT_MULTITHREADED,
-                    )
-                };
-                if status.is_err() && status != HRESULT(0x8001_0106u32 as i32) {
-                    return Err(Error::new(format!("media COM HRESULT={}", status.0 as u32)));
-                }
-                if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
-                    if status.is_ok() {
-                        unsafe {
-                            windows::Win32::System::Com::CoUninitialize();
-                        }
-                    }
-                    return Err(Error::new(format!(
-                        "MF startup HRESULT={}",
-                        error.code().0 as u32
-                    )));
-                }
-                Ok(Self {
-                    initialized: status.is_ok(),
-                })
-            }
-        }
-        impl Drop for Apartment {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = MFShutdown();
-                    if self.initialized {
-                        windows::Win32::System::Com::CoUninitialize();
-                    }
-                }
-            }
-        }
-        let _apartment = Apartment::new()?;
         self.shared.owner_tid.store(
             u64::from(unsafe { GetCurrentThreadId() }),
             Ordering::Relaxed,
@@ -1308,17 +1590,16 @@ impl MediaOwner {
         if self.presenters.is_empty() {
             return Err(Error::new("at least one supported consumer"));
         }
-        let timer = hr(
-            unsafe {
-                CreateWaitableTimerExW(
-                    None,
-                    None,
-                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                    TIMER_ALL_ACCESS,
-                )
-            },
-            "active video deadline",
-        )?;
+        let timer_raw = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+            .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS))
+        };
+        let timer = hr(timer_raw, "active video deadline")?;
         self.timer =
             Some(OwnedHandle::new(timer).ok_or_else(|| Error::new("active video deadline"))?);
         self.update_info();
@@ -1351,7 +1632,9 @@ impl MediaOwner {
                 self.update_info();
             }
             self.service_settings();
+            self.service_adaptive();
             self.service_live_controls();
+            self.service_swaps();
             self.install_pending()?;
             self.audio
                 .set_fullscreen(self.shared.fullscreen_active.load(Ordering::Relaxed));
@@ -1409,6 +1692,7 @@ impl MediaOwner {
                 ) && self.presenters[index].presents > 0
                     && self.presenters[index].current.is_none();
                 if eligible
+                    && !self.presenters[index].preunlock_priming
                     && !settled_image
                     && matches!(
                         self.domains[domain_idx].producer.media,
@@ -1416,7 +1700,7 @@ impl MediaOwner {
                     )
                 {
                     any_video_eligible = true;
-                    if primary_video_pts.is_none() {
+                    if self.audio_domain == Some(domain_idx) {
                         primary_video_pts =
                             Some(self.domains[domain_idx].producer.timeline.last_pts);
                     }
@@ -1443,6 +1727,7 @@ impl MediaOwner {
                 .audio_muted_effective
                 .store(self.audio.effective_muted(), Ordering::Relaxed);
             self.present_next()?;
+            self.service_transitions(&mut content_deadline);
             self.settle_static_images();
             let mut motion_active = false;
             for p in &self.presenters {
@@ -1455,6 +1740,7 @@ impl MediaOwner {
                 if !state.eligible || (state.capacity_waiting && !state.capacity_ready) {
                     continue;
                 }
+                let transitioning = p.native.as_ref().is_some_and(|n| n.transition_active());
                 let settled_image = matches!(
                     self.domains[p.domain].producer.media,
                     DomainMedia::Image {
@@ -1463,7 +1749,8 @@ impl MediaOwner {
                         ..
                     }
                 ) && p.presents > 0
-                    && p.current.is_none();
+                    && p.current.is_none()
+                    && !transitioning;
                 if !settled_image {
                     motion_active = true;
                     break;
@@ -1526,13 +1813,15 @@ impl MediaOwner {
                         }
                     }
                 }
-                litewall_win::process::trim_working_set();
             }
-            if self.qos.set(if quiescent {
+            let target_qos = if quiescent {
                 QosMode::Eco
-            } else {
+            } else if self.adaptive.boot_boost || !self.adaptive.media_eco_qos {
                 QosMode::Deadline
-            }) {
+            } else {
+                QosMode::Eco
+            };
+            if self.qos.set(target_qos) {
                 self.update_info();
             }
             let wake = self.waits.wait(timeout)?;
@@ -1732,7 +2021,7 @@ impl MediaOwner {
             .as_ref()
             .ok_or_else(|| Error::new("compatible producer sharing domain"))?
             .token();
-        let identity = PresenterIdentity {
+        let mut identity = PresenterIdentity {
             output: binding.output.identity,
             presenter: binding.output.generations.host,
             adapter: lease.device,
@@ -1743,20 +2032,12 @@ impl MediaOwner {
             .native
             .clone()
             .ok_or_else(|| Error::new("native adapter domain"))?;
-        let result = (|| -> Result<VideoPresenter> {
-            let mut native = VideoPresenter::new(native_domain, binding.window)?;
-            native.prepare(
-                &self.domains[domain_index].producer.format,
-                if binding.fit.is_empty() {
-                    &self.shared.config.fit
-                } else {
-                    &binding.fit
-                },
-            )?;
-            native.visual(&asset.settings.visual);
-            Ok(native)
-        })();
-        let native = match result {
+        let fit = if binding.fit.is_empty() {
+            self.shared.config.fit.clone()
+        } else {
+            binding.fit.clone()
+        };
+        let mut native = match VideoPresenter::new(native_domain, binding.window) {
             Ok(native) => native,
             Err(error) => {
                 let _ = self.dispatch.retire(identity, false);
@@ -1764,6 +2045,35 @@ impl MediaOwner {
                 return Err(error);
             }
         };
+        native.visual(&asset.settings.visual);
+        native.set_render_scale(
+            self.adaptive.render_scale_pct,
+            self.adaptive.max_swapchain_size,
+        );
+        if let Err(error) = native.prepare(&self.domains[domain_index].producer.format, &fit) {
+            let can_sw_fallback = !self.domains[domain_index].producer.format.is_software()
+                && !self.domains[domain_index].sw_fallback_attempted
+                && matches!(self.domains[domain_index].producer.media, DomainMedia::Video);
+            let _ = self.dispatch.retire(identity, false);
+            let _ = self.dispatch.erase(identity);
+            if !can_sw_fallback || self.fallback_domain_to_software(domain_index).is_err() {
+                return Err(error);
+            }
+            let refreshed_token = self.domains[domain_index]
+                .fanout
+                .as_ref()
+                .ok_or_else(|| Error::new("compatible producer sharing domain"))?
+                .token();
+            identity.producer = refreshed_token.producer;
+            self.dispatch.add(identity);
+            if let Err(retry_err) =
+                native.prepare(&self.domains[domain_index].producer.format, &fit)
+            {
+                let _ = self.dispatch.retire(identity, false);
+                let _ = self.dispatch.erase(identity);
+                return Err(retry_err);
+            }
+        }
         let compatibility = self.domains[domain_index]
             .fanout
             .as_ref()
@@ -1795,35 +2105,33 @@ impl MediaOwner {
             rendered: false,
             previous_present_us: 0,
             last_submit_ticks: 0,
+            next_cap_due_ticks: 0,
             last_occlusion_probe: 0,
             submitted_at: 0,
             presents: 0,
             width: self.domains[domain_index].producer.format.width,
             height: self.domains[domain_index].producer.format.height,
+            fit,
+            transition_last_sample: None,
+            transition_complete: None,
+            transition_next_tick: 0,
             traced_revision: u64::MAX,
             retired: false,
+            preunlock_priming: false,
         });
         control.installed.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    fn create_domain(
+    fn build_producer_for_asset(
         &mut self,
-        lease: Lease,
-        owning: windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+        native: &Arc<AdapterDomain>,
         asset: &Config,
         rate: i32,
-        binding: &Binding,
-    ) -> Result<usize> {
-        let native = self
-            .domains
-            .iter()
-            .find(|domain| domain.lease == lease && !domain.closed && domain.native.is_some())
-            .and_then(|domain| domain.native.clone());
-        let native = match native {
-            Some(native) => native,
-            None => Arc::new(AdapterDomain::new(owning, lease.device)?),
-        };
+        media_generation: u64,
+        force_sw: bool,
+        preloaded: Option<crate::preloader::PreloadedAsset>,
+    ) -> Result<(ProducerState, ProducerFanout<SamplePayload>, bool)> {
         self.next_producer += 1;
         let producer_id = self.next_producer;
         let mut producer = ProducerState {
@@ -1832,8 +2140,11 @@ impl MediaOwner {
             source: Reader::new(),
             timeline: policy::Timeline::new(),
             epoch: 1,
-            assignment_epoch: binding.output.generations.media,
-            generations: binding.output.generations,
+            assignment_epoch: media_generation,
+            generations: Generations {
+                media: media_generation,
+                ..Default::default()
+            },
             format: VideoFormat::default(),
             media: DomainMedia::Video,
             eos: false,
@@ -1867,15 +2178,26 @@ impl MediaOwner {
         let facts =
             litewall_win::fileio::file_facts(std::path::Path::new(&asset.path)).unwrap_or_default();
         let format = if asset.kind == "gif" {
-            let anim = litewall_win::imaging::decode_gif(std::path::Path::new(&asset.path))?;
-            let frame_count = anim.frames.len();
-            let delays_100ns: Vec<i64> = anim
-                .frames
-                .iter()
-                .map(|f| i64::from(f.delay_ms.max(20)) * 10_000)
-                .collect();
-            let frames: Vec<Arc<Vec<u8>>> =
-                anim.frames.into_iter().map(|f| Arc::new(f.pixels)).collect();
+            let (frames, delays_100ns, width, height) = match preloaded {
+                Some(crate::preloader::PreloadedAsset::Gif {
+                    frames,
+                    delays_100ns,
+                    width,
+                    height,
+                }) => (frames, delays_100ns, width, height),
+                _ => {
+                    let anim = litewall_win::imaging::decode_gif(std::path::Path::new(&asset.path))?;
+                    let delays_100ns: Vec<i64> = anim
+                        .frames
+                        .iter()
+                        .map(|f| i64::from(f.delay_ms.max(20)) * 10_000)
+                        .collect();
+                    let frames: Vec<Arc<Vec<u8>>> =
+                        anim.frames.into_iter().map(|f| Arc::new(f.pixels)).collect();
+                    (frames, delays_100ns, anim.width, anim.height)
+                }
+            };
+            let frame_count = frames.len();
             producer.media = DomainMedia::Gif {
                 frames,
                 delays_100ns,
@@ -1884,201 +2206,137 @@ impl MediaOwner {
                 loop_index: 0,
             };
             let mut fmt = VideoFormat {
-                width: anim.width,
-                height: anim.height,
+                width,
+                height,
                 rate: 60,
                 denominator: 1,
                 is_bgra: true,
                 source: windows::Win32::Foundation::RECT {
                     left: 0,
                     top: 0,
-                    right: anim.width as i32,
-                    bottom: anim.height as i32,
+                    right: width as i32,
+                    bottom: height as i32,
                 },
                 ..Default::default()
             };
             fmt.json
                 .set("codec", "GIF")
-                .set("width", f64::from(anim.width))
-                .set("height", f64::from(anim.height))
+                .set("width", f64::from(width))
+                .set("height", f64::from(height))
                 .set("frames", frame_count as f64);
             fmt
         } else if asset.kind == "image" {
-            let still =
-                litewall_win::imaging::read_still(std::path::Path::new(&asset.path), 7680, 4320)?;
+            let (pixels, width, height) = match preloaded {
+                Some(crate::preloader::PreloadedAsset::Image {
+                    pixels,
+                    width,
+                    height,
+                }) => (pixels, width, height),
+                _ => {
+                    let still = litewall_win::imaging::read_still(
+                        std::path::Path::new(&asset.path),
+                        7680,
+                        4320,
+                    )?;
+                    (Arc::new(still.pixels), still.width, still.height)
+                }
+            };
             producer.media = DomainMedia::Image {
-                pixels: Some(Arc::new(still.pixels)),
-                width: still.width,
-                height: still.height,
+                pixels: Some(pixels),
+                width,
+                height,
                 sent: false,
             };
             let mut fmt = VideoFormat {
-                width: still.width,
-                height: still.height,
+                width,
+                height,
                 rate: 1,
                 denominator: 1,
                 is_bgra: true,
                 source: windows::Win32::Foundation::RECT {
                     left: 0,
                     top: 0,
-                    right: still.width as i32,
-                    bottom: still.height as i32,
+                    right: width as i32,
+                    bottom: height as i32,
                 },
                 ..Default::default()
             };
             fmt.json
                 .set("codec", "Image")
-                .set("width", f64::from(still.width))
-                .set("height", f64::from(still.height));
+                .set("width", f64::from(width))
+                .set("height", f64::from(height));
             fmt
         } else {
             require(
                 std::path::Path::new(&asset.path).is_file(),
                 "local media file",
             )?;
-            let open_with = |hw: bool| -> Result<(Reader, VideoFormat)> {
-                let callback_shared = CallbackShared::new()?;
-                let callback_interface: IMFSourceReaderCallback = ReaderCallback {
-                    shared: callback_shared.clone(),
-                }
-                .into();
-                let mut attributes: Option<IMFAttributes> = None;
-                hr(
-                    unsafe { MFCreateAttributes(&mut attributes, 4) },
-                    "MF attributes",
-                )?;
-                let attributes = attributes.ok_or_else(|| Error::new("MF attributes"))?;
-                let callback_unknown: windows::core::IUnknown =
-                    callback_interface.cast().map_err(|error| {
-                        Error::new(format!("async callback HRESULT={}", error.code().0 as u32))
-                    })?;
-                hr(
-                    unsafe {
-                        attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback_unknown)
-                    },
-                    "async callback",
-                )?;
-                if hw {
-                    let manager_unknown: windows::core::IUnknown =
-                        native.manager.cast().map_err(|error| {
-                            Error::new(format!(
-                                "same GPU manager HRESULT={}",
-                                error.code().0 as u32
-                            ))
-                        })?;
-                    hr(
-                        unsafe {
-                            attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager_unknown)
-                        },
-                        "same GPU manager",
-                    )?;
-                }
-                hr(
-                    unsafe {
-                        attributes.SetUINT32(
-                            &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-                            if hw { 1 } else { 0 },
-                        )
-                    },
-                    "hardware transforms",
-                )?;
-                hr(
-                    unsafe {
-                        attributes.SetUINT32(
-                            &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-                            if hw { 0 } else { 1 },
-                        )
-                    },
-                    "video processing mode",
-                )?;
-                let reader = hr(
-                    unsafe {
-                        MFCreateSourceReaderFromURL(
-                            windows::core::PCWSTR(wide.as_ptr()),
-                            &attributes,
-                        )
-                    },
-                    "open local video",
-                )?;
-                let format = crate::d3d::configure_reader(&reader, &native, hw)?;
-                Ok((
-                    Reader {
-                        reader: Some(reader),
-                        callback_interface: Some(callback_interface),
-                        callback: Some(callback_shared),
-                        pending: false,
-                        flushing: false,
-                        closed: false,
-                    },
-                    format,
-                ))
-            };
-            let (source_reader, format) = if self.shared.force_software_decode.load(Ordering::Relaxed)
-            {
-                open_with(false)?
+            let (source_reader, format) = if force_sw {
+                open_video_reader(&wide, native, false)?
             } else {
-                match open_with(true) {
+                match open_video_reader(&wide, native, true) {
                     Ok(pair) => pair,
-                    Err(_) => open_with(false)?,
+                    Err(_) => open_video_reader(&wide, native, false)?,
                 }
             };
             producer.source = source_reader;
             format
         };
-        if asset.kind == "video" || asset.kind.is_empty() {
-            self.audio
-                .set_media(std::path::Path::new(&asset.path), true);
-            self.audio.set_settings(&asset.settings.audio, rate);
-        } else {
-            self.audio
-                .set_media(std::path::Path::new(&asset.path), false);
-        }
         producer.format = format.clone();
         producer.timeline = policy::Timeline::new();
         producer.timeline.rate(rate, None)?;
-        let compatibility = ProducerCompatibility {
-            adapter: native.identity,
-            device: Interface::as_raw(&native.device) as usize as u64,
-            asset: AssetRevision {
+        let compatibility = build_producer_compatibility(
+            native,
+            AssetRevision {
                 path: asset.path.clone(),
                 volume: u64::from(facts.volume),
                 file: facts.file_id,
                 size: facts.size,
                 modified: facts.modified,
             },
-            format: DecodeProfile {
-                width: format.width,
-                height: format.height,
-                rate: format.rate,
-                denominator: format.denominator,
-                codec: format.codec.data1,
-                profile: format.profile,
-                subtype: if format.is_bgra {
-                    MFVideoFormat_RGB32.data1
-                } else {
-                    MFVideoFormat_NV12.data1
-                },
-                aperture: litewall_core::coverage::Rect::new(
-                    format.source.left,
-                    format.source.top,
-                    format.source.right,
-                    format.source.bottom,
-                ),
-                color: (format.yuv_matrix << 8) | format.nominal_range,
-                stream: MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-            },
-            timeline: producer_id,
-            epoch: producer.epoch,
-            suspension: 1,
-            rate_milli: rate as u32,
-        };
+            &format,
+            producer_id,
+            producer.epoch,
+            rate,
+        );
         let fanout = ProducerFanout::new(
             compatibility,
             ResourceIdentity {
                 id: producer_id,
-                generation: binding.output.generations.media,
+                generation: media_generation,
             },
         );
+        let sw_attempted = asset.kind == "gif" || asset.kind == "image" || force_sw;
+        Ok((producer, fanout, sw_attempted))
+    }
+
+    fn create_domain(
+        &mut self,
+        lease: Lease,
+        owning: windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+        asset: &Config,
+        rate: i32,
+        binding: &Binding,
+    ) -> Result<usize> {
+        let native = self
+            .domains
+            .iter()
+            .find(|domain| domain.lease == lease && !domain.closed && domain.native.is_some())
+            .and_then(|domain| domain.native.clone());
+        let native = match native {
+            Some(native) => native,
+            None => Arc::new(AdapterDomain::new(owning, lease.device)?),
+        };
+        let force_sw = self.shared.force_software_decode.load(Ordering::Relaxed);
+        let (mut producer, fanout, sw_attempted) = self.build_producer_for_asset(
+            &native,
+            asset,
+            rate,
+            binding.output.generations.media,
+            force_sw,
+            None,
+        )?;
+        producer.generations = binding.output.generations;
         native.check_budget()?;
         self.domains.push(DomainState {
             lease,
@@ -2097,8 +2355,175 @@ impl MediaOwner {
             closed_reads: 0,
             closed_decoded: 0,
             closed_high_water: 0,
+            sw_fallback_attempted: sw_attempted,
+            post_warmup_trimmed: false,
         });
-        Ok(self.domains.len() - 1)
+        let created = self.domains.len() - 1;
+        self.reconcile_audio_domain();
+        self.sync_shared_hardware_state();
+        Ok(created)
+    }
+
+    fn sync_shared_hardware_state(&self) {
+        use litewall_core::adaptive::HardwareTier;
+        let mut worst: Option<HardwareTier> = None;
+        let mut any_sw = false;
+        for domain in &self.domains {
+            if domain.closed || domain.retiring {
+                continue;
+            }
+            if matches!(domain.producer.media, DomainMedia::Video)
+                && domain.producer.format.is_software()
+            {
+                any_sw = true;
+            }
+            if let Some(native) = &domain.native {
+                worst = Some(match (worst, native.hardware_tier) {
+                    (None, t) => t,
+                    (Some(HardwareTier::Legacy), _) | (_, HardwareTier::Legacy) => {
+                        HardwareTier::Legacy
+                    }
+                    (Some(HardwareTier::Standard), _) | (_, HardwareTier::Standard) => {
+                        HardwareTier::Standard
+                    }
+                    _ => HardwareTier::Modern,
+                });
+            }
+        }
+        if let Some(tier) = worst {
+            self.shared
+                .detected_tier
+                .store(tier.to_u8(), Ordering::Release);
+        }
+        self.shared
+            .sw_decode_active
+            .store(any_sw, Ordering::Relaxed);
+    }
+
+    fn reconcile_audio_domain(&mut self) {
+        let next = self.domains.iter().position(|d| {
+            !d.retiring && !d.closed && matches!(d.producer.media, DomainMedia::Video)
+        });
+        if let Some(idx) = next {
+            let domain = &self.domains[idx];
+            self.audio
+                .set_media(std::path::Path::new(&domain.assignment.path), true);
+            self.audio
+                .set_settings(&domain.assignment.settings.audio, domain.effective_rate);
+            self.audio_domain = Some(idx);
+        } else {
+            if self.audio_domain.is_some() {
+                self.audio.set_media(std::path::Path::new(""), false);
+            }
+            self.audio_domain = None;
+        }
+    }
+
+    fn fallback_domain_to_software(&mut self, domain_index: usize) -> Result<()> {
+        if domain_index >= self.domains.len() {
+            return Err(Error::new("domain out of range"));
+        }
+        self.domains[domain_index].sw_fallback_attempted = true;
+        let native_domain = self.domains[domain_index]
+            .native
+            .clone()
+            .ok_or_else(|| Error::new("native adapter domain"))?;
+        let asset_path = self.domains[domain_index].assignment.path.clone();
+        let rate = self.domains[domain_index].effective_rate;
+        let asset_rev = self.domains[domain_index]
+            .fanout
+            .as_ref()
+            .map(|f| f.compatibility().asset.clone())
+            .ok_or_else(|| Error::new("domain fanout missing"))?;
+        let wide = to_wide(&asset_path);
+        let (new_reader, new_format) = open_video_reader(&wide, &native_domain, false)?;
+
+        for presenter in &mut self.presenters {
+            if presenter.retired || presenter.domain != domain_index {
+                continue;
+            }
+            presenter.current = None;
+            presenter.gpu_key = None;
+            presenter.complete = None;
+            presenter.rendered = false;
+            presenter.demand.cancel();
+            presenter.first = true;
+            presenter.first_after_loop = false;
+            presenter.next_cap_due_ticks = 0;
+            if let Some(state) = self.dispatch.find_mut(presenter.identity) {
+                state.pending = false;
+                state.gpu_pending = false;
+                state.due = None;
+                state.retry_at = None;
+            }
+            let fit = if presenter.fit.is_empty() {
+                self.shared.config.fit.clone()
+            } else {
+                presenter.fit.clone()
+            };
+            if let Some(native) = presenter.native.as_mut() {
+                native.prepare(&new_format, &fit)?;
+            }
+        }
+
+        self.domains[domain_index].fanout = None;
+        self.next_producer += 1;
+        let new_producer_id = self.next_producer;
+        let media_gen = {
+            let domain = &mut self.domains[domain_index];
+            domain.producer.id = new_producer_id;
+            domain.producer.source = new_reader;
+            domain.producer.timeline = policy::Timeline::new();
+            domain.producer.timeline.rate(rate, None)?;
+            domain.producer.epoch = 1;
+            domain.producer.generations.media += 1;
+            domain.producer.assignment_epoch = domain.producer.generations.media;
+            domain.producer.format = new_format.clone();
+            domain.producer.eos = false;
+            domain.producer.trimmed = false;
+            domain.producer.empty_reads = 0;
+            domain.producer.corrupt_reads = 0;
+            domain.producer.resolved_width = 0;
+            domain.producer.resolved_height = 0;
+            domain.producer.decoder_array_size = 0;
+            domain.running = false;
+            domain.producer.generations.media
+        };
+        let compatibility = build_producer_compatibility(
+            &native_domain,
+            asset_rev,
+            &new_format,
+            new_producer_id,
+            1,
+            rate,
+        );
+        let mut fanout = ProducerFanout::new(
+            compatibility.clone(),
+            ResourceIdentity {
+                id: new_producer_id,
+                generation: media_gen,
+            },
+        );
+        let token = fanout.token();
+        for presenter in &mut self.presenters {
+            if presenter.retired || presenter.domain != domain_index {
+                continue;
+            }
+            let previous = presenter.identity;
+            presenter.identity.producer = token.producer;
+            if let Some(state) = self.dispatch.find_mut(previous) {
+                state.identity.producer = token.producer;
+                state.pending = false;
+                state.gpu_pending = false;
+                state.due = None;
+                state.retry_at = None;
+            }
+            let _ = fanout.attach(presenter.identity, &compatibility);
+        }
+        self.domains[domain_index].fanout = Some(fanout);
+        self.sync_shared_hardware_state();
+        self.update_info();
+        Ok(())
     }
 
     fn service_native_refresh(&mut self) {
@@ -2216,10 +2641,10 @@ impl MediaOwner {
                 if presenter.domain != index || presenter.retired {
                     continue;
                 }
-                let mut visual = if presenter.control.binding.assignment.path.is_empty() {
+                let mut visual = if self.domains[index].assignment.path.is_empty() {
                     common.visual
                 } else {
-                    presenter.control.binding.assignment.settings.visual
+                    self.domains[index].assignment.settings.visual
                 };
                 for request in &requests {
                     if request.output == presenter.output.identity {
@@ -2236,6 +2661,13 @@ impl MediaOwner {
         }
         for p_idx in reblit_presenters {
             self.reblit_image_presenter(p_idx);
+        }
+        if self.fps_cap != common.fps_cap {
+            for presenter in &mut self.presenters {
+                if !presenter.retired {
+                    presenter.next_cap_due_ticks = 0;
+                }
+            }
         }
         self.fps_cap = common.fps_cap;
         self.audio.set_settings(&common.audio, common_rate);
@@ -2322,6 +2754,14 @@ impl MediaOwner {
             ) {
                 continue;
             }
+            let any_transitioning = self.presenters.iter().any(|p| {
+                !p.retired
+                    && p.domain == domain_idx
+                    && p.native.as_ref().is_some_and(|n| n.transition_active())
+            });
+            if any_transitioning {
+                continue;
+            }
             let mut missing_eligible = false;
             let mut all_settled = true;
             let mut any_presented = false;
@@ -2394,6 +2834,53 @@ impl MediaOwner {
         }
     }
 
+    fn service_adaptive(&mut self) {
+        if !self.shared.adaptive_dirty.load(Ordering::Relaxed)
+            || !self.shared.adaptive_dirty.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        let next = *self.shared.adaptive.lock().unwrap();
+        if next.adaptive_fps_cap != self.adaptive.adaptive_fps_cap {
+            for presenter in &mut self.presenters {
+                if !presenter.retired {
+                    presenter.next_cap_due_ticks = 0;
+                }
+            }
+        }
+        let scale_changed = next.render_scale_pct != self.adaptive.render_scale_pct
+            || next.max_swapchain_size != self.adaptive.max_swapchain_size;
+        self.adaptive = next;
+        if scale_changed {
+            let mut reblit = Vec::new();
+            for (p_idx, presenter) in self.presenters.iter_mut().enumerate() {
+                if presenter.retired {
+                    continue;
+                }
+                let domain_idx = presenter.domain;
+                if let Some(native) = presenter.native.as_mut() {
+                    let prev_size = (native.swap_width, native.swap_height);
+                    native.set_render_scale(
+                        self.adaptive.render_scale_pct,
+                        self.adaptive.max_swapchain_size,
+                    );
+                    if (native.swap_width, native.swap_height) != prev_size
+                        && matches!(
+                            self.domains[domain_idx].producer.media,
+                            DomainMedia::Image { .. }
+                        )
+                    {
+                        reblit.push(p_idx);
+                    }
+                }
+            }
+            for p_idx in reblit {
+                self.reblit_image_presenter(p_idx);
+            }
+        }
+        self.update_info();
+    }
+
     fn service_live_controls(&mut self) {
         if !self.shared.live_dirty.swap(false, Ordering::AcqRel) {
             return;
@@ -2408,6 +2895,7 @@ impl MediaOwner {
                     continue;
                 }
                 if target.is_none_or(|id| id == presenter.output.identity) {
+                    presenter.fit = fit.clone();
                     if let Some(native) = presenter.native.as_mut() {
                         native.set_fit(&fit);
                     }
@@ -2446,6 +2934,7 @@ impl MediaOwner {
         }
         changed_static.sort_unstable();
         changed_static.dedup();
+        let any_live_change = !changed_static.is_empty();
         for p_idx in changed_static {
             if p_idx < self.presenters.len() {
                 let domain_idx = self.presenters[p_idx].domain;
@@ -2455,6 +2944,477 @@ impl MediaOwner {
                 ) {
                     self.reblit_image_presenter(p_idx);
                 }
+            }
+        }
+        if any_live_change {
+            self.update_info();
+        }
+    }
+
+    fn service_swaps(&mut self) {
+        if !self.shared.swap_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let requests = std::mem::take(&mut *self.shared.swap_requests.lock().unwrap());
+        if requests.is_empty() {
+            self.shared.swap_done.set();
+            return;
+        }
+        struct PreparedSwap {
+            p_idx: usize,
+            old_domain_idx: usize,
+            native_domain: Arc<AdapterDomain>,
+            req: MediaSwapRequest,
+            producer: ProducerState,
+            fanout: ProducerFanout<SamplePayload>,
+            sw_attempted: bool,
+        }
+        let mut prepared = Vec::with_capacity(requests.len());
+        let force_sw = self.shared.force_software_decode.load(Ordering::Relaxed);
+        for req in requests {
+            let Some(p_idx) = self
+                .presenters
+                .iter()
+                .position(|p| !p.retired && p.output.identity == req.output)
+            else {
+                continue;
+            };
+            let old_domain_idx = self.presenters[p_idx].domain;
+            let Some(native_domain) = self.domains[old_domain_idx].native.clone() else {
+                *self.shared.swap_result.lock().unwrap() =
+                    Err(Error::new("native adapter domain"));
+                self.shared.swap_done.set();
+                return;
+            };
+            let media_gen = self.domains[old_domain_idx].producer.assignment_epoch;
+            let mut build_asset = req.assignment.clone();
+            let built = self.build_producer_for_asset(
+                &native_domain,
+                &build_asset,
+                req.effective_rate,
+                media_gen,
+                force_sw,
+                req.preloaded.clone(),
+            );
+            let (mut producer, fanout, sw_attempted) = match built {
+                Ok(v) => v,
+                Err(err) => {
+                    *self.shared.swap_result.lock().unwrap() = Err(err);
+                    self.shared.swap_done.set();
+                    return;
+                }
+            };
+            producer.generations = self.domains[old_domain_idx].producer.generations;
+            build_asset.kind = match producer.media {
+                DomainMedia::Image { .. } => "image".into(),
+                DomainMedia::Gif { .. } => "gif".into(),
+                DomainMedia::Video => "video".into(),
+            };
+            prepared.push(PreparedSwap {
+                p_idx,
+                old_domain_idx,
+                native_domain,
+                req: MediaSwapRequest {
+                    assignment: build_asset,
+                    ..req
+                },
+                producer,
+                fanout,
+                sw_attempted,
+            });
+        }
+
+        let mut outcome = Ok(());
+        for mut item in prepared {
+            let p_idx = item.p_idx;
+            let old_domain_idx = item.old_domain_idx;
+            for _ in 0..40 {
+                match self.release_gpu(p_idx) {
+                    Ok(true) => break,
+                    Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(_) => break,
+                }
+            }
+            self.presenters[p_idx].transition_complete = None;
+
+            let transition_ms = if self.adaptive.allow_crossfade {
+                item.req.transition_ms
+            } else {
+                0
+            };
+            if transition_ms > 0 {
+                let presents = self.presenters[p_idx].presents as u32;
+                let latest_payload = self.domains[old_domain_idx]
+                    .fanout
+                    .as_ref()
+                    .and_then(|f| f.latest())
+                    .map(|f| f.payload.clone())
+                    .or_else(|| self.presenters[p_idx].transition_last_sample.clone());
+                let old_is_image = matches!(
+                    self.domains[old_domain_idx].producer.media,
+                    DomainMedia::Image { .. }
+                );
+                let old_fmt = self.domains[old_domain_idx].producer.format.clone();
+                if let Some(native) = self.presenters[p_idx].native.as_mut() {
+                    if old_is_image {
+                        let _ = native.reblit_staging(presents);
+                    } else if let Some(payload) = latest_payload {
+                        match payload {
+                            SamplePayload::Media(ref sample) => {
+                                let _ = native.render_sample(
+                                    sample,
+                                    presents,
+                                    old_fmt.is_bgra,
+                                    old_fmt.is_sw_nv12,
+                                    old_fmt.width,
+                                    old_fmt.height,
+                                );
+                            }
+                            SamplePayload::Bgra {
+                                ref pixels,
+                                width,
+                                height,
+                            } => {
+                                let _ = native.render_bgra(
+                                    pixels,
+                                    width,
+                                    height,
+                                    (width as usize) * 4,
+                                    presents,
+                                );
+                            }
+                        }
+                    }
+                    let _ = native.capture_transition_snapshot(transition_ms);
+                }
+            } else if let Some(native) = self.presenters[p_idx].native.as_mut() {
+                native.clear_transition_state();
+            }
+
+            let fit = if item.req.fit.is_empty() {
+                self.shared.config.fit.clone()
+            } else {
+                item.req.fit.clone()
+            };
+            let mut format_after = item.producer.format.clone();
+            let prep_res = {
+                let Some(native) = self.presenters[p_idx].native.as_mut() else {
+                    outcome = Err(Error::new("presenter missing"));
+                    break;
+                };
+                native.visual(&item.req.assignment.settings.visual);
+                native.set_render_scale(
+                    self.adaptive.render_scale_pct,
+                    self.adaptive.max_swapchain_size,
+                );
+                native.prepare(&format_after, &fit)
+            };
+            if let Err(err) = prep_res {
+                let can_sw = !format_after.is_software()
+                    && !item.sw_attempted
+                    && matches!(item.producer.media, DomainMedia::Video);
+                if can_sw {
+                    let media_gen = item.producer.assignment_epoch;
+                    match self.build_producer_for_asset(
+                        &item.native_domain,
+                        &item.req.assignment,
+                        item.req.effective_rate,
+                        media_gen,
+                        true,
+                        None,
+                    ) {
+                        Ok((mut sw_prod, sw_fanout, _)) => {
+                            sw_prod.generations = item.producer.generations;
+                            format_after = sw_prod.format.clone();
+                            item.producer = sw_prod;
+                            item.fanout = sw_fanout;
+                            item.sw_attempted = true;
+                            if let Err(retry_err) = self.presenters[p_idx]
+                                .native
+                                .as_mut()
+                                .ok_or_else(|| Error::new("presenter missing"))
+                                .and_then(|native| native.prepare(&format_after, &fit))
+                            {
+                                outcome = Err(retry_err);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            outcome = Err(err);
+                            break;
+                        }
+                    }
+                } else {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+
+            let old_identity = self.presenters[p_idx].identity;
+            if let Some(old_fanout) = self.domains[old_domain_idx].fanout.as_mut() {
+                let _ = old_fanout.detach(old_identity);
+            }
+            let solo_on_old = !self.presenters.iter().enumerate().any(|(i, p)| {
+                i != p_idx
+                    && !p.retired
+                    && p.domain == old_domain_idx
+                    && self
+                        .dispatch
+                        .find(p.identity)
+                        .is_some_and(|s| !s.retiring)
+            });
+            let token = item.fanout.token();
+            let mut new_identity = old_identity;
+            new_identity.producer = token.producer;
+            let compatibility = item.fanout.compatibility().clone();
+            if !item.fanout.attach(new_identity, &compatibility) {
+                outcome = Err(Error::new("swap producer membership"));
+                break;
+            }
+
+            let target_domain_idx = if solo_on_old {
+                drop(self.domains[old_domain_idx].fanout.replace(item.fanout));
+                let old_reader = std::mem::replace(
+                    &mut self.domains[old_domain_idx].producer,
+                    item.producer,
+                )
+                .source;
+                drop(old_reader);
+                if let Some(native) = &self.domains[old_domain_idx].native {
+                    native.trim();
+                }
+                let dom = &mut self.domains[old_domain_idx];
+                dom.assignment = item.req.assignment.clone();
+                dom.effective_rate = item.req.effective_rate;
+                dom.running = false;
+                dom.sw_fallback_attempted = item.sw_attempted;
+                dom.post_warmup_trimmed = false;
+                old_domain_idx
+            } else {
+                let lease = self.domains[old_domain_idx].lease;
+                self.domains.push(DomainState {
+                    lease,
+                    native: Some(item.native_domain),
+                    assignment: item.req.assignment.clone(),
+                    effective_rate: item.req.effective_rate,
+                    producer: item.producer,
+                    fanout: Some(item.fanout),
+                    running: false,
+                    retiring: false,
+                    closed: false,
+                    quarantined: false,
+                    removed: false,
+                    retirement_end: 0,
+                    failure: String::new(),
+                    closed_reads: 0,
+                    closed_decoded: 0,
+                    closed_high_water: 0,
+                    sw_fallback_attempted: item.sw_attempted,
+                    post_warmup_trimmed: false,
+                });
+                self.domains.len() - 1
+            };
+
+            let presenter = &mut self.presenters[p_idx];
+            presenter.domain = target_domain_idx;
+            presenter.identity = new_identity;
+            presenter.current = None;
+            presenter.gpu_key = None;
+            presenter.complete = None;
+            presenter.demand.cancel();
+            presenter.previously_active = false;
+            presenter.first = true;
+            presenter.first_after_loop = false;
+            presenter.rendered = false;
+            presenter.next_cap_due_ticks = 0;
+            presenter.fit = fit;
+            presenter.width = format_after.width;
+            presenter.height = format_after.height;
+            presenter.transition_last_sample = None;
+            presenter.transition_complete = None;
+            presenter.transition_next_tick = 0;
+            if let Some(state) = self.dispatch.find_mut(old_identity) {
+                state.identity = new_identity;
+                state.pending = false;
+                state.gpu_pending = false;
+                state.due = None;
+                state.retry_at = None;
+            }
+            if presenter
+                .output
+                .admission
+                .read(false, None)
+                .effective(litewall_core::now_us())
+                != 0
+            {
+                if let Some(native) = presenter.native.as_mut() {
+                    native.clear_transition_state();
+                }
+            }
+        }
+        self.reconcile_audio_domain();
+        self.sync_shared_hardware_state();
+        self.update_info();
+        *self.shared.swap_result.lock().unwrap() = outcome;
+        self.shared.swap_done.set();
+    }
+
+    fn service_transitions(&mut self, content_deadline: &mut i64) {
+        const TRANSITION_FRAME_TICKS: i64 = 166_667; // ~60 FPS
+        let now = now_ticks();
+        let nonblocking = self.shared.bindings().len() > 1;
+        let ignore_occ = self.shared.ignore_dxgi_occlusion.load(Ordering::Relaxed);
+        for p_idx in 0..self.presenters.len() {
+            if self.presenters[p_idx].retired {
+                continue;
+            }
+            let identity = self.presenters[p_idx].identity;
+            let domain_idx = self.presenters[p_idx].domain;
+            let eligible = self.dispatch.find(identity).is_some_and(|s| {
+                s.eligible && !(s.capacity_waiting && !s.capacity_ready)
+            });
+            let active_and_started = self.presenters[p_idx]
+                .native
+                .as_ref()
+                .is_some_and(|n| n.transition_active() && n.transition_started());
+            if !eligible || !active_and_started {
+                if !eligible {
+                    if let Some(native) = self.presenters[p_idx].native.as_mut() {
+                        if native.transition_active() {
+                            native.clear_transition_state();
+                        }
+                    }
+                    self.presenters[p_idx].transition_last_sample = None;
+                    self.presenters[p_idx].transition_complete = None;
+                    self.presenters[p_idx].transition_next_tick = 0;
+                }
+                continue;
+            }
+            let next_tick = self.presenters[p_idx].transition_next_tick;
+            if next_tick > now {
+                *content_deadline = (*content_deadline).min(next_tick);
+                continue;
+            }
+            if self.presenters[p_idx].current.is_some() {
+                match self.release_gpu(p_idx) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        *content_deadline = (*content_deadline).min(now + 40_000);
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if let Some(query) = self.presenters[p_idx].transition_complete.clone() {
+                let done = self.domains[domain_idx]
+                    .native
+                    .as_ref()
+                    .and_then(|d| d.complete(Some(&query)).ok())
+                    .unwrap_or(true);
+                if !done {
+                    *content_deadline = (*content_deadline).min(now + 40_000);
+                    continue;
+                }
+                self.presenters[p_idx].transition_complete = None;
+            }
+
+            let finished = {
+                let Some(native) = self.presenters[p_idx].native.as_mut() else {
+                    continue;
+                };
+                let (_alpha, done) = native.advance_transition(now);
+                done
+            };
+            let promoted_dcomp = if finished {
+                self.presenters[p_idx]
+                    .native
+                    .as_mut()
+                    .is_some_and(|n| n.finish_transition())
+            } else {
+                false
+            };
+
+            let presents = self.presenters[p_idx].presents as u32;
+            let (is_image, is_bgra, is_sw_nv12, fmt_w, fmt_h) = {
+                let dom = &self.domains[domain_idx];
+                (
+                    matches!(dom.producer.media, DomainMedia::Image { .. }),
+                    dom.producer.format.is_bgra,
+                    dom.producer.format.is_sw_nv12,
+                    dom.producer.format.width,
+                    dom.producer.format.height,
+                )
+            };
+            let mut sample_opt = self.presenters[p_idx].transition_last_sample.clone();
+            if sample_opt.is_none() && !is_image {
+                sample_opt = self.domains[domain_idx]
+                    .fanout
+                    .as_ref()
+                    .and_then(|f| f.latest())
+                    .map(|f| f.payload.clone());
+            }
+
+            let rendered = {
+                let Some(native) = self.presenters[p_idx].native.as_mut() else {
+                    continue;
+                };
+                if is_image {
+                    native.reblit_staging(presents)
+                } else if let Some(ref payload) = sample_opt {
+                    match payload {
+                        SamplePayload::Media(sample) => {
+                            native.render_sample(sample, presents, is_bgra, is_sw_nv12, fmt_w, fmt_h)
+                        }
+                        SamplePayload::Bgra {
+                            pixels,
+                            width,
+                            height,
+                        } => native.render_bgra(
+                            pixels,
+                            *width,
+                            *height,
+                            (*width as usize) * 4,
+                            presents,
+                        ),
+                    }
+                } else if promoted_dcomp {
+                    Err(Error::new("no transition sample for dcomp"))
+                } else {
+                    native.reblit_staging(presents)
+                }
+            };
+
+            if let Ok(query) = rendered {
+                self.presenters[p_idx].transition_complete = Some(query);
+                if let Some(native) = self.presenters[p_idx].native.as_ref() {
+                    let res = native.submit(nonblocking);
+                    if res == DXGI_STATUS_OCCLUDED_HR && !ignore_occ {
+                        if let Some(native_mut) = self.presenters[p_idx].native.as_mut() {
+                            native_mut.clear_transition_state();
+                        }
+                        self.presenters[p_idx].output.set_presentation_blocked(true);
+                        self.presenters[p_idx].transition_last_sample = None;
+                        self.presenters[p_idx].transition_complete = None;
+                        self.presenters[p_idx].transition_next_tick = 0;
+                        continue;
+                    }
+                    if res >= 0 {
+                        self.presenters[p_idx].presents += 1;
+                        self.shared
+                            .counters
+                            .presents
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            if finished {
+                self.presenters[p_idx].transition_last_sample = None;
+                self.presenters[p_idx].transition_next_tick = 0;
+            } else {
+                let next_at = now + TRANSITION_FRAME_TICKS;
+                self.presenters[p_idx].transition_next_tick = next_at;
+                *content_deadline = (*content_deadline).min(next_at);
             }
         }
     }
@@ -2540,7 +3500,15 @@ impl MediaOwner {
                 .dispatch
                 .find(identity)
                 .is_some_and(|state| state.retiring);
-            let eligible = policy.eligible() && !retiring && !output.presentation_blocked();
+            let prime = litewall_core::adaptive::allow_preunlock_prime(
+                policy.gates,
+                self.presenters[index].presents,
+                retiring,
+                output.presentation_blocked(),
+            );
+            let eligible =
+                (policy.eligible() || prime) && !retiring && !output.presentation_blocked();
+            self.presenters[index].preunlock_priming = prime && !policy.eligible();
             if record.lease.positive {
                 *expiry_deadline = (*expiry_deadline).min(record.lease.expires_at * 10);
             }
@@ -2600,6 +3568,7 @@ impl MediaOwner {
                 self.presenters[index].demand.cancel();
                 self.presenters[index].rendered = false;
                 self.presenters[index].previously_active = false;
+                self.presenters[index].next_cap_due_ticks = 0;
                 if let Some(state) = self.dispatch.find_mut(identity) {
                     state.due = None;
                     state.retry_at = None;
@@ -2793,10 +3762,11 @@ impl MediaOwner {
                             self.fail_domain(domain_index, &reason, false);
                             continue;
                         }
+                        let retry_delay = (period / 4).clamp(10_000, 40_000);
                         if let Some(state) = self.dispatch.find_mut(identity) {
-                            state.retry_at = Some(at + period);
+                            state.retry_at = Some(at + retry_delay);
                         }
-                        *content_deadline = (*content_deadline).min(at + period);
+                        *content_deadline = (*content_deadline).min(at + retry_delay);
                         continue;
                     }
                     Err(error) => {
@@ -2825,7 +3795,10 @@ impl MediaOwner {
                 let Some(native) = &presenter.native else {
                     return false;
                 };
-                let outcome = unsafe { WaitForSingleObject(native.capacity.get(), 0) };
+                let Some(capacity) = native.capacity.as_ref() else {
+                    return true;
+                };
+                let outcome = unsafe { WaitForSingleObject(capacity.get(), 0) };
                 if outcome != WAIT_OBJECT_0 && outcome != WAIT_TIMEOUT {
                     failed.push(presenter.domain);
                     return false;
@@ -2877,7 +3850,18 @@ impl MediaOwner {
             return Ok(());
         };
         let record = self.presenters[index].output.admission.read(true, None);
-        let policy = policy::Policy::new(record.effective(litewall_core::now_us()));
+        let raw_gates = record.effective(litewall_core::now_us());
+        let preunlock_prime = litewall_core::adaptive::allow_preunlock_prime(
+            raw_gates,
+            self.presenters[index].presents,
+            false,
+            self.presenters[index].output.presentation_blocked(),
+        );
+        let policy = if preunlock_prime {
+            policy::Policy::new(0)
+        } else {
+            policy::Policy::new(raw_gates)
+        };
         let (capacity_ready, due) = {
             let state = self.dispatch.find(identity).unwrap();
             (state.capacity_ready, state.due)
@@ -2918,15 +3902,20 @@ impl MediaOwner {
             self.presenters[index].rendered = false;
             return Ok(());
         }
-        if self.fps_cap > 0
+        let eff_fps_cap = litewall_core::adaptive::effective_fps_cap(
+            self.fps_cap,
+            self.adaptive.adaptive_fps_cap,
+        );
+        let mut next_cap_due_after_present = None;
+        if eff_fps_cap > 0
             && !self.presenters[index].first
             && self.presenters[index].last_submit_ticks != 0
             && !self.presenters[index].rendered
         {
-            let period_cap = 10_000_000i64 / i64::from(self.fps_cap);
-            let tol = (period_cap / 10).clamp(15_000, 40_000);
-            let min_gap = period_cap - tol;
-            if now - self.presenters[index].last_submit_ticks < min_gap {
+            let period_cap = 10_000_000i64 / i64::from(eff_fps_cap);
+            let tol = (period_cap / 12).clamp(10_000, 30_000);
+            let prev_due = self.presenters[index].next_cap_due_ticks;
+            if prev_due != 0 && now < prev_due - tol {
                 if let Some(fanout) = self.domains[domain_index].fanout.as_mut() {
                     let _ = fanout.drop(identity);
                 }
@@ -2937,6 +3926,21 @@ impl MediaOwner {
                 self.presenters[index].demand.cancel();
                 return Ok(());
             }
+            let next_due = if prev_due == 0 {
+                now + period_cap
+            } else {
+                let stepped = prev_due + period_cap;
+                if stepped <= now {
+                    now + period_cap
+                } else {
+                    stepped
+                }
+            };
+            next_cap_due_after_present = Some(next_due);
+        } else if eff_fps_cap > 0 && self.presenters[index].first && !self.presenters[index].rendered
+        {
+            let period_cap = 10_000_000i64 / i64::from(eff_fps_cap);
+            next_cap_due_after_present = Some(now + period_cap);
         }
         if !self.presenters[index].rendered {
             if !self.domains[domain_index]
@@ -2953,17 +3957,48 @@ impl MediaOwner {
             }
             self.shared.counters.demand.fetch_add(1, Ordering::Relaxed);
             let presents = self.presenters[index].presents as u32;
-            let (is_bgra, fmt_w, fmt_h) = {
-                let format = &self.domains[domain_index].producer.format;
-                (format.is_bgra, format.width, format.height)
+            let (is_image, is_bgra, is_sw_nv12, fmt_w, fmt_h) = {
+                let domain = &self.domains[domain_index];
+                (
+                    matches!(domain.producer.media, DomainMedia::Image { .. }),
+                    domain.producer.format.is_bgra,
+                    domain.producer.format.is_sw_nv12,
+                    domain.producer.format.width,
+                    domain.producer.format.height,
+                )
             };
-            let (query, decoder_array) = {
+            let mut finished_on_frame = false;
+            if let Some(native) = self.presenters[index].native.as_mut() {
+                if native.transition_active() {
+                    let (_alpha, done) = native.advance_transition(now);
+                    finished_on_frame = done;
+                    if done {
+                        let _ = native.finish_transition();
+                    }
+                }
+            }
+            if !finished_on_frame
+                && self.presenters[index]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.transition_active())
+            {
+                if !is_image {
+                    self.presenters[index].transition_last_sample = Some(future.payload.clone());
+                }
+                self.presenters[index].transition_next_tick = now + 166_667;
+            } else if finished_on_frame {
+                self.presenters[index].transition_last_sample = None;
+                self.presenters[index].transition_complete = None;
+                self.presenters[index].transition_next_tick = 0;
+            }
+            let render_outcome = {
                 let Some(native) = self.presenters[index].native.as_mut() else {
                     return Ok(());
                 };
-                let query = match &future.payload {
+                let result = match &future.payload {
                     SamplePayload::Media(sample) => {
-                        native.render_sample(sample, presents, is_bgra, fmt_w, fmt_h)?
+                        native.render_sample(sample, presents, is_bgra, is_sw_nv12, fmt_w, fmt_h)
                     }
                     SamplePayload::Bgra {
                         pixels,
@@ -2975,9 +4010,23 @@ impl MediaOwner {
                         *height,
                         (*width as usize) * 4,
                         presents,
-                    )?,
+                    ),
                 };
-                (query, native.decoder_array_size)
+                result.map(|query| (query, native.decoder_array_size))
+            };
+            let (query, decoder_array) = match render_outcome {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if !is_bgra
+                        && !is_sw_nv12
+                        && !self.domains[domain_index].sw_fallback_attempted
+                        && matches!(self.domains[domain_index].producer.media, DomainMedia::Video)
+                        && self.fallback_domain_to_software(domain_index).is_ok()
+                    {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
             };
             self.presenters[index].complete = Some(query);
             if decoder_array != 0
@@ -3061,6 +4110,9 @@ impl MediaOwner {
         self.presenters[index].rendered = false;
         self.presenters[index].presents += 1;
         self.presenters[index].last_submit_ticks = now;
+        if let Some(next_due) = next_cap_due_after_present {
+            self.presenters[index].next_cap_due_ticks = next_due;
+        }
         self.shared
             .counters
             .presents
@@ -3123,13 +4175,19 @@ impl MediaOwner {
         self.shared.trace.record(
             OwnerKind::Present,
             self.presenters[index].traced_revision,
-            policy.gates,
+            raw_gates,
         );
         if due.is_some_and(|due| now_ticks() - due > period) {
             self.shared.counters.late.fetch_add(1, Ordering::Relaxed);
         }
         self.presenters[index].demand.cancel();
         self.shared.counters.due.store(false, Ordering::Relaxed);
+        if self.presenters[index].presents == 5 && !self.domains[domain_index].post_warmup_trimmed {
+            self.domains[domain_index].post_warmup_trimmed = true;
+            if let Some(native) = &self.domains[domain_index].native {
+                native.trim();
+            }
+        }
         if self.presenters[index].first {
             self.presenters[index].first = false;
             let no_failure = self
@@ -3142,6 +4200,7 @@ impl MediaOwner {
             }
             self.shared
                 .post(VIDEO_READY_MESSAGE, &self.presenters[index].output);
+            self.update_info();
         }
         Ok(())
     }
@@ -3203,17 +4262,26 @@ impl MediaOwner {
         if index >= self.domains.len() || self.domains[index].retiring {
             return;
         }
+        let removed = self.domains[index]
+            .native
+            .as_ref()
+            .map(|native| unsafe { native.device.GetDeviceRemovedReason() }.is_err())
+            .unwrap_or(false);
+        if !recovery
+            && !removed
+            && !self.domains[index].producer.format.is_software()
+            && !self.domains[index].sw_fallback_attempted
+            && matches!(self.domains[index].producer.media, DomainMedia::Video)
+            && self.fallback_domain_to_software(index).is_ok()
+        {
+            return;
+        }
         let message = if reason.is_empty() {
             "video could not start".to_string()
         } else {
             reason.to_string()
         };
         let described = capability::describe(&Error::new(&message));
-        let removed = self.domains[index]
-            .native
-            .as_ref()
-            .map(|native| unsafe { native.device.GetDeviceRemovedReason() }.is_err())
-            .unwrap_or(false);
         let lease = self.domains[index].lease;
         let mut targets = vec![index];
         if removed {
@@ -3262,6 +4330,7 @@ impl MediaOwner {
         for (_, output) in &to_retire {
             self.shared.post(VIDEO_FAILED_MESSAGE, output);
         }
+        self.reconcile_audio_domain();
     }
 
     fn begin_empty(&mut self, index: usize) {
@@ -3285,6 +4354,7 @@ impl MediaOwner {
         domain.running = false;
         domain.retirement_end = now_ticks() + RETIREMENT_TICKS;
         let _ = domain.producer.source.begin_close();
+        self.reconcile_audio_domain();
     }
 
     fn retire_progress(&mut self, index: usize) {
@@ -3533,9 +4603,12 @@ impl MediaOwner {
                 state.eligible && state.capacity_waiting && !state.capacity_ready
             });
             if waiting {
-                if let Some(native) = &self.presenters[index].native {
-                    self.waits
-                        .add(native.capacity.get(), OwnerWake::Capacity, identity)?;
+                if let Some(cap) = self.presenters[index]
+                    .native
+                    .as_ref()
+                    .and_then(|native| native.capacity.as_ref())
+                {
+                    self.waits.add(cap.get(), OwnerWake::Capacity, identity)?;
                 }
             }
         }
@@ -3610,12 +4683,38 @@ impl MediaOwner {
                 let is_gif = matches!(domain.producer.media, DomainMedia::Gif { .. });
                 if (is_video || is_gif)
                     && domain.producer.eos
+                    && !domain.producer.source.pending
                     && useful
                     && wants
                     && latest
                         .as_ref()
                         .is_none_or(|frame| frame.due() <= now_ticks())
                 {
+                    if is_video {
+                        if let Some(reader) = &domain.producer.source.reader {
+                            let result = retry_mf_invalid_request(|| {
+                                let mut position = propvariant_i64(0);
+                                let hr_res = unsafe {
+                                    reader.SetCurrentPosition(
+                                        &windows::core::GUID::zeroed(),
+                                        &position,
+                                    )
+                                };
+                                unsafe {
+                                    let _ = PropVariantClear(&mut position);
+                                }
+                                hr_res
+                            });
+                            if let Err(error) = result {
+                                let reason = capability::describe(&Error::new(format!(
+                                    "bounded loop seek HRESULT={}",
+                                    error.code().0 as u32
+                                )));
+                                self.fail_domain(index, &reason, false);
+                                continue;
+                            }
+                        }
+                    }
                     let producer_identity = ResourceIdentity {
                         id: domain.producer.id,
                         generation: domain.producer.generations.media + 1,
@@ -3632,25 +4731,6 @@ impl MediaOwner {
                         self.fail_domain(index, &reason, false);
                         continue;
                     }
-                    if is_video {
-                        if let Some(reader) = &domain.producer.source.reader {
-                            let mut position = propvariant_i64(0);
-                            let result = unsafe {
-                                reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &position)
-                            };
-                            unsafe {
-                                let _ = PropVariantClear(&mut position);
-                            }
-                            if let Err(error) = result {
-                                let reason = capability::describe(&Error::new(format!(
-                                    "bounded loop seek HRESULT={}",
-                                    error.code().0 as u32
-                                )));
-                                self.fail_domain(index, &reason, false);
-                                continue;
-                            }
-                        }
-                    }
                     domain.producer.generations.media += 1;
                     domain.producer.epoch += 1;
                     let epoch = domain.producer.epoch;
@@ -3665,7 +4745,7 @@ impl MediaOwner {
                         continue;
                     }
                     self.shared.counters.loops.fetch_add(1, Ordering::Relaxed);
-                    if is_video && index == 0 {
+                    if is_video && self.audio_domain == Some(index) {
                         self.audio.notify_loop(0);
                     }
                     domain.producer.eos = false;
@@ -3703,13 +4783,20 @@ impl MediaOwner {
                         if presenter.domain != index || presenter.retired {
                             continue;
                         }
-                        let eligible = !presenter.output.presentation_blocked()
-                            && presenter
-                                .output
-                                .admission
-                                .read(true, None)
-                                .effective(litewall_core::now_us())
-                                == 0;
+                        let gates = presenter
+                            .output
+                            .admission
+                            .read(true, None)
+                            .effective(litewall_core::now_us());
+                        let blocked = presenter.output.presentation_blocked();
+                        let eligible = !blocked
+                            && (gates == 0
+                                || litewall_core::adaptive::allow_preunlock_prime(
+                                    gates,
+                                    presenter.presents,
+                                    presenter.retired,
+                                    blocked,
+                                ));
                         if let Some(fanout) = domain.fanout.as_mut() {
                             let waiting = self
                                 .dispatch
@@ -3746,7 +4833,7 @@ impl MediaOwner {
                                     Ordering::Relaxed,
                                 );
                                 if let Some(reader) = &domain.producer.source.reader {
-                                    let result = unsafe {
+                                    let result = retry_mf_invalid_request(|| unsafe {
                                         reader.ReadSample(
                                             MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                                             0,
@@ -3755,7 +4842,7 @@ impl MediaOwner {
                                             None,
                                             None,
                                         )
-                                    };
+                                    });
                                     if let Err(error) = result {
                                         let reason = capability::describe(&Error::new(format!(
                                             "request one shared sample HRESULT={}",
@@ -3927,6 +5014,30 @@ impl MediaOwner {
                         .as_ref()
                         .map(|native| f64::from(native.active_filters))
                         .unwrap_or(0.0),
+                )
+                .set(
+                    "present_backend",
+                    presenter
+                        .native
+                        .as_ref()
+                        .map(|native| native.backend.as_str())
+                        .unwrap_or(""),
+                )
+                .set(
+                    "swapchain_width",
+                    presenter
+                        .native
+                        .as_ref()
+                        .map(|native| f64::from(native.swap_width))
+                        .unwrap_or(0.0),
+                )
+                .set(
+                    "swapchain_height",
+                    presenter
+                        .native
+                        .as_ref()
+                        .map(|native| f64::from(native.swap_height))
+                        .unwrap_or(0.0),
                 );
             rows.push(row);
         }
@@ -4020,6 +5131,24 @@ impl MediaOwner {
                 );
             info.set("timeline", timeline);
         }
+        let tier_label = litewall_core::adaptive::HardwareTier::from_u8(
+            self.shared.detected_tier.load(Ordering::Acquire),
+        )
+        .map(|t| t.as_str())
+        .unwrap_or("unknown");
+        info.set("hardware_tier", tier_label)
+            .set(
+                "render_scale_pct",
+                f64::from(self.adaptive.render_scale_pct),
+            )
+            .set(
+                "adaptive_fps_cap",
+                f64::from(self.adaptive.adaptive_fps_cap),
+            )
+            .set(
+                "sw_decode_active",
+                self.shared.sw_decode_active.load(Ordering::Relaxed),
+            );
         info.set("output_id", self.shared.first_output.identity.id as f64)
             .set(
                 "output_incarnation",

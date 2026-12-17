@@ -137,7 +137,7 @@ if (Test-Path $configFile) {
 $old = Join-Path $destination 'LiteWallpaper.Runtime.exe'
 $owners = @(Get-Process LiteWallpaper.Runtime, LiteWallpaperRuntime -ErrorAction SilentlyContinue)
 if ($owners.Count) {
-    $client = Start-Process -FilePath (Join-Path $source 'LiteWallpaper.Runtime.exe') -ArgumentList '--restore' -WindowStyle Hidden -PassThru
+    $client = Start-Process -FilePath (Join-Path $source 'LiteWallpaper.Runtime.exe') -ArgumentList '--restore' -PassThru
     if (-not $client.WaitForExit(15000) -or $client.ExitCode -ne 0) { throw 'Stop/restore the current wallpaper before updating' }
     foreach ($owner in $owners) {
         if (-not $owner.WaitForExit(15000)) { throw 'Runtime did not stop; try Stop in the control app' }
@@ -145,15 +145,42 @@ if ($owners.Count) {
 }
 
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
+Get-ChildItem -LiteralPath $destination -Filter '*.old-*' -File -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 $copied = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($file in $manifest.files) {
-    Copy-Item -LiteralPath (Join-Path $source $file.name) -Destination (Join-Path $destination $file.name) -Force
+    $srcPath = Join-Path $source $file.name
+    $dstPath = Join-Path $destination $file.name
+    try {
+        Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force -ErrorAction Stop
+    } catch {
+        if (-not (Test-Path -LiteralPath $dstPath)) { throw }
+        $stalePath = "$dstPath.old-$([DateTime]::UtcNow.Ticks)"
+        Move-Item -LiteralPath $dstPath -Destination $stalePath -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force -ErrorAction Stop
+    }
     [void]$copied.Add($file.name)
 }
 foreach ($name in @('package.json', 'Install.ps1', 'Install.cmd', 'Uninstall.ps1', 'Uninstall.cmd', 'StartupTask.ps1', 'README.txt', 'build-identity.json')) {
     if (-not $copied.Contains($name) -and (Test-Path -LiteralPath (Join-Path $source $name))) {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $destination $name) -Force
     }
+}
+
+$tapDll = Join-Path $destination 'LiteWallpaper.TaskbarTap.dll'
+if (Test-Path -LiteralPath $tapDll) {
+    try {
+        $acl = Get-Acl -LiteralPath $tapDll
+        foreach ($sid in @('S-1-15-2-1', 'S-1-5-32-545')) {
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                [System.Security.Principal.SecurityIdentifier]::new($sid),
+                [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
+                [System.Security.AccessControl.AccessControlType]::Allow
+            )
+            $acl.AddAccessRule($rule)
+        }
+        Set-Acl -LiteralPath $tapDll -AclObject $acl
+    } catch {}
 }
 
 $destFull = [IO.Path]::GetFullPath($destination)
@@ -212,9 +239,48 @@ try {
 
 Write-Host "Installed Lite Wallpaper in $destFull"
 if ($emptyStore) {
-    New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($selectionFile)) -Force | Out-Null
+    $storeDir = Join-Path $env:LOCALAPPDATA 'LiteWallpaper'
+    New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
     $initial = @{ schema = 1; defaults_version = 1; optimizer_preset = 'efficient'; path = ''; output = 'primary'; fit = 'fill'; drafts = @() }
     [IO.File]::WriteAllText($selectionFile, ($initial | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+    $tbFile = Join-Path $storeDir 'taskbar.json'
+    if (-not (Test-Path -LiteralPath $tbFile)) {
+        $tbDefault = @{
+            schema = 1; enabled = $true; style = 'shelf'; opacity = 0; tint_rgb = 0;
+            use_accent_color = $false; hide_border = $true; floating = $false;
+            margin_x = 12; margin_y = 4; corner_radius = 0;
+            maximized_style = 'same'; start_menu_style = 'same';
+            all_monitors = $true; win11_xaml_tap = $true
+        }
+        [IO.File]::WriteAllText($tbFile, ($tbDefault | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+    }
+    $hudFile = Join-Path $storeDir 'taskbar-hud.json'
+    if (-not (Test-Path -LiteralPath $hudFile)) {
+        $hudDefault = @{
+            schema = 1; enabled = $true;
+            show_cpu = $true; show_ram = $true; show_gpu = $true; show_net = $true; show_ssd = $true;
+            cpu_unit = 'pct'; ram_unit = 'pct'; gpu_unit = 'pct'; net_unit = 'bytes'; ssd_unit = 'speed';
+            refresh_ms = 2000; compact = $false; avoid_widgets = $false
+        }
+        [IO.File]::WriteAllText($hudFile, ($hudDefault | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+    }
+    $smFile = Join-Path $storeDir 'start-menu.json'
+    if (-not (Test-Path -LiteralPath $smFile)) {
+        $smDefault = @{
+            schema = 1; enabled = $true; style = 'glass'; opacity = 0;
+            corner_radius = 28; size = 'compact'; hide_recommended = $true;
+            hide_all_apps = $true; hide_search = $false; hide_footer = $false;
+            win11_xaml_tap = $true
+        }
+        [IO.File]::WriteAllText($smFile, ($smDefault | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+    }
+    $wgtFile = Join-Path $storeDir 'widgets.json'
+    if (-not (Test-Path -LiteralPath $wgtFile)) {
+        $wgtDefault = @{
+            schema = 1; enabled = $false; global_locked = $false; widgets = @()
+        }
+        [IO.File]::WriteAllText($wgtFile, ($wgtDefault | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+    }
 }
 if ($startupEnabled) {
     Set-LiteStartupTask $old
@@ -222,15 +288,25 @@ if ($startupEnabled) {
     Remove-LiteStartupTask ''
 }
 
+$toolsActive = $false
+foreach ($toolJson in @('taskbar.json', 'start-menu.json', 'taskbar-hud.json')) {
+    $tp = Join-Path $env:LOCALAPPDATA ('LiteWallpaper\' + $toolJson)
+    if (Test-Path -LiteralPath $tp) {
+        try {
+            $parsedTool = Get-Content -LiteralPath $tp -Raw | ConvertFrom-Json
+            if ($parsedTool.enabled -eq $true) { $toolsActive = $true; break }
+        } catch {}
+    }
+}
 if ($wasActive -and (Test-Path $configFile)) {
     $saved = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
     $saved | Add-Member -NotePropertyName active -NotePropertyValue $true -Force
     $tmpConfig = "$configFile.$PID.pending"
     [IO.File]::WriteAllText($tmpConfig, ($saved | ConvertTo-Json -Depth 16 -Compress), [Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $tmpConfig -Destination $configFile -Force
-    if (Test-Path -LiteralPath $old) {
-        Start-Process -FilePath $old -ArgumentList '--autostart' -WindowStyle Hidden
-    }
+}
+if (($wasActive -or (-not $freshInstall -and $toolsActive)) -and (Test-Path -LiteralPath $old)) {
+    Start-Process -FilePath $old -ArgumentList '--autostart'
 }
 Write-Host 'Installation complete. Your library, settings and playlists were preserved.'
 if (-not $NoLaunch) { Start-Process -FilePath $installedUi }

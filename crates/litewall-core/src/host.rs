@@ -31,7 +31,7 @@ pub fn choose_host_backend(s: HostSignals) -> HostBackend {
     if s.direct_icons && s.raised && s.layered_icons && s.worker_behind {
         return HostBackend::RaisedProgman;
     }
-    if !s.raised && s.worker_behind {
+    if (!s.raised || !s.direct_icons) && s.worker_behind {
         return HostBackend::ClassicWorkerW;
     }
     HostBackend::Unsupported
@@ -115,4 +115,26 @@ pub struct HostCapability {
     pub monitors: u32,
     pub sdr: bool,
     pub recovery: StartupMappingRecovery,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose_host_backend, HostBackend, HostSignals};
+
+    #[test]
+    fn choose_host_backend_allows_classic_workerw_under_raised_progman_without_direct_icons() {
+        assert_eq!(
+            choose_host_backend(HostSignals {
+                identity: true,
+                unique: true,
+                icons_visible: true,
+                icons_cover: true,
+                direct_icons: false,
+                raised: true,
+                layered_icons: false,
+                worker_behind: true,
+            }),
+            HostBackend::ClassicWorkerW
+        );
+    }
 }

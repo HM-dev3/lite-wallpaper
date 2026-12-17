@@ -28,6 +28,21 @@ pub struct WallpaperSource {
     pub url: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupportLink {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub url: &'static str,
+}
+
+pub const SUPPORT_LINK: SupportLink = SupportLink {
+    name: "Support Lite Wallpaper",
+    label: "Support",
+    subtitle: "buymeacoffee.com/Lite.Wallpaper",
+    url: "https://buymeacoffee.com/Lite.Wallpaper",
+};
+
 pub struct WallpaperSources;
 
 impl WallpaperSources {
@@ -179,5 +194,13 @@ mod tests {
             assert!(litewall_core::build::safe_link(src.url), "{}", src.url);
         }
         assert_ne!(WallpaperSources::all[0].url, WallpaperSources::all[1].url);
+    }
+
+    #[test]
+    fn support_link_is_exact_safe_and_separate_from_social_links() {
+        use super::SUPPORT_LINK;
+        assert_eq!(SUPPORT_LINK.url, "https://buymeacoffee.com/Lite.Wallpaper");
+        assert!(litewall_core::build::safe_link(SUPPORT_LINK.url));
+        assert!(!SocialLinks::all.iter().any(|link| link.url == SUPPORT_LINK.url));
     }
 }

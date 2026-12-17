@@ -1,0 +1,1929 @@
+//! Windows 10 (1507–22H2) and Windows 11 (21H2–26300+) Taskbar Customizer:
+//! - Multi-monitor `Shell_TrayWnd` + `Shell_SecondaryTrayWnd` enumeration
+//! - Clear, Pill, Islands, Shelf, and Prism taskbar themes with configurable tint opacity
+//! - Edge-aware, DPI-scaled floating / rounded shape + top border toggle + solid-when-maximized
+//! - Fullscreen-aware suspension & clean exit recovery
+//! - Windows 11 XAML Diagnostics TAP bridge (`LiteWallpaper.TaskbarTap.dll` v5) with
+//!   clean v3/v4 upgrade handoff, fast boot-retry attach, `SlotBusy` detection, and auto-restore.
+
+use crate::session::windows_build;
+use crate::strings::to_wide;
+use litewall_core::taskbar::{accent_abgr, effective_style, taskbar_tint_argb, TaskbarSettings};
+use litewall_core::Json;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, COLORREF, ERROR_SUCCESS, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, RECT,
+};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow,
+    ReleaseDC, SetWindowRgn, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, MULTIPLE_TRUSTEE_OPERATION, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+    TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+};
+use windows::Win32::Security::{
+    ACL, ACE_FLAGS, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
+    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    SYNCHRONIZATION_SYNCHRONIZE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, GWL_EXSTYLE, GW_HWNDPREV, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    LWA_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
+const TAP_SHARED_VERSION: u32 = 20;
+const CLSID_LITEWALL_TASKBAR_TAP: GUID =
+    GUID::from_u128(0x8D4599C6_018A_460B_A125_747AE3AE65CB);
+
+#[repr(C)]
+struct TapSharedState {
+    magic: u32,
+    version: AtomicU32,
+    seq: AtomicU32,
+    enabled: AtomicU32,
+    mode: AtomicU32,
+    tint_argb: AtomicU32,
+    blur_amount_x10: AtomicU32,
+    floating: AtomicU32,
+    corner_radius: AtomicU32,
+    hide_border: AtomicU32,
+    shutdown: AtomicU32,
+    tap_attached: AtomicU32,
+    styled_bars: AtomicU32,
+    brush_mode_used: AtomicU32,
+    last_hr: AtomicI32,
+    runtime_pid: AtomicU32,
+    margin_x: AtomicU32,
+    margin_y: AtomicU32,
+    applied_seq: AtomicU32,
+    vtc_calls: AtomicU32,
+    vtc_frames: AtomicU32,
+    vtc_bg_names: AtomicU32,
+    vtc_apply_ok: AtomicU32,
+    diag_advise_hr: AtomicI32,
+    paused_for_fullscreen: AtomicU32,
+    _reserved: [u32; 7],
+}
+const _: () = assert!(std::mem::size_of::<TapSharedState>() == 128);
+
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut c_void,
+    cb_data: usize,
+}
+
+const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_GRADIENT: u32 = 1;
+const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+type SwcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
+type InitXamlDiagExFn = unsafe extern "system" fn(
+    PCWSTR,
+    u32,
+    PCWSTR,
+    PCWSTR,
+    *const GUID,
+    PCWSTR,
+) -> HRESULT;
+
+fn swca_fn() -> Option<SwcaFn> {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = *FN.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(windows::core::w!("user32.dll"))
+            .or_else(|_| LoadLibraryW(windows::core::w!("user32.dll")))
+            .ok()?;
+        let proc = GetProcAddress(user32, PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()))?;
+        Some(proc as usize)
+    });
+    addr.map(|p| unsafe { std::mem::transmute::<usize, SwcaFn>(p) })
+}
+
+pub(crate) fn dpi_for_window(hwnd: HWND) -> u32 {
+    static FN: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = *FN.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(windows::core::w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user32, PCSTR(c"GetDpiForWindow".as_ptr().cast()))?;
+        Some(proc as usize)
+    });
+    if let Some(p) = addr {
+        let f: GetDpiForWindowFn = unsafe { std::mem::transmute(p) };
+        let dpi = unsafe { f(hwnd) };
+        if dpi >= 96 {
+            return dpi;
+        }
+    }
+    unsafe {
+        let dc = GetDC(None);
+        if !dc.0.is_null() {
+            let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX);
+            let _ = ReleaseDC(None, dc);
+            if dpi >= 96 {
+                return dpi as u32;
+            }
+        }
+    }
+    96
+}
+
+pub(crate) fn read_system_uses_light_theme() -> bool {
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = to_wide("SystemUsesLightTheme");
+    let mut dword = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut dword as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status.0 == 0 && dword == 1
+}
+
+fn hwnd_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TaskbarWindow {
+    pub(crate) hwnd: HWND,
+    pub(crate) monitor: HMONITOR,
+    pub(crate) rect: RECT,
+}
+
+pub(crate) fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
+    struct Ctx {
+        all_monitors: bool,
+        found: Vec<TaskbarWindow>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let class = hwnd_class(hwnd);
+        let match_class = class == "Shell_TrayWnd"
+            || (ctx.all_monitors && class == "Shell_SecondaryTrayWnd");
+        if match_class {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !ctx.found.iter().any(|t| t.hwnd == hwnd) {
+                    ctx.found.push(TaskbarWindow {
+                        hwnd,
+                        monitor: mon,
+                        rect,
+                    });
+                }
+            }
+        }
+        windows::core::BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        all_monitors,
+        found: Vec::new(),
+    };
+    let primary_cls = to_wide("Shell_TrayWnd");
+    if let Ok(primary) = unsafe { FindWindowW(PCWSTR(primary_cls.as_ptr()), None) } {
+        if !primary.0.is_null() {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(primary, &mut rect) }.is_ok() {
+                let mon = unsafe { MonitorFromWindow(primary, MONITOR_DEFAULTTONEAREST) };
+                ctx.found.push(TaskbarWindow {
+                    hwnd: primary,
+                    monitor: mon,
+                    rect,
+                });
+            }
+        }
+    }
+    if all_monitors {
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        }
+    }
+    ctx.found
+}
+
+unsafe fn window_taskbar_target(
+    hwnd: HWND,
+    own_pid: u32,
+    allow_toolwindow: bool,
+) -> Option<(HMONITOR, RECT)> {
+    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == own_pid {
+        return None;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return None;
+    }
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (!allow_toolwindow && (ex_style & WS_EX_TOOLWINDOW.0) != 0)
+        || (ex_style & WS_EX_NOACTIVATE.0) != 0
+    {
+        return None;
+    }
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut alpha = 255u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha == 0
+        {
+            return None;
+        }
+    }
+    let class = hwnd_class(hwnd);
+    if matches!(
+        class.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "MultitaskingViewFrame"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "ImmersiveLauncher"
+            | "EdgeUiInputTopWndClass"
+            | "DummyDWMListenerWindow"
+            | "Windows.UI.Input.InputSite.WindowClass"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "Shell_InputSwitchDismissOverlay"
+    ) {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err()
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return None;
+    }
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    Some((mon, rect))
+}
+
+fn monitor_has_maximized(target_mon: HMONITOR, own_pid: u32) -> bool {
+    struct Ctx {
+        target_mon: HMONITOR,
+        own_pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if !IsZoomed(hwnd).as_bool() {
+            return windows::core::BOOL(1);
+        }
+        let Some((mon, rect)) = window_taskbar_target(hwnd, ctx.own_pid, false) else {
+            return windows::core::BOOL(1);
+        };
+        if mon != ctx.target_mon {
+            return windows::core::BOOL(1);
+        }
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
+            let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+            let win_w = rect.right - rect.left;
+            let win_h = rect.bottom - rect.top;
+            if win_w * 4 < work_w * 3 || win_h * 4 < work_h * 3 {
+                return windows::core::BOOL(1);
+            }
+        }
+        ctx.found = true;
+        windows::core::BOOL(0)
+    }
+    let mut ctx = Ctx {
+        target_mon,
+        own_pid,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+unsafe fn hwnd_is_fullscreen_on_monitor(
+    hwnd: HWND,
+    target_mon: HMONITOR,
+    own_pid: u32,
+) -> bool {
+    let Some((mon, rect)) = window_taskbar_target(hwnd, own_pid, false) else {
+        return false;
+    };
+    if mon != target_mon {
+        return false;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return false;
+    }
+    let covers_monitor = rect.left <= mi.rcMonitor.left + 2
+        && rect.top <= mi.rcMonitor.top + 2
+        && rect.right >= mi.rcMonitor.right - 2
+        && rect.bottom >= mi.rcMonitor.bottom - 2;
+    if !covers_monitor {
+        return false;
+    }
+    let work_differs = mi.rcWork.left != mi.rcMonitor.left
+        || mi.rcWork.top != mi.rcMonitor.top
+        || mi.rcWork.right != mi.rcMonitor.right
+        || mi.rcWork.bottom != mi.rcMonitor.bottom;
+    work_differs || !IsZoomed(hwnd).as_bool()
+}
+
+pub(crate) fn monitor_has_fullscreen(bar_hwnd: HWND, target_mon: HMONITOR, own_pid: u32) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if crate::desktop::exclusive_d3d_fullscreen_active()
+            && (fg.0.is_null() || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == target_mon)
+        {
+            return true;
+        }
+        if !fg.0.is_null() && hwnd_is_fullscreen_on_monitor(fg, target_mon, own_pid) {
+            return true;
+        }
+        let mut cur = GetWindow(bar_hwnd, GW_HWNDPREV).ok();
+        for _ in 0..64 {
+            let Some(w) = cur.filter(|h| !h.0.is_null()) else {
+                break;
+            };
+            if hwnd_is_fullscreen_on_monitor(w, target_mon, own_pid) {
+                return true;
+            }
+            cur = GetWindow(w, GW_HWNDPREV).ok();
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapStatus {
+    NotNeeded,
+    Disabled,
+    Pending,
+    Attached,
+    SlotBusy,
+    DllMissing,
+    Failed(i32),
+}
+
+impl TapStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotNeeded => "not-needed",
+            Self::Disabled => "disabled",
+            Self::Pending => "pending",
+            Self::Attached => "attached",
+            Self::SlotBusy => "slot-busy",
+            Self::DllMissing => "dll-missing",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TapConfigParams {
+    enabled: bool,
+    mode: u32,
+    tint_argb: u32,
+    blur_amount_x10: u32,
+    floating: bool,
+    corner_radius: u32,
+    hide_border: bool,
+    margin_x: u32,
+    margin_y: u32,
+    paused_for_fullscreen: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TapTelemetry {
+    status: TapStatus,
+    bg_fill_count: u32,
+    brush_mode_used: u32,
+    last_hr: i32,
+    vtc_calls: u32,
+    vtc_frames: u32,
+    vtc_bg_names: u32,
+    vtc_apply_ok: u32,
+    diag_advise_hr: i32,
+}
+
+struct TapBridge {
+    map_handle: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    config_event: HANDLE,
+    map_name: String,
+    event_name: String,
+    explorer_pid: u32,
+    init_result: Arc<Mutex<Option<(HRESULT, Instant)>>>,
+    init_in_flight: bool,
+    init_active: Arc<AtomicBool>,
+    dll_missing: bool,
+    retry_count: u32,
+    next_retry_at: Option<Instant>,
+    seq: u32,
+    last_pushed: Option<TapConfigParams>,
+}
+
+pub(crate) fn is_transient_xaml_attach_result(hr: HRESULT, completed_at: Instant) -> bool {
+    let code = hr.0;
+    code == -2147023728
+        || code == -2147467259
+        || (hr.is_ok() && completed_at.elapsed() >= Duration::from_millis(2500))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01B3);
+    }
+    hash
+}
+
+fn ensure_appcontainer_rx_acl(path: &Path) -> bool {
+    // FILE_GENERIC_READ (0x00120089) | FILE_GENERIC_EXECUTE (0x001200A0) = 0x001200A9
+    const RX_ACCESS: u32 = 0x0012_00A9;
+    let wide_path = to_wide(&path.to_string_lossy());
+    let sids_w = [to_wide("S-1-15-2-1"), to_wide("S-1-5-32-545")];
+    let mut sid_ptrs = [PSID::default(); 2];
+    unsafe {
+        for (i, sid_w) in sids_w.iter().enumerate() {
+            if ConvertStringSidToSidW(PCWSTR(sid_w.as_ptr()), &mut sid_ptrs[i]).is_err()
+                || sid_ptrs[i].0.is_null()
+            {
+                for s in sid_ptrs {
+                    if !s.0.is_null() {
+                        let _ = LocalFree(Some(HLOCAL(s.0)));
+                    }
+                }
+                return false;
+            }
+        }
+
+        let mut old_dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old_dacl),
+            None,
+            &mut sd,
+        );
+        if err != ERROR_SUCCESS {
+            for s in sid_ptrs {
+                if !s.0.is_null() {
+                    let _ = LocalFree(Some(HLOCAL(s.0)));
+                }
+            }
+            return false;
+        }
+
+        let inheritance: ACE_FLAGS = if path.is_dir() {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        } else {
+            NO_INHERITANCE
+        };
+        let entries: [EXPLICIT_ACCESS_W; 2] = sid_ptrs.map(|sid| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: RX_ACCESS,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: inheritance,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: MULTIPLE_TRUSTEE_OPERATION(0),
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstrName: windows::core::PWSTR(sid.0.cast()),
+            },
+        });
+
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let acl_err = SetEntriesInAclW(Some(&entries), Some(old_dacl as *const ACL), &mut new_dacl);
+        let ok = if acl_err == ERROR_SUCCESS && !new_dacl.is_null() {
+            let mut mutable_path = wide_path;
+            let set_err = SetNamedSecurityInfoW(
+                PCWSTR(mutable_path.as_mut_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(new_dacl as *const ACL),
+                None,
+            );
+            let _ = LocalFree(Some(HLOCAL(new_dacl.cast())));
+            set_err == ERROR_SUCCESS
+        } else {
+            false
+        };
+
+        if !sd.0.is_null() {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        for s in sid_ptrs {
+            if !s.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(s.0)));
+            }
+        }
+        ok
+    }
+}
+
+fn find_canonical_tap_dll() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for name in ["LiteWallpaper.TaskbarTap.dll", "litewall_taskbar_tap.dll"] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(canonical).ok()?;
+    let hash = fnv1a64(&bytes);
+    let data_dir = crate::paths::data_directory().ok()?;
+    let _ = ensure_appcontainer_rx_acl(&data_dir);
+    let cache_dir = data_dir.join("TapCache");
+    std::fs::create_dir_all(&cache_dir).ok()?;
+    let _ = ensure_appcontainer_rx_acl(&cache_dir);
+
+    let target_name = format!("LiteWallpaper.TaskbarTap.v{TAP_SHARED_VERSION}-{hash:016x}.dll");
+    let staged = cache_dir.join(&target_name);
+    let need_write = match std::fs::metadata(&staged) {
+        Ok(meta) => meta.len() != bytes.len() as u64,
+        Err(_) => true,
+    };
+    if need_write {
+        let pid = unsafe { GetCurrentProcessId() };
+        let tmp = cache_dir.join(format!(".stage-{pid}-{hash:016x}.tmp"));
+        std::fs::write(&tmp, &bytes).ok()?;
+        let _ = ensure_appcontainer_rx_acl(&tmp);
+        if std::fs::rename(&tmp, &staged).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !staged.is_file() {
+                return None;
+            }
+        }
+    }
+    let _ = ensure_appcontainer_rx_acl(&staged);
+
+    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("LiteWallpaper.TaskbarTap.") && n.ends_with(".dll") && n != target_name
+            }) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    Some(staged)
+}
+
+pub(crate) fn resolve_tap_dll_path() -> Option<PathBuf> {
+    static RESOLVED_TAP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RESOLVED_TAP_PATH
+        .get_or_init(|| {
+            let canonical = find_canonical_tap_dll()?;
+            if let Some(staged) = stage_versioned_tap_dll(&canonical) {
+                return Some(staged);
+            }
+            let _ = ensure_appcontainer_rx_acl(&canonical);
+            Some(canonical)
+        })
+        .clone()
+}
+
+impl TapBridge {
+    fn new() -> Self {
+        Self {
+            map_handle: HANDLE::default(),
+            view: MEMORY_MAPPED_VIEW_ADDRESS::default(),
+            config_event: HANDLE::default(),
+            map_name: String::new(),
+            event_name: String::new(),
+            explorer_pid: 0,
+            init_result: Arc::new(Mutex::new(None)),
+            init_in_flight: false,
+            init_active: Arc::new(AtomicBool::new(false)),
+            dll_missing: false,
+            retry_count: 0,
+            next_retry_at: None,
+            seq: 1,
+            last_pushed: None,
+        }
+    }
+
+    fn reset_retries(&mut self) {
+        self.retry_count = 0;
+        self.next_retry_at = None;
+        if !self.init_active.load(Ordering::Acquire) {
+            self.init_in_flight = false;
+            *self.init_result.lock().unwrap() = None;
+        }
+    }
+
+    fn is_transient_attach_result(hr: HRESULT, completed_at: Instant) -> bool {
+        is_transient_xaml_attach_result(hr, completed_at)
+    }
+
+    fn resolve_tap_dll() -> Option<PathBuf> {
+        resolve_tap_dll_path()
+    }
+
+    fn current_shell_pid() -> u32 {
+        let cls = to_wide("Shell_TrayWnd");
+        let hwnd = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), None) }.unwrap_or_default();
+        if hwnd.0.is_null() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid
+    }
+
+    fn shared(&self) -> Option<&TapSharedState> {
+        if self.view.Value.is_null() {
+            None
+        } else {
+            let s = unsafe { &*(self.view.Value as *const TapSharedState) };
+            if s.magic == TAP_SHARED_MAGIC
+                && s.version.load(Ordering::Acquire) == TAP_SHARED_VERSION
+            {
+                Some(s)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn ensure_mapping(&mut self, shell_pid: u32) -> Option<(String, String, u32)> {
+        let pid = unsafe { GetCurrentProcessId() };
+        if !self.view.Value.is_null()
+            && !self.config_event.0.is_null()
+            && !self.map_name.is_empty()
+            && !self.event_name.is_empty()
+            && self.explorer_pid == shell_pid
+        {
+            return Some((self.map_name.clone(), self.event_name.clone(), pid));
+        }
+        self.cleanup_ipc();
+        let sddl_wide = crate::ipc::local_identity().ok().map(|id| id.sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let mut sa = SECURITY_ATTRIBUTES::default();
+        let sa_ptr = if let Some(ref sddl) = sddl_wide {
+            if unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl.as_ptr()),
+                    1,
+                    &mut sd,
+                    None,
+                )
+            }
+            .is_ok()
+            {
+                sa.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+                sa.lpSecurityDescriptor = sd.0;
+                Some(&sa as *const SECURITY_ATTRIBUTES)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let map_name = format!("Local\\LiteWallTap-v{TAP_SHARED_VERSION}-{shell_pid}");
+        let event_name = format!("Local\\LiteWallTapEvt-v{TAP_SHARED_VERSION}-{shell_pid}");
+        let map_w = to_wide(&map_name);
+        let ev_w = to_wide(&event_name);
+
+        let mapped = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                sa_ptr,
+                PAGE_READWRITE,
+                0,
+                128,
+                PCWSTR(map_w.as_ptr()),
+            )
+        };
+        let already_exists =
+            unsafe { windows::Win32::Foundation::GetLastError() }.0 == 183;
+        let Ok(map_handle) = mapped else {
+            if !sd.0.is_null() {
+                unsafe {
+                    windows::Win32::Foundation::LocalFree(Some(
+                        windows::Win32::Foundation::HLOCAL(sd.0),
+                    ));
+                }
+            }
+            return None;
+        };
+        let view = unsafe { MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, 128) };
+        if view.Value.is_null() {
+            unsafe {
+                let _ = CloseHandle(map_handle);
+            }
+            if !sd.0.is_null() {
+                unsafe {
+                    windows::Win32::Foundation::LocalFree(Some(
+                        windows::Win32::Foundation::HLOCAL(sd.0),
+                    ));
+                }
+            }
+            return None;
+        }
+        unsafe {
+            let st = &*(view.Value as *const TapSharedState);
+            let valid_existing = already_exists
+                && st.magic == TAP_SHARED_MAGIC
+                && st.version.load(Ordering::Acquire) == TAP_SHARED_VERSION;
+            if valid_existing {
+                self.seq = st.seq.load(Ordering::Acquire).max(1);
+            } else {
+                std::ptr::write_bytes(view.Value as *mut u8, 0, 128);
+                std::ptr::write(view.Value as *mut u32, TAP_SHARED_MAGIC);
+                st.version.store(TAP_SHARED_VERSION, Ordering::Release);
+                self.seq = 1;
+            }
+        }
+
+        let created_ev =
+            unsafe { CreateEventW(sa_ptr, false, false, PCWSTR(ev_w.as_ptr())) };
+        // Free security descriptor only AFTER both CreateFileMappingW and CreateEventW complete.
+        if !sd.0.is_null() {
+            unsafe {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    sd.0,
+                )));
+            }
+        }
+        let Ok(config_event) = created_ev else {
+            unsafe {
+                let _ = UnmapViewOfFile(view);
+                let _ = CloseHandle(map_handle);
+            }
+            return None;
+        };
+        self.map_handle = map_handle;
+        self.view = view;
+        self.config_event = config_event;
+        self.map_name = map_name.clone();
+        self.event_name = event_name.clone();
+        self.explorer_pid = shell_pid;
+        Some((map_name, event_name, pid))
+    }
+
+    fn sync(&mut self, enable_tap: bool, cfg: &TapConfigParams, force: bool) {
+        if windows_build() < 22000 {
+            return;
+        }
+        if !enable_tap {
+            self.restore_only(0);
+            return;
+        }
+        let shell_pid = Self::current_shell_pid();
+        if shell_pid == 0 {
+            return;
+        }
+        if let Some(dll_path) = Self::resolve_tap_dll() {
+            self.dll_missing = false;
+            if self.explorer_pid != shell_pid {
+                self.explorer_pid = shell_pid;
+                self.reset_retries();
+                self.cleanup_ipc();
+            }
+            let Some((map_name, event_name, rt_pid)) = self.ensure_mapping(shell_pid) else {
+                return;
+            };
+            let already_attached = self
+                .shared()
+                .is_some_and(|s| s.tap_attached.load(Ordering::Acquire) != 0);
+            if force || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
+                let next_seq = self.seq.wrapping_add(1).max(1);
+                self.seq = next_seq;
+                if let Some(s) = self.shared() {
+                    s.shutdown.store(0, Ordering::Release);
+                    s.runtime_pid.store(rt_pid, Ordering::Release);
+                    s.enabled.store(u32::from(cfg.enabled), Ordering::Release);
+                    s.mode.store(cfg.mode, Ordering::Release);
+                    s.tint_argb.store(cfg.tint_argb, Ordering::Release);
+                    s.blur_amount_x10
+                        .store(cfg.blur_amount_x10, Ordering::Release);
+                    s.floating.store(u32::from(cfg.floating), Ordering::Release);
+                    s.corner_radius.store(cfg.corner_radius, Ordering::Release);
+                    s.hide_border
+                        .store(u32::from(cfg.hide_border), Ordering::Release);
+                    s.margin_x.store(cfg.margin_x, Ordering::Release);
+                    s.margin_y.store(cfg.margin_y, Ordering::Release);
+                    s.paused_for_fullscreen
+                        .store(u32::from(cfg.paused_for_fullscreen), Ordering::Release);
+                    s.seq.store(next_seq, Ordering::Release);
+                    if !self.config_event.0.is_null() {
+                        unsafe {
+                            let _ = SetEvent(self.config_event);
+                        }
+                    }
+                    self.last_pushed = Some(cfg.clone());
+                }
+            }
+            if already_attached {
+                self.init_in_flight = false;
+                self.retry_count = 0;
+                self.next_retry_at = None;
+                return;
+            }
+            let vtc_active = self
+                .shared()
+                .is_some_and(|s| s.vtc_calls.load(Ordering::Acquire) > 0);
+            let completed = *self.init_result.lock().unwrap();
+            if self.init_in_flight {
+                if let Some((hr, completed_at)) = completed {
+                    self.init_in_flight = false;
+                    if !(hr.is_ok() && vtc_active)
+                        && Self::is_transient_attach_result(hr, completed_at)
+                        && self.retry_count < 90
+                    {
+                        let backoff = Duration::from_millis(if self.retry_count < 30 {
+                            20
+                        } else if self.retry_count < 60 {
+                            100
+                        } else {
+                            250
+                        });
+                        self.next_retry_at = Some(completed_at + backoff);
+                    } else {
+                        self.next_retry_at = None;
+                    }
+                } else {
+                    return;
+                }
+            }
+            let pending_retry = *self.init_result.lock().unwrap();
+            if let Some((hr, completed_at)) = pending_retry {
+                if hr.is_ok() && vtc_active {
+                    self.next_retry_at = None;
+                    return;
+                }
+                if Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 90 {
+                    let backoff = Duration::from_millis(if self.retry_count < 30 {
+                        20
+                    } else if self.retry_count < 60 {
+                        100
+                    } else {
+                        250
+                    });
+                    if completed_at.elapsed() >= backoff {
+                        self.retry_count += 1;
+                        *self.init_result.lock().unwrap() = None;
+                        self.next_retry_at = None;
+                    } else {
+                        self.next_retry_at = Some(completed_at + backoff);
+                    }
+                }
+            }
+            if !self.init_in_flight
+                && !self.init_active.load(Ordering::Acquire)
+                && self.init_result.lock().unwrap().is_none()
+            {
+                self.init_in_flight = true;
+                self.next_retry_at = None;
+                let max_endpoints = if self.retry_count < 20 {
+                    64
+                } else if self.retry_count < 45 {
+                    256
+                } else {
+                    2000
+                };
+                let init_data = format!("{map_name}|{event_name}");
+                let slot = Arc::clone(&self.init_result);
+                let active_flag = Arc::clone(&self.init_active);
+                active_flag.store(true, Ordering::Release);
+                if std::thread::Builder::new()
+                    .name("litewall-tap-attach".into())
+                    .spawn(move || {
+                        struct ClearOnDrop(Arc<AtomicBool>);
+                        impl Drop for ClearOnDrop {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _clear_active = ClearOnDrop(active_flag);
+                        shutdown_legacy_taps(shell_pid);
+                        let hr = invoke_initialize_xaml_diagnostics(
+                            shell_pid,
+                            &dll_path,
+                            &init_data,
+                            max_endpoints,
+                        );
+                        *slot.lock().unwrap() = Some((hr, Instant::now()));
+                    })
+                    .is_err()
+                {
+                    self.init_active.store(false, Ordering::Release);
+                    self.init_in_flight = false;
+                }
+            }
+        } else {
+            self.dll_missing = true;
+        }
+    }
+
+    /// Restores the taskbar to default Windows appearance while keeping the resident TAP worker
+    /// alive inside `explorer.exe` so re-enabling works immediately without an Explorer restart.
+    fn restore_only(&mut self, wait_ms: u64) {
+        self.last_pushed = None;
+        let next_seq = self.seq.wrapping_add(1).max(1);
+        self.seq = next_seq;
+        if let Some(s) = self.shared() {
+            s.enabled.store(0, Ordering::Release);
+            s.floating.store(0, Ordering::Release);
+            s.paused_for_fullscreen.store(0, Ordering::Release);
+            s.seq.store(next_seq, Ordering::Release);
+            if !self.config_event.0.is_null() {
+                unsafe {
+                    let _ = SetEvent(self.config_event);
+                }
+            }
+            if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                while s.applied_seq.load(Ordering::Acquire) < next_seq
+                    && s.tap_attached.load(Ordering::Acquire) != 0
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            }
+        }
+    }
+
+    fn cleanup_ipc(&mut self) {
+        self.last_pushed = None;
+        if !self.config_event.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.config_event);
+            }
+            self.config_event = HANDLE::default();
+        }
+        if !self.view.Value.is_null() {
+            unsafe {
+                let _ = UnmapViewOfFile(self.view);
+            }
+            self.view = MEMORY_MAPPED_VIEW_ADDRESS::default();
+        }
+        if !self.map_handle.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.map_handle);
+            }
+            self.map_handle = HANDLE::default();
+        }
+        self.map_name.clear();
+        self.event_name.clear();
+    }
+
+    fn telemetry(&self, enable_tap: bool) -> TapTelemetry {
+        let mut out = TapTelemetry {
+            status: TapStatus::Disabled,
+            bg_fill_count: 0,
+            brush_mode_used: 0,
+            last_hr: 0,
+            vtc_calls: 0,
+            vtc_frames: 0,
+            vtc_bg_names: 0,
+            vtc_apply_ok: 0,
+            diag_advise_hr: 0,
+        };
+        if windows_build() < 22000 {
+            out.status = TapStatus::NotNeeded;
+            return out;
+        }
+        if let Some(s) = self.shared() {
+            out.bg_fill_count = s.styled_bars.load(Ordering::Acquire);
+            out.brush_mode_used = s.brush_mode_used.load(Ordering::Acquire);
+            out.last_hr = s.last_hr.load(Ordering::Acquire);
+            out.vtc_calls = s.vtc_calls.load(Ordering::Acquire);
+            out.vtc_frames = s.vtc_frames.load(Ordering::Acquire);
+            out.vtc_bg_names = s.vtc_bg_names.load(Ordering::Acquire);
+            out.vtc_apply_ok = s.vtc_apply_ok.load(Ordering::Acquire);
+            out.diag_advise_hr = s.diag_advise_hr.load(Ordering::Acquire);
+            if !enable_tap {
+                out.status = TapStatus::Disabled;
+                return out;
+            }
+            if s.tap_attached.load(Ordering::Acquire) != 0 {
+                out.status = TapStatus::Attached;
+                return out;
+            }
+        } else if !enable_tap {
+            out.status = TapStatus::Disabled;
+            return out;
+        }
+        if self.dll_missing {
+            out.status = TapStatus::DllMissing;
+            return out;
+        }
+        let vtc_active = out.vtc_calls > 0;
+        let init_res = *self.init_result.lock().unwrap();
+        if let Some((hr, completed_at)) = init_res {
+            if (hr.is_ok() && vtc_active)
+                || (Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 60)
+            {
+                out.status = TapStatus::Pending;
+                return out;
+            }
+            if hr.is_err() {
+                let code = hr.0;
+                // E_FAIL / ERROR_NOT_FOUND / ERROR_ALREADY_EXISTS typically mean another XAML tool
+                // (e.g. Windhawk taskbar styler or TranslucentTB) owns VisualDiagConnection*.
+                if code == -2147467259
+                    || code == -2147023728
+                    || code == -2147024713
+                    || code == -2147024809
+                {
+                    out.status = TapStatus::SlotBusy;
+                } else {
+                    out.status = TapStatus::Failed(code);
+                }
+                return out;
+            }
+            if completed_at.elapsed() >= Duration::from_millis(3500) {
+                out.status = TapStatus::SlotBusy;
+                return out;
+            }
+        }
+        out.status = if self.init_in_flight || self.next_retry_at.is_some() || enable_tap {
+            TapStatus::Pending
+        } else {
+            TapStatus::Disabled
+        };
+        out
+    }
+}
+
+impl Drop for TapBridge {
+    fn drop(&mut self) {
+        self.restore_only(200);
+        self.cleanup_ipc();
+    }
+}
+
+fn shutdown_legacy_taps(shell_pid: u32) {
+    let mut shut_any = false;
+    for legacy_ver in 3u32..=19u32 {
+        let map_w = to_wide(&format!("Local\\LiteWallTap-v{legacy_ver}-{shell_pid}"));
+        let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{legacy_ver}-{shell_pid}"));
+        unsafe {
+            let Ok(map) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr()))
+            else {
+                continue;
+            };
+            let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 128);
+            if view.Value.is_null() {
+                let _ = CloseHandle(map);
+                continue;
+            }
+            let st = &*(view.Value as *const TapSharedState);
+            if st.magic == TAP_SHARED_MAGIC && st.version.load(Ordering::Acquire) == legacy_ver {
+                shut_any = true;
+                st.enabled.store(0, Ordering::Release);
+                st.floating.store(0, Ordering::Release);
+                st.shutdown.store(1, Ordering::Release);
+                st.seq.fetch_add(1, Ordering::AcqRel);
+                if let Ok(ev) = OpenEventW(
+                    EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                    false,
+                    PCWSTR(evt_w.as_ptr()),
+                ) {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                while st.tap_attached.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            }
+            let _ = UnmapViewOfFile(view);
+            let _ = CloseHandle(map);
+        }
+    }
+    if shut_any {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn invoke_initialize_xaml_diagnostics_inproc(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    max_endpoints: u32,
+) -> HRESULT {
+    unsafe {
+        let Ok(module) = LoadLibraryW(windows::core::w!("Windows.UI.Xaml.dll")) else {
+            return HRESULT(-1);
+        };
+        let Some(proc) = GetProcAddress(
+            module,
+            PCSTR(c"InitializeXamlDiagnosticsEx".as_ptr().cast()),
+        ) else {
+            return HRESULT(-1);
+        };
+        let init_fn: InitXamlDiagExFn = std::mem::transmute(proc);
+        let empty = to_wide("");
+        let tap_w = to_wide(&dll_path.to_string_lossy());
+        let data_w = to_wide(init_data);
+        let mut hr = HRESULT(-2147023728); // ERROR_NOT_FOUND
+        for idx in 1..=max_endpoints.max(1) {
+            let endpoint = to_wide(&format!("VisualDiagConnection{idx}"));
+            hr = init_fn(
+                PCWSTR(endpoint.as_ptr()),
+                shell_pid,
+                PCWSTR(empty.as_ptr()),
+                PCWSTR(tap_w.as_ptr()),
+                &CLSID_LITEWALL_TASKBAR_TAP,
+                PCWSTR(data_w.as_ptr()),
+            );
+            if hr.0 != -2147023728 {
+                break;
+            }
+        }
+        hr
+    }
+}
+
+/// Runs `InitializeXamlDiagnosticsEx` in a short-lived `--tap-inject` child of
+/// `LiteWallpaper.Runtime.exe` so `Windows.UI.Xaml.dll` and WinUI runtime state
+/// are never pinned inside the long-lived background process.
+pub(crate) fn invoke_initialize_xaml_diagnostics(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    max_endpoints: u32,
+) -> HRESULT {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const E_FAIL_HR: i32 = -2147467259;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return invoke_initialize_xaml_diagnostics_inproc(
+            shell_pid,
+            dll_path,
+            init_data,
+            max_endpoints,
+        );
+    };
+    let is_runtime_exe = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("litewallpaper.runtime.exe")
+                || n.eq_ignore_ascii_case("litewallpaperruntime.exe")
+        });
+    if !is_runtime_exe {
+        return invoke_initialize_xaml_diagnostics_inproc(
+            shell_pid,
+            dll_path,
+            init_data,
+            max_endpoints,
+        );
+    }
+
+    let Ok(mut child) = Command::new(&exe)
+        .args([
+            "--tap-inject",
+            &shell_pid.to_string(),
+            &dll_path.to_string_lossy(),
+            init_data,
+            &max_endpoints.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    else {
+        return invoke_initialize_xaml_diagnostics_inproc(
+            shell_pid,
+            dll_path,
+            init_data,
+            max_endpoints,
+        );
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return HRESULT(E_FAIL_HR);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HRESULT(E_FAIL_HR);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    for line in out.lines() {
+        if let Some(rest) = line.trim().strip_prefix("HR=") {
+            if let Ok(code) = rest.trim().parse::<i32>() {
+                return HRESULT(code);
+            }
+        }
+    }
+    HRESULT(E_FAIL_HR)
+}
+
+fn win11_swca_style(fallback_win32: bool, tap_attached: bool, primary_style: &str) -> &str {
+    if fallback_win32 {
+        primary_style
+    } else if tap_attached && primary_style != "normal" {
+        // On Windows 11, Shell_TrayWnd paints an opaque black Win32 backing behind
+        // DesktopWindowXamlSource unless WCA_ACCENT_POLICY uses ACCENT_ENABLE_TRANSPARENTGRADIENT.
+        "clear"
+    } else {
+        "normal"
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AppliedTaskbarState {
+    style: String,
+    abgr: u32,
+    rgn_sig: (bool, u16, u16, u16, i32, i32, u32),
+    border_suppressed: bool,
+}
+
+pub struct TaskbarController {
+    applied: HashMap<isize, AppliedTaskbarState>,
+    tap: TapBridge,
+    last_effective: String,
+    last_opacity: u8,
+    monitor_count: u32,
+    active: bool,
+    tap_wanted: bool,
+    was_fullscreen: bool,
+    force_reapply: bool,
+}
+
+impl Default for TaskbarController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskbarController {
+    pub fn new() -> Self {
+        Self {
+            applied: HashMap::new(),
+            tap: TapBridge::new(),
+            last_effective: "normal".into(),
+            last_opacity: 0,
+            monitor_count: 0,
+            active: false,
+            tap_wanted: false,
+            was_fullscreen: false,
+            force_reapply: false,
+        }
+    }
+
+    pub fn mark_force_reapply(&mut self) {
+        self.force_reapply = true;
+    }
+
+    pub fn reset_tap_retries(&mut self) {
+        self.tap.reset_retries();
+    }
+
+    pub fn is_fullscreen_paused(&self) -> bool {
+        self.was_fullscreen
+    }
+
+    pub fn effective_style(&self) -> &str {
+        &self.last_effective
+    }
+
+    pub fn apply(&mut self, settings: &TaskbarSettings) {
+        let build = windows_build();
+        if !settings.enabled {
+            if self.active || !self.applied.is_empty() {
+                self.restore_live();
+            }
+            self.active = false;
+            self.last_effective = "normal".into();
+            self.last_opacity = 0;
+            self.tap_wanted = false;
+            self.was_fullscreen = false;
+            self.force_reapply = false;
+            return;
+        }
+        self.active = true;
+        self.last_opacity = settings.opacity;
+        let force = std::mem::take(&mut self.force_reapply);
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let bars = enum_taskbars(settings.all_monitors);
+        self.monitor_count = bars.len() as u32;
+
+        // Clean up tracked handles that disappeared or belong to secondary monitors when disabled.
+        let stale: Vec<isize> = self
+            .applied
+            .keys()
+            .copied()
+            .filter(|&raw| {
+                !bars.iter().any(|b| b.hwnd.0 as isize == raw)
+            })
+            .collect();
+        for raw in stale {
+            let hwnd = HWND(raw as *mut c_void);
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                Self::reset_window(hwnd, build);
+            }
+            self.applied.remove(&raw);
+        }
+
+        let bar_fullscreen: Vec<bool> = bars
+            .iter()
+            .map(|bar| monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid))
+            .collect();
+        let any_fullscreen = bar_fullscreen.iter().any(|&fs| fs);
+        let exited_fullscreen = self.was_fullscreen && !any_fullscreen;
+        self.was_fullscreen = any_fullscreen;
+
+        let mut primary_style = "normal".to_string();
+        if build >= 22000 {
+            let any_maximized = if settings.maximized_style == "same" {
+                false
+            } else {
+                bars.iter()
+                    .enumerate()
+                    .any(|(i, bar)| !bar_fullscreen[i] && monitor_has_maximized(bar.monitor, own_pid))
+            };
+            primary_style = effective_style(settings, any_maximized, false, build).to_string();
+
+            let is_opaque = primary_style == "opaque";
+            let tint_rgb = if is_opaque {
+                if read_system_uses_light_theme() {
+                    0x00F3_F3F3
+                } else {
+                    0x001C_1C1C
+                }
+            } else {
+                0x0000_0000
+            };
+            let mode = match primary_style.as_str() {
+                "pill" => 1,
+                "islands" => 2,
+                "opaque" => 3,
+                "shelf" | "dock" => 4,
+                "prism" | "tiles" => 5,
+                _ => 0,
+            };
+            let tint_argb = taskbar_tint_argb(tint_rgb, settings.opacity, &primary_style);
+            let tap_floating =
+                settings.floating && primary_style == "clear" && !is_opaque;
+            let tap_hide_border = (settings.hide_border || primary_style != "clear") && !is_opaque;
+            let cfg = TapConfigParams {
+                enabled: primary_style != "normal",
+                mode,
+                tint_argb,
+                blur_amount_x10: 0,
+                floating: tap_floating,
+                corner_radius: u32::from(settings.corner_radius.min(24)),
+                hide_border: tap_hide_border,
+                margin_x: u32::from(settings.margin_x),
+                margin_y: u32::from(settings.margin_y),
+                paused_for_fullscreen: any_fullscreen,
+            };
+            self.tap_wanted = settings.win11_xaml_tap;
+            self.tap
+                .sync(settings.win11_xaml_tap, &cfg, force || exited_fullscreen);
+
+            let telem = self.tap.telemetry(settings.win11_xaml_tap);
+            let tap_status = telem.status;
+            let tap_attached = tap_status == TapStatus::Attached;
+            let fallback_win32 = matches!(tap_status, TapStatus::DllMissing | TapStatus::Failed(_))
+                || !settings.win11_xaml_tap;
+
+            for (bar, &is_fs) in bars.iter().zip(&bar_fullscreen) {
+                let key = bar.hwnd.0 as isize;
+                if is_fs {
+                    if self.applied.remove(&key).is_some()
+                        && unsafe { IsWindow(Some(bar.hwnd)) }.as_bool()
+                    {
+                        Self::reset_window(bar.hwnd, build);
+                    }
+                    continue;
+                }
+                let abgr = if fallback_win32 {
+                    accent_abgr(tint_rgb, settings.opacity, &primary_style)
+                } else {
+                    0
+                };
+                let dpi = dpi_for_window(bar.hwnd);
+                let w = bar.rect.right - bar.rect.left;
+                let h = bar.rect.bottom - bar.rect.top;
+                let use_floating_rgn = fallback_win32 && tap_floating;
+                let rgn_sig = if use_floating_rgn {
+                    (
+                        true,
+                        settings.margin_x,
+                        settings.margin_y,
+                        settings.corner_radius,
+                        w,
+                        h,
+                        dpi,
+                    )
+                } else {
+                    (false, 0, 0, 0, 0, 0, 0)
+                };
+                let want_border_suppressed =
+                    (tap_attached || fallback_win32) && tap_hide_border;
+                let desired_style =
+                    win11_swca_style(fallback_win32, tap_attached, &primary_style).to_string();
+                let desired = AppliedTaskbarState {
+                    style: desired_style,
+                    abgr,
+                    rgn_sig,
+                    border_suppressed: want_border_suppressed,
+                };
+                let prev = self.applied.get(&key);
+                if force
+                    || exited_fullscreen
+                    || prev.is_none_or(|p| p.style != desired.style || p.abgr != desired.abgr)
+                {
+                    Self::apply_composition(bar.hwnd, &desired.style, desired.abgr);
+                }
+                if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
+                    if use_floating_rgn {
+                        Self::apply_region_floating(bar, settings, true, dpi);
+                    } else {
+                        unsafe {
+                            let _ = SetWindowRgn(bar.hwnd, None, true);
+                        }
+                    }
+                }
+                if force
+                    || exited_fullscreen
+                    || prev.is_none_or(|p| p.border_suppressed != desired.border_suppressed)
+                {
+                    Self::apply_dwm_border(bar.hwnd, desired.border_suppressed);
+                }
+                self.applied.insert(key, desired);
+            }
+            self.last_effective = primary_style;
+            return;
+        }
+
+        for (index, (bar, &is_fs)) in bars.iter().zip(&bar_fullscreen).enumerate() {
+            if is_fs {
+                continue;
+            }
+            let maximized = if settings.maximized_style == "same" {
+                false
+            } else {
+                monitor_has_maximized(bar.monitor, own_pid)
+            };
+            let style = effective_style(settings, maximized, false, build);
+            if index == 0 {
+                primary_style = style.to_string();
+            }
+            let bar_tint = if style == "opaque" {
+                if read_system_uses_light_theme() {
+                    0x00F3_F3F3
+                } else {
+                    0x001C_1C1C
+                }
+            } else {
+                0x0000_0000
+            };
+            let abgr = accent_abgr(bar_tint, settings.opacity, style);
+            let dpi = dpi_for_window(bar.hwnd);
+            let w = bar.rect.right - bar.rect.left;
+            let h = bar.rect.bottom - bar.rect.top;
+            let bar_floating = settings.floating && style != "opaque" && style != "normal";
+            let rgn_sig = if bar_floating {
+                (
+                    true,
+                    settings.margin_x,
+                    settings.margin_y,
+                    settings.corner_radius,
+                    w,
+                    h,
+                    dpi,
+                )
+            } else {
+                (false, 0, 0, 0, 0, 0, 0)
+            };
+            let desired = AppliedTaskbarState {
+                style: style.into(),
+                abgr,
+                rgn_sig,
+                border_suppressed: false,
+            };
+            let key = bar.hwnd.0 as isize;
+            let prev = self.applied.get(&key);
+            Self::apply_composition(bar.hwnd, &desired.style, desired.abgr);
+            if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
+                Self::apply_region_floating(bar, settings, bar_floating, dpi);
+            }
+            self.applied.insert(key, desired);
+        }
+
+        self.last_effective = primary_style;
+        self.tap_wanted = false;
+    }
+
+    pub fn restore_live(&mut self) {
+        self.restore_with_wait(0);
+    }
+
+    pub fn restore(&mut self) {
+        self.restore_with_wait(200);
+    }
+
+    fn restore_with_wait(&mut self, wait_ms: u64) {
+        let build = windows_build();
+        self.tap.restore_only(wait_ms);
+        for raw in self.applied.keys().copied().collect::<Vec<_>>() {
+            let hwnd = HWND(raw as *mut c_void);
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                Self::reset_window(hwnd, build);
+            }
+        }
+        self.applied.clear();
+        self.active = false;
+        self.tap_wanted = false;
+        self.was_fullscreen = false;
+        self.force_reapply = false;
+        self.last_effective = "normal".into();
+        self.last_opacity = 0;
+    }
+
+    fn reset_window(hwnd: HWND, build: u32) {
+        Self::apply_composition(hwnd, "normal", 0);
+        unsafe {
+            let _ = SetWindowRgn(hwnd, None, true);
+        }
+        if build >= 22000 {
+            Self::apply_dwm_border(hwnd, false);
+        }
+    }
+
+    fn apply_composition(hwnd: HWND, style: &str, abgr: u32) {
+        let Some(swca) = swca_fn() else {
+            return;
+        };
+        let accent_state = match style {
+            "clear" | "tinted" => ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            "blur" => ACCENT_ENABLE_BLURBEHIND,
+            "acrylic" => ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            "opaque" => ACCENT_ENABLE_GRADIENT,
+            _ => ACCENT_DISABLED,
+        };
+        let mut policy = AccentPolicy {
+            accent_state,
+            accent_flags: if accent_state == ACCENT_DISABLED { 0 } else { 2 },
+            gradient_color: abgr,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+            cb_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        unsafe {
+            let _ = swca(hwnd, &mut data);
+        }
+    }
+
+    fn apply_dwm_border(hwnd: HWND, suppress: bool) {
+        // DWMWA_BORDER_COLOR (34): DWMWA_COLOR_NONE = 0xFFFFFFFE, DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
+        let color = COLORREF(if suppress { 0xFFFF_FFFE } else { 0xFFFF_FFFF });
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(34),
+                &color as *const COLORREF as *const c_void,
+                std::mem::size_of::<COLORREF>() as u32,
+            );
+        }
+    }
+
+    fn apply_region_floating(
+        bar: &TaskbarWindow,
+        settings: &TaskbarSettings,
+        floating: bool,
+        dpi: u32,
+    ) {
+        if !floating {
+            unsafe {
+                let _ = SetWindowRgn(bar.hwnd, None, true);
+            }
+            return;
+        }
+        let w = bar.rect.right - bar.rect.left;
+        let h = bar.rect.bottom - bar.rect.top;
+        let scale = |v: u16| ((i32::from(v) * dpi as i32) + 48) / 96;
+        let mx = scale(settings.margin_x);
+        let my = scale(settings.margin_y);
+        let diam = (scale(settings.corner_radius) * 2).max(2);
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = unsafe { GetMonitorInfoW(bar.monitor, &mut mi) };
+        let horizontal = w >= h;
+        let (l, t, r, b) = if horizontal {
+            if w <= mx * 2 + 96 || h <= my * 2 + 24 {
+                unsafe {
+                    let _ = SetWindowRgn(bar.hwnd, None, true);
+                }
+                return;
+            }
+            let _top_edge =
+                (bar.rect.top - mi.rcMonitor.top).abs() <= (mi.rcMonitor.bottom - bar.rect.bottom).abs();
+            (mx, my, w - mx, h - my)
+        } else {
+            if h <= mx * 2 + 96 || w <= my * 2 + 24 {
+                unsafe {
+                    let _ = SetWindowRgn(bar.hwnd, None, true);
+                }
+                return;
+            }
+            (my, mx, w - my, h - mx)
+        };
+        let rgn = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, diam, diam) };
+        if !rgn.is_invalid() {
+            let ok = unsafe { SetWindowRgn(bar.hwnd, Some(rgn), true) };
+            // Windows takes ownership of HRGN when SetWindowRgn succeeds (non-zero);
+            // only DeleteObject if SetWindowRgn failed.
+            if ok == 0 {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(rgn.0));
+                }
+            }
+        }
+    }
+
+    /// Returns a zero-allocation summary signature for the runtime polling loop.
+    pub fn status_signature(&self) -> (bool, TapStatus, u32, u8) {
+        let telem = self.tap.telemetry(self.tap_wanted);
+        let style_tag = match self.last_effective.as_str() {
+            "clear" => 1,
+            "pill" => 2,
+            "islands" => 3,
+            "shelf" | "dock" => 4,
+            "prism" | "tiles" => 5,
+            "opaque" => 6,
+            _ => 0,
+        };
+        (self.active, telem.status, telem.bg_fill_count, style_tag)
+    }
+
+    pub fn status_json(&self) -> Json {
+        let telem = self.tap.telemetry(self.tap_wanted);
+        let tap_status = telem.status;
+        let fill_count = telem.bg_fill_count;
+        let style_label = match self.last_effective.as_str() {
+            "clear" => {
+                if self.last_opacity == 0 {
+                    "Clear".to_string()
+                } else {
+                    format!("Clear ({}% tint)", self.last_opacity)
+                }
+            }
+            "pill" => format!("Pill ({}%)", self.last_opacity),
+            "islands" => format!("Islands ({}%)", self.last_opacity),
+            "shelf" | "dock" => format!("Shelf ({}%)", self.last_opacity),
+            "prism" | "tiles" => format!("Prism ({}%)", self.last_opacity),
+            "opaque" => "Solid (Maximized)".to_string(),
+            _ => "Default".to_string(),
+        };
+        let note = if !self.active {
+            "Default Windows taskbar".to_string()
+        } else if windows_build() < 22000 {
+            format!("Active · {style_label} (Windows 10)")
+        } else {
+            match tap_status {
+                TapStatus::Attached => {
+                    if fill_count > 0 {
+                        format!("Active · {style_label} (Windows 11)")
+                    } else {
+                        "Waiting for Windows 11 taskbar surface...".to_string()
+                    }
+                }
+                TapStatus::SlotBusy => {
+                    "Paused — another taskbar styler (e.g. Windhawk) is active".to_string()
+                }
+                TapStatus::DllMissing => {
+                    "LiteWallpaper.TaskbarTap.dll missing · fallback active".to_string()
+                }
+                TapStatus::Pending => "Attaching to Windows 11 taskbar...".to_string(),
+                TapStatus::Failed(hr) => format!("Fallback active (HRESULT=0x{:08X})", hr as u32),
+                TapStatus::Disabled => format!("Fallback active · {style_label}"),
+                TapStatus::NotNeeded => style_label.to_string(),
+            }
+        };
+        let mut obj = Json::object();
+        obj.set("enabled", self.active)
+            .set("effective_style", self.last_effective.clone())
+            .set("monitor_count", f64::from(self.monitor_count))
+            .set("tap_status", tap_status.as_str())
+            .set("bg_fill_count", f64::from(fill_count))
+            .set("brush_mode_used", f64::from(telem.brush_mode_used))
+            .set("tap_last_hr", f64::from(telem.last_hr))
+            .set("vtc_calls", f64::from(telem.vtc_calls))
+            .set("vtc_frames", f64::from(telem.vtc_frames))
+            .set("vtc_bg_names", f64::from(telem.vtc_bg_names))
+            .set("vtc_apply_ok", f64::from(telem.vtc_apply_ok))
+            .set("diag_advise_hr", f64::from(telem.diag_advise_hr))
+            .set("status_note", note)
+            .set("windows_build", f64::from(windows_build()));
+        obj
+    }
+}
+
+impl Drop for TaskbarController {
+    fn drop(&mut self) {
+        if self.active || !self.applied.is_empty() {
+            self.restore();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_state_matches_tap_dll_contract() {
+        assert_eq!(std::mem::size_of::<TapSharedState>(), 128);
+        assert_eq!(std::mem::offset_of!(TapSharedState, shutdown), 40);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tap_attached), 44);
+        assert_eq!(std::mem::offset_of!(TapSharedState, styled_bars), 48);
+        assert_eq!(std::mem::offset_of!(TapSharedState, runtime_pid), 60);
+        assert_eq!(std::mem::offset_of!(TapSharedState, margin_x), 64);
+        assert_eq!(std::mem::offset_of!(TapSharedState, margin_y), 68);
+        assert_eq!(std::mem::offset_of!(TapSharedState, applied_seq), 72);
+        assert_eq!(std::mem::offset_of!(TapSharedState, vtc_calls), 76);
+        assert_eq!(std::mem::offset_of!(TapSharedState, vtc_frames), 80);
+        assert_eq!(std::mem::offset_of!(TapSharedState, vtc_bg_names), 84);
+        assert_eq!(std::mem::offset_of!(TapSharedState, vtc_apply_ok), 88);
+        assert_eq!(std::mem::offset_of!(TapSharedState, diag_advise_hr), 92);
+        assert_eq!(std::mem::offset_of!(TapSharedState, paused_for_fullscreen), 96);
+    }
+
+    #[test]
+    fn dpi_lookup_and_enum_taskbars_succeed() {
+        let bars = enum_taskbars(true);
+        if let Some(first) = bars.first() {
+            assert!(dpi_for_window(first.hwnd) >= 96);
+        }
+    }
+
+    #[test]
+    fn win11_swca_style_enables_transparent_backdrop_when_tap_active() {
+        assert_eq!(win11_swca_style(false, true, "clear"), "clear");
+        assert_eq!(win11_swca_style(false, true, "opaque"), "clear");
+        assert_eq!(win11_swca_style(false, true, "normal"), "normal");
+        assert_eq!(win11_swca_style(false, false, "clear"), "normal");
+        assert_eq!(win11_swca_style(true, false, "opaque"), "opaque");
+    }
+
+    #[test]
+    fn fnv1a64_and_appcontainer_acl_grant_succeed_on_temp_file() {
+        assert_eq!(fnv1a64(b"hello"), fnv1a64(b"hello"));
+        assert_ne!(fnv1a64(b"hello"), fnv1a64(b"world"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "litewall-acl-test-{}.tmp",
+            unsafe { GetCurrentProcessId() }
+        ));
+        std::fs::write(&tmp, b"tap-acl-check").unwrap();
+        let granted = ensure_appcontainer_rx_acl(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(granted);
+    }
+
+    #[test]
+    fn retry_backoff_clears_init_result_without_deadlock() {
+        let bridge = TapBridge::new();
+        *bridge.init_result.lock().unwrap() = Some((
+            HRESULT(-2147023728),
+            Instant::now() - Duration::from_secs(1),
+        ));
+        let pending_retry = *bridge.init_result.lock().unwrap();
+        if let Some((hr, completed_at)) = pending_retry {
+            if TapBridge::is_transient_attach_result(hr, completed_at) {
+                *bridge.init_result.lock().unwrap() = None;
+            }
+        }
+        assert!(bridge.init_result.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn reset_retries_preserves_inflight_while_attach_thread_active() {
+        let mut bridge = TapBridge::new();
+        bridge.init_in_flight = true;
+        bridge.retry_count = 7;
+        bridge.next_retry_at = Some(Instant::now() + Duration::from_secs(1));
+        bridge.init_active.store(true, Ordering::Release);
+        bridge.reset_retries();
+        assert!(bridge.init_in_flight);
+        assert_eq!(bridge.retry_count, 0);
+        assert!(bridge.next_retry_at.is_none());
+
+        bridge.init_active.store(false, Ordering::Release);
+        bridge.reset_retries();
+        assert!(!bridge.init_in_flight);
+    }
+}

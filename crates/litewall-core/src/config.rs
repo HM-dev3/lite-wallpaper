@@ -319,6 +319,7 @@ pub struct Command {
     pub playlist: String,
     pub direction: i32,
     pub fix_fit: bool,
+    pub payload: Json,
 }
 
 impl Default for Command {
@@ -338,6 +339,7 @@ impl Default for Command {
             playlist: String::new(),
             direction: 1,
             fix_fit: false,
+            payload: Json::Null,
         }
     }
 }
@@ -383,6 +385,9 @@ impl Command {
         if self.fix_fit {
             value.set("fix_fit", true);
         }
+        if !self.payload.is_null() {
+            value.set("payload", self.payload.clone());
+        }
         value
     }
 
@@ -409,6 +414,7 @@ impl Command {
                 "playlist",
                 "direction",
                 "fix_fit",
+                "payload",
             ],
         )?;
         let mut command = Command {
@@ -442,6 +448,9 @@ impl Command {
         if let Some(settings) = value.get("settings") {
             command.settings = PlaybackSettings::parse(settings)?;
         }
+        if let Some(payload) = value.get("payload") {
+            command.payload = payload.clone();
+        }
         if let Some(assignments) = value.get("assignments") {
             let array = assignments
                 .as_array()
@@ -461,7 +470,7 @@ impl Command {
         if command.verb == "assign" && command.assignments.is_empty() {
             return Err(Error::new("Assignments required"));
         }
-        const VERBS: [&str; 20] = [
+        const VERBS: [&str; 37] = [
             "assign",
             "autostart",
             "playlist",
@@ -482,6 +491,23 @@ impl Command {
             "diagnostics",
             "start",
             "help",
+            "register-startup",
+            "unregister-startup",
+            "query-startup",
+            "taskbar-config",
+            "taskbar-restore",
+            "taskbar-hud-config",
+            "taskbar-hud-restore",
+            "start-menu-config",
+            "start-menu-restore",
+            "radial-config",
+            "radial-open",
+            "radial-close",
+            "radial-toggle",
+            "radial-capture",
+            "widgets-config",
+            "widgets-restore",
+            "widgets-capture",
         ];
         if !VERBS.contains(&command.verb.as_str()) && command.verb != "fix-fit" {
             return Err(Error::new("unknown command"));
@@ -569,6 +595,9 @@ pub fn command_from_args(
         } else if key == "--settings-file" {
             let file = value(&mut index)?;
             command.settings = PlaybackSettings::parse(&read(&file)?)?;
+        } else if key == "--payload-file" {
+            let file = value(&mut index)?;
+            command.payload = read(&file)?;
         } else if key == "--run-for" {
             let text = value(&mut index)?;
             let number: u32 = text.parse().map_err(|_| Error::new("invalid duration"))?;
@@ -602,4 +631,61 @@ pub fn command_from_args(
         }
     }
     Command::parse(&command.json().dump())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_and_radial_commands_roundtrip_payload() {
+        let mut cmd = Command::default();
+        cmd.verb = "taskbar-config".into();
+        let mut pl = Json::object();
+        pl.set("enabled", true).set("style", "clear");
+        cmd.payload = pl;
+        let parsed = Command::parse(&cmd.json().dump()).unwrap();
+        assert_eq!(parsed.verb, "taskbar-config");
+        assert_eq!(parsed.payload.bool_field("enabled"), Some(true));
+
+        let open = Command::parse(r#"{"command":"radial-toggle"}"#).unwrap();
+        assert_eq!(open.verb, "radial-toggle");
+        assert!(open.payload.is_null());
+
+        let sm = Command::parse(
+            r#"{"command":"start-menu-config","payload":{"enabled":true,"style":"glass","opacity":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(sm.verb, "start-menu-config");
+        assert_eq!(sm.payload.bool_field("enabled"), Some(true));
+
+        let sm_res = Command::parse(r#"{"command":"start-menu-restore"}"#).unwrap();
+        assert_eq!(sm_res.verb, "start-menu-restore");
+
+        let hud = Command::parse(
+            r#"{"command":"taskbar-hud-config","payload":{"enabled":true,"cpu_unit":"ghz","ram_unit":"gb"}}"#,
+        )
+        .unwrap();
+        assert_eq!(hud.verb, "taskbar-hud-config");
+        assert_eq!(hud.payload.str_field("cpu_unit"), Some("ghz"));
+
+        let hud_res = Command::parse(r#"{"command":"taskbar-hud-restore"}"#).unwrap();
+        assert_eq!(hud_res.verb, "taskbar-hud-restore");
+
+        let wgt = Command::parse(
+            r#"{"command":"widgets-config","payload":{"enabled":true,"global_locked":false,"widgets":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(wgt.verb, "widgets-config");
+        assert_eq!(wgt.payload.bool_field("enabled"), Some(true));
+
+        let wgt_res = Command::parse(r#"{"command":"widgets-restore"}"#).unwrap();
+        assert_eq!(wgt_res.verb, "widgets-restore");
+
+        let wgt_cap = Command::parse(
+            r#"{"command":"widgets-capture","payload":{"dir":"C:\\Temp"}}"#,
+        )
+        .unwrap();
+        assert_eq!(wgt_cap.verb, "widgets-capture");
+    }
 }

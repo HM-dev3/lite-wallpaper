@@ -62,7 +62,7 @@ pub struct Still {
 static STILL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl Still {
-    fn new(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Self {
         Self {
             id: STILL_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
             width,
@@ -72,7 +72,7 @@ impl Still {
         }
     }
 
-    fn new_premultiplied(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+    pub fn new_premultiplied(width: u32, height: u32, pixels: Vec<u8>) -> Self {
         Self {
             id: STILL_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
             width,

@@ -58,7 +58,7 @@ $assemblyVersion="$version.0"
 $code=[IO.File]::ReadAllText($template).Replace('@PACKAGE_COMMIT@',$commit).Replace('@PACKAGE_SHA256@',$expected).Replace('@PACKAGE_VERSION@',$version).Replace('@PACKAGE_ASSEMBLY_VERSION@',$assemblyVersion).Replace('@PAYLOAD_ROOT@',$root)
 if($code -match '@[A-Z_]+@'){throw 'Unreplaced setup template token'}
 [IO.File]::WriteAllText($source,$code,[Text.UTF8Encoding]::new($false))
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$output" "/win32icon:$icon" "/win32manifest:$manifestFile" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Web.Extensions.dll "/resource:$package,WallpaperPackage" $source
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ /highentropyva+ /debug- /subsystemversion:6.01 "/out:$output" "/win32icon:$icon" "/win32manifest:$manifestFile" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Web.Extensions.dll "/resource:$package,WallpaperPackage" $source
 if($LASTEXITCODE -ne 0){throw "Setup compilation failed (generated source kept at $source)"}
 # The generated source is a build intermediate: never ship it beside the installer, where it
 # would show up in the asset hash list. Remove it once the compiler succeeded.

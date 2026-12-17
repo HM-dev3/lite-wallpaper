@@ -212,6 +212,28 @@ pub fn sample_current() -> Option<ProcessSample> {
     sample_process(unsafe { GetCurrentProcess() })
 }
 
+/// Lightweight CPU-time reader for the adaptive governor (avoids working-set walks).
+pub fn current_cpu_100ns() -> u64 {
+    let mut created = windows::Win32::Foundation::FILETIME::default();
+    let mut exited = windows::Win32::Foundation::FILETIME::default();
+    let mut kernel = windows::Win32::Foundation::FILETIME::default();
+    let mut user = windows::Win32::Foundation::FILETIME::default();
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .is_err()
+    {
+        return 0;
+    }
+    ticks(kernel) + ticks(user)
+}
+
 /// Hints Windows to trim clean pages when entering an idle/paused state.
 pub fn trim_working_set() {
     unsafe {
@@ -233,4 +255,16 @@ pub fn open_for_sample(pid: u32) -> Option<OwnedHandle> {
     )
     .ok()?;
     OwnedHandle::new(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::current_cpu_100ns;
+
+    #[test]
+    fn current_cpu_100ns_is_monotonic() {
+        let a = current_cpu_100ns();
+        let b = current_cpu_100ns();
+        assert!(b >= a);
+    }
 }

@@ -10,6 +10,7 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -23,6 +24,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Hasib (@HM-dev3)")]
 [assembly: AssemblyDescription("Lite Wallpaper per-user setup wizard")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Hasib (HM-dev3)")]
+[assembly: AssemblyTrademark("Lite Wallpaper")]
+[assembly: AssemblyCulture("")]
+[assembly: ComVisible(false)]
 [assembly: AssemblyVersion("@PACKAGE_ASSEMBLY_VERSION@")]
 [assembly: AssemblyFileVersion("@PACKAGE_ASSEMBLY_VERSION@")]
 [assembly: AssemblyInformationalVersion("@PACKAGE_VERSION@ setup; runtime @PACKAGE_COMMIT@")]
@@ -1492,26 +1496,11 @@ internal sealed class SetupWizard : Form
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
     }
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetCurrentPackageFullName(ref uint length, StringBuilder name);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder path, uint length, uint flags);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool CloseHandle(IntPtr handle);
-
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, string dwItem2);
 
     [DllImport("shell32.dll")]
     private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
-
-    private const string StartupTaskName = "Lite Wallpaper Startup";
-    private const string StartupTaskSource = "LiteWallpaper/Startup/v1";
 
     private async Task RunInstall()
     {
@@ -1548,11 +1537,6 @@ internal sealed class SetupWizard : Form
     private void InstallNative(string dest, bool desktopShortcut, bool startMenuShortcut, bool startupRequested)
     {
         SetStage(0.22, "1/4 · Verifying environment and embedded package checksums...");
-        uint pkgLen = 0;
-        if (GetCurrentPackageFullName(ref pkgLen, null) != 15700) {
-            throw new InvalidOperationException("Run Setup directly from Windows File Explorer. This packaged context redirects AppData.");
-        }
-
         string destFull = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string storeDir = Path.Combine(localAppData, "LiteWallpaper");
@@ -1604,18 +1588,37 @@ internal sealed class SetupWizard : Form
 
                 SetStage(0.72, "3/4 · Extracting verified files, shortcuts & registry metadata...");
                 Directory.CreateDirectory(destFull);
+                try {
+                    foreach (string staleFile in Directory.GetFiles(destFull, "*.old-*")) {
+                        try { File.Delete(staleFile); } catch { }
+                    }
+                } catch { }
                 foreach (Dictionary<string, object> file in (IEnumerable)manifest["files"]) {
                     string name = (string)file["name"];
                     ZipArchiveEntry entry = zip.GetEntry(prefix + name);
                     if (entry == null) throw new InvalidOperationException("Payload entry missing: " + name);
                     string targetPath = Path.Combine(destFull, name);
-                    using (var src = entry.Open())
-                    using (var dst = File.Create(targetPath)) {
-                        src.CopyTo(dst);
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            using (var src = entry.Open())
+                            using (var dst = File.Create(targetPath)) {
+                                src.CopyTo(dst);
+                            }
+                            break;
+                        } catch (Exception ex) {
+                            if (attempt == 0 && (ex is IOException || ex is UnauthorizedAccessException) && File.Exists(targetPath)) {
+                                File.Move(targetPath, targetPath + ".old-" + DateTime.UtcNow.Ticks);
+                                continue;
+                            }
+                            throw;
+                        }
                     }
                     using (var check = File.OpenRead(targetPath)) {
                         if (!string.Equals(Hash(check), (string)file["sha256"], StringComparison.OrdinalIgnoreCase))
                             throw new InvalidOperationException("Extracted file checksum mismatch: " + name);
+                    }
+                    if (string.Equals(name, "LiteWallpaper.TaskbarTap.dll", StringComparison.OrdinalIgnoreCase)) {
+                        GrantAppContainerReadExecute(targetPath);
                     }
                 }
                 ZipArchiveEntry manifestEntry = zip.GetEntry(prefix + "package.json");
@@ -1659,15 +1662,81 @@ internal sealed class SetupWizard : Form
                     initial["fit"] = "fill";
                     initial["drafts"] = new object[0];
                     WriteAtomicUtf8(selFile, new JavaScriptSerializer().Serialize(initial));
+
+                    string tbFile = Path.Combine(storeDir, "taskbar.json");
+                    if (!File.Exists(tbFile)) {
+                        var tbDefault = new Dictionary<string, object>();
+                        tbDefault["schema"] = 1;
+                        tbDefault["enabled"] = true;
+                        tbDefault["style"] = "shelf";
+                        tbDefault["opacity"] = 0;
+                        tbDefault["tint_rgb"] = 0;
+                        tbDefault["use_accent_color"] = false;
+                        tbDefault["hide_border"] = true;
+                        tbDefault["floating"] = false;
+                        tbDefault["margin_x"] = 12;
+                        tbDefault["margin_y"] = 4;
+                        tbDefault["corner_radius"] = 0;
+                        tbDefault["maximized_style"] = "same";
+                        tbDefault["start_menu_style"] = "same";
+                        tbDefault["all_monitors"] = true;
+                        tbDefault["win11_xaml_tap"] = true;
+                        WriteAtomicUtf8(tbFile, new JavaScriptSerializer().Serialize(tbDefault));
+                    }
+                    string hudFile = Path.Combine(storeDir, "taskbar-hud.json");
+                    if (!File.Exists(hudFile)) {
+                        var hudDefault = new Dictionary<string, object>();
+                        hudDefault["schema"] = 1;
+                        hudDefault["enabled"] = true;
+                        hudDefault["show_cpu"] = true;
+                        hudDefault["show_ram"] = true;
+                        hudDefault["show_gpu"] = true;
+                        hudDefault["show_net"] = true;
+                        hudDefault["show_ssd"] = true;
+                        hudDefault["cpu_unit"] = "pct";
+                        hudDefault["ram_unit"] = "pct";
+                        hudDefault["gpu_unit"] = "pct";
+                        hudDefault["net_unit"] = "bytes";
+                        hudDefault["ssd_unit"] = "speed";
+                        hudDefault["refresh_ms"] = 2000;
+                        hudDefault["compact"] = false;
+                        hudDefault["avoid_widgets"] = false;
+                        WriteAtomicUtf8(hudFile, new JavaScriptSerializer().Serialize(hudDefault));
+                    }
+                    string smFile = Path.Combine(storeDir, "start-menu.json");
+                    if (!File.Exists(smFile)) {
+                        var smDefault = new Dictionary<string, object>();
+                        smDefault["schema"] = 1;
+                        smDefault["enabled"] = true;
+                        smDefault["style"] = "glass";
+                        smDefault["opacity"] = 0;
+                        smDefault["corner_radius"] = 28;
+                        smDefault["size"] = "compact";
+                        smDefault["hide_recommended"] = true;
+                        smDefault["hide_all_apps"] = true;
+                        smDefault["hide_search"] = false;
+                        smDefault["hide_footer"] = false;
+                        smDefault["win11_xaml_tap"] = true;
+                        WriteAtomicUtf8(smFile, new JavaScriptSerializer().Serialize(smDefault));
+                    }
+                    string wgtFile = Path.Combine(storeDir, "widgets.json");
+                    if (!File.Exists(wgtFile)) {
+                        var wgtDefault = new Dictionary<string, object>();
+                        wgtDefault["schema"] = 1;
+                        wgtDefault["enabled"] = false;
+                        wgtDefault["global_locked"] = false;
+                        wgtDefault["widgets"] = new object[0];
+                        WriteAtomicUtf8(wgtFile, new JavaScriptSerializer().Serialize(wgtDefault));
+                    }
                 }
 
                 if (startupRequested) {
                     SetStartupTask(installedRuntime);
                 } else {
-                    RemoveStartupTask();
+                    RemoveStartupTask(installedRuntime);
                 }
 
-                if (wasActive && File.Exists(configFile) && File.Exists(installedRuntime)) {
+                if (wasActive && File.Exists(configFile)) {
                     try {
                         var saved = ReadManifest(configFile);
                         if (saved != null) {
@@ -1675,48 +1744,80 @@ internal sealed class SetupWizard : Form
                             WriteAtomicUtf8(configFile, new JavaScriptSerializer().Serialize(saved));
                         }
                     } catch { }
-                    try {
-                        Process.Start(new ProcessStartInfo(installedRuntime, "--autostart") {
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                            WorkingDirectory = destFull
-                        });
-                    } catch { }
                 }
 
                 var installed = ReadManifest(Path.Combine(destFull, "package.json"));
                 if (!string.Equals((string)installed["commit"], Commit, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Installed build identity did not match the package.");
+
+                bool toolsEnabled = false;
+                if (!emptyStore) {
+                    foreach (string toolName in new[] { "taskbar.json", "start-menu.json", "taskbar-hud.json" }) {
+                        string tp = Path.Combine(storeDir, toolName);
+                        if (File.Exists(tp)) {
+                            try {
+                                var toolCfg = ReadManifest(tp);
+                                object en;
+                                if (toolCfg != null && toolCfg.TryGetValue("enabled", out en) && en is bool && (bool)en) {
+                                    toolsEnabled = true;
+                                    break;
+                                }
+                            } catch { }
+                        }
+                    }
+                }
+                // Only resume the background runtime during an upgrade when it was previously active;
+                // fresh installs launch the control UI directly from the Finish step without hidden child spawns.
+                if ((wasActive || toolsEnabled) && File.Exists(installedRuntime)) {
+                    try {
+                        var rtPsi = new ProcessStartInfo {
+                            FileName = installedRuntime,
+                            Arguments = "--autostart",
+                            WorkingDirectory = destFull,
+                            UseShellExecute = false,
+                        };
+                        using (Process.Start(rtPsi)) { }
+                    } catch { }
+                }
             }
         }
+    }
+
+    static void GrantAppContainerReadExecute(string filePath)
+    {
+        try {
+            var security = File.GetAccessControl(filePath);
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier("S-1-15-2-1"),
+                FileSystemRights.ReadAndExecute,
+                AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier("S-1-5-32-545"),
+                FileSystemRights.ReadAndExecute,
+                AccessControlType.Allow));
+            File.SetAccessControl(filePath, security);
+        } catch { }
     }
 
     static void VerifyRealDirectory(string path)
     {
         if (!Directory.Exists(path)) return;
-        string probe = Path.Combine(path, ".lite-install-check-" + Guid.NewGuid().ToString("N"));
-        IntPtr handle = CreateFileW(probe, 0xC0010080u, 7u, IntPtr.Zero, 1u, 0x04000100u, IntPtr.Zero);
-        if (handle == new IntPtr(-1)) throw new IOException("Cannot verify installation directory: " + path);
-        var buf = new StringBuilder(32768);
-        try {
-            uint size = GetFinalPathNameByHandleW(handle, buf, 32768u, 0u);
-            if (size == 0 || size >= 32768u) throw new IOException("Cannot resolve installation directory: " + path);
-            string actual = buf.ToString();
-            if (actual.StartsWith(@"\\?\")) actual = actual.Substring(4);
-            if (!string.Equals(actual, Path.GetFullPath(probe), StringComparison.OrdinalIgnoreCase))
-                throw new IOException("Redirected AppData detected; run Setup directly from Windows File Explorer.");
-        } finally {
-            CloseHandle(handle);
+        var info = new DirectoryInfo(path);
+        if ((info.Attributes & FileAttributes.ReparsePoint) != 0) {
+            throw new IOException("Redirected directory detected; choose a standard local directory: " + path);
         }
+        VerifyWritableDirectory(path);
     }
 
     static void VerifyWritableDirectory(string path)
     {
         Directory.CreateDirectory(path);
         string probe = Path.Combine(path, ".lite-install-write-" + Guid.NewGuid().ToString("N"));
-        IntPtr handle = CreateFileW(probe, 0xC0010080u, 7u, IntPtr.Zero, 1u, 0x04000100u, IntPtr.Zero);
-        if (handle == new IntPtr(-1)) throw new IOException("Cannot write to installation directory: " + path);
-        CloseHandle(handle);
+        try {
+            File.WriteAllText(probe, "");
+        } finally {
+            try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+        }
     }
 
     static void StopRunningRuntime(string destFull)
@@ -1821,54 +1922,27 @@ internal sealed class SetupWizard : Form
         } catch { }
     }
 
-    static bool TestTaskUser(string user, string expectedSid)
+    static int RunRuntimeStartupCommand(string runtimePath, string argument, out string stdout, out string stderr)
     {
-        if (string.IsNullOrEmpty(user)) return false;
-        if (string.Equals(user, expectedSid, StringComparison.OrdinalIgnoreCase)) return true;
-        var candidates = new List<string> { user };
-        if (user.IndexOf('\\') < 0 && user.IndexOf('@') < 0) {
-            string dom = Environment.UserDomainName;
-            string comp = Environment.MachineName;
-            if (!string.IsNullOrEmpty(dom)) candidates.Add(dom + "\\" + user);
-            if (!string.IsNullOrEmpty(comp)) candidates.Add(comp + "\\" + user);
-        }
-        foreach (string name in candidates) {
-            try {
-                var sid = (SecurityIdentifier)new NTAccount(name).Translate(typeof(SecurityIdentifier));
-                if (string.Equals(sid.Value, expectedSid, StringComparison.OrdinalIgnoreCase)) return true;
-            } catch { }
-        }
-        return false;
-    }
-
-    static string GetCurrentUserSid()
-    {
-        using (var id = WindowsIdentity.GetCurrent()) {
-            return id != null && id.User != null ? id.User.Value : "";
-        }
-    }
-
-    static void RemoveLegacyRunEntries()
-    {
-        try {
-            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true)) {
-                if (key == null) return;
-                foreach (string name in new[] { "Lite Wallpaper", "LiteWallpaper", "QuietWall" }) {
-                    object val = key.GetValue(name);
-                    string cmd = val as string;
-                    if (string.IsNullOrEmpty(cmd)) continue;
-                    string trimmed = cmd.TrimEnd();
-                    if (!trimmed.EndsWith(" --autostart", StringComparison.OrdinalIgnoreCase)) continue;
-                    string stem = trimmed.Substring(0, trimmed.Length - " --autostart".Length).Trim().Trim('"');
-                    string exeName = Path.GetFileName(stem);
-                    if (string.Equals(exeName, "LiteWallpaper.Runtime.exe", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(exeName, "QuietWall.Runtime.exe", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(exeName, "quietwall-runtime.exe", StringComparison.OrdinalIgnoreCase)) {
-                        key.DeleteValue(name, false);
-                    }
-                }
+        stdout = "";
+        stderr = "";
+        var psi = new ProcessStartInfo(runtimePath, argument);
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.WorkingDirectory = Path.GetDirectoryName(runtimePath);
+        using (var proc = Process.Start(psi)) {
+            if (proc == null) throw new InvalidOperationException("Could not start LiteWallpaper.Runtime.exe.");
+            var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
+            stdout = proc.StandardOutput.ReadToEnd();
+            if (!proc.WaitForExit(15000)) {
+                try { proc.Kill(); } catch { }
+                try { errTask.Wait(1000); } catch { }
+                throw new InvalidOperationException("Startup configuration timed out.");
             }
-        } catch { }
+            stderr = errTask.Wait(2000) ? errTask.Result : "";
+            return proc.ExitCode;
+        }
     }
 
     static void SetStartupTask(string runtimePath)
@@ -1876,113 +1950,26 @@ internal sealed class SetupWizard : Form
         string path = Path.GetFullPath(runtimePath);
         if (!File.Exists(path) || path.StartsWith(@"\\") || path.Contains("\""))
             throw new InvalidOperationException("Local installed runtime path required.");
-
-        string sid = GetCurrentUserSid();
-        object service = null;
-        object folder = null;
-        object prior = null;
-        object def = null;
-        object reg = null;
-        try {
-            Type t = Type.GetTypeFromProgID("Schedule.Service");
-            if (t == null) throw new InvalidOperationException("Windows Task Scheduler COM service unavailable.");
-            service = Activator.CreateInstance(t);
-            t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
-            folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
-
-            try {
-                prior = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTaskName });
-            } catch { prior = null; }
-
-            if (prior != null) {
-                object pDef = prior.GetType().InvokeMember("Definition", BindingFlags.GetProperty, null, prior, null);
-                object pReg = pDef.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, pDef, null);
-                string pSrc = pReg.GetType().InvokeMember("Source", BindingFlags.GetProperty, null, pReg, null) as string;
-                object pPrin = pDef.GetType().InvokeMember("Principal", BindingFlags.GetProperty, null, pDef, null);
-                string pUser = pPrin.GetType().InvokeMember("UserId", BindingFlags.GetProperty, null, pPrin, null) as string;
-                if (!string.Equals(pSrc, StartupTaskSource, StringComparison.Ordinal) || !TestTaskUser(pUser, sid)) {
-                    throw new InvalidOperationException("Startup task name belongs to another user/application.");
-                }
-            }
-
-            def = t.InvokeMember("NewTask", BindingFlags.InvokeMethod, null, service, new object[] { 0 });
-            object regInfo = def.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, def, null);
-            regInfo.GetType().InvokeMember("Source", BindingFlags.SetProperty, null, regInfo, new object[] { StartupTaskSource });
-            regInfo.GetType().InvokeMember("Description", BindingFlags.SetProperty, null, regInfo, new object[] { "Start the native wallpaper runtime at this user's logon; no UI or helper." });
-
-            object principal = def.GetType().InvokeMember("Principal", BindingFlags.GetProperty, null, def, null);
-            principal.GetType().InvokeMember("UserId", BindingFlags.SetProperty, null, principal, new object[] { sid });
-            principal.GetType().InvokeMember("LogonType", BindingFlags.SetProperty, null, principal, new object[] { 3 });
-            principal.GetType().InvokeMember("RunLevel", BindingFlags.SetProperty, null, principal, new object[] { 0 });
-
-            object settings = def.GetType().InvokeMember("Settings", BindingFlags.GetProperty, null, def, null);
-            settings.GetType().InvokeMember("Enabled", BindingFlags.SetProperty, null, settings, new object[] { true });
-            settings.GetType().InvokeMember("StartWhenAvailable", BindingFlags.SetProperty, null, settings, new object[] { true });
-            settings.GetType().InvokeMember("DisallowStartIfOnBatteries", BindingFlags.SetProperty, null, settings, new object[] { false });
-            settings.GetType().InvokeMember("StopIfGoingOnBatteries", BindingFlags.SetProperty, null, settings, new object[] { false });
-            settings.GetType().InvokeMember("RunOnlyIfIdle", BindingFlags.SetProperty, null, settings, new object[] { false });
-            settings.GetType().InvokeMember("RunOnlyIfNetworkAvailable", BindingFlags.SetProperty, null, settings, new object[] { false });
-            settings.GetType().InvokeMember("ExecutionTimeLimit", BindingFlags.SetProperty, null, settings, new object[] { "PT0S" });
-            settings.GetType().InvokeMember("AllowHardTerminate", BindingFlags.SetProperty, null, settings, new object[] { false });
-            settings.GetType().InvokeMember("MultipleInstances", BindingFlags.SetProperty, null, settings, new object[] { 2 });
-            settings.GetType().InvokeMember("Priority", BindingFlags.SetProperty, null, settings, new object[] { 4 });
-
-            object triggers = def.GetType().InvokeMember("Triggers", BindingFlags.GetProperty, null, def, null);
-            object trigger = triggers.GetType().InvokeMember("Create", BindingFlags.InvokeMethod, null, triggers, new object[] { 9 });
-            trigger.GetType().InvokeMember("UserId", BindingFlags.SetProperty, null, trigger, new object[] { sid });
-            trigger.GetType().InvokeMember("Delay", BindingFlags.SetProperty, null, trigger, new object[] { "PT0S" });
-
-            object actions = def.GetType().InvokeMember("Actions", BindingFlags.GetProperty, null, def, null);
-            object action = actions.GetType().InvokeMember("Create", BindingFlags.InvokeMethod, null, actions, new object[] { 0 });
-            action.GetType().InvokeMember("Path", BindingFlags.SetProperty, null, action, new object[] { path });
-            action.GetType().InvokeMember("Arguments", BindingFlags.SetProperty, null, action, new object[] { "--autostart" });
-            action.GetType().InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, action, new object[] { Path.GetDirectoryName(path) });
-
-            reg = folder.GetType().InvokeMember("RegisterTaskDefinition", BindingFlags.InvokeMethod, null, folder,
-                new object[] { StartupTaskName, def, 6, sid, null, 3, null });
-            RemoveLegacyRunEntries();
-        } finally {
-            if (reg != null && Marshal.IsComObject(reg)) Marshal.ReleaseComObject(reg);
-            if (def != null && Marshal.IsComObject(def)) Marshal.ReleaseComObject(def);
-            if (prior != null && Marshal.IsComObject(prior)) Marshal.ReleaseComObject(prior);
-            if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
-            if (service != null && Marshal.IsComObject(service)) Marshal.ReleaseComObject(service);
+        string stdout;
+        string stderr;
+        int code = RunRuntimeStartupCommand(path, "--register-startup", out stdout, out stderr);
+        if (code != 0) {
+            string detail = !string.IsNullOrEmpty(stderr) ? stderr.Trim() : stdout.Trim();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail) ? "Could not register logon startup task." : detail);
         }
     }
 
-    static void RemoveStartupTask()
+    static void RemoveStartupTask(string runtimePath)
     {
-        string sid = GetCurrentUserSid();
-        object service = null;
-        object folder = null;
-        object task = null;
-        try {
-            Type t = Type.GetTypeFromProgID("Schedule.Service");
-            if (t != null) {
-                service = Activator.CreateInstance(t);
-                t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
-                folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
-                try {
-                    task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTaskName });
-                } catch { task = null; }
-                if (task != null) {
-                    object pDef = task.GetType().InvokeMember("Definition", BindingFlags.GetProperty, null, task, null);
-                    object pReg = pDef.GetType().InvokeMember("RegistrationInfo", BindingFlags.GetProperty, null, pDef, null);
-                    string pSrc = pReg.GetType().InvokeMember("Source", BindingFlags.GetProperty, null, pReg, null) as string;
-                    object pPrin = pDef.GetType().InvokeMember("Principal", BindingFlags.GetProperty, null, pDef, null);
-                    string pUser = pPrin.GetType().InvokeMember("UserId", BindingFlags.GetProperty, null, pPrin, null) as string;
-                    if (string.Equals(pSrc, StartupTaskSource, StringComparison.Ordinal) && TestTaskUser(pUser, sid)) {
-                        folder.GetType().InvokeMember("DeleteTask", BindingFlags.InvokeMethod, null, folder, new object[] { StartupTaskName, 0 });
-                    }
-                }
-            }
-        } catch {
-        } finally {
-            if (task != null && Marshal.IsComObject(task)) Marshal.ReleaseComObject(task);
-            if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
-            if (service != null && Marshal.IsComObject(service)) Marshal.ReleaseComObject(service);
+        string path = Path.GetFullPath(runtimePath);
+        if (!File.Exists(path)) return;
+        string stdout;
+        string stderr;
+        int code = RunRuntimeStartupCommand(path, "--unregister-startup", out stdout, out stderr);
+        if (code != 0) {
+            string detail = !string.IsNullOrEmpty(stderr) ? stderr.Trim() : stdout.Trim();
+            throw new InvalidOperationException(string.IsNullOrEmpty(detail) ? "Could not remove logon startup task." : detail);
         }
-        RemoveLegacyRunEntries();
     }
 
     static void WriteAtomicUtf8(string destPath, string content)
@@ -2085,33 +2072,21 @@ internal sealed class SetupWizard : Form
 
     static bool IsStartupRegistered()
     {
-        object service = null;
-        object folder = null;
-        object task = null;
-        try {
-            Type t = Type.GetTypeFromProgID("Schedule.Service");
-            if (t != null) {
-                service = Activator.CreateInstance(t);
-                t.InvokeMember("Connect", BindingFlags.InvokeMethod, null, service, null);
-                folder = t.InvokeMember("GetFolder", BindingFlags.InvokeMethod, null, service, new object[] { "\\" });
-                if (folder != null) {
-                    task = folder.GetType().InvokeMember("GetTask", BindingFlags.InvokeMethod, null, folder, new object[] { "Lite Wallpaper Startup" });
-                    if (task != null) {
-                        object enabled = task.GetType().InvokeMember("Enabled", BindingFlags.GetProperty, null, task, null);
-                        if (enabled is bool && (bool)enabled) return true;
-                    }
-                }
-            }
-        } catch {
-        } finally {
-            if (task != null && Marshal.IsComObject(task)) Marshal.ReleaseComObject(task);
-            if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
-            if (service != null && Marshal.IsComObject(service)) Marshal.ReleaseComObject(service);
+        string dir = ReadRegisteredInstallPath();
+        if (string.IsNullOrEmpty(dir)) {
+            dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "LiteWallpaper");
         }
+        string runtimeExe = Path.Combine(dir, "LiteWallpaper.Runtime.exe");
+        if (!File.Exists(runtimeExe)) return false;
         try {
-            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")) {
-                if (key != null && (key.GetValue("Lite Wallpaper") != null || key.GetValue("LiteWallpaper") != null || key.GetValue("QuietWall") != null)) return true;
-            }
+            string stdout;
+            string stderr;
+            int code = RunRuntimeStartupCommand(runtimeExe, "--query-startup", out stdout, out stderr);
+            string compact = !string.IsNullOrEmpty(stdout) ? stdout.Replace(" ", "") : "";
+            if (compact.IndexOf("\"enabled\":true", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (compact.IndexOf("\"enabled\":false", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            string combined = ((stdout ?? "") + "\n" + (stderr ?? "")).Replace(" ", "");
+            if (code != 0 && combined.IndexOf("unknowncommand", StringComparison.OrdinalIgnoreCase) >= 0) return true;
         } catch { }
         return false;
     }

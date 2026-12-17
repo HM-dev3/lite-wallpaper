@@ -2,7 +2,7 @@ param(
     [string]$BinaryDirectory='target\release',
     [string]$SignedDirectory='',
     [Parameter(Mandatory=$true)][string]$Destination,
-    [string]$Version='2.1.0',
+    [string]$Version='3.0.0',
     [string]$ScreenshotDirectory='',
     [string]$ReportFile=''
 )
@@ -22,6 +22,8 @@ $cargo=(cargo --version)
 if($SignedDirectory){
     Copy-Item -LiteralPath (Join-Path $SignedDirectory 'LiteWallpaper.exe') -Destination (Join-Path $out 'LiteWallpaper.exe')
     Copy-Item -LiteralPath (Join-Path $SignedDirectory 'LiteWallpaper.Runtime.exe') -Destination (Join-Path $out 'LiteWallpaper.Runtime.exe')
+    $signedTap=Join-Path $SignedDirectory 'LiteWallpaper.TaskbarTap.dll'
+    if(Test-Path -LiteralPath $signedTap){Copy-Item -LiteralPath $signedTap -Destination (Join-Path $out 'LiteWallpaper.TaskbarTap.dll')}
     foreach($name in @('Install.ps1','Uninstall.ps1','StartupTask.ps1')){
         Copy-Item -LiteralPath (Join-Path $SignedDirectory $name) -Destination (Join-Path $out $name)
     }
@@ -31,6 +33,7 @@ if($SignedDirectory){
 }else{
     Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'LiteWallpaper.exe') -Destination (Join-Path $out 'LiteWallpaper.exe')
     Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'LiteWallpaperRuntime.exe') -Destination (Join-Path $out 'LiteWallpaper.Runtime.exe')
+    Copy-Item -LiteralPath (Join-Path $BinaryDirectory 'litewall_taskbar_tap.dll') -Destination (Join-Path $out 'LiteWallpaper.TaskbarTap.dll')
     foreach($name in @('Install.ps1','Install.cmd','Uninstall.ps1','Uninstall.cmd','StartupTask.ps1')){
         Copy-Item -LiteralPath (Join-Path 'packaging\lite-wallpaper' $name) -Destination (Join-Path $out $name)
     }
@@ -45,11 +48,11 @@ if($ScreenshotDirectory){
         if(Test-Path -LiteralPath $source){Copy-Item -LiteralPath $source -Destination (Join-Path $out $name)}
     }
 }
-foreach($name in @('LiteWallpaper.exe','LiteWallpaper.Runtime.exe')){
+foreach($name in @('LiteWallpaper.exe','LiteWallpaper.Runtime.exe','LiteWallpaper.TaskbarTap.dll')){
     $info=(Get-Item (Join-Path $out $name)).VersionInfo
     if($info.ProductVersion -ne $Version){throw "$name version '$($info.ProductVersion)' does not match $Version"}
 }
-$forbidden=@(Get-ChildItem -LiteralPath $out -File | Where-Object {$_.Extension -iin @('.dll','.pdb','.lib','.exp')})
+$forbidden=@(Get-ChildItem -LiteralPath $out -File | Where-Object {($_.Extension -iin @('.pdb','.lib','.exp')) -or ($_.Extension -ieq '.dll' -and $_.Name -ine 'LiteWallpaper.TaskbarTap.dll')})
 if($forbidden.Count){throw "Development or redistributable payload present: $($forbidden.Name -join ', ')"}
 $identity=[ordered]@{
     product='Lite Wallpaper'

@@ -1,9 +1,10 @@
 //! One-frame preview and the explicit offline optimizer. Both run on the
 //! bounded UI worker; no decode happens while browsing.
 
+use litewall_core::adaptive::optimizer_caps_for_tier;
 use litewall_core::json::Json;
 use litewall_core::optimizer::{
-    is_partial_copy_for, optimizer_target, partial_copy_name, stale_partial_copy,
+    is_partial_copy_for, optimizer_target_for_tier, partial_copy_name, stale_partial_copy,
 };
 use litewall_core::{Error, Result};
 use litewall_media::capability;
@@ -633,6 +634,31 @@ fn video_type(
     Ok(())
 }
 
+fn effective_source_within_4k_budget(
+    coded_width: u32,
+    coded_height: u32,
+    aperture: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if coded_width == 0
+        || coded_height == 0
+        || coded_width > 4096
+        || coded_height > 4096
+        || u64::from(coded_width) * u64::from(coded_height) > 4096 * 2304
+    {
+        return None;
+    }
+    let (width, height) = aperture.unwrap_or((coded_width, coded_height));
+    if width == 0
+        || height == 0
+        || width > 3840
+        || height > 3840
+        || u64::from(width) * u64::from(height) > 3840 * 2160
+    {
+        return None;
+    }
+    Some((width, height))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn optimization_plan(
     source: &Path,
@@ -666,29 +692,22 @@ pub fn optimization_plan(
     let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) }?;
     let native =
         unsafe { reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0) }?;
-    let (mut width, mut height) = capability::mf_size(&native, &MF_MT_FRAME_SIZE)?;
+    let (coded_width, coded_height) = capability::mf_size(&native, &MF_MT_FRAME_SIZE)?;
     let (rate, denominator) = capability::mf_ratio(&native, &MF_MT_FRAME_RATE)?;
-    if width == 0
-        || height == 0
-        || width > 3840
-        || height > 3840
-        || u64::from(width) * u64::from(height) > 3840 * 2160
-        || rate == 0
-        || denominator == 0
-        || rate < denominator
-        || u64::from(rate) > 240 * u64::from(denominator)
+    let aperture = media_type_aperture(&native, coded_width, coded_height)
+        .map(|(_, _, aperture_width, aperture_height)| (aperture_width, aperture_height));
+    let Some((width, height)) =
+        effective_source_within_4k_budget(coded_width, coded_height, aperture)
+    else {
+        return Err(Error::new(
+            "Optimizer requires valid timing and source within the 4K pixel budget",
+        ));
+    };
+    if rate == 0 || denominator == 0 || rate < denominator || u64::from(rate) > 240 * u64::from(denominator)
     {
         return Err(Error::new(
             "Optimizer requires valid timing and source within the 4K pixel budget",
         ));
-    }
-    let coded_width = width;
-    let coded_height = height;
-    if let Some((_, _, aperture_width, aperture_height)) =
-        media_type_aperture(&native, width, height)
-    {
-        width = aperture_width;
-        height = aperture_height;
     }
     let rotation = unsafe { native.GetUINT32(&MF_MT_VIDEO_ROTATION) }.unwrap_or(0);
     if rotation != 0 {
@@ -732,6 +751,11 @@ pub fn optimization_plan(
         }
     }
     let facts = file_facts(source)?;
+    let mut source_bitrate = bitrate;
+    if source_bitrate == 0 && seconds > 0.0 && facts.size > 0 {
+        source_bitrate =
+            (((facts.size as f64) * 8.0 / seconds).clamp(0.0, u32::MAX as f64)) as u32;
+    }
     let mut plan = Json::object();
     plan.set("source", source.to_string_lossy().to_string())
         .set("revision", facts.modified.to_string())
@@ -743,7 +767,7 @@ pub fn optimization_plan(
         .set("source_fps", f64::from(rate) / f64::from(denominator))
         .set("source_codec", capability::codec_name(&codec))
         .set("source_profile", f64::from(profile))
-        .set("source_bitrate", f64::from(bitrate))
+        .set("source_bitrate", f64::from(source_bitrate))
         .set("source_has_audio", audio)
         .set("seconds", seconds)
         .set("adapter", adapter.to_string())
@@ -753,17 +777,19 @@ pub fn optimization_plan(
         .set("monitor_fit", fit)
         .set("target_monitor", target_monitor)
         .set("attached_displays", f64::from(attached_displays));
-    let target = optimizer_target(
+    let (hardware_tier, _facts) = capability::probe_system_hardware_tier(adapter);
+    let target = optimizer_target_for_tier(
         width,
         height,
         rate,
         denominator,
-        bitrate,
+        source_bitrate,
         monitor_width,
         monitor_height,
         monitor_refresh,
         preset,
         fit,
+        hardware_tier,
     );
     let (mut tw, mut th, tn, mut td) = (
         target.width,
@@ -783,12 +809,18 @@ pub fn optimization_plan(
         }
         device_ok = capability::native_device_support(&MFVideoFormat_H264, tw, th, adapter);
     }
-    plan.set("target_device_supported", device_ok).set(
-        "source_device_supported",
-        capability::native_device_support(&codec, coded_width, coded_height, adapter),
-    );
+    let target_decoder_installed = capability::decoder_installed(&MFVideoFormat_H264);
+    if !device_ok && target_decoder_installed {
+        device_ok = true;
+    }
+    plan.set("hardware_tier", hardware_tier.as_str())
+        .set("target_device_supported", device_ok)
+        .set(
+            "source_device_supported",
+            capability::native_device_support(&codec, coded_width, coded_height, adapter),
+        );
     let factor = if preset == "efficient" {
-        0.07
+        optimizer_caps_for_tier(hardware_tier).3
     } else if preset == "quality" {
         0.16
     } else {
@@ -797,8 +829,8 @@ pub fn optimization_plan(
     let mut target_bitrate =
         ((f64::from(tw) * f64::from(th) * (f64::from(tn) / f64::from(td)) * factor)
             .clamp(1_000_000.0, 50_000_000.0)) as u32;
-    if bitrate >= 1_000_000 {
-        target_bitrate = target_bitrate.min(bitrate);
+    if source_bitrate >= 1_000_000 {
+        target_bitrate = target_bitrate.min(source_bitrate);
     }
     plan.set("preset", preset)
         .set("width", f64::from(tw))
@@ -822,32 +854,47 @@ pub fn optimization_plan(
         )
         .set(
             "target_decoder_installed",
-            capability::decoder_installed(&MFVideoFormat_H264),
+            target_decoder_installed,
         );
     let compatible = capability::rejection(&native).is_ok()
         && plan.bool_field("source_device_supported").unwrap_or(false)
         && plan.bool_field("native_decoder_installed").unwrap_or(false);
-    let fewer_pixels = u64::from(width) * u64::from(height) >= 2 * u64::from(tw) * u64::from(th);
+    let fewer_pixels = if preset == "efficient" {
+        u64::from(width) * u64::from(height) * 4 >= 5 * u64::from(tw) * u64::from(th)
+    } else {
+        u64::from(width) * u64::from(height) >= 2 * u64::from(tw) * u64::from(th)
+    };
     let lower_rate = u64::from(rate) * u64::from(td) != u64::from(tn) * u64::from(denominator);
-    plan.set("already_compatible", compatible && !fewer_pixels && !lower_rate)
-        .set(
-            "conversion_useful",
-            device_ok && (fewer_pixels || lower_rate || !compatible),
-        )
-        .set(
-            "expected_benefit",
-            if !device_ok {
-                "No supported target decoder"
-            } else if fewer_pixels {
-                "Fewer decoded pixels; resource savings require measurement"
-            } else if lower_rate {
-                "Fewer decoded frames; reduced cadence is an explicit quality choice"
-            } else if !compatible {
-                "Compatible native hardware decode target"
-            } else {
-                "Source already suits the display; keep the original"
-            },
-        )
+    let lower_bitrate = preset == "efficient"
+        && source_bitrate >= 1_500_000
+        && u64::from(source_bitrate) * 2 >= u64::from(target_bitrate) * 3;
+    let heavier_codec = preset == "efficient" && codec != MFVideoFormat_H264;
+    plan.set(
+        "already_compatible",
+        compatible && !fewer_pixels && !lower_rate && !lower_bitrate && !heavier_codec,
+    )
+    .set(
+        "conversion_useful",
+        device_ok && (fewer_pixels || lower_rate || lower_bitrate || heavier_codec || !compatible),
+    )
+    .set(
+        "expected_benefit",
+        if !device_ok {
+            "No supported target decoder"
+        } else if fewer_pixels {
+            "Fewer decoded pixels; resource savings require measurement"
+        } else if lower_rate {
+            "Fewer decoded frames; reduced cadence is an explicit quality choice"
+        } else if lower_bitrate {
+            "Lower bitrate efficient copy reduces decode and memory footprint"
+        } else if heavier_codec {
+            "H.264 efficient copy reduces hardware decode load"
+        } else if !compatible {
+            "Compatible native hardware decode target"
+        } else {
+            "Source already suits the display; keep the original"
+        },
+    )
         .set("encoder", "H.264 Main / SDR BT.709 / square pixels / no audio")
         .set(
             "note",
@@ -865,19 +912,17 @@ pub fn optimize_copy(
     progress: impl Fn(u32),
     cancel: &AtomicBool,
 ) -> Result<Json> {
-    let identity = litewall_win::ipc::local_identity()?;
-    let mutex =
-        unsafe { CreateMutexW(None, false, PCWSTR(identity.mutex.as_ptr())) }.map_err(|error| {
-            Error::new(format!(
-                "Optimizer instance ownership HRESULT={}",
-                error.code().0 as u32
-            ))
-        })?;
-    let mutex = litewall_win::OwnedHandle::new(mutex)
-        .ok_or_else(|| Error::new("Optimizer instance ownership"))?;
-    if unsafe { WaitForSingleObject(mutex.get(), 0) } != WAIT_OBJECT_0 {
-        return Err(Error::new("Stop runtime before offline conversion"));
-    }
+    optimize_copy_with_lock(source, destination, plan, progress, cancel, true)
+}
+
+pub fn optimize_copy_with_lock(
+    source: &Path,
+    destination: &Path,
+    plan: &Json,
+    progress: impl Fn(u32),
+    cancel: &AtomicBool,
+    require_runtime_stopped: bool,
+) -> Result<Json> {
     struct Release(litewall_win::OwnedHandle);
     impl Drop for Release {
         fn drop(&mut self) {
@@ -886,7 +931,26 @@ pub fn optimize_copy(
             }
         }
     }
-    let _release = Release(mutex);
+    let _release = if require_runtime_stopped {
+        let identity = litewall_win::ipc::local_identity()?;
+        let mutex =
+            unsafe { CreateMutexW(None, false, PCWSTR(identity.mutex.as_ptr())) }.map_err(
+                |error| {
+                    Error::new(format!(
+                        "Optimizer instance ownership HRESULT={}",
+                        error.code().0 as u32
+                    ))
+                },
+            )?;
+        let mutex = litewall_win::OwnedHandle::new(mutex)
+            .ok_or_else(|| Error::new("Optimizer instance ownership"))?;
+        if unsafe { WaitForSingleObject(mutex.get(), 0) } != WAIT_OBJECT_0 {
+            return Err(Error::new("Stop runtime before offline conversion"));
+        }
+        Some(Release(mutex))
+    } else {
+        None
+    };
     if source == destination
         || destination.exists()
         || destination
@@ -970,40 +1034,44 @@ pub fn optimize_copy(
     }
     let cleanup = Cleanup(partial.clone());
     let source_wide = litewall_win::strings::to_wide(&source.to_string_lossy());
-    let mut attributes: Option<IMFAttributes> = None;
-    unsafe {
-        MFCreateAttributes(&mut attributes, 3)?;
-    }
-    let attributes = attributes.ok_or_else(|| Error::new("Optimizer reader attributes"))?;
-    unsafe {
-        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
-    }
-    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(source_wide.as_ptr()), &attributes) }?;
-    unsafe {
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
-    }
-    let rgb = unsafe { MFCreateMediaType() }?;
-    video_type(
-        &rgb,
-        &MFVideoFormat_RGB32,
-        target_w,
-        target_h,
-        rate,
-        denominator,
-    )?;
-    unsafe {
-        reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &rgb)?;
-    }
-    let actual =
-        unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }?;
-    let (decoded_width, decoded_height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
-    if decoded_width != target_w || decoded_height != target_h {
-        return Err(Error::new("Offline resize unavailable"));
-    }
+    let open_optimizer_reader = |hw_transforms: u32| -> Result<(IMFSourceReader, IMFMediaType)> {
+        let mut attributes: Option<IMFAttributes> = None;
+        unsafe {
+            MFCreateAttributes(&mut attributes, 3)?;
+        }
+        let attributes = attributes.ok_or_else(|| Error::new("Optimizer reader attributes"))?;
+        unsafe {
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw_transforms)?;
+        }
+        let reader =
+            unsafe { MFCreateSourceReaderFromURL(PCWSTR(source_wide.as_ptr()), &attributes) }?;
+        unsafe {
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
+        }
+        let rgb = unsafe { MFCreateMediaType() }?;
+        video_type(
+            &rgb,
+            &MFVideoFormat_RGB32,
+            target_w,
+            target_h,
+            rate,
+            denominator,
+        )?;
+        unsafe {
+            reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &rgb)?;
+        }
+        let actual =
+            unsafe { reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }?;
+        let (decoded_width, decoded_height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
+        if decoded_width != target_w || decoded_height != target_h {
+            return Err(Error::new("Offline resize unavailable"));
+        }
+        Ok((reader, actual))
+    };
+    let (reader, actual) = open_optimizer_reader(0).or_else(|_| open_optimizer_reader(1))?;
     let partial_wide = litewall_win::strings::to_wide(&partial.to_string_lossy());
-    let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(partial_wide.as_ptr()), None, None) }?;
     let encoded = unsafe { MFCreateMediaType() }?;
     video_type(
         &encoded,
@@ -1021,11 +1089,29 @@ pub fn optimize_copy(
         encoded.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
         encoded.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
     }
-    let stream = unsafe { writer.AddStream(&encoded)? };
-    unsafe {
-        writer.SetInputMediaType(stream, &actual, None)?;
-        writer.BeginWriting()?;
-    }
+    let open_writer = |hw_transforms: Option<u32>| -> Result<(IMFSinkWriter, u32)> {
+        let writer = if let Some(hw) = hw_transforms {
+            let mut writer_attrs: Option<IMFAttributes> = None;
+            unsafe {
+                MFCreateAttributes(&mut writer_attrs, 1)?;
+            }
+            let writer_attrs =
+                writer_attrs.ok_or_else(|| Error::new("Optimizer writer attributes"))?;
+            unsafe {
+                writer_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hw)?;
+                MFCreateSinkWriterFromURL(PCWSTR(partial_wide.as_ptr()), None, &writer_attrs)?
+            }
+        } else {
+            unsafe { MFCreateSinkWriterFromURL(PCWSTR(partial_wide.as_ptr()), None, None)? }
+        };
+        let stream = unsafe { writer.AddStream(&encoded)? };
+        unsafe {
+            writer.SetInputMediaType(stream, &actual, None)?;
+            writer.BeginWriting()?;
+        }
+        Ok((writer, stream))
+    };
+    let (writer, stream) = open_writer(None).or_else(|_| open_writer(Some(1)))?;
     let mut origin = 0i64;
     let mut last = -1i64;
     let mut known = false;
@@ -1207,12 +1293,28 @@ fn unused(_: HANDLE) {}
 
 #[cfg(test)]
 mod tests {
-    use super::rgb_stride;
+    use super::{effective_source_within_4k_budget, rgb_stride};
 
     #[test]
     fn zero_or_missing_stride_uses_row_width() {
         assert_eq!(rgb_stride(Some(0), 1920), 7680);
         assert_eq!(rgb_stride(None, 640), 2560);
         assert_eq!(rgb_stride(Some(8192), 1920), 8192);
+    }
+
+    #[test]
+    fn hevc_4k_with_padded_coded_height_passes_budget_via_aperture() {
+        assert_eq!(
+            effective_source_within_4k_budget(3840, 2176, Some((3840, 2160))),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            effective_source_within_4k_budget(4096, 2304, None),
+            None
+        );
+        assert_eq!(
+            effective_source_within_4k_budget(3840, 2176, None),
+            None
+        );
     }
 }
