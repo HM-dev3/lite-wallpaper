@@ -356,12 +356,8 @@ fn same_user(name: &str, expected: &str) -> bool {
             return true;
         }
     }
-    if is_current_user_name(name)
+    is_current_user_name(name)
         && crate::ipc::task_user_sid().is_ok_and(|sid| eq_ignore_case(&sid, expected))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_our_runtime_filename(name: &str) -> bool {

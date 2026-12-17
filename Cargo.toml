@@ -14,8 +14,6 @@ members = [
 version = "3.0.0"
 edition = "2021"
 rust-version = "1.85"
-license = ""
-authors = ["Hasib (@HM-dev3)"]
 
 [workspace.dependencies]
 litewall-core = { path = "crates/litewall-core" }
