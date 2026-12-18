@@ -36,12 +36,15 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps,
-    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -49,12 +52,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetTopWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, LoadCursorW,
     RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, UpdateLayeredWindow,
-    CS_DBLCLKS, GWLP_USERDATA, IDC_ARROW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE,
-    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
-    WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT, IDC_ARROW, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+    LWA_ALPHA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Matrix3x2;
 
@@ -867,6 +873,61 @@ pub fn render_radial_preview_png(
     )
 }
 
+pub fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.right > a.left
+        && a.bottom > a.top
+        && b.right > b.left
+        && b.bottom > b.top
+        && a.left < b.right
+        && b.left < a.right
+        && a.top < b.bottom
+        && b.top < a.bottom
+}
+
+fn trigger_should_hide(
+    hide_in_fullscreen: bool,
+    hide_on_overlap: bool,
+    fullscreen: bool,
+    overlapped: bool,
+) -> bool {
+    (hide_in_fullscreen && fullscreen) || (hide_on_overlap && overlapped)
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return String::new();
+    }
+    crate::strings::to_utf8_lossy(&buf[..len as usize])
+}
+
+fn is_excluded_radial_visibility_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "SHELLDLL_DefView"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "ForegroundStaging"
+            | "ApplicationManager_DesktopShellWindow"
+            | "MultitaskingViewFrame"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "ImmersiveLauncher"
+            | "EdgeUiInputTopWndClass"
+            | "DummyDWMListenerWindow"
+            | "Windows.UI.Input.InputSite.WindowClass"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "Shell_InputSwitchDismissOverlay"
+            | "Shell_LightDismissOverlay"
+            | "#32768"
+            | "tooltips_class32"
+    )
+}
+
 pub struct RadialOverlay {
     owner_hwnd: HWND,
     wheel_hwnd: HWND,
@@ -874,6 +935,9 @@ pub struct RadialOverlay {
     wheel_queue: Arc<Mutex<VecDeque<WheelInput>>>,
     trigger_queue: Arc<Mutex<VecDeque<TriggerInput>>>,
     trigger_hovered: bool,
+    trigger_suppressed: bool,
+    trigger_suppressed_fullscreen: bool,
+    trigger_suppressed_overlap: bool,
     trigger_rect: RECT,
     trigger_scale: f32,
     trigger_dib: Option<LayeredDib>,
@@ -901,6 +965,9 @@ impl RadialOverlay {
             wheel_queue: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
             trigger_queue: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
             trigger_hovered: false,
+            trigger_suppressed: false,
+            trigger_suppressed_fullscreen: false,
+            trigger_suppressed_overlap: false,
             trigger_rect: RECT::default(),
             trigger_scale: 1.0,
             trigger_dib: None,
@@ -936,6 +1003,9 @@ impl RadialOverlay {
             self.canvas.release_surface_caches();
         }
         if !settings.enabled {
+            self.trigger_suppressed = false;
+            self.trigger_suppressed_fullscreen = false;
+            self.trigger_suppressed_overlap = false;
             self.hide_wheel();
             self.hide_trigger();
             return;
@@ -945,7 +1015,19 @@ impl RadialOverlay {
                 self.show_or_update_trigger();
             }
         } else {
+            self.trigger_suppressed = false;
+            self.trigger_suppressed_overlap = false;
             self.hide_trigger();
+        }
+    }
+
+    pub fn is_suppressed_by_fullscreen(&self) -> bool {
+        self.trigger_suppressed_fullscreen
+    }
+
+    pub fn refresh_trigger_geometry(&mut self) {
+        if self.settings.enabled && self.settings.floating_button {
+            self.show_or_update_trigger();
         }
     }
 
@@ -959,6 +1041,252 @@ impl RadialOverlay {
         } else {
             self.open_at_cursor();
         }
+    }
+
+    pub fn toggle_at_cursor_checked(&mut self, own_pid: u32, exclusive_fs: bool) {
+        if self.is_open() {
+            self.begin_close();
+            return;
+        }
+        if self.settings.hide_in_fullscreen {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                pt = POINT { x: 200, y: 200 };
+            }
+            let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+            let (is_fs, _) = self.inspect_window_obstruction(mon, own_pid, exclusive_fs, true, false);
+            if is_fs {
+                return;
+            }
+        }
+        self.open_at_cursor();
+    }
+
+    pub fn sync_visibility(&mut self, own_pid: u32, exclusive_fs: bool) {
+        if !self.settings.enabled {
+            return;
+        }
+        let trigger_pt = if self.trigger_rect.right > self.trigger_rect.left
+            && self.trigger_rect.bottom > self.trigger_rect.top
+        {
+            POINT {
+                x: (self.trigger_rect.left + self.trigger_rect.right) / 2,
+                y: (self.trigger_rect.top + self.trigger_rect.bottom) / 2,
+            }
+        } else {
+            POINT { x: 200, y: 200 }
+        };
+        let trigger_mon = unsafe { MonitorFromPoint(trigger_pt, MONITOR_DEFAULTTONEAREST) };
+        let need_fs = self.settings.hide_in_fullscreen;
+        let need_overlap = self.settings.hide_on_overlap
+            && self.settings.floating_button
+            && self.trigger_rect.right > self.trigger_rect.left
+            && self.trigger_rect.bottom > self.trigger_rect.top;
+        let (is_fs, overlapped) = self.inspect_window_obstruction(
+            trigger_mon,
+            own_pid,
+            exclusive_fs,
+            need_fs,
+            need_overlap,
+        );
+
+        let wheel_fs = if need_fs {
+            if let Some(sim) = &self.sim {
+                let wheel_pt = POINT {
+                    x: sim.open_x + sim.size_px / 2,
+                    y: sim.open_y + sim.size_px / 2,
+                };
+                let wheel_mon = unsafe { MonitorFromPoint(wheel_pt, MONITOR_DEFAULTTONEAREST) };
+                if wheel_mon == trigger_mon {
+                    is_fs
+                } else {
+                    self.inspect_window_obstruction(wheel_mon, own_pid, exclusive_fs, true, false).0
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        self.trigger_suppressed_fullscreen = self.settings.hide_in_fullscreen && is_fs;
+        self.trigger_suppressed_overlap = self.settings.hide_on_overlap && overlapped;
+
+        if wheel_fs && self.is_open() {
+            self.hide_wheel();
+        }
+
+        if !self.settings.floating_button {
+            self.trigger_suppressed = false;
+            return;
+        }
+
+        let should_hide = trigger_should_hide(
+            self.settings.hide_in_fullscreen,
+            self.settings.hide_on_overlap,
+            is_fs,
+            overlapped,
+        );
+        if should_hide {
+            let visible = !self.trigger_hwnd.0.is_null()
+                && unsafe { IsWindowVisible(self.trigger_hwnd) }.as_bool();
+            if !self.trigger_suppressed || visible {
+                self.trigger_suppressed = true;
+                self.trigger_hovered = false;
+                if !self.trigger_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = ShowWindow(self.trigger_hwnd, SW_HIDE);
+                    }
+                }
+                self.trigger_dib = None;
+            }
+        } else {
+            let visible = !self.trigger_hwnd.0.is_null()
+                && unsafe { IsWindowVisible(self.trigger_hwnd) }.as_bool();
+            if self.trigger_suppressed || !visible {
+                self.trigger_suppressed = false;
+                self.show_or_update_trigger();
+            }
+        }
+    }
+
+    fn inspect_window_obstruction(
+        &self,
+        target_mon: HMONITOR,
+        own_pid: u32,
+        exclusive_fs: bool,
+        need_fs: bool,
+        need_overlap: bool,
+    ) -> (bool, bool) {
+        if !need_fs && !need_overlap {
+            return (false, false);
+        }
+        let mut is_fs = false;
+        let mut overlapped = false;
+        unsafe {
+            if need_fs {
+                let fg = GetForegroundWindow();
+                if exclusive_fs
+                    && (fg.0.is_null()
+                        || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == target_mon)
+                {
+                    is_fs = true;
+                }
+            }
+            if (!need_fs || is_fs) && !need_overlap {
+                return (is_fs, false);
+            }
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let have_mi = GetMonitorInfoW(target_mon, &mut mi).as_bool();
+            let work_differs = have_mi
+                && (mi.rcWork.left != mi.rcMonitor.left
+                    || mi.rcWork.top != mi.rcMonitor.top
+                    || mi.rcWork.right != mi.rcMonitor.right
+                    || mi.rcWork.bottom != mi.rcMonitor.bottom);
+
+            let mut cur = GetTopWindow(None).ok();
+            for _ in 0..256 {
+                let Some(hwnd) = cur.filter(|h| !h.0.is_null()) else {
+                    break;
+                };
+                cur = GetWindow(hwnd, GW_HWNDNEXT).ok();
+                if hwnd == self.trigger_hwnd
+                    || hwnd == self.wheel_hwnd
+                    || !IsWindowVisible(hwnd).as_bool()
+                    || IsIconic(hwnd).as_bool()
+                {
+                    continue;
+                }
+                let class = window_class_name(hwnd);
+                if class == "Progman"
+                    || (class == "WorkerW"
+                        && FindWindowExW(
+                            Some(hwnd),
+                            None,
+                            windows::core::w!("SHELLDLL_DefView"),
+                            None,
+                        )
+                        .is_ok())
+                {
+                    break;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0
+                    || pid == own_pid
+                    || crate::desktop::is_desktop_shell_overlay(hwnd)
+                    || is_excluded_radial_visibility_class(&class)
+                {
+                    continue;
+                }
+                let mut cloaked = 0u32;
+                if DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut u32 as *mut c_void,
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok()
+                    && cloaked != 0
+                {
+                    continue;
+                }
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex & WS_EX_TRANSPARENT.0) != 0
+                    || (ex & WS_EX_NOACTIVATE.0) != 0
+                    || ((ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0)
+                {
+                    continue;
+                }
+                if (ex & WS_EX_LAYERED.0) != 0 {
+                    let mut alpha = 255u8;
+                    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                    if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                        .is_ok()
+                        && (flags.0 & LWA_ALPHA.0) != 0
+                        && alpha == 0
+                    {
+                        continue;
+                    }
+                }
+                let mut rect = RECT::default();
+                let frame_ok = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut rect as *mut RECT as *mut c_void,
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok()
+                    && rect.right > rect.left
+                    && rect.bottom > rect.top;
+                if !frame_ok
+                    && (GetWindowRect(hwnd, &mut rect).is_err()
+                        || rect.right <= rect.left
+                        || rect.bottom <= rect.top)
+                {
+                    continue;
+                }
+                if need_fs && !is_fs && have_mi && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == target_mon {
+                    let covers_monitor = rect.left <= mi.rcMonitor.left + 2
+                        && rect.top <= mi.rcMonitor.top + 2
+                        && rect.right >= mi.rcMonitor.right - 2
+                        && rect.bottom >= mi.rcMonitor.bottom - 2;
+                    if covers_monitor && (work_differs || !IsZoomed(hwnd).as_bool()) {
+                        is_fs = true;
+                    }
+                }
+                if need_overlap && !overlapped && rects_overlap(rect, self.trigger_rect) {
+                    overlapped = true;
+                }
+                if (!need_fs || is_fs) && (!need_overlap || overlapped) {
+                    break;
+                }
+            }
+        }
+        (is_fs, overlapped)
     }
 
     pub fn open_at_cursor(&mut self) {
@@ -1089,7 +1417,11 @@ impl RadialOverlay {
                 TriggerInput::Click => trigger_clicked = true,
             }
         }
-        if hover_changed && self.settings.floating_button && !self.trigger_hwnd.0.is_null() {
+        if hover_changed
+            && self.settings.floating_button
+            && !self.trigger_suppressed
+            && !self.trigger_hwnd.0.is_null()
+        {
             self.render_trigger();
         }
         if trigger_clicked {
@@ -1511,9 +1843,18 @@ impl RadialOverlay {
         {
             self.trigger_dib = LayeredDib::new(px_sz, px_sz);
         }
-        self.render_trigger();
+        if !self.trigger_suppressed {
+            self.render_trigger();
+        }
         unsafe {
-            let _ = ShowWindow(self.trigger_hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(
+                self.trigger_hwnd,
+                if self.trigger_suppressed {
+                    SW_HIDE
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
         }
     }
 
@@ -1630,6 +1971,11 @@ impl RadialOverlay {
         obj.set("enabled", self.settings.enabled)
             .set("open", self.is_open())
             .set("floating_button", self.settings.floating_button)
+            .set("hide_on_overlap", self.settings.hide_on_overlap)
+            .set("hide_in_fullscreen", self.settings.hide_in_fullscreen)
+            .set("trigger_hidden", self.trigger_suppressed)
+            .set("hidden_fullscreen", self.trigger_suppressed_fullscreen)
+            .set("hidden_overlap", self.trigger_suppressed_overlap)
             .set("item_count", f64::from(self.settings.items.len() as u32))
             .set("launches", f64::from(self.launches as u32))
             .set("last_launched", self.last_launch_label.clone())
@@ -1766,5 +2112,45 @@ mod tests {
             render_radial_preview_png(&s, None, 0.0, &dir.join("radial-neutral.png")).unwrap();
             render_radial_preview_png(&s, Some(1), 0.72, &dir.join("radial-hovered.png")).unwrap();
         }
+    }
+
+    #[test]
+    fn rects_overlap_handles_intersection_touching_and_empty() {
+        let trigger = RECT {
+            left: 1870,
+            top: 500,
+            right: 1906,
+            bottom: 536,
+        };
+        let overlapping = RECT {
+            left: 100,
+            top: 100,
+            right: 1920,
+            bottom: 1040,
+        };
+        let adjacent = RECT {
+            left: 0,
+            top: 0,
+            right: 1870,
+            bottom: 1040,
+        };
+        let empty = RECT {
+            left: 1880,
+            top: 510,
+            right: 1880,
+            bottom: 520,
+        };
+        assert!(rects_overlap(trigger, overlapping));
+        assert!(!rects_overlap(trigger, adjacent));
+        assert!(!rects_overlap(trigger, empty));
+    }
+
+    #[test]
+    fn trigger_visibility_policy_respects_fullscreen_and_overlap_toggles() {
+        assert!(!trigger_should_hide(true, true, false, false));
+        assert!(trigger_should_hide(true, false, true, false));
+        assert!(!trigger_should_hide(false, true, true, false));
+        assert!(trigger_should_hide(false, true, false, true));
+        assert!(!trigger_should_hide(true, false, false, true));
     }
 }

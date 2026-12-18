@@ -1073,18 +1073,18 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
         let iw = card_w - 2.0 * pad;
         let rhalf = (iw - 10.0) / 2.0;
         sunlit_card_r(c, Rect::new(0.0, 0.0, card_w, 106.0), "Radial App Launcher", 14.0);
-        sunlit_card_r(c, Rect::new(0.0, 112.0, card_w, 188.0), "", 14.0);
+        sunlit_card_r(c, Rect::new(0.0, 112.0, card_w, 214.0), "", 14.0);
         eyebrow(c, "LAUNCH TRIGGER", Rect::new(pad, 118.0, iw, 12.0));
-        c.line(pad, 196.0, pad + iw, 196.0, LINE_SOFT, 1.0);
-        eyebrow(c, "ANIMATION", Rect::new(pad, 202.0, rhalf, 12.0));
+        c.line(pad, 223.0, pad + iw, 223.0, LINE_SOFT, 1.0);
+        eyebrow(c, "ANIMATION", Rect::new(pad, 228.0, rhalf, 12.0));
         eyebrow(
             c,
             "SHORTCUT (KEY / MOUSE)",
-            Rect::new(pad + rhalf + 10.0, 202.0, rhalf, 12.0),
+            Rect::new(pad + rhalf + 10.0, 228.0, rhalf, 12.0),
         );
-        sunlit_card_r(c, Rect::new(0.0, 306.0, card_w, 208.0), "", 14.0);
-        eyebrow(c, "LAUNCHER SHORTCUTS", Rect::new(pad, 310.0, iw, 10.0));
-        recessed_well(c, Rect::new(pad, 322.0, iw, 122.0), 10.0);
+        sunlit_card_r(c, Rect::new(0.0, 332.0, card_w, 182.0), "", 14.0);
+        eyebrow(c, "LAUNCHER SHORTCUTS", Rect::new(pad, 336.0, iw, 10.0));
+        recessed_well(c, Rect::new(pad, 348.0, iw, 96.0), 10.0);
     } else if right && v.page == PAGE_WIDGETS {
         let rpad = 18.0;
         let riw = card_w - 2.0 * rpad;

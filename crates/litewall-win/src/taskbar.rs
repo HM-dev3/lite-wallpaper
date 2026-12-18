@@ -260,7 +260,7 @@ unsafe fn window_taskbar_target(
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 || pid == own_pid {
+    if pid == 0 || pid == own_pid || crate::desktop::is_desktop_shell_overlay(hwnd) {
         return None;
     }
     let mut cloaked = 0u32;

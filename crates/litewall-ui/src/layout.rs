@@ -545,21 +545,23 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 28.0,
             );
         }
-        put(435, Pane::Right, rpad, 168.0, rhalf, 24.0);
-        put(436, Pane::Right, rpad + rhalf + 10.0, 168.0, rhalf, 24.0);
+        put(435, Pane::Right, rpad, 166.0, rhalf, 24.0);
+        put(436, Pane::Right, rpad + rhalf + 10.0, 166.0, rhalf, 24.0);
+        put(452, Pane::Right, rpad, 194.0, rhalf, 24.0);
+        put(453, Pane::Right, rpad + rhalf + 10.0, 194.0, rhalf, 24.0);
 
         // Animation speed & Hotkey selectors
-        put(437, Pane::Right, rpad, 218.0, rhalf, 28.0);
-        put(447, Pane::Right, rpad + rhalf + 10.0, 218.0, rhalf, 28.0);
+        put(437, Pane::Right, rpad, 243.0, rhalf, 28.0);
+        put(447, Pane::Right, rpad + rhalf + 10.0, 243.0, rhalf, 28.0);
 
         // Wheel Radius & Dwell Timeout sliders side by side
-        put(438, Pane::Right, rpad, 254.0, rhalf, 18.0);
-        put(439, Pane::Right, rpad, 274.0, rhalf, 24.0);
-        put(448, Pane::Right, rpad + rhalf + 10.0, 254.0, rhalf, 18.0);
-        put(449, Pane::Right, rpad + rhalf + 10.0, 274.0, rhalf, 24.0);
+        put(438, Pane::Right, rpad, 276.0, rhalf, 18.0);
+        put(439, Pane::Right, rpad, 296.0, rhalf, 24.0);
+        put(448, Pane::Right, rpad + rhalf + 10.0, 276.0, rhalf, 18.0);
+        put(449, Pane::Right, rpad + rhalf + 10.0, 296.0, rhalf, 24.0);
 
         // Wheel shortcuts listbox + 5 action buttons + reset
-        put(440, Pane::Right, rpad, 322.0, riw, 122.0);
+        put(440, Pane::Right, rpad, 348.0, riw, 96.0);
         let act_w = (riw - 24.0) / 5.0;
         for index in 0..5 {
             put(

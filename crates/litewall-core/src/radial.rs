@@ -524,6 +524,8 @@ pub struct RadialSettings {
     pub glass_opacity: u8,
     pub floating_button: bool,
     pub floating_edge: String,
+    pub hide_on_overlap: bool,
+    pub hide_in_fullscreen: bool,
     pub items: Vec<RadialItem>,
 }
 
@@ -540,6 +542,8 @@ impl Default for RadialSettings {
             glass_opacity: 88,
             floating_button: true,
             floating_edge: "right".into(),
+            hide_on_overlap: true,
+            hide_in_fullscreen: true,
             items: default_items(),
         }
     }
@@ -586,6 +590,8 @@ impl RadialSettings {
             .set("glass_opacity", f64::from(self.glass_opacity))
             .set("floating_button", self.floating_button)
             .set("floating_edge", self.floating_edge.clone())
+            .set("hide_on_overlap", self.hide_on_overlap)
+            .set("hide_in_fullscreen", self.hide_in_fullscreen)
             .set("items", items);
         value
     }
@@ -605,6 +611,8 @@ impl RadialSettings {
                 "glass_opacity",
                 "floating_button",
                 "floating_edge",
+                "hide_on_overlap",
+                "hide_in_fullscreen",
                 "items",
             ],
         )?;
@@ -642,6 +650,8 @@ impl RadialSettings {
         if !RADIAL_EDGES.contains(&out.floating_edge.as_str()) {
             return Err(Error::new("invalid radial floating_edge"));
         }
+        parse_bool(value, "hide_on_overlap", &mut out.hide_on_overlap)?;
+        parse_bool(value, "hide_in_fullscreen", &mut out.hide_in_fullscreen)?;
         if let Some(arr) = value.get("items") {
             let list = arr
                 .as_array()
@@ -808,8 +818,24 @@ mod tests {
                 ("settings", "Settings", "action:settings"),
             ]
         );
+        assert!(s.hide_on_overlap);
+        assert!(s.hide_in_fullscreen);
         let parsed = RadialSettings::parse(&s.json()).unwrap();
         assert_eq!(parsed, s);
+
+        let mut custom = s.clone();
+        custom.hide_on_overlap = false;
+        custom.hide_in_fullscreen = false;
+        let round_custom = RadialSettings::parse(&custom.json()).unwrap();
+        assert!(!round_custom.hide_on_overlap);
+        assert!(!round_custom.hide_in_fullscreen);
+
+        // Legacy configs missing newer visibility flags fall back to enabled.
+        let mut legacy = Json::object();
+        legacy.set("schema", 1).set("enabled", true);
+        let parsed_legacy = RadialSettings::parse(&legacy).unwrap();
+        assert!(parsed_legacy.hide_on_overlap);
+        assert!(parsed_legacy.hide_in_fullscreen);
 
         let bad_url = RadialItem::new("bad", "Local", "http://127.0.0.1/test", "", "url");
         assert!(RadialItem::parse(&bad_url.json()).is_err());

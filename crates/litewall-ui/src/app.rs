@@ -228,6 +228,8 @@ const LBL_RADIAL_DWELL: i32 = 448;
 const SLD_RADIAL_DWELL: i32 = 449;
 const BTN_RADIAL_RESET: i32 = 450;
 const LBL_RADIAL_TIP: i32 = 451;
+const CHK_RADIAL_HIDE_OVERLAP: i32 = 452;
+const CHK_RADIAL_HIDE_FULLSCREEN: i32 = 453;
 
 const BTN_DESKTOP_TAB_TB: i32 = 460;
 const BTN_DESKTOP_TAB_SM: i32 = 461;
@@ -1222,7 +1224,9 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Dwell", BTN_RADIAL_MODE_BASE + 1),
         (Kind::Button, "Click", BTN_RADIAL_MODE_BASE + 2),
         (Kind::Button, "[x] Outer flick launch", CHK_RADIAL_FLICK),
-        (Kind::Button, "[ ] Floating edge tab", CHK_RADIAL_FLOATING_BTN),
+        (Kind::Button, "[x] Floating edge tab", CHK_RADIAL_FLOATING_BTN),
+        (Kind::Button, "[x] Hide on overlap", CHK_RADIAL_HIDE_OVERLAP),
+        (Kind::Button, "[x] Hide in fullscreen", CHK_RADIAL_HIDE_FULLSCREEN),
         (Kind::Combo, "", CMB_RADIAL_ANIM),
         (Kind::Label, "Spread · 138 px", LBL_RADIAL_RADIUS),
         (Kind::Slider, "", SLD_RADIAL_RADIUS),
@@ -1620,6 +1624,8 @@ impl App {
             (BTN_RADIAL_OPEN, "Open Radial App Launcher now"),
             (CHK_RADIAL_FLICK, "Launch when cursor flicks past outer edge"),
             (CHK_RADIAL_FLOATING_BTN, "Show minimal floating desktop launcher tab"),
+            (CHK_RADIAL_HIDE_OVERLAP, "Hide floating launcher tab whenever an app window overlaps it"),
+            (CHK_RADIAL_HIDE_FULLSCREEN, "Hide floating tab and wheel when a fullscreen app or game is active"),
             (CMB_RADIAL_ANIM, "Launcher spring animation speed"),
             (BTN_RADIAL_TRIGGER, "Click to record any key or mouse shortcut"),
             (SLD_RADIAL_RADIUS, "Launcher icon spread in DIPs"),
@@ -3446,6 +3452,12 @@ impl App {
         }
         if let Some(widget) = self.control_mut(CHK_RADIAL_FLOATING_BTN) {
             widget.text = check_text(rw.floating_button, "Floating edge tab");
+        }
+        if let Some(widget) = self.control_mut(CHK_RADIAL_HIDE_OVERLAP) {
+            widget.text = check_text(rw.hide_on_overlap, "Hide on overlap");
+        }
+        if let Some(widget) = self.control_mut(CHK_RADIAL_HIDE_FULLSCREEN) {
+            widget.text = check_text(rw.hide_in_fullscreen, "Hide in fullscreen");
         }
         let anim_sel = match rw.anim_speed.as_str() {
             "instant" => 0,
@@ -6907,12 +6919,20 @@ impl App {
         }
         if matches!(
             id,
-            CHK_RADIAL_ENABLED | CHK_RADIAL_FLICK | CHK_RADIAL_FLOATING_BTN
+            CHK_RADIAL_ENABLED
+                | CHK_RADIAL_FLICK
+                | CHK_RADIAL_FLOATING_BTN
+                | CHK_RADIAL_HIDE_OVERLAP
+                | CHK_RADIAL_HIDE_FULLSCREEN
         ) {
             match id {
                 CHK_RADIAL_ENABLED => self.radial.enabled = !self.radial.enabled,
                 CHK_RADIAL_FLICK => self.radial.outer_flick_launch = !self.radial.outer_flick_launch,
                 CHK_RADIAL_FLOATING_BTN => self.radial.floating_button = !self.radial.floating_button,
+                CHK_RADIAL_HIDE_OVERLAP => self.radial.hide_on_overlap = !self.radial.hide_on_overlap,
+                CHK_RADIAL_HIDE_FULLSCREEN => {
+                    self.radial.hide_in_fullscreen = !self.radial.hide_in_fullscreen
+                }
                 _ => {}
             }
             self.save_radial();
@@ -10036,6 +10056,8 @@ mod wiring_tests {
             BTN_RADIAL_MODE_BASE + 2,
             CHK_RADIAL_FLICK,
             CHK_RADIAL_FLOATING_BTN,
+            CHK_RADIAL_HIDE_OVERLAP,
+            CHK_RADIAL_HIDE_FULLSCREEN,
             BTN_RADIAL_TRIGGER,
             BTN_RADIAL_ADD_APP,
             BTN_RADIAL_ADD_FOLDER,

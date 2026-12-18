@@ -42,8 +42,9 @@ use litewall_media::{
 };
 use litewall_win::coverage::{CoverageClassifier, CoverageSnapshot};
 use litewall_win::desktop::{
-    exclusive_d3d_fullscreen_active, foreground_process_name, inspect_topology, observe_foreground,
-    DesktopHost, Topology, CONTROLLER_CLASS, CONTROL_CLASS, HOST_DESTROYED_MESSAGE,
+    exclusive_d3d_fullscreen_active, foreground_process_name, inspect_topology,
+    is_desktop_shell_overlay, observe_foreground, DesktopHost, Topology, CONTROLLER_CLASS,
+    CONTROL_CLASS, HOST_DESTROYED_MESSAGE,
 };
 use litewall_win::error::{hr, require};
 use litewall_win::handles::OwnedHandle;
@@ -90,15 +91,16 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    RegisterClassExW,
-    RegisterWindowMessageW, ShowWindow, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE,
-    QS_ALLINPUT, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, ShowWindow, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE,
+    GWL_EXSTYLE, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PBT_POWERSETTINGCHANGE, QS_ALLINPUT, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_COMMAND, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const VISIBILITY_MESSAGE: u32 = WM_APP + 7;
@@ -289,6 +291,9 @@ pub struct Controller {
     start_menu: StartMenuController,
     radial_settings: RadialSettings,
     radial: RadialOverlay,
+    radial_vis_dirty: bool,
+    radial_vis_dirty_at: Option<Instant>,
+    radial_last_vis_eval: Option<Instant>,
     taskbar_dirty: bool,
     taskbar_dirty_at: Option<Instant>,
     taskbar_last_eval: Option<Instant>,
@@ -430,6 +435,9 @@ impl Controller {
             start_menu: StartMenuController::new(),
             radial_settings: RadialSettings::default(),
             radial: RadialOverlay::new(),
+            radial_vis_dirty: false,
+            radial_vis_dirty_at: None,
+            radial_last_vis_eval: None,
             taskbar_dirty: false,
             taskbar_dirty_at: None,
             taskbar_last_eval: None,
@@ -611,6 +619,7 @@ impl Controller {
             }
         }
         let _ = self.radial.init(self.window, &self.radial_settings);
+        self.sync_radial_visibility();
         if self.taskbar_settings.enabled {
             self.taskbar.apply(&self.taskbar_settings);
             self.taskbar_last_eval = Some(Instant::now());
@@ -845,7 +854,7 @@ impl Controller {
 
     fn foreground_is_desktop(&self) -> bool {
         let fg = unsafe { GetForegroundWindow() };
-        if fg.0.is_null() {
+        if fg.0.is_null() || is_desktop_shell_overlay(fg) {
             return true;
         }
         let mut class = [0u16; 64];
@@ -936,6 +945,18 @@ impl Controller {
             self.notify_ui();
             self.persist_status_throttled();
         }
+    }
+
+    fn sync_radial_visibility(&mut self) {
+        self.radial_vis_dirty = false;
+        self.radial_vis_dirty_at = None;
+        if self.shutdown || !self.radial_settings.enabled {
+            return;
+        }
+        let own_pid = unsafe { GetCurrentProcessId() };
+        self.radial
+            .sync_visibility(own_pid, exclusive_d3d_fullscreen_active());
+        self.radial_last_vis_eval = Some(Instant::now());
     }
 
     fn sync_hotkeys(&mut self) {
@@ -1054,7 +1075,11 @@ impl Controller {
             HotkeyAction::MuteToggle => self.tray_action(TrayAction::MuteToggle as u32),
             HotkeyAction::NextWallpaper => self.tray_action(TrayAction::Next as u32),
             HotkeyAction::PrevWallpaper => self.tray_action(TrayAction::Previous as u32),
-            HotkeyAction::RadialMenu => self.radial.toggle_at_cursor(),
+            HotkeyAction::RadialMenu => {
+                let own_pid = unsafe { GetCurrentProcessId() };
+                self.radial
+                    .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
+            }
         }
     }
 
@@ -1356,7 +1381,13 @@ impl Controller {
         unsafe {
             GetWindowThreadProcessId(foreground, Some(&mut pid));
         }
-        if pid == unsafe { GetCurrentProcessId() } {
+        if pid == unsafe { GetCurrentProcessId() } || is_desktop_shell_overlay(foreground) {
+            return false;
+        }
+        let ex = unsafe { GetWindowLongPtrW(foreground, GWL_EXSTYLE) };
+        if (ex & WS_EX_TRANSPARENT.0 as isize) != 0
+            || ((ex & WS_EX_TOOLWINDOW.0 as isize) != 0 && (ex & WS_EX_APPWINDOW.0 as isize) == 0)
+        {
             return false;
         }
         let mut class = [0u16; 128];
@@ -1517,7 +1548,12 @@ impl Controller {
             if let Some(media) = &self.media {
                 media.set_fullscreen_active(any_fullscreen);
             }
+            if self.radial_settings.enabled {
+                self.radial_vis_dirty = true;
+            }
             changed = true;
+        } else if exclusive_fs && self.radial_settings.enabled && self.radial_settings.hide_in_fullscreen {
+            self.radial_vis_dirty = true;
         }
         if let Some(media) = &self.media {
             if unblock_occlusion {
@@ -3870,6 +3906,7 @@ impl Controller {
                 let _ = fileio::write_json(&self.directory.join("radial-wheel.json"), &next.json());
                 self.radial_settings = next;
                 self.radial.apply_settings(&self.radial_settings);
+                self.sync_radial_visibility();
                 self.sync_hotkeys();
                 self.attach_tray();
                 if self.state == "starting" {
@@ -3897,7 +3934,9 @@ impl Controller {
                 if self.state == "starting" {
                     self.state = "desktop-tools".into();
                 }
-                self.radial.toggle_at_cursor();
+                let own_pid = unsafe { GetCurrentProcessId() };
+                self.radial
+                    .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
                 Ok(self.snapshot(false))
             }
             "radial-capture" => {
@@ -4658,6 +4697,13 @@ impl Controller {
             if self.start_menu_dirty {
                 self.sync_start_menu();
             }
+            if self.radial_vis_dirty
+                || self
+                    .radial_vis_dirty_at
+                    .is_some_and(|at| Instant::now() >= at)
+            {
+                self.sync_radial_visibility();
+            }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
             let effective_hud = self.effective_hud_settings();
             let hud_due = self
@@ -4782,6 +4828,23 @@ impl Controller {
             }
             if let Some(vis_at) = self.visibility_dirty_at {
                 deadline = Some(deadline.map_or(vis_at, |value| value.min(vis_at)));
+            }
+            if let Some(rad_at) = self.radial_vis_dirty_at {
+                deadline = Some(deadline.map_or(rad_at, |value| value.min(rad_at)));
+            }
+            if self.radial_settings.enabled && self.radial.is_suppressed_by_fullscreen() {
+                let fs_poll = self
+                    .radial_last_vis_eval
+                    .unwrap_or_else(Instant::now)
+                    + Duration::from_millis(250);
+                if Instant::now() >= fs_poll {
+                    self.radial_vis_dirty = true;
+                } else {
+                    deadline = Some(deadline.map_or(fs_poll, |value| value.min(fs_poll)));
+                }
+            }
+            if self.radial_vis_dirty {
+                deadline = Some(Instant::now());
             }
             let tap_fast_ms = if self.boot_boost_until.is_some() {
                 20
@@ -5219,7 +5282,9 @@ impl Controller {
             }
             QueuedMsg::RadialMouseTrigger => {
                 if !self.radial_capturing && self.radial_settings.enabled {
-                    self.radial.toggle_at_cursor();
+                    let own_pid = unsafe { GetCurrentProcessId() };
+                    self.radial
+                        .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
                 }
             }
             QueuedMsg::ThemeChanged => {
@@ -5350,6 +5415,9 @@ impl Controller {
                     self.widgets.invalidate_hardware_caches();
                     self.widgets_dirty = true;
                 }
+                if self.radial_settings.enabled {
+                    self.radial_vis_dirty = true;
+                }
                 self.publish_policy(false);
                 if let Some(media) = &self.media {
                     media.presentation_changed();
@@ -5370,7 +5438,10 @@ impl Controller {
                     self.start_menu_dirty = true;
                 }
                 if self.radial_settings.enabled && self.radial_settings.floating_button {
-                    self.radial.apply_settings(&self.radial_settings);
+                    self.radial.refresh_trigger_geometry();
+                }
+                if self.radial_settings.enabled {
+                    self.radial_vis_dirty = true;
                 }
                 if self.taskbar_hud_settings.enabled {
                     self.taskbar_hud_dirty = true;
@@ -5832,6 +5903,35 @@ impl Controller {
         {
             self.visibility_dirty_at
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(60));
+        }
+        if self.radial_settings.enabled
+            && (self.radial_settings.hide_on_overlap || self.radial_settings.hide_in_fullscreen)
+        {
+            if matches!(
+                event,
+                litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZESTART
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
+                    | litewall_win::event_hooks::EVENT_SYSTEM_MOVESIZEEND
+                    | litewall_win::event_hooks::EVENT_OBJECT_DESTROY
+                    | litewall_win::event_hooks::EVENT_OBJECT_HIDE
+                    | litewall_win::event_hooks::EVENT_OBJECT_CLOAKED
+                    | litewall_win::event_hooks::EVENT_OBJECT_UNCLOAKED
+            ) {
+                self.radial_vis_dirty = true;
+                self.radial_vis_dirty_at = None;
+            } else if object == 0
+                && matches!(
+                    event,
+                    litewall_win::event_hooks::EVENT_OBJECT_LOCATIONCHANGE
+                        | litewall_win::event_hooks::EVENT_OBJECT_SHOW
+                        | litewall_win::event_hooks::EVENT_OBJECT_REORDER
+                        | litewall_win::event_hooks::EVENT_OBJECT_STATECHANGE
+                )
+            {
+                self.radial_vis_dirty_at
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(40));
+            }
         }
         if event == litewall_win::event_hooks::EVENT_OBJECT_DESTROY
             && (hwnd == self.topology.progman

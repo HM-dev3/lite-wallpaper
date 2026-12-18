@@ -220,6 +220,7 @@ impl CoverageClassifier {
             || unsafe { GetAncestor(item.hwnd, GA_ROOT) } != item.hwnd
             || !unsafe { IsWindowVisible(item.hwnd) }.as_bool()
             || unsafe { IsIconic(item.hwnd) }.as_bool()
+            || crate::desktop::is_desktop_shell_overlay(item.hwnd)
         {
             return false;
         }
@@ -403,6 +404,9 @@ impl CoverageClassifier {
         if facts.witness || facts.anchor {
             return EventAction::Revoke;
         }
+        if crate::desktop::is_desktop_shell_overlay(hwnd) {
+            return EventAction::Ignore;
+        }
         facts.accepted = coverage_event_relevant(event, hwnd, object, child);
         if !facts.accepted {
             return EventAction::Ignore;
@@ -536,7 +540,7 @@ impl CoverageClassifier {
                 current = next;
                 continue;
             }
-            candidate.shell = is_shell;
+            candidate.shell = is_shell || crate::desktop::is_desktop_shell_overlay(hwnd);
             if candidate.shell {
                 current = next;
                 continue;

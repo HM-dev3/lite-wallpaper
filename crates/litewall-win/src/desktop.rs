@@ -33,11 +33,11 @@ use crate::dpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, GetClassNameW,
-    GetClientRect, GetParent, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    RegisterClassW, SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_USERDATA, GWL_EXSTYLE, GW_CHILD,
-    GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE,
+    GetClientRect, GetParent, GetPropW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, RegisterClassW, SendMessageTimeoutW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_USERDATA, GWL_EXSTYLE,
+    GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE,
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
@@ -467,26 +467,15 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     }
     topology.pid = pid;
     let image = executable_name(pid);
+    let shell_kind = image.as_deref().and_then(supported_shell_process);
     let birth = shell_birth(pid);
-    if birth.is_none()
-        || image
-            .map(|name| {
-                !eq_ignore_case(
-                    &std::path::Path::new(&name)
-                        .file_name()
-                        .map(|value| value.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    "explorer.exe",
-                )
-            })
-            .unwrap_or(true)
-        || view_pid != pid
-    {
+    if birth.is_none() || shell_kind.is_none() || view_pid != pid {
         topology.shell_pending = birth.is_none();
         topology.kind = "ThirdPartyModifiedDesktop".into();
         topology.reason = "shell identity mismatch or unavailable".into();
         return topology;
     }
+    let is_rustyfiles_shell = shell_kind == Some("rustyfiles.exe");
     topology.birth = birth.unwrap_or(0);
     startup_trace().explorer_created(topology.birth);
     startup_trace().mark(Stage::Shell);
@@ -501,7 +490,12 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     let defview_layered = unsafe { GetWindowLongPtrW(topology.defview, GWL_EXSTYLE) }
         & (WS_EX_LAYERED.0 as isize)
         != 0;
-    let covers = cover(topology.bounds, view);
+    let covers = cover(topology.bounds, view)
+        || (is_rustyfiles_shell && {
+            let mut prog_rect = RECT::default();
+            unsafe { GetWindowRect(topology.progman, &mut prog_rect) }.is_ok()
+                && cover(topology.bounds, prog_rect)
+        });
     topology.raised =
         inventory.owner == topology.progman && progman_noredir && defview_layered && covers;
     topology.icon_owner = inventory.owner;
@@ -571,7 +565,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
         icons_visible: unsafe { IsWindowVisible(topology.defview) }.as_bool(),
         icons_cover: covers,
         direct_icons: inventory.owner == topology.progman,
-        raised: progman_noredir,
+        raised: progman_noredir && (!is_rustyfiles_shell || defview_layered),
         layered_icons: defview_layered,
         worker_behind: !worker.0.is_null(),
     });
@@ -1015,6 +1009,49 @@ impl ForegroundObservation {
     }
 }
 
+/// Identifies non-interactive or third-party desktop shell overlays (such as
+/// RustyFiles Desktop Mode cover windows and corner patches) that sit directly
+/// above the wallpaper and must never count as foreground/covering user apps.
+pub fn is_desktop_shell_overlay(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let prop = unsafe { GetPropW(hwnd, windows::core::w!("rustyfiles.DesktopCover")) };
+    if !prop.0.is_null() {
+        return true;
+    }
+    let mut buffer = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if length <= 0 {
+        return false;
+    }
+    let slice = &buffer[..length as usize];
+    const CORNER_PATCH: &[u8] = b"rustyfiles.CornerPatch";
+    slice.len() == CORNER_PATCH.len()
+        && slice
+            .iter()
+            .zip(CORNER_PATCH)
+            .all(|(&w, &b)| w == u16::from(b))
+}
+
+pub(crate) fn is_non_app_toolwindow(extended: isize) -> bool {
+    extended & (WS_EX_TOOLWINDOW.0 as isize) != 0 && extended & (WS_EX_APPWINDOW.0 as isize) == 0
+}
+
+fn supported_shell_process(image_path: &str) -> Option<&'static str> {
+    let file = std::path::Path::new(image_path)
+        .file_name()
+        .map(|value| value.to_string_lossy())
+        .unwrap_or_default();
+    if eq_ignore_case(file.as_ref(), "explorer.exe") {
+        Some("explorer.exe")
+    } else if eq_ignore_case(file.as_ref(), "rustyfiles.exe") {
+        Some("rustyfiles.exe")
+    } else {
+        None
+    }
+}
+
 pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> ForegroundObservation {
     let mut result = ForegroundObservation::default();
     if window.0.is_null()
@@ -1027,6 +1064,9 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
     let mut pid = 0u32;
     let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     if thread == 0 || pid == 0 || pid == runtime_pid {
+        return result;
+    }
+    if is_desktop_shell_overlay(window) {
         return result;
     }
     let class = class_name(window);
@@ -1050,13 +1090,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         return result;
     }
     let extended = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
-    if extended & (WS_EX_TRANSPARENT.0 as isize) != 0 {
-        return result;
-    }
-    if extended & (WS_EX_TOOLWINDOW.0 as isize) != 0
-        && extended & (WS_EX_APPWINDOW.0 as isize) == 0
-        && unsafe { GetWindow(window, GW_OWNER) }.is_ok()
-    {
+    if extended & (WS_EX_TRANSPARENT.0 as isize) != 0 || is_non_app_toolwindow(extended) {
         return result;
     }
     let mut cloaked = 0u32;
@@ -1157,9 +1191,15 @@ pub const CONTROLLER_CLASS: &str = "QuietWallRuntimeController";
 
 #[cfg(test)]
 mod tests {
-    use super::cover;
+    use super::{
+        cover, is_desktop_shell_overlay, is_non_app_toolwindow, supported_shell_process,
+    };
     use litewall_core::coverage::Rect;
-    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Foundation::{HANDLE, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, RemovePropW, SetPropW, HWND_MESSAGE, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
 
     #[test]
     fn cover_tolerance_handles_mixed_dpi_rounding() {
@@ -1191,5 +1231,61 @@ mod tests {
                 bottom: 2160,
             }
         ));
+    }
+
+    #[test]
+    fn supported_shell_process_accepts_explorer_and_rustyfiles() {
+        assert_eq!(
+            supported_shell_process(r"C:\Windows\explorer.exe"),
+            Some("explorer.exe")
+        );
+        assert_eq!(
+            supported_shell_process(r"C:\Program Files\RustyFiles\RustyFiles.EXE"),
+            Some("rustyfiles.exe")
+        );
+        assert_eq!(supported_shell_process(r"C:\Windows\System32\cmd.exe"), None);
+        assert_eq!(supported_shell_process(""), None);
+    }
+
+    #[test]
+    fn is_non_app_toolwindow_filters_unowned_toolwindows_only() {
+        assert!(is_non_app_toolwindow(WS_EX_TOOLWINDOW.0 as isize));
+        assert!(!is_non_app_toolwindow(
+            (WS_EX_TOOLWINDOW.0 | WS_EX_APPWINDOW.0) as isize
+        ));
+        assert!(!is_non_app_toolwindow(0));
+    }
+
+    #[test]
+    fn is_desktop_shell_overlay_detects_rustyfiles_desktop_cover_prop() {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only test window");
+        assert!(!is_desktop_shell_overlay(hwnd));
+        unsafe {
+            SetPropW(
+                hwnd,
+                windows::core::w!("rustyfiles.DesktopCover"),
+                Some(HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>())),
+            )
+        }
+        .expect("set desktop cover property");
+        assert!(is_desktop_shell_overlay(hwnd));
+        let _ = unsafe { RemovePropW(hwnd, windows::core::w!("rustyfiles.DesktopCover")) };
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }
