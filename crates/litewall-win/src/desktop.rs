@@ -867,12 +867,12 @@ impl DesktopHost {
             let expected_h = (output.bounds.bottom - output.bounds.top).max(0);
             unsafe { GetWindowRect(window, &mut actual) }.is_ok()
                 && unsafe { GetClientRect(window, &mut client) }.is_ok()
-                && (actual.left - output.bounds.left).abs() <= 2
-                && (actual.top - output.bounds.top).abs() <= 2
-                && ((actual.right - actual.left) - expected_w).abs() <= 2
-                && ((actual.bottom - actual.top) - expected_h).abs() <= 2
-                && ((client.right - client.left) - expected_w).abs() <= 2
-                && ((client.bottom - client.top) - expected_h).abs() <= 2
+                && (actual.left - output.bounds.left).abs() <= 4
+                && (actual.top - output.bounds.top).abs() <= 4
+                && ((actual.right - actual.left) - expected_w).abs() <= 4
+                && ((actual.bottom - actual.top) - expected_h).abs() <= 4
+                && ((client.right - client.left) - expected_w).abs() <= 4
+                && ((client.bottom - client.top) - expected_h).abs() <= 4
         };
         if !geometry {
             destroy_failed(window);

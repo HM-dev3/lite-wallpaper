@@ -464,6 +464,10 @@ fn topology_failures_are_scoped_and_reentrancy_aborts() {
     api.attached = vec![a.clone(), a.clone()];
     assert!(!targeted_poster(&mut api, &a, "poster.bmp").unwrap_or(false));
     assert!(api.writes.is_empty());
+    let mut portrait_target = a.clone();
+    portrait_target.bounds = litewall_core::coverage::Rect::new(0, 0, 1080, 1920);
+    api.attached = vec![a.clone(), b.clone()];
+    assert!(targeted_poster(&mut api, &portrait_target, "poster.bmp").unwrap_or(false));
 
     let mut fixture = Fixture::new();
     assert!(fixture.commit(&[a.clone(), b.clone()]));

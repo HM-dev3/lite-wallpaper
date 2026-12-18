@@ -4308,6 +4308,25 @@ mod tests {
         assert_eq!(dst_c.right - dst_c.left, 1080);
         assert_eq!(dst_c.left, 420);
         assert_eq!(dst_c.bottom - dst_c.top, 1080);
+
+        // Landscape 1920x1080 duplicated onto vertical 1080x1920 monitor across all fit modes.
+        let (fill_src, fill_dst) = super::compute_fit_rects(base, None, 1080, 1920, "fill", 0);
+        assert_eq!((fill_src.top, fill_src.bottom), (0, 1080));
+        assert!(fill_src.right - fill_src.left < 1920);
+        assert_eq!((fill_dst.left, fill_dst.top, fill_dst.right, fill_dst.bottom), (0, 0, 1080, 1920));
+        assert_eq!(
+            super::compute_swapchain_size(base, None, 1080, 1920, "fill", 0, false),
+            (608, 1080)
+        );
+        let (stretch_src, stretch_dst) =
+            super::compute_fit_rects(base, None, 1080, 1920, "stretch", 0);
+        assert_eq!((stretch_src.left, stretch_src.right), (0, 1920));
+        assert_eq!((stretch_dst.right, stretch_dst.bottom), (1080, 1920));
+        let (center_src, center_dst) =
+            super::compute_fit_rects(base, None, 1080, 1920, "center", 0);
+        assert_eq!(center_src.right - center_src.left, 1080);
+        assert_eq!(center_dst.right - center_dst.left, 1080);
+        assert_eq!(center_dst.bottom - center_dst.top, 1080);
     }
 
     #[test]

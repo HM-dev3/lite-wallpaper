@@ -8,13 +8,14 @@
 - **31 Native Direct2D Desktop Widgets:** Analog/digital Clocks, Nothing OS dot-matrix widgets, Liquid Glass cards, Audio spectrum/controls, and live System telemetry widgets with draggable positioning, opacity/scale/accent controls, and curated 5-widget starter pack.
 - **Smooth Wallpaper Crossfade Transitions & Preloader (#9):** Precompiled HLSL `PS_NV12_CROSSFADE` and `PS_BGRA_CROSSFADE` quintic transitions (`Off`, `300ms`, `500ms`, `1s`), bounded background `WallpaperPreloader` (max 2 items / 64 MB ceiling), and zero-stutter hot media swap across videos, GIFs, and static images.
 - **Rich Update Changelog Notifications:** Clicking the glowing `Update X.Y ↗` studio pill opens a monochrome **"What's New & Fixed"** summary modal detailing every highlight and fix alongside the enhanced tray update toast.
-- **Community Bug Fixes & Packaging Hardening (#1–#11):**
+- **Community Bug Fixes & Packaging Hardening (#1–#12):**
   - **#1 Desktop Host:** Classic `WorkerW` fallback under `raised-progman` without direct icons, mixed-DPI `TOL = 8` tolerance, unconditional `0x052C` fallback, and explicit unready-output diagnostics.
   - **#2 / #8 AV False-Positive Mitigation & Startup Task Ownership (#5):** Replaced child `icacls.exe` spawns with in-process `.NET` ACL APIs, removed hidden window launch flags, embedded `VERSIONINFO` resources on `LiteWallpaper.TaskbarTap.dll`, hardened Setup Wizard flags (`/highentropyva+ /debug- /subsystemversion:6.01`), fixed Task Scheduler SID/domain/`.\` user matching & **Start with Windows** toggle sync, and updated `SECURITY.md` verification guidance.
   - **#3 / #4 Multi-Monitor & Audio:** Fixed single-monitor `PRIMARY_TARGET` selection, enforced stereo WASAPI prefill & clean EOS draining, and added `audio_domain` reconciliation.
   - **#6 / #7 Legacy WDDM 1.x GPU & Resource Budget:** Bypassed unsupported WDDM 1.x budget HRESULT `2209436776` (`0x8876086A`), added `Present` fallback for unsupported flip flags, and reopened software `RGB32` readers cleanly without `MF_SOURCE_READER_D3D_MANAGER`.
   - **#10 RustyFiles Desktop & Shell Mode Compatibility:** Excluded `rustyfiles.DesktopCover` / `rustyfiles.CornerPatch` shell overlays and unowned non-app `WS_EX_TOOLWINDOW` surfaces from fullscreen, focused-app, taskbar, and occlusion coverage detection, and added `rustyfiles.exe` `Progman`/`WorkerW` topology support so clicking or using RustyFiles' desktop never stops live wallpapers.
   - **#11 Radial Wheel Fullscreen & App-Overlap Auto-Hide:** Automatically hides the floating edge trigger tab and open radial wheel in fullscreen apps/games, hides the floating tab whenever an app window overlaps it, and adds **Hide on overlap** / **Hide in fullscreen** toggles in Desktop settings.
+  - **#12 Vertical & Portrait Display Detection:** Added per-monitor-v2 DPI enforcement, `DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME` GDI device matching, and rotated bounds resolution (`90`/`270` deg) plus relaxed unique-monitor poster fallback so vertical/portrait monitors are reliably detected and work across Duplicate, Per-Monitor, and Span modes.
 
 ## 2.1.0 — Linux KDE Plasma, Update Notifications & Faster Previews
 

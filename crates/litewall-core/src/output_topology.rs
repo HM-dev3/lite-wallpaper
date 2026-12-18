@@ -650,10 +650,20 @@ pub fn targeted_poster(
         return Ok(false);
     }
     let targets = api.targets()?;
-    let matches = targets
+    let exact_matches = targets
         .iter()
         .filter(|target| target.monitor == mapping.monitor && target.bounds == mapping.bounds)
         .count();
+    let matches = if exact_matches == 1 {
+        1
+    } else if exact_matches > 1 {
+        exact_matches
+    } else {
+        targets
+            .iter()
+            .filter(|target| target.monitor == mapping.monitor)
+            .count()
+    };
     if matches != 1 {
         return Ok(false);
     }

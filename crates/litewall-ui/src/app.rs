@@ -3792,7 +3792,7 @@ impl App {
             primary_label += " · waiting";
         }
         items.push(primary_label);
-        items.push("All supported displays (up to 2)".into());
+        items.push("All supported displays".into());
         let mut selected = if self.selected_output == PRIMARY_TARGET {
             0
         } else {
@@ -9064,7 +9064,11 @@ fn run_job(
         let _apartment = JobApartment::new()?;
         if context.map {
             let topology = litewall_win::desktop::inspect_topology(false);
-            result.outputs = litewall_win::mapping::inspect_output_mapping(&topology);
+            result.outputs = if !topology.outputs.is_empty() {
+                topology.outputs
+            } else {
+                litewall_win::mapping::inspect_output_mapping(&topology)
+            };
             result.mapped = true;
         }
         match action {
