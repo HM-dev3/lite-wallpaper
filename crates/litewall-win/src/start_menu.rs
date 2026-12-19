@@ -5,8 +5,8 @@
 use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
-    invoke_initialize_xaml_diagnostics, is_transient_xaml_attach_result, resolve_tap_dll_path,
-    TapStatus,
+    invoke_initialize_xaml_diagnostics, is_policy_block_hr, is_transient_xaml_attach_result,
+    resolve_tap_dll_path, TapStatus,
 };
 use litewall_core::start_menu::{start_menu_size_code, start_menu_style_code, StartMenuSettings};
 use litewall_core::Json;
@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 14;
+const START_TAP_SHARED_VERSION: u32 = 15;
 
 #[repr(C)]
 struct StartTapSharedState {
@@ -408,6 +408,7 @@ impl StartMenuTapBridge {
             if let Some((hr, completed_at)) = completed {
                 self.init_in_flight = false;
                 if !(hr.is_ok() && vtc_active)
+                    && !is_policy_block_hr(hr)
                     && is_transient_xaml_attach_result(hr, completed_at)
                     && self.retry_count < 90
                 {
@@ -432,7 +433,10 @@ impl StartMenuTapBridge {
                 self.next_retry_at = None;
                 return;
             }
-            if is_transient_xaml_attach_result(hr, completed_at) && self.retry_count < 90 {
+            if !is_policy_block_hr(hr)
+                && is_transient_xaml_attach_result(hr, completed_at)
+                && self.retry_count < 90
+            {
                 let backoff = Duration::from_millis(if self.retry_count < 30 {
                     20
                 } else if self.retry_count < 60 {
@@ -583,6 +587,10 @@ impl StartMenuTapBridge {
         let vtc_active = out.vtc_calls > 0;
         let init_res = *self.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = init_res {
+            if is_policy_block_hr(hr) {
+                out.status = TapStatus::PolicyBlocked;
+                return out;
+            }
             if (hr.is_ok() && vtc_active)
                 || (is_transient_xaml_attach_result(hr, completed_at) && self.retry_count < 60)
             {
@@ -623,7 +631,7 @@ impl Drop for StartMenuTapBridge {
     }
 }
 
-const LEGACY_START_TAP_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+const LEGACY_START_TAP_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 fn shutdown_legacy_start_taps(host_pid: u32) {
     let mut shut_any = false;
@@ -798,6 +806,9 @@ impl StartMenuController {
                 }
                 TapStatus::SlotBusy => {
                     "Paused — another Start Menu styler is active".to_string()
+                }
+                TapStatus::PolicyBlocked => {
+                    "Paused — blocked by Smart App Control (unsigned helper)".to_string()
                 }
                 TapStatus::DllMissing => "LiteWallpaper.TaskbarTap.dll missing".to_string(),
                 TapStatus::Pending => "Waiting for Windows 11 Start Menu...".to_string(),

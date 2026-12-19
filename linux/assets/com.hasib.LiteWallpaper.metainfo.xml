@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="3.0.1" date="2026-12-19">
+      <description>
+        <p>Bug-fix release addressing Windows 11 Start Menu and Phone Link clipping, multi-monitor taskbar HUD overlap, Smart App Control fallback handling, and recent compatibility fixes.</p>
+      </description>
+    </release>
     <release version="3.0.0" date="2026-12-17">
       <description>
         <p>Lite Wallpaper 3.0.0 brings adaptive hardware efficiency tuning, improved playlist/media transitions, rich update changelog notifications, and reliability fixes.</p>

@@ -159,6 +159,7 @@ foreach ($file in $manifest.files) {
         Move-Item -LiteralPath $dstPath -Destination $stalePath -Force -ErrorAction Stop
         Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force -ErrorAction Stop
     }
+    Unblock-File -LiteralPath $dstPath -ErrorAction SilentlyContinue
     [void]$copied.Add($file.name)
 }
 foreach ($name in @('package.json', 'Install.ps1', 'Install.cmd', 'Uninstall.ps1', 'Uninstall.cmd', 'StartupTask.ps1', 'README.txt', 'build-identity.json')) {

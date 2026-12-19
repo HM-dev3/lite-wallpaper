@@ -54,9 +54,45 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 20;
+const TAP_SHARED_VERSION: u32 = 21;
+const TAP_SHARED_SIZE: usize = 512;
+const TAP_BAR_SLOTS: usize = 8;
 const CLSID_LITEWALL_TASKBAR_TAP: GUID =
     GUID::from_u128(0x8D4599C6_018A_460B_A125_747AE3AE65CB);
+
+#[repr(C)]
+struct LegacyTapSharedState {
+    magic: u32,
+    version: AtomicU32,
+    seq: AtomicU32,
+    enabled: AtomicU32,
+    mode: AtomicU32,
+    tint_argb: AtomicU32,
+    blur_amount_x10: AtomicU32,
+    floating: AtomicU32,
+    corner_radius: AtomicU32,
+    hide_border: AtomicU32,
+    shutdown: AtomicU32,
+    tap_attached: AtomicU32,
+    _rest: [u32; 20],
+}
+const _: () = assert!(std::mem::size_of::<LegacyTapSharedState>() == 128);
+
+#[repr(C)]
+struct TapBarMetricsSlot {
+    valid: AtomicU32,
+    bar_w_dip_x10: AtomicU32,
+    content_left_dip_x10: AtomicU32,
+    content_right_dip_x10: AtomicU32,
+    left_widget_right_dip_x10: AtomicU32,
+    tray_left_dip_x10: AtomicU32,
+    hwnd_lo: AtomicU32,
+    hwnd_hi: AtomicU32,
+    bg_key_lo: AtomicU32,
+    bg_key_hi: AtomicU32,
+    _pad: [u32; 2],
+}
+const _: () = assert!(std::mem::size_of::<TapBarMetricsSlot>() == 48);
 
 #[repr(C)]
 struct TapSharedState {
@@ -85,9 +121,22 @@ struct TapSharedState {
     vtc_apply_ok: AtomicU32,
     diag_advise_hr: AtomicI32,
     paused_for_fullscreen: AtomicU32,
-    _reserved: [u32; 7],
+    metrics_seq: AtomicU32,
+    bar_count: AtomicU32,
+    _reserved: [u32; 5],
+    bars: [TapBarMetricsSlot; TAP_BAR_SLOTS],
 }
-const _: () = assert!(std::mem::size_of::<TapSharedState>() == 128);
+const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskbarLiveBounds {
+    pub hwnd: isize,
+    pub bar_width_dip: f32,
+    pub content_left_dip: f32,
+    pub content_right_dip: f32,
+    pub left_widget_right_dip: f32,
+    pub tray_left_dip: f32,
+}
 
 #[repr(C)]
 #[allow(clippy::upper_case_acronyms)]
@@ -196,6 +245,7 @@ pub(crate) struct TaskbarWindow {
     pub(crate) hwnd: HWND,
     pub(crate) monitor: HMONITOR,
     pub(crate) rect: RECT,
+    pub(crate) is_primary: bool,
 }
 
 pub(crate) fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
@@ -206,8 +256,8 @@ pub(crate) fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
         let class = hwnd_class(hwnd);
-        let match_class = class == "Shell_TrayWnd"
-            || (ctx.all_monitors && class == "Shell_SecondaryTrayWnd");
+        let is_primary = class == "Shell_TrayWnd";
+        let match_class = is_primary || (ctx.all_monitors && class == "Shell_SecondaryTrayWnd");
         if match_class {
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_ok() {
@@ -217,6 +267,7 @@ pub(crate) fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
                         hwnd,
                         monitor: mon,
                         rect,
+                        is_primary,
                     });
                 }
             }
@@ -238,6 +289,7 @@ pub(crate) fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
                     hwnd: primary,
                     monitor: mon,
                     rect,
+                    is_primary: true,
                 });
             }
         }
@@ -432,6 +484,7 @@ pub enum TapStatus {
     Pending,
     Attached,
     SlotBusy,
+    PolicyBlocked,
     DllMissing,
     Failed(i32),
 }
@@ -444,10 +497,28 @@ impl TapStatus {
             Self::Pending => "pending",
             Self::Attached => "attached",
             Self::SlotBusy => "slot-busy",
+            Self::PolicyBlocked => "policy-blocked",
             Self::DllMissing => "dll-missing",
             Self::Failed(_) => "failed",
         }
     }
+}
+
+pub(crate) fn policy_block_hr_from_win32(code: u32) -> Option<HRESULT> {
+    match code {
+        1260 => Some(HRESULT(0x8007_04ECu32 as i32)), // ERROR_ACCESS_DISABLED_BY_POLICY
+        4551 => Some(HRESULT(0x8007_11C7u32 as i32)), // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (Smart App Control)
+        577 => Some(HRESULT(0x8007_0241u32 as i32)),  // ERROR_INVALID_IMAGE_HASH
+        0xC000_0428 => Some(HRESULT(0xC000_0428u32 as i32)), // STATUS_INVALID_IMAGE_HASH
+        _ => None,
+    }
+}
+
+pub(crate) fn is_policy_block_hr(hr: HRESULT) -> bool {
+    matches!(
+        hr.0 as u32,
+        0x8007_04EC | 0x8007_11C7 | 0x8007_0241 | 0x800B_0100 | 0x8007_0005 | 0xC000_0428
+    )
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -779,7 +850,7 @@ impl TapBridge {
                 sa_ptr,
                 PAGE_READWRITE,
                 0,
-                128,
+                TAP_SHARED_SIZE as u32,
                 PCWSTR(map_w.as_ptr()),
             )
         };
@@ -795,7 +866,8 @@ impl TapBridge {
             }
             return None;
         };
-        let view = unsafe { MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, 128) };
+        let view =
+            unsafe { MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, TAP_SHARED_SIZE) };
         if view.Value.is_null() {
             unsafe {
                 let _ = CloseHandle(map_handle);
@@ -817,7 +889,7 @@ impl TapBridge {
             if valid_existing {
                 self.seq = st.seq.load(Ordering::Acquire).max(1);
             } else {
-                std::ptr::write_bytes(view.Value as *mut u8, 0, 128);
+                std::ptr::write_bytes(view.Value as *mut u8, 0, TAP_SHARED_SIZE);
                 std::ptr::write(view.Value as *mut u32, TAP_SHARED_MAGIC);
                 st.version.store(TAP_SHARED_VERSION, Ordering::Release);
                 self.seq = 1;
@@ -917,6 +989,7 @@ impl TapBridge {
                 if let Some((hr, completed_at)) = completed {
                     self.init_in_flight = false;
                     if !(hr.is_ok() && vtc_active)
+                        && !is_policy_block_hr(hr)
                         && Self::is_transient_attach_result(hr, completed_at)
                         && self.retry_count < 90
                     {
@@ -941,7 +1014,10 @@ impl TapBridge {
                     self.next_retry_at = None;
                     return;
                 }
-                if Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 90 {
+                if !is_policy_block_hr(hr)
+                    && Self::is_transient_attach_result(hr, completed_at)
+                    && self.retry_count < 90
+                {
                     let backoff = Duration::from_millis(if self.retry_count < 30 {
                         20
                     } else if self.retry_count < 60 {
@@ -1101,6 +1177,10 @@ impl TapBridge {
         let vtc_active = out.vtc_calls > 0;
         let init_res = *self.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = init_res {
+            if is_policy_block_hr(hr) {
+                out.status = TapStatus::PolicyBlocked;
+                return out;
+            }
             if (hr.is_ok() && vtc_active)
                 || (Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 60)
             {
@@ -1145,7 +1225,7 @@ impl Drop for TapBridge {
 
 fn shutdown_legacy_taps(shell_pid: u32) {
     let mut shut_any = false;
-    for legacy_ver in 3u32..=19u32 {
+    for legacy_ver in 3u32..=20u32 {
         let map_w = to_wide(&format!("Local\\LiteWallTap-v{legacy_ver}-{shell_pid}"));
         let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{legacy_ver}-{shell_pid}"));
         unsafe {
@@ -1158,7 +1238,7 @@ fn shutdown_legacy_taps(shell_pid: u32) {
                 let _ = CloseHandle(map);
                 continue;
             }
-            let st = &*(view.Value as *const TapSharedState);
+            let st = &*(view.Value as *const LegacyTapSharedState);
             if st.magic == TAP_SHARED_MAGIC && st.version.load(Ordering::Acquire) == legacy_ver {
                 shut_any = true;
                 st.enabled.store(0, Ordering::Release);
@@ -1266,7 +1346,7 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
         );
     }
 
-    let Ok(mut child) = Command::new(&exe)
+    let mut child = match Command::new(&exe)
         .args([
             "--tap-inject",
             &shell_pid.to_string(),
@@ -1279,19 +1359,27 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-    else {
-        return invoke_initialize_xaml_diagnostics_inproc(
-            shell_pid,
-            dll_path,
-            init_data,
-            max_endpoints,
-        );
+    {
+        Ok(child) => child,
+        Err(err) => {
+            if let Some(code) = err.raw_os_error() {
+                if let Some(policy_hr) = policy_block_hr_from_win32(code as u32) {
+                    return policy_hr;
+                }
+            }
+            return invoke_initialize_xaml_diagnostics_inproc(
+                shell_pid,
+                dll_path,
+                init_data,
+                max_endpoints,
+            );
+        }
     };
 
     let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
+    let exit_status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -1305,6 +1393,12 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
                 let _ = child.wait();
                 return HRESULT(E_FAIL_HR);
             }
+        }
+    };
+
+    if let Some(code) = exit_status.code() {
+        if let Some(policy_hr) = policy_block_hr_from_win32(code as u32) {
+            return policy_hr;
         }
     }
 
@@ -1489,8 +1583,10 @@ impl TaskbarController {
             let telem = self.tap.telemetry(settings.win11_xaml_tap);
             let tap_status = telem.status;
             let tap_attached = tap_status == TapStatus::Attached;
-            let fallback_win32 = matches!(tap_status, TapStatus::DllMissing | TapStatus::Failed(_))
-                || !settings.win11_xaml_tap;
+            let fallback_win32 = matches!(
+                tap_status,
+                TapStatus::DllMissing | TapStatus::PolicyBlocked | TapStatus::Failed(_)
+            ) || !settings.win11_xaml_tap;
 
             for (bar, &is_fs) in bars.iter().zip(&bar_fullscreen) {
                 let key = bar.hwnd.0 as isize;
@@ -1754,6 +1850,40 @@ impl TaskbarController {
         }
     }
 
+    pub fn live_bar_bounds(&self) -> (u32, Vec<TaskbarLiveBounds>) {
+        let Some(s) = self.tap.shared() else {
+            return (0, Vec::new());
+        };
+        let seq = s.metrics_seq.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        for slot in &s.bars {
+            if slot.valid.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let bar_width_dip = slot.bar_w_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+            let content_left_dip = slot.content_left_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+            let content_right_dip =
+                slot.content_right_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+            if bar_width_dip < 32.0 || content_right_dip <= content_left_dip {
+                continue;
+            }
+            let left_widget_right_dip =
+                slot.left_widget_right_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+            let tray_left_dip = slot.tray_left_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+            let hwnd = ((slot.hwnd_hi.load(Ordering::Relaxed) as u64) << 32)
+                | (slot.hwnd_lo.load(Ordering::Relaxed) as u64);
+            out.push(TaskbarLiveBounds {
+                hwnd: hwnd as isize,
+                bar_width_dip,
+                content_left_dip,
+                content_right_dip,
+                left_widget_right_dip,
+                tray_left_dip,
+            });
+        }
+        (seq, out)
+    }
+
     /// Returns a zero-allocation summary signature for the runtime polling loop.
     pub fn status_signature(&self) -> (bool, TapStatus, u32, u8) {
         let telem = self.tap.telemetry(self.tap_wanted);
@@ -1804,6 +1934,9 @@ impl TaskbarController {
                 TapStatus::SlotBusy => {
                     "Paused — another taskbar styler (e.g. Windhawk) is active".to_string()
                 }
+                TapStatus::PolicyBlocked => {
+                    "Blocked by Smart App Control · using Windows fallback".to_string()
+                }
                 TapStatus::DllMissing => {
                     "LiteWallpaper.TaskbarTap.dll missing · fallback active".to_string()
                 }
@@ -1846,7 +1979,10 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(std::mem::size_of::<TapSharedState>(), 128);
+        assert_eq!(TAP_SHARED_VERSION, 21);
+        assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
+        assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
+        assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, shutdown), 40);
         assert_eq!(std::mem::offset_of!(TapSharedState, tap_attached), 44);
         assert_eq!(std::mem::offset_of!(TapSharedState, styled_bars), 48);
@@ -1860,6 +1996,45 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TapSharedState, vtc_apply_ok), 88);
         assert_eq!(std::mem::offset_of!(TapSharedState, diag_advise_hr), 92);
         assert_eq!(std::mem::offset_of!(TapSharedState, paused_for_fullscreen), 96);
+        assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
+        assert_eq!(std::mem::offset_of!(TapSharedState, bar_count), 104);
+        assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
+    }
+
+    #[test]
+    fn policy_block_detection_maps_smart_app_control_codes() {
+        assert_eq!(TapStatus::PolicyBlocked.as_str(), "policy-blocked");
+        assert_eq!(
+            policy_block_hr_from_win32(4551),
+            Some(HRESULT(0x8007_11C7u32 as i32))
+        );
+        assert_eq!(
+            policy_block_hr_from_win32(1260),
+            Some(HRESULT(0x8007_04ECu32 as i32))
+        );
+        assert_eq!(
+            policy_block_hr_from_win32(577),
+            Some(HRESULT(0x8007_0241u32 as i32))
+        );
+        assert_eq!(
+            policy_block_hr_from_win32(0xC000_0428),
+            Some(HRESULT(0xC000_0428u32 as i32))
+        );
+        assert_eq!(policy_block_hr_from_win32(0), None);
+        assert_eq!(policy_block_hr_from_win32(1), None);
+
+        for code in [
+            0x8007_04ECu32,
+            0x8007_11C7u32,
+            0x8007_0241u32,
+            0x800B_0100u32,
+            0x8007_0005u32,
+            0xC000_0428u32,
+        ] {
+            assert!(is_policy_block_hr(HRESULT(code as i32)), "0x{code:08X}");
+        }
+        assert!(!is_policy_block_hr(HRESULT(-2147023728))); // ERROR_NOT_FOUND
+        assert!(!is_policy_block_hr(HRESULT(-2147467259))); // E_FAIL
     }
 
     #[test]

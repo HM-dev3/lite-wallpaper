@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1 — Bug-Fix Update: Start Menu & Phone Link Clipping, Multi-Monitor HUD & Stability
+
+- **Start Menu & Phone Link Clipping (#17):** Removed forced width/height/alignment clamps from outer Windows 11 Start Menu flex containers (`StartBlendedFlexFrame` / `FrameRoot`), switched work-area DPI measurement to the Start `CoreWindow` monitor (`MonitorFromWindow` + dynamic `GetDpiForWindow`), and added live Phone Link companion detection/styling so neither the Start Menu nor companion sidebar clips across DPIs or screen sizes.
+- **Multi-Monitor Taskbar Live Stats HUD (#17):** Expanded `LiteWallpaper.TaskbarTap.dll` shared state (v21) to publish exact per-monitor content, Widgets, and tray bounds from `explorer.exe`. Replaced the blind `0.40 * width` estimate with responsive collision-free fitting that trims trailing metrics or moves/hides cleanly instead of overlapping Start, Search, or secondary-monitor bars, and shifts for Widgets only on primary monitors.
+- **Smart App Control Resilience & Activation (#17):** Added `TapStatus::PolicyBlocked` detection (`4551` / `1260` / `577` / `0xC0000428`) so blocked XAML helpers stop retrying and fall back cleanly instead of leaving UI half-broken. `Controller::open_ui()` activates existing Studio windows before spawning and notifies via tray balloon when Windows policy blocks `LiteWallpaper.exe`; `LiteWallpaper.exe` retries window lookup briefly during startup; `Install.ps1` calls `Unblock-File` on installed files; and `InternalName` PE metadata is embedded on all executables.
+- **Included Post-3.0.0 Fixes (#10–#12):** Ships RustyFiles desktop/shell compatibility (`5d27927`, #10), radial wheel fullscreen & app-overlap auto-hide (`5d27927`, #11), and vertical/portrait display detection across Duplicate, Per-Monitor, and Span modes (`d544430`, #12).
+
 ## 3.0.0 — Adaptive Hardware Engine, Desktop Tools, 31 Widgets, Smooth Crossfade & All Fixes
 
 - **Adaptive Hardware Efficiency Engine & Pre-Unlock Boot Priming:** Closed-loop `AdaptiveGovernor` measures host capabilities and real-time CPU load/frame cadence across Modern, Standard, and Legacy hardware profiles (`Auto / Eco / Quality / Custom`), automatically throttling HUD polling and scaling internal swapchain resolution (`compute_scaled_swapchain_size`) without quality loss on modern desktops — while pre-unlock frame-0 priming ensures your live wallpaper is already ready behind the lock screen at Windows boot.

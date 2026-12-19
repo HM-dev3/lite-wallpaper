@@ -419,4 +419,27 @@ mod tests {
         assert!(should_check(&parsed, 1_796_750_100 + CHECK_INTERVAL_SECS, false));
         assert!(should_check(&parsed, 1_796_750_100, true));
     }
+
+    #[test]
+    fn v301_release_notes_parse_cleanly_for_v300_and_v210_clients() {
+        let manifest = r###"{"tag_name":"v3.0.1","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.1","body":"## Bug-Fix Update: Start Menu & Phone Link Clipping, Multi-Monitor HUD & Stability\n\n### Fixes in 3.0.1\n- Start Menu & Phone Link (#17): Fixed left/right/bottom clipping across DPIs and companion panels.\n- Multi-Monitor HUD (#17): Live taskbar bounds prevent overlapping Start, Search, and Widgets.\n- Smart App Control (#17): Clean policy-block fallback, tray notice, and unblocked installs.\n- Single-Instance Activation: Reliable Studio window focus when runtime is already running.\n- Recent Fixes (#10-#12): RustyFiles compatibility, radial wheel auto-hide, and portrait displays.\n\n### Downloads\n| File | Platform / Purpose |\n| --- | --- |\n| `LiteWallpaper-3.0.1-Setup.exe` | Windows x64 installer |","draft":false,"prerelease":false}"###;
+        let info = parse_release_manifest(manifest).expect("v3.0.1 manifest");
+        assert_eq!(info.version, "3.0.1");
+        assert!(is_newer("3.0.0", &info.version));
+        assert!(is_newer("2.1.0", &info.version));
+        assert_eq!(
+            info.notes,
+            "Bug-Fix Update: Start Menu & Phone Link Clipping, Multi-Monitor HUD & Stability"
+        );
+        assert!(info.notes.chars().count() <= 117);
+        assert!(!info.notes.contains("..."));
+        assert!(!info.notes.contains('#'));
+        assert!(!info.notes.contains('*'));
+        assert!(!info.notes.contains('`'));
+        assert_eq!(info.details.len(), 5);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+    }
 }

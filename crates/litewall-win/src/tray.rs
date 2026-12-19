@@ -141,8 +141,15 @@ impl RuntimeTray {
         }
         let title = format!("Lite Wallpaper {version_short} is available");
         let body = format_update_balloon(notes, details);
-        set_wide_buf(&mut self.icon.szInfoTitle, &title);
-        set_wide_buf(&mut self.icon.szInfo, &body);
+        self.notify_notice(&title, &body);
+    }
+
+    pub fn notify_notice(&mut self, title: &str, body: &str) {
+        if !self.registered || self.icon.hWnd.0.is_null() {
+            return;
+        }
+        set_wide_buf(&mut self.icon.szInfoTitle, title);
+        set_wide_buf(&mut self.icon.szInfo, body);
         self.icon.dwInfoFlags = NIIF_INFO;
         self.icon.uFlags =
             windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(NIF_INFO.0 | NIF_SHOWTIP.0);

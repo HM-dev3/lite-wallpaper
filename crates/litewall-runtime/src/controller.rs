@@ -299,6 +299,7 @@ pub struct Controller {
     taskbar_last_eval: Option<Instant>,
     taskbar_recheck_until: Option<Instant>,
     taskbar_status_sig: (bool, TapStatus, u32, u8),
+    last_taskbar_metrics_seq: u32,
     taskbar_recreate_times: VecDeque<Instant>,
     start_menu_dirty: bool,
     start_menu_last_eval: Option<Instant>,
@@ -443,6 +444,7 @@ impl Controller {
             taskbar_last_eval: None,
             taskbar_recheck_until: None,
             taskbar_status_sig: (false, TapStatus::Disabled, 0, 0),
+            last_taskbar_metrics_seq: 0,
             taskbar_recreate_times: VecDeque::new(),
             start_menu_dirty: false,
             start_menu_last_eval: None,
@@ -655,6 +657,11 @@ impl Controller {
         } else {
             "normal".to_string()
         };
+        let bar_bounds = if self.taskbar_settings.enabled {
+            self.taskbar.live_bar_bounds().1
+        } else {
+            Vec::new()
+        };
         HudTaskbarContext {
             taskbar_enabled: self.taskbar_settings.enabled,
             effective_style,
@@ -665,6 +672,7 @@ impl Controller {
             margin_y: self.taskbar_settings.margin_y.min(24) as u8,
             all_monitors: self.taskbar_settings.all_monitors,
             session_blocked: self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF),
+            bar_bounds,
         }
     }
 
@@ -1338,7 +1346,29 @@ impl Controller {
         }
     }
 
-    fn open_ui(&self) -> Result<()> {
+    fn open_ui(&mut self) -> Result<()> {
+        let cls = to_wide(CONTROL_CLASS);
+        if let Ok(existing) = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), None) } {
+            if !existing.0.is_null() {
+                unsafe {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(existing, Some(&mut pid));
+                    if pid != 0 {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                            pid,
+                        );
+                    }
+                    let cmd = if IsIconic(existing).as_bool() {
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE
+                    } else {
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW
+                    };
+                    let _ = ShowWindow(existing, cmd);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(existing);
+                }
+                return Ok(());
+            }
+        }
         let exe = paths::executable()?;
         let ui = exe
             .parent()
@@ -1361,7 +1391,19 @@ impl Controller {
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
             )
         };
-        require(result.0 as isize > 32, "Open Lite Wallpaper controls")
+        let code = result.0 as isize;
+        if code <= 32 {
+            let win32_err = litewall_win::error::last_error();
+            let policy_blocked =
+                code == 5 || matches!(win32_err, 4551 | 1260 | 577);
+            if policy_blocked {
+                self.tray.notify_notice(
+                    "Lite Wallpaper blocked by Windows policy",
+                    "Smart App Control blocked unsigned LiteWallpaper.exe. Right-click this tray icon to Pause, Stop & restore, or Exit.",
+                );
+            }
+        }
+        require(code > 32, "Open Lite Wallpaper controls")
     }
 
     fn global_mask(&self) -> u32 {
@@ -4704,6 +4746,13 @@ impl Controller {
             {
                 self.sync_radial_visibility();
             }
+            if self.taskbar_hud_settings.enabled && self.taskbar_settings.enabled {
+                let metrics_seq = self.taskbar.live_bar_bounds().0;
+                if metrics_seq != self.last_taskbar_metrics_seq {
+                    self.last_taskbar_metrics_seq = metrics_seq;
+                    self.taskbar_hud_dirty = true;
+                }
+            }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
             let effective_hud = self.effective_hud_settings();
             let hud_due = self
@@ -4919,6 +4968,16 @@ impl Controller {
                     }
                 }
                 if self.start_menu_dirty {
+                    deadline = Some(Instant::now());
+                }
+            }
+            if self.taskbar_hud_settings.enabled && self.taskbar_settings.enabled {
+                let metrics_seq = self.taskbar.live_bar_bounds().0;
+                if metrics_seq != self.last_taskbar_metrics_seq {
+                    self.last_taskbar_metrics_seq = metrics_seq;
+                    self.taskbar_hud_dirty = true;
+                }
+                if self.taskbar_hud_dirty {
                     deadline = Some(Instant::now());
                 }
             }

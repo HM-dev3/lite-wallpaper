@@ -12,30 +12,29 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering}
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{AgileReference, Interface, GUID, HRESULT, PCSTR, PCWSTR};
 use windows::System::{DispatcherQueue, DispatcherQueueHandler, DispatcherQueuePriority};
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, POINT, S_OK, WAIT_OBJECT_0,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThreadId, OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, OpenEventW, OpenProcess, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE,
     SYNCHRONIZATION_SYNCHRONIZE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 use windows::UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandler};
 
 use crate::{
     borrowed_bstr_string, boxed_double, canonical_iunknown_key, com_add_ref, com_qi, com_release,
     do_get_value, do_set_value, fe_get_actual_size, fe_get_name, glass_fallback_argb,
-    insp_get_class_name,
-    is_ui_element, liquid_glass_brush, liquid_rim_brush, parse_init_data, prismatic_rim_brush,
-    resolve_handle_for_inspectable, ro_get_static, set_boxed_thickness_dp, set_brush_dp,
-    set_corner_radius_dp, set_solid_brush_dp, set_type_matched_brush_dp, solid_brush,
-    static_get_dp, vth_get_child, vth_get_children_count, vth_get_parent, wide_z,
+    insp_get_class_name, is_ui_element, liquid_glass_brush, liquid_rim_brush, parse_init_data,
+    prismatic_rim_brush, resolve_handle_for_inspectable, ro_get_static, set_boxed_thickness_dp,
+    set_brush_dp, set_corner_radius_dp, set_solid_brush_dp, set_type_matched_brush_dp, solid_brush,
+    static_get_dp, ui_is_visible, vth_get_child, vth_get_children_count, vth_get_parent, wide_z,
     xaml_reader_load, BstrGuard, HandleGuard, IDependencyObject2Vtbl, IDependencyObjectVtbl,
     IDependencyPropertyChangedCallbackVtbl, IUnknownVtbl, IVisualTreeServiceCallback2Vtbl,
     IVisualTreeServiceVtbl, IXamlDiagnosticsVtbl, MappingViewGuard, ParentChildRelation,
@@ -51,7 +50,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 14;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 15;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -101,6 +100,7 @@ pub(crate) struct SafeStartDims {
     pub(crate) menu_h: f64,
     pub(crate) frame_root_h: f64,
     pub(crate) flex_frame_h: f64,
+    pub(crate) clamp_compact_height: bool,
 }
 
 pub(crate) fn compute_safe_start_dims(
@@ -109,6 +109,7 @@ pub(crate) fn compute_safe_start_dims(
     hide_search: bool,
     hide_footer: bool,
     host_avail: Option<(f64, f64)>,
+    companion_w: Option<f64>,
 ) -> SafeStartDims {
     let is_prism = style == STYLE_PRISM;
     let target_w: f64 = if is_prism {
@@ -150,16 +151,36 @@ pub(crate) fn compute_safe_start_dims(
         }
     };
     let extra_h: f64 = if is_prism { 24.0 } else { 0.0 };
+    if let Some(cw) = companion_w.filter(|&w| w.is_finite() && w > 0.0) {
+        let reserve = cw.max(240.0) + 28.0;
+        let (menu_w, frame_root_w, flex_frame_w) =
+            if let Some((avail_w, _avail_h)) = host_avail.filter(|&(aw, ah)| aw >= 320.0 && ah >= 240.0)
+            {
+                let room = (avail_w - reserve).max(320.0);
+                let mw = target_w.min(room);
+                let needed = (mw + reserve).min(avail_w);
+                (mw, needed, needed)
+            } else {
+                (target_w, target_w + reserve, target_w + reserve)
+            };
+        return SafeStartDims {
+            menu_w,
+            frame_root_w,
+            flex_frame_w,
+            menu_h: base_h,
+            frame_root_h: base_h + 32.0 + extra_h,
+            flex_frame_h: base_h + 48.0 + extra_h,
+            clamp_compact_height: false,
+        };
+    }
     if let Some((avail_w, avail_h)) = host_avail {
         if avail_w >= 320.0 && avail_h >= 240.0 {
-            let flex_frame_w = (target_w + 64.0).min(avail_w).max(320.0);
-            let frame_root_w = (target_w + 32.0).min(flex_frame_w);
-            let menu_w = target_w
-                .min((flex_frame_w - 16.0).max(320.0))
-                .min(frame_root_w);
-            let flex_frame_h = (base_h + 48.0 + extra_h).min(avail_h).max(240.0);
-            let frame_root_h = (base_h + 32.0 + extra_h).min(flex_frame_h);
-            let menu_h = base_h.min(frame_root_h);
+            let menu_w = target_w.min((avail_w - 32.0).max(320.0));
+            let frame_root_w = (menu_w + 32.0).min(avail_w);
+            let flex_frame_w = (menu_w + 64.0).min(avail_w);
+            let menu_h = base_h.min((avail_h - 24.0).max(240.0));
+            let frame_root_h = (menu_h + 32.0 + extra_h).min(avail_h);
+            let flex_frame_h = (menu_h + 48.0 + extra_h).min(avail_h);
             return SafeStartDims {
                 menu_w,
                 frame_root_w,
@@ -167,6 +188,7 @@ pub(crate) fn compute_safe_start_dims(
                 menu_h,
                 frame_root_h,
                 flex_frame_h,
+                clamp_compact_height: true,
             };
         }
     }
@@ -177,11 +199,32 @@ pub(crate) fn compute_safe_start_dims(
         menu_h: base_h,
         frame_root_h: base_h + 32.0 + extra_h,
         flex_frame_h: base_h + 48.0 + extra_h,
+        clamp_compact_height: true,
+    }
+}
+
+unsafe fn find_own_start_core_window() -> Option<HWND> {
+    let cls = wide_z("Windows.UI.Core.CoreWindow");
+    let title = wide_z("Start");
+    let hwnd = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())).ok()?;
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == GetCurrentProcessId() {
+        Some(hwnd)
+    } else {
+        None
     }
 }
 
 unsafe fn monitor_work_area_dips() -> Option<(f64, f64)> {
-    let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+    let start_hwnd = find_own_start_core_window();
+    let mon = match start_hwnd {
+        Some(hwnd) => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+    };
     if mon.0.is_null() {
         return None;
     }
@@ -197,17 +240,121 @@ unsafe fn monitor_work_area_dips() -> Option<(f64, f64)> {
     if px_w <= 0.0 || px_h <= 0.0 {
         return None;
     }
+    type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
     type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
-    let dpi = GetModuleHandleW(windows::core::w!("user32.dll"))
-        .ok()
-        .and_then(|u32_mod| {
-            GetProcAddress(u32_mod, PCSTR(c"GetDpiForSystem".as_ptr().cast()))
-                .map(|p| std::mem::transmute::<usize, GetDpiForSystemFn>(p as usize)())
+    let u32_mod = GetModuleHandleW(windows::core::w!("user32.dll")).ok();
+    let dpi_from_win = start_hwnd.and_then(|hwnd| {
+        u32_mod.as_ref().and_then(|m| {
+            GetProcAddress(*m, PCSTR(c"GetDpiForWindow".as_ptr().cast()))
+                .map(|p| std::mem::transmute::<usize, GetDpiForWindowFn>(p as usize)(hwnd))
+                .filter(|&d| d >= 96)
         })
-        .filter(|&d| d >= 96)
+    });
+    let dpi = dpi_from_win
+        .or_else(|| {
+            u32_mod.as_ref().and_then(|m| {
+                GetProcAddress(*m, PCSTR(c"GetDpiForSystem".as_ptr().cast()))
+                    .map(|p| std::mem::transmute::<usize, GetDpiForSystemFn>(p as usize)())
+                    .filter(|&d| d >= 96)
+            })
+        })
         .unwrap_or(96);
     let scale = f64::from(dpi) / 96.0;
     Some((px_w / scale, px_h / scale))
+}
+
+unsafe fn detect_visible_companion_width(
+    vth_statics: *mut c_void,
+    target_do: *mut c_void,
+) -> Option<f64> {
+    let mut max_w = 0.0f64;
+    START_UI_STATE.with(|cell| {
+        if let Ok(state) = cell.try_borrow() {
+            for t in state.targets.values() {
+                if matches!(
+                    t.kind,
+                    StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
+                ) && !t.insp.is_null()
+                    && ui_is_visible(t.insp)
+                {
+                    let (aw, _ah) = fe_get_actual_size(t.insp);
+                    let w = if aw >= 80.0 { aw } else { 340.0 };
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+            }
+        }
+    });
+
+    if !vth_statics.is_null() && !target_do.is_null() {
+        let mut owned_cur: *mut c_void = std::ptr::null_mut();
+        let mut cur_do = target_do;
+        for _ in 0..8 {
+            let cls = insp_get_class_name(cur_do);
+            let name = fe_get_name(cur_do);
+            if name == "AnimationRoot"
+                || name == "FrameRoot"
+                || cls.ends_with("StartBlendedFlexFrame")
+            {
+                let count = vth_get_children_count(vth_statics, cur_do).min(16);
+                for i in 0..count {
+                    let child = vth_get_child(vth_statics, cur_do, i);
+                    if child.is_null() {
+                        continue;
+                    }
+                    if ui_is_visible(child) {
+                        let cn = fe_get_name(child);
+                        let ct = insp_get_class_name(child);
+                        let is_known_chrome = matches!(
+                            cn.as_str(),
+                            "MainMenu"
+                                | "StartDropShadow"
+                                | "DropShadowDismissTarget"
+                                | "MainMenuHighContrastBorder"
+                                | "MaxHeightEnforcer"
+                                | "CloseStartAccessibleButton"
+                                | "AnimationRoot"
+                        );
+                        if !is_known_chrome {
+                            let cn_low = cn.to_ascii_lowercase();
+                            let ct_low = ct.to_ascii_lowercase();
+                            let is_companion_named = !cn_low.contains("showhide")
+                                && (cn_low.contains("companion") || ct_low.contains("companion"));
+                            let (aw, ah) = fe_get_actual_size(child);
+                            if is_companion_named {
+                                let w = if aw >= 80.0 { aw } else { 340.0 };
+                                if w > max_w {
+                                    max_w = w;
+                                }
+                            } else if aw >= 160.0 && ah >= 200.0 && aw > max_w {
+                                max_w = aw;
+                            }
+                        }
+                    }
+                    com_release(child);
+                }
+            }
+            if cls.ends_with("StartBlendedFlexFrame") {
+                break;
+            }
+            let next = vth_get_parent(vth_statics, cur_do);
+            if !owned_cur.is_null() {
+                com_release(owned_cur);
+                owned_cur = std::ptr::null_mut();
+            }
+            if next.is_null() {
+                break;
+            }
+            owned_cur = next;
+            cur_do = next;
+        }
+        if !owned_cur.is_null() {
+            com_release(owned_cur);
+        }
+    }
+
+    (max_w > 0.0).then_some(max_w)
 }
 
 unsafe fn inspect_host_frame_context(
@@ -556,6 +703,8 @@ impl StartTapContext {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StartTargetKind {
     MainSurface,
+    CompanionSurface,
+    CompanionHost,
     AcrylicOverlay,
     DropShadow,
     SizingFrame,
@@ -620,10 +769,46 @@ pub(crate) fn classify_start_node(
         matches!(pn, "FooterGrid" | "Footer" | "NavigationPaneView")
             || pt.ends_with("NavigationPaneView")
     });
+    let under_main_menu = parent_chain.iter().any(|&(_, pn)| pn == "MainMenu");
+    let under_companion = parent_chain.iter().any(|&(pt, pn)| {
+        let pl = pn.to_ascii_lowercase();
+        let tl = pt.to_ascii_lowercase();
+        !pl.contains("showhide") && (pl.contains("companion") || tl.contains("companion"))
+    });
+    let saw_blended_ancestor = parent_chain
+        .iter()
+        .any(|&(pt, _)| pt.ends_with("StartBlendedFlexFrame"));
+    let saw_classic_ancestor = parent_chain
+        .iter()
+        .any(|&(pt, _)| pt.ends_with("StartSizingFrame"));
     let direct_parent = parent_chain.first().copied().unwrap_or(("", ""));
+    let under_root_frame = direct_parent.0.ends_with("StartBlendedFlexFrame")
+        || matches!(direct_parent.1, "FrameRoot" | "AnimationRoot");
 
     if elem_name == "AcrylicBorder" && elem_type.ends_with("Border") {
+        if under_companion
+            || (!under_main_menu
+                && !under_root_frame
+                && saw_blended_ancestor
+                && !saw_classic_ancestor)
+        {
+            return Some(StartTargetKind::CompanionSurface);
+        }
         return Some(StartTargetKind::MainSurface);
+    }
+    let elem_name_low = elem_name.to_ascii_lowercase();
+    let elem_type_low = elem_type.to_ascii_lowercase();
+    if under_root_frame
+        && !elem_name_low.contains("showhide")
+        && elem_name != "MainMenu"
+        && (elem_name_low.contains("companion") || elem_type_low.contains("companion"))
+        && (elem_type.ends_with("Grid")
+            || elem_type.ends_with("Border")
+            || elem_type.ends_with("ContentPresenter")
+            || elem_type.ends_with("ContentControl")
+            || elem_type.ends_with("Frame"))
+    {
+        return Some(StartTargetKind::CompanionHost);
     }
     if elem_name == "StartInnerFrame" && elem_type.ends_with("Border") {
         return Some(StartTargetKind::MainSurface);
@@ -891,6 +1076,7 @@ unsafe extern "system" fn spcb_invoke(
     };
     let mut old_snap: Option<PropSnapshot> = None;
     let mut should_enqueue = false;
+    let mut companion_changed = false;
     let cfg = ctx.snapshot();
     START_UI_STATE.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
@@ -908,6 +1094,13 @@ unsafe extern "system" fn spcb_invoke(
                 };
             }
             target.applied_sig = None;
+            if matches!(
+                target.kind,
+                StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
+            ) && prop_tag == PROP_VISIBILITY
+            {
+                companion_changed = true;
+            }
             if cfg.enabled && !cfg.shutdown && !target.reapply_pending {
                 target.reapply_pending = true;
                 should_enqueue = true;
@@ -916,6 +1109,9 @@ unsafe extern "system" fn spcb_invoke(
     });
     drop(old_snap);
     drop(snap_opt);
+    if companion_changed && cfg.enabled && !cfg.shutdown {
+        invalidate_sizing_targets_on_ui_thread(&ctx, tid);
+    }
     if should_enqueue {
         let ctx_c = Arc::clone(&ctx);
         if !ctx.enqueue_on_tid(tid, true, move || {
@@ -1006,7 +1202,6 @@ struct StartPropsCopy {
     ctrl_border_thickness: *mut c_void,
     vth_statics: *mut c_void,
     collapsed_box: *mut c_void,
-    horiz_center_box: *mut c_void,
     vert_bottom_box: *mut c_void,
     false_box: *mut c_void,
     unset_key: usize,
@@ -1040,7 +1235,6 @@ impl StartThreadProps {
             ctrl_border_thickness: self.ctrl_border_thickness,
             vth_statics: self.vth_statics,
             collapsed_box: self.collapsed_box,
-            horiz_center_box: self.horiz_center_box,
             vert_bottom_box: self.vert_bottom_box,
             false_box: self.false_box,
             unset_key: self.unset_key,
@@ -1439,11 +1633,72 @@ unsafe fn register_start_target_on_ui_thread(
         diag_start_log(&format!(
             "Registered {kind:?} name='{name}' key=0x{key:X} handle={handle} total_surfaces={count}"
         ));
+    } else if matches!(
+        kind,
+        StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
+    ) {
+        diag_start_log(&format!(
+            "Registered {kind:?} name='{name}' key=0x{key:X} handle={handle}"
+        ));
     }
     Some(key)
 }
 
-unsafe fn remove_start_handle_on_ui_thread(ctx: &StartTapContext, handle: u64) {
+unsafe fn invalidate_sizing_targets_on_ui_thread(ctx: &Arc<StartTapContext>, tid: u32) {
+    let mut to_reapply: Vec<usize> = Vec::new();
+    START_UI_STATE.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        for target in state.targets.values_mut() {
+            if matches!(
+                target.kind,
+                StartTargetKind::SizingFrame | StartTargetKind::DropShadow
+            ) {
+                target.applied_sig = None;
+                if !target.reapply_pending {
+                    target.reapply_pending = true;
+                    to_reapply.push(target.key);
+                }
+            }
+        }
+    });
+    if !to_reapply.is_empty() {
+        let ctx_c = Arc::clone(ctx);
+        let keys_c = to_reapply.clone();
+        if !ctx.enqueue_on_tid(tid, true, move || {
+            START_UI_STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    for &k in &keys_c {
+                        if let Some(t) = state.targets.get_mut(&k) {
+                            t.reapply_pending = false;
+                        }
+                    }
+                }
+            });
+            if !GLOBAL_SHUTDOWN.load(Ordering::Acquire) && !ctx_c.shutdown.load(Ordering::Acquire) {
+                let latest_cfg = ctx_c.snapshot();
+                if latest_cfg.enabled && !latest_cfg.shutdown {
+                    for &k in &keys_c {
+                        apply_target_on_ui_thread(&ctx_c, k, &latest_cfg);
+                    }
+                }
+            }
+        }) {
+            START_UI_STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    for k in to_reapply {
+                        if let Some(t) = state.targets.get_mut(&k) {
+                            t.reapply_pending = false;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+unsafe fn remove_start_handle_on_ui_thread(ctx: &Arc<StartTapContext>, handle: u64) {
     let removed = START_UI_STATE.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return None;
@@ -1460,11 +1715,116 @@ unsafe fn remove_start_handle_on_ui_thread(ctx: &StartTapContext, handle: u64) {
                 StartTargetKind::MainSurface | StartTargetKind::AcrylicOverlay
             )
         });
+        let is_companion = target_opt.as_ref().is_some_and(|t| {
+            matches!(
+                t.kind,
+                StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
+            )
+        });
         drop(target_opt);
         if is_surface {
             let _ = ctx.set_surface_present(key, false);
         }
+        if is_companion && !ctx.shutdown.load(Ordering::Acquire) {
+            let tid = GetCurrentThreadId();
+            invalidate_sizing_targets_on_ui_thread(ctx, tid);
+        }
     }
+}
+
+unsafe fn apply_surface_border_style(
+    ctx: &StartTapContext,
+    target: &mut StartTrackedTarget,
+    props: &StartPropsCopy,
+    cfg: &StartConfigSnapshot,
+    t: f64,
+    label: &str,
+) {
+    let (fill_brush, mode_used, rim_brush) = match cfg.style {
+        STYLE_GLASS => {
+            // Airy glacial light frosted glass distinct from Clear & Prism
+            let (fill, mode_used) = liquid_glass_brush(
+                target.insp,
+                12.0,
+                1.22,
+                0xB8CDE6,
+                0.12 + 0.44 * (t as f32),
+                glass_fallback_argb(0xB8CDE6, t, 0x26),
+            );
+            (
+                fill,
+                mode_used,
+                liquid_rim_brush(0xCCFF_FFFF, 0x48FF_FFFF, 0x26FF_FFFF, 0x76FF_FFFF),
+            )
+        }
+        STYLE_PRISM => {
+            // Futuristic panoramic sapphire crystal + diagonal iridescent rim
+            let (fill, mode_used) = liquid_glass_brush(
+                target.insp,
+                16.0,
+                1.42,
+                0x09111F,
+                0.18 + 0.68 * (t as f32),
+                glass_fallback_argb(0x09111F, t, 0x3C),
+            );
+            (
+                fill,
+                mode_used,
+                prismatic_rim_brush(
+                    false,
+                    &[
+                        (0xCC5C_E6FF, 0.0),
+                        (0xE6EB_F8FF, 0.35),
+                        (0xC89B_7BFF, 0.70),
+                        (0xB84A_D8FF, 1.0),
+                    ],
+                ),
+            )
+        }
+        _ => {
+            // Clear (0% crystal clear hit-testable tint, deepening smoothly)
+            let fill_argb = if cfg.opacity == 0 {
+                0x0108_0C14
+            } else {
+                glass_fallback_argb(0x080C14, t, 0x04)
+            };
+            (
+                solid_brush(fill_argb),
+                3,
+                liquid_rim_brush(0x72FF_FFFF, 0x2AFF_FFFF, 0x20FF_FFFF, 0x42FF_FFFF),
+            )
+        }
+    };
+    let hr = set_brush_dp(target.do_iface, props.border_bg, fill_brush);
+    ctx.last_hr.store(hr.0, Ordering::Release);
+    if let Some(s) = ctx.shared() {
+        s.last_hr.store(hr.0, Ordering::Release);
+    }
+    if hr.is_ok() {
+        ctx.inc_vtc_apply_ok();
+    }
+    diag_start_log(&format!(
+        "Apply {label} style={} opacity={} brush_mode={} hr=0x{:08X}",
+        cfg.style, cfg.opacity, mode_used, hr.0 as u32
+    ));
+    let _ = set_brush_dp(target.do_iface, props.border_brush, rim_brush);
+    let tb = if cfg.style == STYLE_PRISM { 2 } else { 1 };
+    set_boxed_thickness_dp(
+        target.do_iface,
+        props.border_thickness,
+        props.border_thickness,
+        1,
+        tb,
+        1,
+        tb,
+    );
+    set_corner_radius_dp(
+        target.do_iface,
+        props.border_corner_radius,
+        props.border_corner_radius,
+        cfg.corner_radius,
+    );
+    target.bg_modified = true;
 }
 
 unsafe fn apply_target_on_ui_thread(
@@ -1526,6 +1886,32 @@ unsafe fn apply_target_on_ui_thread(
                 target
                     .orig_hit_test
                     .ensure_captured(target.do_iface, props.ui_hit_test, unset);
+            }
+            StartTargetKind::CompanionSurface => {
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, props.border_bg, unset);
+                target
+                    .orig_border_brush
+                    .ensure_captured(target.do_iface, props.border_brush, unset);
+                target.orig_border_thickness.ensure_captured(
+                    target.do_iface,
+                    props.border_thickness,
+                    unset,
+                );
+                target.orig_corner_radius.ensure_captured(
+                    target.do_iface,
+                    props.border_corner_radius,
+                    unset,
+                );
+                target
+                    .orig_visibility
+                    .ensure_captured(target.do_iface, props.ui_visibility, unset);
+            }
+            StartTargetKind::CompanionHost => {
+                target
+                    .orig_visibility
+                    .ensure_captured(target.do_iface, props.ui_visibility, unset);
             }
             StartTargetKind::DropShadow => {
                 target
@@ -1687,6 +2073,13 @@ unsafe fn apply_target_on_ui_thread(
             };
             match target.kind {
                 StartTargetKind::MainSurface => watch(props.border_bg, PROP_BORDER_BG),
+                StartTargetKind::CompanionSurface => {
+                    watch(props.border_bg, PROP_BORDER_BG);
+                    watch(props.ui_visibility, PROP_VISIBILITY);
+                }
+                StartTargetKind::CompanionHost => {
+                    watch(props.ui_visibility, PROP_VISIBILITY);
+                }
                 StartTargetKind::AcrylicOverlay => {
                     watch(props.border_bg, PROP_BORDER_BG);
                     watch(props.ui_opacity, PROP_OPACITY);
@@ -1721,101 +2114,7 @@ unsafe fn apply_target_on_ui_thread(
                         );
                         target.bg_modified = true;
                     } else {
-                        let (fill_brush, mode_used, rim_brush) = match cfg.style {
-                            STYLE_GLASS => {
-                                // Airy glacial light frosted glass distinct from Clear & Prism
-                                let (fill, mode_used) = liquid_glass_brush(
-                                    target.insp,
-                                    12.0,
-                                    1.22,
-                                    0xB8CDE6,
-                                    0.12 + 0.44 * (t as f32),
-                                    glass_fallback_argb(0xB8CDE6, t, 0x26),
-                                );
-                                (
-                                    fill,
-                                    mode_used,
-                                    liquid_rim_brush(
-                                        0xCCFF_FFFF,
-                                        0x48FF_FFFF,
-                                        0x26FF_FFFF,
-                                        0x76FF_FFFF,
-                                    ),
-                                )
-                            }
-                            STYLE_PRISM => {
-                                // Futuristic panoramic sapphire crystal + diagonal iridescent rim
-                                let (fill, mode_used) = liquid_glass_brush(
-                                    target.insp,
-                                    16.0,
-                                    1.42,
-                                    0x09111F,
-                                    0.18 + 0.68 * (t as f32),
-                                    glass_fallback_argb(0x09111F, t, 0x3C),
-                                );
-                                (
-                                    fill,
-                                    mode_used,
-                                    prismatic_rim_brush(
-                                        false,
-                                        &[
-                                            (0xCC5C_E6FF, 0.0),
-                                            (0xE6EB_F8FF, 0.35),
-                                            (0xC89B_7BFF, 0.70),
-                                            (0xB84A_D8FF, 1.0),
-                                        ],
-                                    ),
-                                )
-                            }
-                            _ => {
-                                // Clear (0% crystal clear hit-testable tint, deepening smoothly)
-                                let fill_argb = if cfg.opacity == 0 {
-                                    0x0108_0C14
-                                } else {
-                                    glass_fallback_argb(0x080C14, t, 0x04)
-                                };
-                                (
-                                    solid_brush(fill_argb),
-                                    3,
-                                    liquid_rim_brush(
-                                        0x72FF_FFFF,
-                                        0x2AFF_FFFF,
-                                        0x20FF_FFFF,
-                                        0x42FF_FFFF,
-                                    ),
-                                )
-                            }
-                        };
-                        let hr = set_brush_dp(target.do_iface, props.border_bg, fill_brush);
-                        ctx.last_hr.store(hr.0, Ordering::Release);
-                        if let Some(s) = ctx.shared() {
-                            s.last_hr.store(hr.0, Ordering::Release);
-                        }
-                        if hr.is_ok() {
-                            ctx.inc_vtc_apply_ok();
-                        }
-                        diag_start_log(&format!(
-                            "Apply MainSurface style={} opacity={} brush_mode={} hr=0x{:08X}",
-                            cfg.style, cfg.opacity, mode_used, hr.0 as u32
-                        ));
-                        let _ = set_brush_dp(target.do_iface, props.border_brush, rim_brush);
-                        let tb = if cfg.style == STYLE_PRISM { 2 } else { 1 };
-                        set_boxed_thickness_dp(
-                            target.do_iface,
-                            props.border_thickness,
-                            props.border_thickness,
-                            1,
-                            tb,
-                            1,
-                            tb,
-                        );
-                        set_corner_radius_dp(
-                            target.do_iface,
-                            props.border_corner_radius,
-                            props.border_corner_radius,
-                            cfg.corner_radius,
-                        );
-                        target.bg_modified = true;
+                        apply_surface_border_style(ctx, target, &props, cfg, t, "MainSurface");
                     }
                 } else if target.bg_modified {
                     target.orig_bg.restore(target.do_iface, props.border_bg, false);
@@ -1834,6 +2133,30 @@ unsafe fn apply_target_on_ui_thread(
                     );
                     target.bg_modified = false;
                 }
+            }
+            StartTargetKind::CompanionSurface => {
+                if active {
+                    apply_surface_border_style(ctx, target, &props, cfg, t, "CompanionSurface");
+                } else if target.bg_modified {
+                    target.orig_bg.restore(target.do_iface, props.border_bg, false);
+                    target
+                        .orig_border_brush
+                        .restore(target.do_iface, props.border_brush, false);
+                    target.orig_border_thickness.restore(
+                        target.do_iface,
+                        props.border_thickness,
+                        false,
+                    );
+                    target.orig_corner_radius.restore(
+                        target.do_iface,
+                        props.border_corner_radius,
+                        false,
+                    );
+                    target.bg_modified = false;
+                }
+            }
+            StartTargetKind::CompanionHost => {
+                // Observation-only target so visibility flips trigger SizingFrame re-evaluation.
             }
             StartTargetKind::AcrylicOverlay => {
                 if active {
@@ -1898,20 +2221,27 @@ unsafe fn apply_target_on_ui_thread(
                         target.insp,
                         target.do_iface,
                     );
+                    let companion_w = if is_classic {
+                        None
+                    } else {
+                        detect_visible_companion_width(props.vth_statics, target.do_iface)
+                    };
                     let dims = compute_safe_start_dims(
                         cfg.style,
                         cfg.size,
                         cfg.hide_search,
                         cfg.hide_footer,
                         host_avail,
+                        companion_w,
                     );
+                    let compact_h = cfg.hide_recommended && cfg.hide_all_apps;
+                    target
+                        .orig_horiz_align
+                        .restore(target.do_iface, props.fe_horiz_align, false);
                     if is_classic {
                         target
                             .orig_max_width
                             .restore(target.do_iface, props.fe_max_width, false);
-                        target
-                            .orig_horiz_align
-                            .restore(target.do_iface, props.fe_horiz_align, false);
                         target
                             .orig_vert_align
                             .restore(target.do_iface, props.fe_vert_align, false);
@@ -1921,19 +2251,18 @@ unsafe fn apply_target_on_ui_thread(
                             let _ = do_set_value(target.do_iface, props.fe_max_width, mw_box);
                             com_release(mw_box);
                         }
-                        if !props.fe_horiz_align.is_null() && !props.horiz_center_box.is_null() {
-                            let _ = do_set_value(
-                                target.do_iface,
-                                props.fe_horiz_align,
-                                props.horiz_center_box,
-                            );
-                        }
-                        if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
-                            let _ = do_set_value(
-                                target.do_iface,
-                                props.fe_vert_align,
-                                props.vert_bottom_box,
-                            );
+                        if compact_h && dims.clamp_compact_height {
+                            if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
+                                let _ = do_set_value(
+                                    target.do_iface,
+                                    props.fe_vert_align,
+                                    props.vert_bottom_box,
+                                );
+                            }
+                        } else {
+                            target
+                                .orig_vert_align
+                                .restore(target.do_iface, props.fe_vert_align, false);
                         }
                     }
                     if is_prism {
@@ -2001,17 +2330,48 @@ unsafe fn apply_target_on_ui_thread(
                         target.insp,
                         target.do_iface,
                     );
+                    let obj_type = insp_get_class_name(target.insp);
+                    let obj_name = fe_get_name(target.insp);
+                    let companion_w = if is_classic {
+                        None
+                    } else {
+                        detect_visible_companion_width(props.vth_statics, target.do_iface)
+                    };
                     let dims = compute_safe_start_dims(
                         cfg.style,
                         cfg.size,
                         cfg.hide_search,
                         cfg.hide_footer,
                         host_avail,
+                        companion_w,
                     );
-                    let obj_type = insp_get_class_name(target.insp);
-                    let obj_name = fe_get_name(target.insp);
                     let compact_h = cfg.hide_recommended && cfg.hide_all_apps;
-                    if is_classic {
+                    let allow_compact_h = compact_h && dims.clamp_compact_height;
+                    if obj_name == "FrameRoot" || obj_type.ends_with("StartBlendedFlexFrame") {
+                        // Never clamp or re-align outer flex containers — doing so slices both
+                        // the left side of MainMenu and the right/bottom of Phone Link Companion.
+                        target
+                            .orig_width
+                            .restore(target.do_iface, props.fe_width, false);
+                        target
+                            .orig_min_width
+                            .restore(target.do_iface, props.fe_min_width, false);
+                        target
+                            .orig_max_width
+                            .restore(target.do_iface, props.fe_max_width, false);
+                        target
+                            .orig_min_height
+                            .restore(target.do_iface, props.fe_min_height, false);
+                        target
+                            .orig_max_height
+                            .restore(target.do_iface, props.fe_max_height, false);
+                        target
+                            .orig_horiz_align
+                            .restore(target.do_iface, props.fe_horiz_align, false);
+                        target
+                            .orig_vert_align
+                            .restore(target.do_iface, props.fe_vert_align, false);
+                    } else if is_classic {
                         target
                             .orig_width
                             .restore(target.do_iface, props.fe_width, false);
@@ -2028,7 +2388,7 @@ unsafe fn apply_target_on_ui_thread(
                             .orig_vert_align
                             .restore(target.do_iface, props.fe_vert_align, false);
                         if obj_name == "MainMenu" || obj_type.ends_with("StartSizingFrame") {
-                            if compact_h {
+                            if allow_compact_h {
                                 let zh = boxed_double(0.0);
                                 if !zh.is_null() {
                                     let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
@@ -2048,67 +2408,32 @@ unsafe fn apply_target_on_ui_thread(
                                     .restore(target.do_iface, props.fe_max_height, false);
                             }
                         }
-                    } else {
-                        let apply_dims = |w: f64, max_h_opt: Option<f64>| {
-                            if let Some(z) = Some(boxed_double(0.0)).filter(|p| !p.is_null()) {
-                                let _ = do_set_value(target.do_iface, props.fe_min_width, z);
-                                com_release(z);
+                    } else if obj_name == "MainMenu" || obj_type.ends_with("StartSizingFrame") {
+                        // Preserve native HorizontalAlignment for left-aligned taskbars and side-by-side companion docking.
+                        target
+                            .orig_horiz_align
+                            .restore(target.do_iface, props.fe_horiz_align, false);
+                        let z = boxed_double(0.0);
+                        if !z.is_null() {
+                            let _ = do_set_value(target.do_iface, props.fe_min_width, z);
+                            com_release(z);
+                        }
+                        let wb = boxed_double(dims.menu_w);
+                        if !wb.is_null() {
+                            let _ = do_set_value(target.do_iface, props.fe_width, wb);
+                            let _ = do_set_value(target.do_iface, props.fe_max_width, wb);
+                            com_release(wb);
+                        }
+                        if allow_compact_h {
+                            let zh = boxed_double(0.0);
+                            if !zh.is_null() {
+                                let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
+                                com_release(zh);
                             }
-                            let wb = boxed_double(w);
-                            if !wb.is_null() {
-                                let _ = do_set_value(target.do_iface, props.fe_width, wb);
-                                let _ = do_set_value(target.do_iface, props.fe_max_width, wb);
-                                com_release(wb);
-                            }
-                            if !props.fe_horiz_align.is_null() && !props.horiz_center_box.is_null()
-                            {
-                                let _ = do_set_value(
-                                    target.do_iface,
-                                    props.fe_horiz_align,
-                                    props.horiz_center_box,
-                                );
-                            }
-                            if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
-                                let _ = do_set_value(
-                                    target.do_iface,
-                                    props.fe_vert_align,
-                                    props.vert_bottom_box,
-                                );
-                            }
-                            if let Some(mh) = max_h_opt {
-                                let zh = boxed_double(0.0);
-                                if !zh.is_null() {
-                                    let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
-                                    com_release(zh);
-                                }
-                                let mhb = boxed_double(mh);
-                                if !mhb.is_null() {
-                                    let _ = do_set_value(target.do_iface, props.fe_max_height, mhb);
-                                    com_release(mhb);
-                                }
-                            } else {
-                                target
-                                    .orig_min_height
-                                    .restore(target.do_iface, props.fe_min_height, false);
-                                target
-                                    .orig_max_height
-                                    .restore(target.do_iface, props.fe_max_height, false);
-                            }
-                        };
-                        if obj_name == "MainMenu" || obj_type.ends_with("StartSizingFrame") {
-                            apply_dims(dims.menu_w, compact_h.then_some(dims.menu_h));
-                        } else if obj_name == "FrameRoot" {
-                            apply_dims(dims.frame_root_w, compact_h.then_some(dims.frame_root_h));
-                        } else if obj_type.ends_with("StartBlendedFlexFrame") {
-                            apply_dims(dims.flex_frame_w, compact_h.then_some(dims.flex_frame_h));
-                        } else if obj_name == "AnimationRoot" {
-                            if !props.fe_horiz_align.is_null() && !props.horiz_center_box.is_null()
-                            {
-                                let _ = do_set_value(
-                                    target.do_iface,
-                                    props.fe_horiz_align,
-                                    props.horiz_center_box,
-                                );
+                            let mhb = boxed_double(dims.menu_h);
+                            if !mhb.is_null() {
+                                let _ = do_set_value(target.do_iface, props.fe_max_height, mhb);
+                                com_release(mhb);
                             }
                             if !props.fe_vert_align.is_null() && !props.vert_bottom_box.is_null() {
                                 let _ = do_set_value(
@@ -2117,17 +2442,34 @@ unsafe fn apply_target_on_ui_thread(
                                     props.vert_bottom_box,
                                 );
                             }
-                            if compact_h {
-                                let zh = boxed_double(0.0);
-                                if !zh.is_null() {
-                                    let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
-                                    com_release(zh);
-                                }
-                            } else {
-                                target
-                                    .orig_min_height
-                                    .restore(target.do_iface, props.fe_min_height, false);
+                        } else {
+                            target
+                                .orig_min_height
+                                .restore(target.do_iface, props.fe_min_height, false);
+                            target
+                                .orig_max_height
+                                .restore(target.do_iface, props.fe_max_height, false);
+                            target
+                                .orig_vert_align
+                                .restore(target.do_iface, props.fe_vert_align, false);
+                        }
+                    } else if obj_name == "AnimationRoot" {
+                        target
+                            .orig_horiz_align
+                            .restore(target.do_iface, props.fe_horiz_align, false);
+                        target
+                            .orig_vert_align
+                            .restore(target.do_iface, props.fe_vert_align, false);
+                        if allow_compact_h {
+                            let zh = boxed_double(0.0);
+                            if !zh.is_null() {
+                                let _ = do_set_value(target.do_iface, props.fe_min_height, zh);
+                                com_release(zh);
                             }
+                        } else {
+                            target
+                                .orig_min_height
+                                .restore(target.do_iface, props.fe_min_height, false);
                         }
                     }
                     if obj_name == "MainMenu" {
@@ -2830,25 +3172,35 @@ unsafe extern "system" fn stc_on_visual_tree_change(
             let hr = (diag_vtbl.get_iinspectable_from_handle)(diag, element.handle, &mut insp);
             if hr.is_ok() && !insp.is_null() {
                 let _ = ensure_start_ui_props();
-                if let Some(key) = register_start_target_on_ui_thread(
-                    &cb.ctx,
-                    element.handle,
-                    insp,
-                    kind,
-                    &elem_name,
-                ) {
-                    let ctx_c = Arc::clone(&cb.ctx);
-                    let tid = GetCurrentThreadId();
-                    if !cb.ctx.enqueue_on_tid(tid, true, move || {
-                        if !ctx_c.shutdown.load(Ordering::Acquire) {
-                            let cfg = ctx_c.snapshot();
-                            apply_target_on_ui_thread(&ctx_c, key, &cfg);
+                    if let Some(key) = register_start_target_on_ui_thread(
+                        &cb.ctx,
+                        element.handle,
+                        insp,
+                        kind,
+                        &elem_name,
+                    ) {
+                        let is_companion = matches!(
+                            kind,
+                            StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
+                        );
+                        let ctx_c = Arc::clone(&cb.ctx);
+                        let tid = GetCurrentThreadId();
+                        if !cb.ctx.enqueue_on_tid(tid, true, move || {
+                            if !ctx_c.shutdown.load(Ordering::Acquire) {
+                                let cfg = ctx_c.snapshot();
+                                apply_target_on_ui_thread(&ctx_c, key, &cfg);
+                                if is_companion && cfg.enabled {
+                                    invalidate_sizing_targets_on_ui_thread(&ctx_c, tid);
+                                }
+                            }
+                        }) {
+                            let cfg = cb.ctx.snapshot();
+                            apply_target_on_ui_thread(&cb.ctx, key, &cfg);
+                            if is_companion && cfg.enabled {
+                                invalidate_sizing_targets_on_ui_thread(&cb.ctx, tid);
+                            }
                         }
-                    }) {
-                        let cfg = cb.ctx.snapshot();
-                        apply_target_on_ui_thread(&cb.ctx, key, &cfg);
                     }
-                }
             } else {
                 diag_start_log(&format!(
                     "GetIInspectableFromHandle failed for {elem_type}#{elem_name}: hr=0x{:08X}",
@@ -3235,24 +3587,38 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 14);
+        assert_eq!(START_TAP_SHARED_VERSION, 15);
     }
 
     #[test]
     fn safe_start_dims_clamps_to_small_or_scaled_host_bounds_without_clipping() {
-        let large_compact = compute_safe_start_dims(STYLE_GLASS, 0, false, false, Some((1707.0, 912.0)));
+        let large_compact =
+            compute_safe_start_dims(STYLE_GLASS, 0, false, false, Some((1707.0, 912.0)), None);
         assert_eq!(large_compact.menu_w, 580.0);
         assert_eq!(large_compact.frame_root_w, 612.0);
         assert_eq!(large_compact.flex_frame_w, 644.0);
+        assert!(large_compact.clamp_compact_height);
 
-        let large_prism_wide =
-            compute_safe_start_dims(STYLE_PRISM, SIZE_WIDE, false, false, Some((1707.0, 912.0)));
+        let large_prism_wide = compute_safe_start_dims(
+            STYLE_PRISM,
+            SIZE_WIDE,
+            false,
+            false,
+            Some((1707.0, 912.0)),
+            None,
+        );
         assert_eq!(large_prism_wide.menu_w, 840.0);
         assert_eq!(large_prism_wide.frame_root_w, 872.0);
         assert_eq!(large_prism_wide.flex_frame_w, 904.0);
 
-        let small_host =
-            compute_safe_start_dims(STYLE_PRISM, SIZE_WIDE, false, false, Some((664.0, 520.0)));
+        let small_host = compute_safe_start_dims(
+            STYLE_PRISM,
+            SIZE_WIDE,
+            false,
+            false,
+            Some((664.0, 520.0)),
+            None,
+        );
         assert!(small_host.flex_frame_w <= 664.0);
         assert!(small_host.frame_root_w <= 664.0);
         assert!(small_host.menu_w <= 664.0);
@@ -3260,14 +3626,102 @@ mod tests {
         assert!(small_host.frame_root_h <= 520.0);
         assert!(small_host.menu_h <= 520.0);
 
-        let scaled_150 =
-            compute_safe_start_dims(STYLE_PRISM, SIZE_WIDE, false, false, Some((910.0, 512.0)));
+        let scaled_150 = compute_safe_start_dims(
+            STYLE_PRISM,
+            SIZE_WIDE,
+            false,
+            false,
+            Some((910.0, 512.0)),
+            None,
+        );
         assert!(scaled_150.flex_frame_w <= 910.0);
         assert!(scaled_150.frame_root_w <= 910.0);
         assert!(scaled_150.menu_w <= 910.0);
         assert!(scaled_150.flex_frame_h <= 512.0);
         assert!(scaled_150.frame_root_h <= 512.0);
         assert!(scaled_150.menu_h <= 512.0);
+    }
+
+    #[test]
+    fn safe_start_dims_reserves_phone_link_companion_without_clipping() {
+        let companion = 300.0;
+        for (label, avail) in [
+            ("1920@125%", (1536.0, 820.0)),
+            ("1366@125%", (1093.0, 614.0)),
+            ("1280@150%", (853.0, 480.0)),
+            ("portrait", (864.0, 1536.0)),
+        ] {
+            for size in [0u32, SIZE_STANDARD, SIZE_WIDE] {
+                let d = compute_safe_start_dims(
+                    STYLE_GLASS,
+                    size,
+                    false,
+                    false,
+                    Some(avail),
+                    Some(companion),
+                );
+                assert!(
+                    !d.clamp_compact_height,
+                    "{label} size={size} must not clamp compact height with companion open"
+                );
+                assert!(
+                    d.menu_w + companion <= avail.0 + 0.01,
+                    "{label} size={size}: menu_w={} + companion={companion} > avail_w={}",
+                    d.menu_w,
+                    avail.0
+                );
+                assert!(
+                    d.frame_root_w >= d.menu_w + companion && d.flex_frame_w >= d.menu_w + companion,
+                    "{label} size={size}: outer dims smaller than menu + companion"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn companion_surface_and_host_classify_distinctly_from_main_menu() {
+        let mut reg = StartTreeRegistry::default();
+        assert_eq!(
+            reg.record_add(0, 1, "StartMenu.StartBlendedFlexFrame", ""),
+            Some(StartTargetKind::SizingFrame)
+        );
+        assert_eq!(
+            reg.record_add(1, 2, "Windows.UI.Xaml.Controls.Grid", "FrameRoot"),
+            Some(StartTargetKind::SizingFrame)
+        );
+        assert_eq!(
+            reg.record_add(2, 3, "Windows.UI.Xaml.Controls.Grid", "AnimationRoot"),
+            Some(StartTargetKind::SizingFrame)
+        );
+        assert_eq!(
+            reg.record_add(3, 4, "Windows.UI.Xaml.Controls.Grid", "MainMenu"),
+            Some(StartTargetKind::SizingFrame)
+        );
+        assert_eq!(
+            reg.record_add(4, 5, "Windows.UI.Xaml.Controls.Border", "AcrylicBorder"),
+            Some(StartTargetKind::MainSurface)
+        );
+        assert_eq!(
+            reg.record_add(4, 6, "Windows.UI.Xaml.Controls.Primitives.ToggleButton", "ShowHideCompanion"),
+            None
+        );
+        assert_eq!(
+            reg.record_add(3, 7, "Windows.UI.Xaml.Controls.Grid", "CompanionRoot"),
+            Some(StartTargetKind::CompanionHost)
+        );
+        assert_eq!(
+            reg.record_add(7, 8, "Windows.UI.Xaml.Controls.Border", "AcrylicBorder"),
+            Some(StartTargetKind::CompanionSurface)
+        );
+        // Unnamed sibling panel under StartBlendedFlexFrame outside MainMenu also classifies as CompanionSurface
+        assert_eq!(
+            reg.record_add(3, 9, "Windows.UI.Xaml.Controls.Grid", "PhonePane"),
+            None
+        );
+        assert_eq!(
+            reg.record_add(9, 10, "Windows.UI.Xaml.Controls.Border", "AcrylicBorder"),
+            Some(StartTargetKind::CompanionSurface)
+        );
     }
 
     #[test]

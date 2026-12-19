@@ -7,6 +7,7 @@ use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
     dpi_for_window, enum_taskbars, monitor_has_fullscreen, read_system_uses_light_theme,
+    TaskbarLiveBounds,
 };
 use crate::telemetry::SystemTelemetry;
 use litewall_core::taskbar_hud::{
@@ -55,7 +56,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 const HTTRANSPARENT: isize = -1;
 const HUD_WINDOW_CLASS: &str = "LiteWallTaskbarHud";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HudTaskbarContext {
     pub taskbar_enabled: bool,
     pub effective_style: String,
@@ -66,6 +67,7 @@ pub struct HudTaskbarContext {
     pub margin_y: u8,
     pub all_monitors: bool,
     pub session_blocked: bool,
+    pub bar_bounds: Vec<TaskbarLiveBounds>,
 }
 
 impl Default for HudTaskbarContext {
@@ -80,6 +82,7 @@ impl Default for HudTaskbarContext {
             margin_y: 4,
             all_monitors: true,
             session_blocked: false,
+            bar_bounds: Vec::new(),
         }
     }
 }
@@ -626,6 +629,7 @@ struct RenderSignature {
     opacity: u8,
     corner_radius: u8,
     compact: bool,
+    tight: bool,
     light_theme: bool,
     w_px: i32,
     h_px: i32,
@@ -666,6 +670,7 @@ pub struct TaskbarHudController {
     last_style: String,
     cached_left_aligned: bool,
     cached_light_theme: bool,
+    cached_search_mode: u32,
     last_shell_probe: Option<Instant>,
 }
 
@@ -691,6 +696,7 @@ impl TaskbarHudController {
             last_style: "normal".into(),
             cached_left_aligned: false,
             cached_light_theme: false,
+            cached_search_mode: 3,
             last_shell_probe: None,
         }
     }
@@ -824,16 +830,20 @@ impl TaskbarHudController {
         if probe_due {
             self.cached_left_aligned = read_taskbar_left_aligned(build);
             self.cached_light_theme = read_system_uses_light_theme();
+            self.cached_search_mode = read_searchbox_taskbar_mode(build);
             self.last_shell_probe = Some(Instant::now());
         }
         let left_aligned = self.cached_left_aligned;
         let light_theme = self.cached_light_theme;
+        let search_mode = self.cached_search_mode;
         let own_pid = unsafe { GetCurrentProcessId() };
         let bars = enum_taskbars(ctx.all_monitors);
 
         let keep_keys: HashSet<isize> = bars.iter().map(|b| b.hwnd.0 as isize).collect();
         self.windows.retain(|k, _| keep_keys.contains(k));
 
+        let (normal_col_widths, tight_col_widths) =
+            measure_hud_columns(&mut self.canvas, &cells, settings.compact);
         let mut visible_now = 0u32;
 
         for bar in bars {
@@ -863,9 +873,6 @@ impl TaskbarHudController {
             let bar_w_dip = bar_w as f32 / scale;
             let bar_h_dip = bar_h as f32 / scale;
 
-            let (hud_w_dip, col_widths) =
-                compute_hud_layout(&mut self.canvas, &cells, active_style, settings.compact);
-
             let (pad_top_dip, pad_bottom_dip) = match active_style {
                 "islands" => (3.0f32, 5.0f32),
                 "shelf" => (2.0f32, 0.0f32),
@@ -892,17 +899,39 @@ impl TaskbarHudController {
             };
             let hud_h_dip = (bar_h_dip - pad_top_dip - pad_bottom_dip).max(24.0);
 
-            let (hud_x_px, hud_w_px) = compute_hud_x_bounds(
-                bar.hwnd,
-                bar.rect,
+            let tray_left_win32_dip = if left_aligned {
+                read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale)
+            } else {
+                None
+            };
+            let Some(placement) = solve_hud_placement(
+                key,
+                bar.is_primary,
                 bar_w_dip,
-                scale,
-                hud_w_dip,
                 active_style,
                 ctx,
                 settings.avoid_widgets,
                 left_aligned,
-            );
+                search_mode,
+                settings.compact,
+                tray_left_win32_dip,
+                &normal_col_widths,
+                &tight_col_widths,
+            ) else {
+                if let Some(win) = self.windows.get_mut(&key) {
+                    if win.visible && !win.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = ShowWindow(win.hwnd, SW_HIDE);
+                        }
+                        win.visible = false;
+                        win.dib = None;
+                        win.last_sig = None;
+                    }
+                }
+                continue;
+            };
+            let hud_x_px = bar.rect.left + (placement.x_dip * scale).round() as i32;
+            let hud_w_px = (placement.w_dip * scale).round() as i32;
             let hud_y_px = bar.rect.top + (pad_top_dip * scale).round() as i32;
             let hud_h_px = (hud_h_dip * scale).round().max(24.0) as i32;
             let target_rect = RECT {
@@ -912,20 +941,23 @@ impl TaskbarHudController {
                 bottom: hud_y_px + hud_h_px,
             };
 
-            if hud_w_px < 48 {
+            if hud_w_px < 24 || placement.visible_cell_count == 0 {
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
                         unsafe {
                             let _ = ShowWindow(win.hwnd, SW_HIDE);
                         }
                         win.visible = false;
+                        win.dib = None;
+                        win.last_sig = None;
                     }
                 }
                 continue;
             }
 
+            let visible_cells = &cells[..placement.visible_cell_count];
             let sig = RenderSignature {
-                cells: cells
+                cells: visible_cells
                     .iter()
                     .map(|c| (c.label.clone(), c.value.clone(), c.compact_text.clone()))
                     .collect(),
@@ -933,6 +965,7 @@ impl TaskbarHudController {
                 opacity: ctx.opacity,
                 corner_radius: ctx.corner_radius,
                 compact: settings.compact,
+                tight: placement.tight,
                 light_theme,
                 w_px: hud_w_px,
                 h_px: hud_h_px,
@@ -968,31 +1001,18 @@ impl TaskbarHudController {
                 if let Some(dib) = &entry.dib {
                     let render_w_dip = hud_w_px as f32 / scale;
                     let render_h_dip = hud_h_px as f32 / scale;
-                    let fitted_cols = if render_w_dip + 0.5 < hud_w_dip && !col_widths.is_empty() {
-                        let has_shell = matches!(active_style, "islands" | "shelf");
-                        let inner_pad = if has_shell { 13.0 } else { 4.0 };
-                        let prism_stripe = if active_style == "prism" { 9.0 } else { 0.0 };
-                        let gap = if settings.compact { 8.0 } else { 6.0 };
-                        let cols_sum: f32 = col_widths.iter().sum();
-                        let gaps_w = gap * (col_widths.len().saturating_sub(1)) as f32;
-                        let avail = (render_w_dip - inner_pad * 2.0 - prism_stripe - gaps_w)
-                            .max(12.0 * col_widths.len() as f32);
-                        let factor = (avail / cols_sum.max(1.0)).clamp(0.35, 1.0);
-                        col_widths.iter().map(|&w| w * factor).collect()
-                    } else {
-                        col_widths.clone()
-                    };
                     draw_hud_scene(
                         &mut self.canvas,
                         dib,
                         scale,
                         render_w_dip,
                         render_h_dip,
-                        &cells,
-                        &fitted_cols,
+                        visible_cells,
+                        &placement.col_widths,
                         active_style,
                         ctx,
                         settings.compact,
+                        placement.tight,
                         light_theme,
                     );
                     let dst = POINT {
@@ -1059,59 +1079,161 @@ impl Drop for TaskbarHudController {
     }
 }
 
-fn compute_hud_layout(
+#[derive(Clone, Debug, PartialEq)]
+struct HudPlacement {
+    x_dip: f32,
+    w_dip: f32,
+    visible_cell_count: usize,
+    col_widths: Vec<f32>,
+    tight: bool,
+}
+
+fn hud_spacing(style: &str, compact: bool, tight: bool) -> (f32, f32, f32) {
+    let has_shell = matches!(style, "islands" | "shelf");
+    let prism_stripe = if style == "prism" { 9.0 } else { 0.0 };
+    let (inner_pad, gap) = if tight {
+        (
+            if has_shell { 8.0 } else { 3.0 },
+            if compact { 5.0 } else { 4.0 },
+        )
+    } else {
+        (
+            if has_shell { 13.0 } else { 4.0 },
+            if compact { 8.0 } else { 6.0 },
+        )
+    };
+    (inner_pad, prism_stripe, gap)
+}
+
+fn measure_hud_columns(
     canvas: &mut PremulHudCanvas,
     cells: &[HudMetricCell],
-    style: &str,
     compact: bool,
-) -> (f32, Vec<f32>) {
-    let mut col_widths = Vec::with_capacity(cells.len());
-    let has_shell = matches!(style, "islands" | "shelf");
-    let inner_pad = if has_shell { 13.0 } else { 4.0 };
-    let prism_stripe = if style == "prism" { 9.0 } else { 0.0 };
-    let gap = if compact { 8.0 } else { 6.0 };
-
-    let mut total_w = inner_pad * 2.0 + prism_stripe;
-    for (idx, cell) in cells.iter().enumerate() {
-        let w = if compact {
+) -> (Vec<f32>, Vec<f32>) {
+    let mut normal_widths = Vec::with_capacity(cells.len());
+    let mut tight_widths = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if compact {
             let measured = canvas.measure_text_width(&cell.compact_text, 10.5, 1);
             let floor_w = if cell.compact_text.contains('↓') || cell.compact_text.contains('/') {
                 86.0
             } else {
                 54.0
             };
-            (measured + 8.0).max(floor_w)
+            normal_widths.push((measured + 8.0).max(floor_w));
+            tight_widths.push(measured + 4.0);
         } else {
             let top_w = canvas.measure_text_width(&cell.label, 9.0, 1);
             let bot_w = canvas.measure_text_width(&cell.value, 11.5, 2);
+            let measured = top_w.max(bot_w);
             let floor_w = if cell.label.len() >= 4 || cell.value.contains('/') {
                 50.0
             } else {
                 41.0
             };
-            (top_w.max(bot_w) + 6.0).max(floor_w)
-        };
-        if idx > 0 {
-            total_w += gap;
+            normal_widths.push((measured + 6.0).max(floor_w));
+            tight_widths.push(measured + 4.0);
         }
-        total_w += w;
-        col_widths.push(w);
     }
-    (total_w, col_widths)
+    (normal_widths, tight_widths)
+}
+
+fn total_hud_width(style: &str, compact: bool, tight: bool, col_widths: &[f32]) -> f32 {
+    if col_widths.is_empty() {
+        return 0.0;
+    }
+    let (inner_pad, prism_stripe, gap) = hud_spacing(style, compact, tight);
+    let cols_sum: f32 = col_widths.iter().sum();
+    let gaps = gap * (col_widths.len().saturating_sub(1)) as f32;
+    inner_pad * 2.0 + prism_stripe + cols_sum + gaps
+}
+
+#[cfg(test)]
+fn compute_hud_layout(
+    canvas: &mut PremulHudCanvas,
+    cells: &[HudMetricCell],
+    style: &str,
+    compact: bool,
+) -> (f32, Vec<f32>) {
+    let (normal, _) = measure_hud_columns(canvas, cells, compact);
+    let total_w = total_hud_width(style, compact, false, &normal);
+    (total_w, normal)
+}
+
+fn fit_cells_in_budget(
+    avail_dip: f32,
+    style: &str,
+    compact: bool,
+    normal_widths: &[f32],
+    tight_widths: &[f32],
+) -> Option<(usize, f32, Vec<f32>, bool)> {
+    let n = normal_widths.len().min(tight_widths.len());
+    if n == 0 || !avail_dip.is_finite() || avail_dip <= 0.0 {
+        return None;
+    }
+    for count in (1..=n).rev() {
+        let norm_slice = &normal_widths[..count];
+        let norm_w = total_hud_width(style, compact, false, norm_slice);
+        if norm_w <= avail_dip {
+            return Some((count, norm_w, norm_slice.to_vec(), false));
+        }
+        let tight_slice = &tight_widths[..count];
+        let tight_w = total_hud_width(style, compact, true, tight_slice);
+        if tight_w <= avail_dip {
+            return Some((count, tight_w, tight_slice.to_vec(), true));
+        }
+    }
+    None
+}
+
+fn match_live_bar_bounds(
+    bar_bounds: &[TaskbarLiveBounds],
+    bar_hwnd: isize,
+    bar_w_dip: f32,
+) -> Option<&TaskbarLiveBounds> {
+    if bar_hwnd != 0 {
+        if let Some(exact) = bar_bounds
+            .iter()
+            .find(|b| b.hwnd == bar_hwnd && b.bar_width_dip >= 32.0)
+        {
+            return Some(exact);
+        }
+    }
+    bar_bounds
+        .iter()
+        .filter(|b| (b.bar_width_dip - bar_w_dip).abs() <= 4.0)
+        .min_by(|a, b| a.content_left_dip.total_cmp(&b.content_left_dip))
+}
+
+fn read_tray_notify_left_dip(bar_hwnd: HWND, bar_left_px: i32, scale: f32) -> Option<f32> {
+    let tray_cls = to_wide("TrayNotifyWnd");
+    let tray_hwnd = unsafe { FindWindowExW(Some(bar_hwnd), None, PCWSTR(tray_cls.as_ptr()), None) }
+        .ok()
+        .filter(|h| !h.0.is_null())?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(tray_hwnd, &mut r) }.ok()?;
+    Some((r.left - bar_left_px) as f32 / scale.max(1.0))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_hud_x_bounds(
-    bar_hwnd: HWND,
-    bar_rect: RECT,
+fn solve_hud_placement(
+    bar_hwnd: isize,
+    is_primary: bool,
     bar_w_dip: f32,
-    scale: f32,
-    hud_w_dip: f32,
     style: &str,
     ctx: &HudTaskbarContext,
     avoid_widgets: bool,
     left_aligned: bool,
-) -> (i32, i32) {
+    search_mode: u32,
+    compact: bool,
+    tray_left_win32_dip: Option<f32>,
+    normal_widths: &[f32],
+    tight_widths: &[f32],
+) -> Option<HudPlacement> {
+    let has_shell = matches!(style, "islands" | "shelf");
+    let gap_to_cluster = if has_shell { 10.0 } else { 8.0 };
+    let live = match_live_bar_bounds(&ctx.bar_bounds, bar_hwnd, bar_w_dip);
+
     if !left_aligned {
         let base_left_dip = match style {
             "islands" | "shelf" => 12.0,
@@ -1126,34 +1248,90 @@ fn compute_hud_x_bounds(
             "clear" => (if ctx.floating { f32::from(ctx.margin_x) } else { 0.0 }) + 14.0,
             _ => 14.0,
         };
-        let widgets_shift = if avoid_widgets { 158.0 } else { 0.0 };
-        let left_dip = base_left_dip + widgets_shift;
-        // Never intrude into the centered Start/Search cluster.
-        let max_hud_dip = (bar_w_dip * 0.40 - left_dip).max(120.0);
-        let clamped_w_dip = hud_w_dip.min(max_hud_dip);
-        let x_px = bar_rect.left + (left_dip * scale).round() as i32;
-        let w_px = (clamped_w_dip * scale).round() as i32;
-        return (x_px, w_px);
+        let left_dip = if let Some(b) = live.filter(|b| b.left_widget_right_dip > 0.5) {
+            base_left_dip.max(b.left_widget_right_dip + 10.0)
+        } else if avoid_widgets && is_primary {
+            base_left_dip + 158.0
+        } else {
+            base_left_dip
+        };
+        let safe_right = if let Some(b) = live.filter(|b| b.content_left_dip > 1.0) {
+            (b.content_left_dip - gap_to_cluster).max(0.0)
+        } else {
+            let search_w = match search_mode {
+                0 => 0.0,
+                1 => 48.0,
+                2 => 228.0,
+                _ => 112.0,
+            };
+            let island_pad = if has_shell { 36.0 } else { 0.0 };
+            let min_cluster_w = 48.0 + search_w + 48.0 + 360.0 + island_pad;
+            let est_left = ((bar_w_dip - min_cluster_w) * 0.5).max(0.0);
+            (est_left - gap_to_cluster).min(bar_w_dip * 0.36).max(0.0)
+        };
+        let avail_left = (safe_right - left_dip).max(0.0);
+        if let Some((k, w, cols, tight)) =
+            fit_cells_in_budget(avail_left, style, compact, normal_widths, tight_widths)
+        {
+            return Some(HudPlacement {
+                x_dip: left_dip,
+                w_dip: w,
+                visible_cell_count: k,
+                col_widths: cols,
+                tight,
+            });
+        }
+        // If left pocket is too tight on a crowded centered taskbar, try the right-side pocket.
+        if let Some(b) = live.filter(|b| b.content_right_dip > 0.0 && b.tray_left_dip > 0.0) {
+            let pocket_l = b.content_right_dip + gap_to_cluster;
+            let pocket_r = b.tray_left_dip - gap_to_cluster;
+            let pocket_w = pocket_r - pocket_l;
+            if pocket_w >= 64.0 {
+                if let Some((k, w, cols, tight)) =
+                    fit_cells_in_budget(pocket_w, style, compact, normal_widths, tight_widths)
+                {
+                    return Some(HudPlacement {
+                        x_dip: pocket_r - w,
+                        w_dip: w,
+                        visible_cell_count: k,
+                        col_widths: cols,
+                        tight,
+                    });
+                }
+            }
+        }
+        return None;
     }
 
-    // Left-aligned taskbar (Windows 10 or Win11 TaskbarAl=0): dock right next to the system tray.
-    let tray_cls = to_wide("TrayNotifyWnd");
-    let tray_hwnd = unsafe { FindWindowExW(Some(bar_hwnd), None, PCWSTR(tray_cls.as_ptr()), None) }
-        .ok()
-        .filter(|h| !h.0.is_null());
-    let tray_left_px = tray_hwnd
-        .and_then(|h| {
-            let mut r = RECT::default();
-            unsafe { GetWindowRect(h, &mut r) }.ok().map(|_| r.left)
-        })
-        .unwrap_or_else(|| bar_rect.right - (270.0 * scale).round() as i32);
-
-    let min_left_px = bar_rect.left + (220.0 * scale).round() as i32;
-    let right_margin_px = (8.0 * scale).round() as i32;
-    let avail_w_px = (tray_left_px - right_margin_px - min_left_px).max(96);
-    let desired_w_px = ((hud_w_dip * scale).round() as i32).min(avail_w_px);
-    let x_px = (tray_left_px - right_margin_px - desired_w_px).max(min_left_px);
-    (x_px, desired_w_px)
+    // Left-aligned taskbar (Windows 10 or Win11 TaskbarAl=0): dock right next to the system tray / clock.
+    let safe_right = if let Some(b) = live.filter(|b| b.tray_left_dip > 1.0) {
+        b.tray_left_dip - gap_to_cluster
+    } else if let Some(tw) = tray_left_win32_dip {
+        tw - gap_to_cluster
+    } else {
+        bar_w_dip - (if is_primary { 270.0 } else { 128.0 }) - gap_to_cluster
+    };
+    let safe_left = if let Some(b) = live.filter(|b| b.content_right_dip > 1.0) {
+        b.content_right_dip + gap_to_cluster
+    } else {
+        let search_w = match search_mode {
+            0 => 0.0,
+            1 => 48.0,
+            2 => 228.0,
+            _ => 112.0,
+        };
+        48.0 + search_w + 48.0 + 320.0
+    };
+    let avail = (safe_right - safe_left).max(0.0);
+    let (k, w, cols, tight) =
+        fit_cells_in_budget(avail, style, compact, normal_widths, tight_widths)?;
+    Some(HudPlacement {
+        x_dip: safe_right - w,
+        w_dip: w,
+        visible_cell_count: k,
+        col_widths: cols,
+        tight,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1168,6 +1346,7 @@ fn draw_hud_scene(
     style: &str,
     ctx: &HudTaskbarContext,
     compact: bool,
+    tight: bool,
     light_theme: bool,
 ) {
     if !canvas.begin(dib, scale) {
@@ -1175,7 +1354,7 @@ fn draw_hud_scene(
     }
 
     let t = f32::from(ctx.opacity.min(100)) / 100.0;
-    let gap = if compact { 8.0 } else { 6.0 };
+    let (inner_pad, prism_stripe, gap) = hud_spacing(style, compact, tight);
 
     match style {
         "islands" => {
@@ -1261,8 +1440,6 @@ fn draw_hud_scene(
     }
 
     let has_shell = matches!(style, "islands" | "shelf");
-    let inner_pad = if has_shell { 13.0 } else { 4.0 };
-    let prism_stripe = if style == "prism" { 9.0 } else { 0.0 };
 
     let (base_lbl_rgb, base_val_rgb, shadow_a, lbl_alpha) =
         if matches!(style, "normal" | "opaque") && light_theme {
@@ -1355,6 +1532,31 @@ fn draw_hud_scene(
     }
 
     canvas.end();
+}
+
+fn read_searchbox_taskbar_mode(build: u32) -> u32 {
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Search");
+    let value = to_wide("SearchboxTaskbarMode");
+    let mut dword = if build >= 22000 { 3u32 } else { 2u32 };
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut dword as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    if status.0 == 0 {
+        dword.min(3)
+    } else if build >= 22000 {
+        3
+    } else {
+        2
+    }
 }
 
 fn read_taskbar_left_aligned(build: u32) -> bool {
@@ -1504,7 +1706,227 @@ mod tests {
                 &ctx,
                 false,
                 false,
+                false,
             );
         }
+    }
+
+    fn fixture_widths() -> (Vec<f32>, Vec<f32>) {
+        // Representative widths for CPU / RAM / GPU / NET / SSD cells
+        let normal = vec![41.0, 41.0, 41.0, 50.0, 44.0];
+        let tight = vec![34.0, 34.0, 34.0, 44.0, 38.0];
+        (normal, tight)
+    }
+
+    #[test]
+    fn screenshot2_narrow_monitor_never_overlaps_start_or_search() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![TaskbarLiveBounds {
+                hwnd: 100,
+                bar_width_dip: 1080.0,
+                content_left_dip: 190.0,
+                content_right_dip: 820.0,
+                left_widget_right_dip: 0.0,
+                tray_left_dip: 930.0,
+            }],
+            ..HudTaskbarContext::default()
+        };
+        let p = solve_hud_placement(
+            100,
+            false,
+            1080.0,
+            "shelf",
+            &ctx,
+            false,
+            false,
+            2,
+            false,
+            None,
+            &normal,
+            &tight,
+        )
+        .expect("HUD should fit trimmed cells without overlapping Start");
+        assert!(
+            p.x_dip + p.w_dip <= 180.0,
+            "HUD right edge {} collided with island left 190.0 (gap 10)",
+            p.x_dip + p.w_dip
+        );
+        assert!(p.visible_cell_count >= 2 && p.visible_cell_count < 5);
+    }
+
+    #[test]
+    fn wide_primary_monitor_fits_all_five_metrics() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![TaskbarLiveBounds {
+                hwnd: 1,
+                bar_width_dip: 1920.0,
+                content_left_dip: 620.0,
+                content_right_dip: 1280.0,
+                left_widget_right_dip: 0.0,
+                tray_left_dip: 1680.0,
+            }],
+            ..HudTaskbarContext::default()
+        };
+        let p = solve_hud_placement(
+            1, true, 1920.0, "shelf", &ctx, false, false, 2, false, None, &normal, &tight,
+        )
+        .expect("all 5 cells fit on 1920p");
+        assert_eq!(p.visible_cell_count, 5);
+        assert!(!p.tight);
+        assert!(p.x_dip + p.w_dip <= 610.0);
+    }
+
+    #[test]
+    fn multi_monitor_widgets_shift_applies_only_to_primary() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![
+                TaskbarLiveBounds {
+                    hwnd: 1,
+                    bar_width_dip: 1920.0,
+                    content_left_dip: 620.0,
+                    content_right_dip: 1280.0,
+                    left_widget_right_dip: 0.0,
+                    tray_left_dip: 1680.0,
+                },
+                TaskbarLiveBounds {
+                    hwnd: 2,
+                    bar_width_dip: 1080.0,
+                    content_left_dip: 190.0,
+                    content_right_dip: 820.0,
+                    left_widget_right_dip: 0.0,
+                    tray_left_dip: 930.0,
+                },
+            ],
+            ..HudTaskbarContext::default()
+        };
+        let primary = solve_hud_placement(
+            1, true, 1920.0, "shelf", &ctx, true, false, 2, false, None, &normal, &tight,
+        )
+        .unwrap();
+        let secondary = solve_hud_placement(
+            2, false, 1080.0, "shelf", &ctx, true, false, 2, false, None, &normal, &tight,
+        )
+        .unwrap();
+        assert!(primary.x_dip >= 170.0);
+        assert_eq!(secondary.x_dip, 12.0);
+        assert!(secondary.x_dip + secondary.w_dip <= 180.0);
+    }
+
+    #[test]
+    fn fallback_without_tap_respects_full_search_box_on_1080_monitor() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: Vec::new(),
+            ..HudTaskbarContext::default()
+        };
+        let p = solve_hud_placement(
+            99, false, 1080.0, "shelf", &ctx, false, false, 2, false, None, &normal, &tight,
+        )
+        .expect("trimmed HUD fits safely without TAP");
+        assert!(p.x_dip + p.w_dip <= 170.0);
+    }
+
+    #[test]
+    fn crowded_taskbar_uses_right_pocket_or_hides_cleanly() {
+        let (normal, tight) = fixture_widths();
+        let right_pocket_ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![TaskbarLiveBounds {
+                hwnd: 1,
+                bar_width_dip: 1080.0,
+                content_left_dip: 40.0,
+                content_right_dip: 720.0,
+                left_widget_right_dip: 0.0,
+                tray_left_dip: 930.0,
+            }],
+            ..HudTaskbarContext::default()
+        };
+        let pocket = solve_hud_placement(
+            1,
+            true,
+            1080.0,
+            "shelf",
+            &right_pocket_ctx,
+            false,
+            false,
+            2,
+            false,
+            None,
+            &normal,
+            &tight,
+        )
+        .expect("right pocket accommodates HUD");
+        assert!(pocket.x_dip >= 730.0);
+        assert!(pocket.x_dip + pocket.w_dip <= 920.0);
+
+        let full_ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![TaskbarLiveBounds {
+                hwnd: 1,
+                bar_width_dip: 1080.0,
+                content_left_dip: 40.0,
+                content_right_dip: 910.0,
+                left_widget_right_dip: 0.0,
+                tray_left_dip: 930.0,
+            }],
+            ..HudTaskbarContext::default()
+        };
+        assert!(solve_hud_placement(
+            1, true, 1080.0, "shelf", &full_ctx, false, false, 2, false, None, &normal, &tight,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn left_aligned_primary_and_secondary_dock_without_overlap() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "clear".into(),
+            bar_bounds: vec![
+                TaskbarLiveBounds {
+                    hwnd: 1,
+                    bar_width_dip: 1920.0,
+                    content_left_dip: 8.0,
+                    content_right_dip: 540.0,
+                    left_widget_right_dip: 0.0,
+                    tray_left_dip: 1680.0,
+                },
+                TaskbarLiveBounds {
+                    hwnd: 2,
+                    bar_width_dip: 1280.0,
+                    content_left_dip: 8.0,
+                    content_right_dip: 520.0,
+                    left_widget_right_dip: 0.0,
+                    tray_left_dip: 1160.0,
+                },
+            ],
+            ..HudTaskbarContext::default()
+        };
+        let p1 = solve_hud_placement(
+            1, true, 1920.0, "clear", &ctx, false, true, 2, false, None, &normal, &tight,
+        )
+        .unwrap();
+        assert!(p1.x_dip >= 548.0);
+        assert!(p1.x_dip + p1.w_dip <= 1672.0);
+        let p2 = solve_hud_placement(
+            2, false, 1280.0, "clear", &ctx, false, true, 2, false, None, &normal, &tight,
+        )
+        .unwrap();
+        assert!(p2.x_dip >= 528.0);
+        assert!(p2.x_dip + p2.w_dip <= 1152.0);
     }
 }

@@ -4768,15 +4768,22 @@ pub fn run(args: &[String]) -> Result<i32> {
             .ok_or_else(|| Error::new("UI single-instance handle"))?;
         if litewall_win::error::last_error() == 183 {
             let class_name = to_wide("LiteWallpaperControl");
-            if let Ok(existing) = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), None) } {
-                if !existing.0.is_null() {
-                    unsafe {
-                        if IsIconic(existing).as_bool() {
-                            let _ = ShowWindow(existing, SW_RESTORE);
+            for _ in 0..30 {
+                if let Ok(existing) = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), None) } {
+                    if !existing.0.is_null() {
+                        unsafe {
+                            let cmd = if IsIconic(existing).as_bool() {
+                                SW_RESTORE
+                            } else {
+                                SW_SHOW
+                            };
+                            let _ = ShowWindow(existing, cmd);
+                            let _ = SetForegroundWindow(existing);
                         }
-                        let _ = SetForegroundWindow(existing);
+                        break;
                     }
                 }
+                std::thread::sleep(Duration::from_millis(50));
             }
             return Ok(0);
         }

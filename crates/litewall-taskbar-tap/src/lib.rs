@@ -58,7 +58,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowThreadProcessId, IsWindowVisible,
+    FindWindowExW, FindWindowW, GetAncestor, GetWindowThreadProcessId, IsWindowVisible, GA_ROOT,
 };
 
 #[link(name = "oleaut32")]
@@ -68,9 +68,13 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 20;
+pub const TAP_SHARED_VERSION: u32 = 21;
+pub const TAP_SHARED_SIZE: usize = 512;
+pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
     GUID::from_u128(0x8D4599C6_018A_460B_A125_747AE3AE65CB);
+const IID_IDESKTOP_WINDOW_XAML_SOURCE_NATIVE: GUID =
+    GUID::from_u128(0x3CBCF1BF_2F76_4E9C_96AB_E84B37972554);
 
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = HRESULT(0x8004_0111u32 as i32);
 
@@ -146,6 +150,22 @@ pub const TAP_MODE_SHELF: u32 = 4;
 pub const TAP_MODE_PRISM: u32 = 5;
 
 #[repr(C)]
+pub struct TapBarMetricsSlot {
+    pub valid: AtomicU32,
+    pub bar_w_dip_x10: AtomicU32,
+    pub content_left_dip_x10: AtomicU32,
+    pub content_right_dip_x10: AtomicU32,
+    pub left_widget_right_dip_x10: AtomicU32,
+    pub tray_left_dip_x10: AtomicU32,
+    pub hwnd_lo: AtomicU32,
+    pub hwnd_hi: AtomicU32,
+    pub bg_key_lo: AtomicU32,
+    pub bg_key_hi: AtomicU32,
+    pub _pad: [u32; 2],
+}
+const _: () = assert!(std::mem::size_of::<TapBarMetricsSlot>() == 48);
+
+#[repr(C)]
 pub struct TapSharedState {
     pub magic: u32,
     pub version: AtomicU32,
@@ -172,10 +192,13 @@ pub struct TapSharedState {
     pub vtc_apply_ok: AtomicU32,
     pub diag_advise_hr: AtomicI32,
     pub paused_for_fullscreen: AtomicU32,
-    pub _reserved: [u32; 7],
+    pub metrics_seq: AtomicU32,
+    pub bar_count: AtomicU32,
+    pub _reserved: [u32; 5],
+    pub bars: [TapBarMetricsSlot; TAP_BAR_SLOTS],
 }
 
-const _: () = assert!(std::mem::size_of::<TapSharedState>() == 128);
+const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct TapConfigSnapshot {
@@ -954,6 +977,28 @@ impl TreeRegistry {
         false
     }
 
+    fn find_desktop_xaml_source_handle(&self, handle: u64) -> Option<u64> {
+        let mut cursor = handle;
+        for _ in 0..24 {
+            if cursor == 0 {
+                break;
+            }
+            if let Some((elem_type, _)) = self.descriptors.get(&cursor) {
+                if elem_type.ends_with("DesktopWindowXamlSource") {
+                    return Some(cursor);
+                }
+            }
+            let Some(&parent) = self.parents.get(&cursor) else {
+                break;
+            };
+            if parent == cursor {
+                break;
+            }
+            cursor = parent;
+        }
+        None
+    }
+
     fn record_add(
         &mut self,
         parent: u64,
@@ -1227,7 +1272,7 @@ struct WinRtSize {
     height: f32,
 }
 
-unsafe fn ui_is_visible(obj: *mut c_void) -> bool {
+pub(crate) unsafe fn ui_is_visible(obj: *mut c_void) -> bool {
     let ui = com_qi(obj, &IID_IUI_ELEMENT);
     if ui.is_null() {
         return false;
@@ -1329,11 +1374,17 @@ pub(crate) struct IslandChildSpan {
     pub is_task_btn: bool,
 }
 
-pub(crate) fn select_primary_island_cluster(
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TaskbarClusterAnalysis {
+    pub primary: (f64, f64),
+    pub left_widget_right: f64,
+}
+
+pub(crate) fn analyze_taskbar_clusters(
     spans: &[IslandChildSpan],
     parent_w: f64,
     parent_h: f64,
-) -> Option<(f64, f64)> {
+) -> Option<TaskbarClusterAnalysis> {
     if !parent_w.is_finite() || parent_w < 32.0 {
         return None;
     }
@@ -1407,28 +1458,44 @@ pub(crate) fn select_primary_island_cluster(
         });
     }
 
-    clusters
-        .into_iter()
-        .max_by_key(|c| {
-            (
-                c.has_start,
-                c.task_btn_count,
-                c.count,
-                ((c.x1 - c.x0) * 10.0) as i64,
-            )
-        })
-        .map(|best| {
-            let span_w = best.x1 - best.x0;
-            if best.sum_w > span_w + 1.0 && best.sum_w <= parent_w * 0.85 {
-                let mid = (best.x0 + best.x1) * 0.5;
-                let half = best.sum_w * 0.5;
-                let x0 = (mid - half).max(0.0);
-                let x1 = (x0 + best.sum_w).min(parent_w);
-                (x0, x1)
-            } else {
-                (best.x0, best.x1)
-            }
-        })
+    let (best_idx, _) = clusters.iter().enumerate().max_by_key(|(_, c)| {
+        (
+            c.has_start,
+            c.task_btn_count,
+            c.count,
+            ((c.x1 - c.x0) * 10.0) as i64,
+        )
+    })?;
+    let best = &clusters[best_idx];
+    let span_w = best.x1 - best.x0;
+    let primary = if best.sum_w > span_w + 1.0 && best.sum_w <= parent_w * 0.85 {
+        let mid = (best.x0 + best.x1) * 0.5;
+        let half = best.sum_w * 0.5;
+        let x0 = (mid - half).max(0.0);
+        let x1 = (x0 + best.sum_w).min(parent_w);
+        (x0, x1)
+    } else {
+        (best.x0, best.x1)
+    };
+    let mut left_widget_right = 0.0f64;
+    for (idx, c) in clusters.iter().enumerate() {
+        if idx != best_idx && c.x0 < 32.0 && c.x1 <= primary.0 - 24.0 {
+            left_widget_right = left_widget_right.max(c.x1);
+        }
+    }
+    Some(TaskbarClusterAnalysis {
+        primary,
+        left_widget_right,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn select_primary_island_cluster(
+    spans: &[IslandChildSpan],
+    parent_w: f64,
+    parent_h: f64,
+) -> Option<(f64, f64)> {
+    analyze_taskbar_clusters(spans, parent_w, parent_h).map(|a| a.primary)
 }
 
 pub(crate) fn compute_clamped_island_rect(
@@ -1509,6 +1576,11 @@ unsafe fn find_taskbar_repeater(vth_statics: *mut c_void, root_grid: *mut c_void
 struct IslandBoundsResult {
     geom: Option<(u32, u32, f64, f64, f64, f64)>,
     has_fading_onscreen_btn: bool,
+    bar_w: f64,
+    content_left: f64,
+    content_right: f64,
+    left_widget_right: f64,
+    tray_left: f64,
     summary: String,
 }
 
@@ -1521,6 +1593,11 @@ unsafe fn compute_island_bounds_for_bg_fill(
         return IslandBoundsResult {
             geom: None,
             has_fading_onscreen_btn: false,
+            bar_w: 0.0,
+            content_left: 0.0,
+            content_right: 0.0,
+            left_widget_right: 0.0,
+            tray_left: 0.0,
             summary: String::new(),
         };
     }
@@ -1529,6 +1606,11 @@ unsafe fn compute_island_bounds_for_bg_fill(
         return IslandBoundsResult {
             geom: None,
             has_fading_onscreen_btn: false,
+            bar_w: 0.0,
+            content_left: 0.0,
+            content_right: 0.0,
+            left_widget_right: 0.0,
+            tray_left: 0.0,
             summary: String::new(),
         };
     }
@@ -1538,6 +1620,11 @@ unsafe fn compute_island_bounds_for_bg_fill(
         return IslandBoundsResult {
             geom: None,
             has_fading_onscreen_btn: false,
+            bar_w: 0.0,
+            content_left: 0.0,
+            content_right: 0.0,
+            left_widget_right: 0.0,
+            tray_left: 0.0,
             summary: String::new(),
         };
     }
@@ -1565,16 +1652,26 @@ unsafe fn compute_island_bounds_for_bg_fill(
         return IslandBoundsResult {
             geom: None,
             has_fading_onscreen_btn: false,
+            bar_w: parent_w,
+            content_left: 0.0,
+            content_right: 0.0,
+            left_widget_right: 0.0,
+            tray_left: 0.0,
             summary: String::new(),
         };
     }
     let repeater = find_taskbar_repeater(vth_statics, root_grid);
-    com_release(root_grid);
     if repeater.is_null() {
+        com_release(root_grid);
         com_release(bg_parent);
         return IslandBoundsResult {
             geom: None,
             has_fading_onscreen_btn: false,
+            bar_w: parent_w,
+            content_left: 0.0,
+            content_right: 0.0,
+            left_widget_right: 0.0,
+            tray_left: 0.0,
             summary: String::new(),
         };
     }
@@ -1638,7 +1735,9 @@ unsafe fn compute_island_bounds_for_bg_fill(
         com_release(child);
     }
 
-    let mut chosen = select_primary_island_cluster(&spans, parent_w, parent_h);
+    let analysis = analyze_taskbar_clusters(&spans, parent_w, parent_h);
+    let mut chosen = analysis.map(|a| a.primary);
+    let mut left_widget_right = analysis.map(|a| a.left_widget_right).unwrap_or(0.0);
     if chosen.is_none() && ui_is_visible(repeater) {
         let (rw, rh) = fe_get_actual_size(repeater);
         if rw >= 16.0 && rw <= parent_w * 0.85 && rh >= 4.0 {
@@ -1650,24 +1749,113 @@ unsafe fn compute_island_bounds_for_bg_fill(
         }
     }
 
+    let mut content_left = 0.0f64;
+    let mut content_right = 0.0f64;
     let mut rect_f = None;
     let mut parent_wh = None;
     if let Some((min_x, max_x)) = chosen {
+        content_left = (min_x - pad_x).max(0.0);
+        content_right = (max_x + pad_x).min(parent_w);
         if let Some((left_u, width_u)) = compute_clamped_island_rect(min_x, max_x, pad_x, parent_w)
         {
-            let raw_left = (min_x - pad_x).max(0.0);
-            let raw_right = (max_x + pad_x).min(parent_w);
+            let raw_left = content_left;
+            let raw_right = content_right;
             let raw_w = (raw_right - raw_left).max(24.0);
             rect_f = Some((left_u, width_u, raw_left, raw_w));
             parent_wh = Some((parent_w, parent_h));
         }
     }
 
+    // Probe direct children of RootGrid for SystemTrayFrame and any left-edge Widgets button outside repeater.
+    let mut tray_left = 0.0f64;
+    let rg_children = vth_get_children_count(vth_statics, root_grid).min(24);
+    for i in 0..rg_children {
+        let child = vth_get_child(vth_statics, root_grid, i);
+        if child.is_null() {
+            continue;
+        }
+        if ui_is_visible(child) {
+            let ct = insp_get_class_name(child);
+            let cn = fe_get_name(child);
+            let (aw, _ah) = fe_get_actual_size(child);
+            if aw >= 16.0 {
+                if let Some((ox, _oy)) = ui_origin_in_visual(child, bg_parent) {
+                    if is_system_tray_frame_node(&ct, &cn) {
+                        if ox > content_right && ox < parent_w {
+                            tray_left = if tray_left > 0.0 {
+                                tray_left.min(ox)
+                            } else {
+                                ox
+                            };
+                        }
+                    } else if content_left > 24.0
+                        && (-4.0..24.0).contains(&ox)
+                        && (24.0..=260.0).contains(&aw)
+                        && ox + aw <= content_left - 8.0
+                        && !cn.eq_ignore_ascii_case("BackgroundFill")
+                        && !cn.eq_ignore_ascii_case("BackgroundStroke")
+                        && !cn.eq_ignore_ascii_case("TaskbarFrameRepeater")
+                    {
+                        left_widget_right = left_widget_right.max(ox + aw);
+                    }
+                }
+            }
+        }
+        com_release(child);
+    }
+
+    // Also inspect siblings of TaskbarFrame up to 2 levels up for SystemTray.SystemTrayFrame.
+    if tray_left <= 0.0 {
+        com_add_ref(root_grid);
+        let mut anc = root_grid;
+        for _ in 0..3 {
+            let parent = vth_get_parent(vth_statics, anc);
+            com_release(anc);
+            if parent.is_null() {
+                break;
+            }
+            let scount = vth_get_children_count(vth_statics, parent).min(16);
+            for i in 0..scount {
+                let sib = vth_get_child(vth_statics, parent, i);
+                if sib.is_null() {
+                    continue;
+                }
+                if ui_is_visible(sib) {
+                    let st = insp_get_class_name(sib);
+                    let sn = fe_get_name(sib);
+                    if is_system_tray_frame_node(&st, &sn) {
+                        if let Some((ox, _oy)) = ui_origin_in_visual(sib, bg_parent) {
+                            if ox > content_right && ox < parent_w {
+                                tray_left = if tray_left > 0.0 {
+                                    tray_left.min(ox)
+                                } else {
+                                    ox
+                                };
+                            }
+                        }
+                    }
+                }
+                com_release(sib);
+            }
+            if tray_left > 0.0 {
+                com_release(parent);
+                break;
+            }
+            anc = parent;
+        }
+    }
+
+    com_release(root_grid);
     com_release(repeater);
     com_release(bg_parent);
     IslandBoundsResult {
         geom: rect_f.map(|(l, w, lf, wf)| (l, w, lf, wf, parent_wh.unwrap().0, parent_wh.unwrap().1)),
         has_fading_onscreen_btn,
+        bar_w: parent_w,
+        content_left,
+        content_right,
+        left_widget_right,
+        tray_left,
         summary,
     }
 }
@@ -2662,6 +2850,8 @@ struct TrackedTarget {
     panel_modified: bool,
     frame_modified: bool,
     tile_modified: bool,
+    bar_hwnd: isize,
+    last_handle: u64,
     island_rect: Option<(u32, u32)>,
     island_rect_f: Option<(f32, f32, f32, f32, f32)>,
     comp_capsule: Option<IslandCompCapsule>,
@@ -3918,11 +4108,7 @@ unsafe fn register_target_on_ui_thread(
                     return Ok(());
                 }
                 let cfg = ctx_cb.snapshot();
-                if cfg.enabled
-                    && !cfg.shutdown
-                    && !cfg.paused_for_fullscreen
-                    && matches!(cfg.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-                {
+                if cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen {
                     struct LayoutGuard;
                     impl LayoutGuard {
                         fn enter() -> Self {
@@ -3953,6 +4139,12 @@ unsafe fn register_target_on_ui_thread(
             }
         }
     }
+
+    let bar_hwnd = if kind == TargetKind::BgFill {
+        resolve_bar_hwnd_for_handle(ctx.diag_ptr as *mut c_void, &ctx.registry, handle)
+    } else {
+        0
+    };
 
     let new_target = TrackedTarget {
         key,
@@ -3987,6 +4179,8 @@ unsafe fn register_target_on_ui_thread(
         panel_modified: false,
         frame_modified: false,
         tile_modified: false,
+        bar_hwnd,
+        last_handle: handle,
         island_rect: None,
         island_rect_f: None,
         comp_capsule: None,
@@ -4048,6 +4242,7 @@ unsafe fn remove_handle_on_ui_thread(ctx: &TapContext, handle: u64) {
             .is_some_and(|t| t.kind == TargetKind::BgFill);
         drop(target_opt);
         if is_bg_fill {
+            clear_bar_metrics(ctx, key);
             let count = ctx.set_bg_fill_present(key, false);
             diag_log(&format!(
                 "Removed BgFill target key=0x{key:X} handle={handle} total_bg_fills={count}"
@@ -4149,6 +4344,170 @@ fn target_kind_is_styled(kind: TargetKind, cfg: &TapConfigSnapshot) -> bool {
     }
 }
 
+unsafe fn resolve_bar_hwnd_for_handle(
+    diag: *mut c_void,
+    registry: &Arc<Mutex<TreeRegistry>>,
+    handle: u64,
+) -> isize {
+    if diag.is_null() || handle == 0 {
+        return 0;
+    }
+    let src_handle = registry
+        .lock()
+        .ok()
+        .and_then(|r| r.find_desktop_xaml_source_handle(handle))
+        .unwrap_or(0);
+    if src_handle == 0 {
+        return 0;
+    }
+    let diag_vtbl = &**(diag as *const *const IXamlDiagnosticsVtbl);
+    let mut src_insp = std::ptr::null_mut();
+    let hr = (diag_vtbl.get_iinspectable_from_handle)(diag, src_handle, &mut src_insp);
+    if hr.is_err() || src_insp.is_null() {
+        return 0;
+    }
+    let native = com_qi(src_insp, &IID_IDESKTOP_WINDOW_XAML_SOURCE_NATIVE);
+    com_release(src_insp);
+    if native.is_null() {
+        return 0;
+    }
+    type GetWindowHandleFn = unsafe extern "system" fn(*mut c_void, *mut HWND) -> HRESULT;
+    // IDesktopWindowXamlSourceNative inherits IUnknown: AttachToWindow = slot 3, get_WindowHandle = slot 4.
+    let get_hwnd: GetWindowHandleFn = vtable_slot(native, 4);
+    let mut bridge = HWND::default();
+    let hr = get_hwnd(native, &mut bridge);
+    com_release(native);
+    if hr.is_err() || bridge.0.is_null() {
+        return 0;
+    }
+    let root = GetAncestor(bridge, GA_ROOT);
+    if !root.0.is_null() {
+        root.0 as isize
+    } else {
+        bridge.0 as isize
+    }
+}
+
+fn dip_to_x10(val: f64) -> u32 {
+    if !val.is_finite() || val <= 0.0 {
+        0
+    } else {
+        (val * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+    }
+}
+
+fn publish_bar_metrics(
+    ctx: &TapContext,
+    target: &mut TrackedTarget,
+    bounds: &IslandBoundsResult,
+) -> bool {
+    if target.bar_hwnd == 0 && target.last_handle != 0 {
+        target.bar_hwnd = unsafe {
+            resolve_bar_hwnd_for_handle(
+                ctx.diag_ptr as *mut c_void,
+                &ctx.registry,
+                target.last_handle,
+            )
+        };
+    }
+    let Some(shared) = ctx.shared() else {
+        return false;
+    };
+    let key_u64 = target.key as u64;
+    let key_lo = key_u64 as u32;
+    let key_hi = (key_u64 >> 32) as u32;
+    let hwnd_u64 = target.bar_hwnd as u64;
+    let hwnd_lo = hwnd_u64 as u32;
+    let hwnd_hi = (hwnd_u64 >> 32) as u32;
+    let bw = dip_to_x10(bounds.bar_w);
+    let cl = dip_to_x10(bounds.content_left);
+    let cr = dip_to_x10(bounds.content_right);
+    let lwr = dip_to_x10(bounds.left_widget_right);
+    let tl = dip_to_x10(bounds.tray_left);
+
+    let mut chosen_idx: Option<usize> = None;
+    let mut first_free: Option<usize> = None;
+    for (idx, slot) in shared.bars.iter().enumerate() {
+        let valid = slot.valid.load(Ordering::Acquire) != 0;
+        if valid
+            && slot.bg_key_lo.load(Ordering::Relaxed) == key_lo
+            && slot.bg_key_hi.load(Ordering::Relaxed) == key_hi
+        {
+            chosen_idx = Some(idx);
+            break;
+        }
+        if !valid && first_free.is_none() {
+            first_free = Some(idx);
+        }
+    }
+    let Some(idx) = chosen_idx.or(first_free) else {
+        return false;
+    };
+    let slot = &shared.bars[idx];
+    let was_valid = slot.valid.load(Ordering::Acquire) != 0;
+    let changed = !was_valid
+        || slot.bar_w_dip_x10.load(Ordering::Relaxed) != bw
+        || slot.content_left_dip_x10.load(Ordering::Relaxed) != cl
+        || slot.content_right_dip_x10.load(Ordering::Relaxed) != cr
+        || slot.left_widget_right_dip_x10.load(Ordering::Relaxed) != lwr
+        || slot.tray_left_dip_x10.load(Ordering::Relaxed) != tl
+        || slot.hwnd_lo.load(Ordering::Relaxed) != hwnd_lo
+        || slot.hwnd_hi.load(Ordering::Relaxed) != hwnd_hi;
+    if !changed {
+        return false;
+    }
+    slot.bar_w_dip_x10.store(bw, Ordering::Relaxed);
+    slot.content_left_dip_x10.store(cl, Ordering::Relaxed);
+    slot.content_right_dip_x10.store(cr, Ordering::Relaxed);
+    slot.left_widget_right_dip_x10.store(lwr, Ordering::Relaxed);
+    slot.tray_left_dip_x10.store(tl, Ordering::Relaxed);
+    slot.hwnd_lo.store(hwnd_lo, Ordering::Relaxed);
+    slot.hwnd_hi.store(hwnd_hi, Ordering::Relaxed);
+    slot.bg_key_lo.store(key_lo, Ordering::Relaxed);
+    slot.bg_key_hi.store(key_hi, Ordering::Relaxed);
+    slot.valid.store(1, Ordering::Release);
+    let count = shared
+        .bars
+        .iter()
+        .filter(|s| s.valid.load(Ordering::Acquire) != 0)
+        .count() as u32;
+    shared.bar_count.store(count, Ordering::Release);
+    shared.metrics_seq.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+fn clear_bar_metrics(ctx: &TapContext, bg_key: usize) {
+    let Some(shared) = ctx.shared() else {
+        return;
+    };
+    let key_u64 = bg_key as u64;
+    let key_lo = key_u64 as u32;
+    let key_hi = (key_u64 >> 32) as u32;
+    let mut cleared = false;
+    for slot in &shared.bars {
+        if slot.valid.load(Ordering::Acquire) != 0
+            && slot.bg_key_lo.load(Ordering::Relaxed) == key_lo
+            && slot.bg_key_hi.load(Ordering::Relaxed) == key_hi
+        {
+            slot.valid.store(0, Ordering::Release);
+            slot.bg_key_lo.store(0, Ordering::Relaxed);
+            slot.bg_key_hi.store(0, Ordering::Relaxed);
+            slot.hwnd_lo.store(0, Ordering::Relaxed);
+            slot.hwnd_hi.store(0, Ordering::Relaxed);
+            cleared = true;
+        }
+    }
+    if cleared {
+        let count = shared
+            .bars
+            .iter()
+            .filter(|s| s.valid.load(Ordering::Acquire) != 0)
+            .count() as u32;
+        shared.bar_count.store(count, Ordering::Release);
+        shared.metrics_seq.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 unsafe fn clear_island_capsule(target: &mut TrackedTarget) {
     if let Some(mut cap) = target.comp_capsule.take() {
         cap.clear();
@@ -4198,6 +4557,11 @@ unsafe fn apply_island_or_shelf_geometry(
     let r_f = r_u as f32;
 
     let bounds = compute_island_bounds_for_bg_fill(vth_statics, target.do_iface, pad_x);
+    let metrics_changed = if bounds.geom.is_some() {
+        publish_bar_metrics(ctx, target, &bounds)
+    } else {
+        false
+    };
     let child_summary = bounds.summary;
     if bounds.has_fading_onscreen_btn {
         ctx.request_island_geom_refresh();
@@ -4265,7 +4629,7 @@ unsafe fn apply_island_or_shelf_geometry(
                         })
                 });
             if !reset_xaml_chrome && geom_unchanged {
-                return false;
+                return metrics_changed;
             }
             let _guard = ModifyingGuard::enter();
             if target.frame_modified {
@@ -4321,7 +4685,7 @@ unsafe fn apply_island_or_shelf_geometry(
                 }
             }
             if geom_unchanged {
-                return false;
+                return metrics_changed;
             }
             let should_animate = animate && cap.last_width >= 1.0;
             if cap.update(
@@ -4353,7 +4717,7 @@ unsafe fn apply_island_or_shelf_geometry(
 
     // Fallback: direct XAML sizing if GPU Composition capsule failed.
     if target.island_rect == Some((left_u, width_u)) && target.frame_modified {
-        return false;
+        return metrics_changed;
     }
     let _guard = ModifyingGuard::enter();
     let rad = boxed_double(f64::from(r_u));
@@ -4794,6 +5158,14 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                         );
                     } else {
                         clear_island_capsule(target);
+                        let metrics = compute_island_bounds_for_bg_fill(
+                            vth_statics,
+                            target.do_iface,
+                            4.0,
+                        );
+                        if metrics.geom.is_some() {
+                            let _ = publish_bar_metrics(ctx, target, &metrics);
+                        }
                         if target.frame_modified {
                             target
                                 .orig_horiz_align
@@ -5021,6 +5393,7 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     }
                 } else {
                     target.last_log_sig = None;
+                    clear_bar_metrics(ctx, target.key);
                     clear_island_capsule(target);
                     if target.frame_modified {
                         target
@@ -5505,9 +5878,10 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
     }
     let cfg = ctx.snapshot();
     let active = cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen;
-    if !active || !matches!(cfg.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF) {
+    if !active {
         return false;
     }
+    let use_capsule = matches!(cfg.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF);
     let bg_keys: Vec<usize> = UI_STATE.with(|cell| {
         cell.try_borrow()
             .map(|s| {
@@ -5535,15 +5909,25 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
         let Some((props, vth_statics, mut target_owned)) = extracted else {
             continue;
         };
-        if apply_island_or_shelf_geometry(
-            ctx,
-            &mut target_owned,
-            &props,
-            vth_statics,
-            &cfg,
-            animate,
-            false,
-        ) {
+        let changed = if use_capsule {
+            apply_island_or_shelf_geometry(
+                ctx,
+                &mut target_owned,
+                &props,
+                vth_statics,
+                &cfg,
+                animate,
+                false,
+            )
+        } else {
+            let bounds = compute_island_bounds_for_bg_fill(vth_statics, target_owned.do_iface, 4.0);
+            if bounds.geom.is_some() {
+                publish_bar_metrics(ctx, &mut target_owned, &bounds)
+            } else {
+                false
+            }
+        };
+        if changed {
             any_changed = true;
         }
         let orphan = UI_STATE.with(|cell| {
@@ -5558,6 +5942,7 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
         });
         if let Some(dead) = orphan {
             drop(dead);
+            clear_bar_metrics(ctx, key);
             let _ = ctx.set_bg_fill_present(key, false);
         }
     }
@@ -5586,6 +5971,7 @@ unsafe fn cleanup_all_on_ui_thread(ctx: &TapContext) {
     };
     for key in &keys {
         apply_target_on_ui_thread(ctx, *key, &off);
+        clear_bar_metrics(ctx, *key);
         ctx.set_bg_fill_present(*key, false);
     }
     let (old_targets, old_props, old_in_flight, old_factories, old_roots) = UI_STATE.with(|cell| {
@@ -6239,9 +6625,8 @@ unsafe extern "system" fn cb_on_visual_tree_change(
             }
             let _ = reg.record_add(rel.parent, elem.handle, &elem_type, &elem_name);
         }
-        if item_geom_trigger
-            && matches!(cb.ctx.snapshot().mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-        {
+        let snap_now = cb.ctx.snapshot();
+        if item_geom_trigger && snap_now.enabled && !snap_now.shutdown && !snap_now.paused_for_fullscreen {
             cb.ctx.request_island_geom_refresh();
         }
 
@@ -6389,9 +6774,8 @@ unsafe extern "system" fn cb_on_visual_tree_change(
             reg.record_remove(elem.handle);
         }
         remove_handle_on_ui_thread(&cb.ctx, elem.handle);
-        if item_geom_trigger
-            && matches!(cb.ctx.snapshot().mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-        {
+        let snap_now = cb.ctx.snapshot();
+        if item_geom_trigger && snap_now.enabled && !snap_now.shutdown && !snap_now.paused_for_fullscreen {
             cb.ctx.request_island_geom_refresh();
         }
     }
@@ -6927,7 +7311,7 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                 return;
             };
             let _map_guard = HandleGuard(map_handle);
-            let view = MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, 128);
+            let view = MapViewOfFile(map_handle, FILE_MAP_ALL_ACCESS, 0, 0, TAP_SHARED_SIZE);
             if view.Value.is_null() {
                 diag_log("Worker: MapViewOfFile failed");
                 com_release(diag);
@@ -7083,11 +7467,7 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                     } else if !snap.enabled || snap.paused_for_fullscreen {
                         set_all_taskbars_swca(false);
                     }
-                    if snap.enabled
-                        && !snap.shutdown
-                        && !snap.paused_for_fullscreen
-                        && matches!(snap.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-                    {
+                    if snap.enabled && !snap.shutdown && !snap.paused_for_fullscreen {
                         follow_up_deadline =
                             Some(std::time::Instant::now() + std::time::Duration::from_millis(180));
                     } else {
@@ -7101,22 +7481,14 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                 if ctx.island_geom_dirty.swap(false, Ordering::AcqRel) {
                     ctx.island_settle_dirty.store(false, Ordering::Release);
                     let latest = ctx.snapshot();
-                    if latest.enabled
-                        && !latest.shutdown
-                        && !latest.paused_for_fullscreen
-                        && matches!(latest.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-                    {
+                    if latest.enabled && !latest.shutdown && !latest.paused_for_fullscreen {
                         dispatch_refresh_island_geometry_sync(&ctx, 180);
                         follow_up_deadline =
                             Some(std::time::Instant::now() + std::time::Duration::from_millis(260));
                     }
                 } else if ctx.island_settle_dirty.swap(false, Ordering::AcqRel) {
                     let latest = ctx.snapshot();
-                    if latest.enabled
-                        && !latest.shutdown
-                        && !latest.paused_for_fullscreen
-                        && matches!(latest.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-                    {
+                    if latest.enabled && !latest.shutdown && !latest.paused_for_fullscreen {
                         follow_up_deadline =
                             Some(std::time::Instant::now() + std::time::Duration::from_millis(260));
                     }
@@ -7124,11 +7496,7 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                     if std::time::Instant::now() >= due {
                         follow_up_deadline = None;
                         let latest = ctx.snapshot();
-                        if latest.enabled
-                            && !latest.shutdown
-                            && !latest.paused_for_fullscreen
-                            && matches!(latest.mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
-                        {
+                        if latest.enabled && !latest.shutdown && !latest.paused_for_fullscreen {
                             dispatch_refresh_island_geometry_sync(&ctx, 180);
                         }
                     }
@@ -7296,7 +7664,9 @@ mod tests {
 
     #[test]
     fn shared_state_layout_matches_contract() {
-        assert_eq!(std::mem::size_of::<TapSharedState>(), 128);
+        assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
+        assert_eq!(TAP_SHARED_SIZE, 512);
+        assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::offset_of!(TapSharedState, shutdown), 40);
         assert_eq!(std::mem::offset_of!(TapSharedState, tap_attached), 44);
         assert_eq!(std::mem::offset_of!(TapSharedState, styled_bars), 48);
@@ -7310,6 +7680,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TapSharedState, vtc_apply_ok), 88);
         assert_eq!(std::mem::offset_of!(TapSharedState, diag_advise_hr), 92);
         assert_eq!(std::mem::offset_of!(TapSharedState, paused_for_fullscreen), 96);
+        assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
+        assert_eq!(std::mem::offset_of!(TapSharedState, bar_count), 104);
+        assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
         assert_eq!(std::mem::size_of::<ParentChildRelation>(), 24);
         assert_eq!(std::mem::size_of::<SourceInfo>(), 32);
         assert_eq!(std::mem::size_of::<VisualElement>(), 64);
@@ -7549,8 +7922,13 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 20);
-        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 14);
+        assert_eq!(TAP_SHARED_VERSION, 21);
+        assert_eq!(TAP_SHARED_SIZE, 512);
+        assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
+        assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
+        assert_eq!(std::mem::offset_of!(TapSharedState, bar_count), 104);
+        assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
+        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 15);
         // Centered icons inside a 1706 DIP bar with 12 DIP horizontal padding
         assert_eq!(
             compute_clamped_island_rect(640.4, 1020.2, 12.0, 1706.0),
@@ -7629,6 +8007,9 @@ mod tests {
             select_primary_island_cluster(&centered_with_widgets, 1706.0, 48.0),
             Some((700.0, 928.0))
         );
+        let analysis = analyze_taskbar_clusters(&centered_with_widgets, 1706.0, 48.0).unwrap();
+        assert_eq!(analysis.primary, (700.0, 928.0));
+        assert_eq!(analysis.left_widget_right, 120.0);
 
         // 4. Left-aligned taskbar merges Start + Search + App into a single cluster
         let left_aligned = vec![

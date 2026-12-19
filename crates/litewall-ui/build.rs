@@ -56,6 +56,7 @@ fn main() {
             VALUE \"LegalCopyright\", \"{copyright}\\0\"\r\n\
             VALUE \"BuildCommit\", \"{commit}\\0\"\r\n\
             VALUE \"ReleaseChannel\", \"release\\0\"\r\n\
+            VALUE \"InternalName\", \"LiteWallpaper\\0\"\r\n\
             VALUE \"OriginalFilename\", \"{original}\\0\"\r\n\
            END\r\n\
           END\r\n\
