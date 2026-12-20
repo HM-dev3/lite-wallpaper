@@ -1,4 +1,4 @@
-# Known Limitations — Lite Wallpaper 3.0.1
+# Known Limitations — Lite Wallpaper 3.0.2
 
 ## Verification scope
 
@@ -8,7 +8,7 @@
   - Direct3D 11 + Media Foundation 3-tier `HW NV12 -> SW NV12 -> SW RGB32` pipelines, HLSL GPU crossfade shaders, DXGI occlusion probe/recovery logic, WASAPI audio policies, Desktop Tools (Taskbar/Start Menu/HUD/Radial Wheel/Widgets), and responsive Direct2D UI layout rendering.
 - **Environment notes:**
   - Live Explorer desktop host parenting (`Progman`/`WorkerW`) requires an interactive `WinSta0\Default` desktop session with Windows Explorer running.
-  - Windows 10 Explorer `WorkerW` parenting, HDR panels, physical multi-display hot-plug, S3/Modern Standby transitions, and uncommon GPU drivers rely on Windows system drivers and gracefully fall back to static wallpaper management when unsupported.
+  - Windows 10 Explorer `WorkerW` parenting, HDR panels, physical multi-display hot-plug, S3/Modern Standby transitions, and uncommon GPU drivers rely on Windows system drivers and gracefully fall back to static wallpaper management when unsupported. On Windows 10, custom Taskbar styles (`Clear`, `Pill`, `Islands`, `Shelf`, `Prism`) use native monochrome acrylic glass (`ACCENT_ENABLE_ACRYLICBLURBEHIND`, build ≥ 17134) while custom Start Menu styling remains Windows 11-only.
 
 ## Displays
 

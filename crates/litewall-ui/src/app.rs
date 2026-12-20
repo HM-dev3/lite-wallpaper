@@ -451,6 +451,20 @@ impl Drop for JobApartment {
     }
 }
 
+const WIN10_START_MENU_NOTE: &str = "Windows 11 required · Native Windows 10 Start Menu is kept";
+
+fn start_menu_supported() -> bool {
+    litewall_win::session::windows_build() >= 22000
+}
+
+fn default_start_menu_status() -> String {
+    if start_menu_supported() {
+        "Default Windows Start Menu".into()
+    } else {
+        WIN10_START_MENU_NOTE.into()
+    }
+}
+
 struct App {
     window: HWND,
     dpi: u32,
@@ -861,7 +875,7 @@ impl App {
             widgets: WidgetsSettings::default(),
             taskbar_status_text: "Default Windows taskbar".into(),
             taskbar_hud_status_text: "Taskbar Live Stats active".into(),
-            start_menu_status_text: "Default Windows Start Menu".into(),
+            start_menu_status_text: default_start_menu_status(),
             radial_status_text: "8 shortcuts · Ctrl+Alt+Space".into(),
             widgets_status_text: "Desktop Widgets off · Pick a widget below".into(),
             recording_radial_trigger: false,
@@ -2768,7 +2782,8 @@ impl App {
         if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
             widget.enabled = available && tb_on && (tb_float || !tb_clear);
         }
-        let sm_on = self.start_menu.enabled;
+        let sm_supported = start_menu_supported();
+        let sm_on = sm_supported && self.start_menu.enabled;
         let hud_on = self.taskbar_hud.enabled;
         for id in [
             BTN_DESKTOP_TAB_TB,
@@ -2776,11 +2791,14 @@ impl App {
             BTN_DESKTOP_TAB_SM,
             CHK_HUD_ENABLED,
             BTN_HUD_RESET,
-            CHK_SM_ENABLED,
-            BTN_SM_RESTORE,
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available;
+            }
+        }
+        for id in [CHK_SM_ENABLED, BTN_SM_RESTORE] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && sm_supported;
             }
         }
         let metric_flags = [
@@ -3365,7 +3383,7 @@ impl App {
 
         let sm = self.start_menu.clone();
         if let Some(widget) = self.control_mut(CHK_SM_ENABLED) {
-            widget.text = check_text(sm.enabled, "Enable Start Menu");
+            widget.text = check_text(start_menu_supported() && sm.enabled, "Enable Start Menu");
         }
         if let Some(widget) = self.control_mut(SLD_SM_OPACITY) {
             widget.value = i32::from(sm.opacity);
@@ -8810,7 +8828,9 @@ impl App {
                 "Default Windows taskbar".into()
             };
         }
-        if let Some(sm) = status.get("start_menu") {
+        if !start_menu_supported() {
+            self.start_menu_status_text = WIN10_START_MENU_NOTE.into();
+        } else if let Some(sm) = status.get("start_menu") {
             let note = text(sm, "status_note", "");
             let tap = text(sm, "tap_status", "");
             self.start_menu_status_text = if !self.start_menu.enabled {

@@ -640,6 +640,34 @@ pub trait PosterApi {
     fn get(&mut self, monitor: &str) -> crate::Result<String>;
 }
 
+fn normalize_poster_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_verbatim = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("//?/UNC/") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    without_verbatim.replace('/', r"\").to_lowercase()
+}
+
+pub fn poster_paths_match(observed: &str, expected: &str) -> bool {
+    let a = observed.trim();
+    let b = expected.trim();
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    normalize_poster_path(a) == normalize_poster_path(b)
+}
+
 /// Adapter deliberately has no all-output setter or global position operation.
 pub fn targeted_poster(
     api: &mut dyn PosterApi,
@@ -670,5 +698,38 @@ pub fn targeted_poster(
     if !api.set(&mapping.monitor, image)? {
         return Ok(false);
     }
-    Ok(api.get(&mapping.monitor)?.eq_ignore_ascii_case(image))
+    Ok(poster_paths_match(&api.get(&mapping.monitor)?, image))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::poster_paths_match;
+
+    #[test]
+    fn poster_paths_match_normalizes_prefixes_slashes_and_case() {
+        assert!(poster_paths_match("", ""));
+        assert!(poster_paths_match("   ", ""));
+        assert!(!poster_paths_match("", r"C:\a.png"));
+        assert!(!poster_paths_match(r"C:\a.png", ""));
+        assert!(poster_paths_match(
+            r"\\?\C:\Users\Test\AppData\Local\LiteWallpaper\posters\beta-1.png",
+            r"c:/users/test/appdata/local/litewallpaper/posters/BETA-1.PNG"
+        ));
+        assert!(poster_paths_match(
+            r"\\?\UNC\server\share\posters\beta-1.png",
+            r"\\server\share\posters\beta-1.png"
+        ));
+        assert!(poster_paths_match(
+            r"//?/UNC/server/share/posters/beta-1.png",
+            r"\\server\share\posters\beta-1.png"
+        ));
+        assert!(poster_paths_match(
+            r"C:\Users\Über\posters\beta-1.png",
+            r"c:\users\über\posters\beta-1.png"
+        ));
+        assert!(!poster_paths_match(
+            r"C:\Users\Test\posters\beta-1.png",
+            r"C:\Users\Test\posters\beta-2.png"
+        ));
+    }
 }

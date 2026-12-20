@@ -792,7 +792,7 @@ impl StartMenuController {
             _ => "Compact",
         };
         let note = if build < 22000 {
-            "Windows 11 required".to_string()
+            "Windows 11 required · Native Windows 10 Start Menu is kept".to_string()
         } else if !self.active {
             "Default Windows Start Menu".to_string()
         } else {

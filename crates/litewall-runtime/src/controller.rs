@@ -626,11 +626,13 @@ impl Controller {
             self.taskbar.apply(&self.taskbar_settings);
             self.taskbar_last_eval = Some(Instant::now());
             self.taskbar_status_sig = self.taskbar.status_signature();
-            self.taskbar_recheck_until = if self.taskbar_status_sig.2 == 0 {
-                Some(Instant::now() + Duration::from_secs(20))
-            } else {
-                None
-            };
+            self.taskbar_recheck_until =
+                if litewall_win::session::windows_build() >= 22000 && self.taskbar_status_sig.2 == 0
+                {
+                    Some(Instant::now() + Duration::from_secs(20))
+                } else {
+                    None
+                };
         }
         if self.taskbar_hud_settings.enabled {
             self.taskbar_hud_dirty = true;
@@ -1690,14 +1692,25 @@ impl Controller {
         if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif") {
             return None;
         }
-        if self.policy.has(policy::DISPLAY_OFF | SAVER) {
+        if self.policy.has(policy::DISPLAY_OFF) {
             return Some(Duration::from_secs(3));
+        }
+        if self.policy.has(SAVER) {
+            return if self.targets.iter().all(|t| t.poster_verified) {
+                Some(Duration::from_secs(3))
+            } else {
+                None
+            };
         }
         if self.policy.has(LOCKED) {
             return Some(Duration::from_secs(120));
         }
         if self.paused_by_app_rule {
-            return Some(Duration::from_secs(60));
+            return if self.targets.iter().all(|t| t.poster_verified) {
+                Some(Duration::from_secs(60))
+            } else {
+                None
+            };
         }
         if (self.policy.has(FULLSCREEN) || self.last_fullscreen_active)
             && self.fullscreen_pauses_playback()
@@ -2084,10 +2097,8 @@ impl Controller {
     fn poster_for(&self, mapping: &OutputMapping, assignment: &OutputAssignment) -> Result<()> {
         let poster = std::path::Path::new(&assignment.poster);
         let image = imaging::compose_output_poster(poster, mapping, &assignment.fit, None)?;
-        if !wallpaper::install_managed_poster(mapping, &image.to_string_lossy())? {
-            return Err(Error::new(
-                "Windows did not verify the composed static wallpaper.",
-            ));
+        if let Err(reason) = wallpaper::install_managed_poster_detailed(mapping, &image.to_string_lossy())? {
+            return Err(Error::new(reason));
         }
         Ok(())
     }
@@ -2583,13 +2594,11 @@ impl Controller {
                 Ok(()) => target.poster_verified = true,
                 Err(error) => {
                     target.poster_error = capability_message(&error);
-                    failures.push(format!("poster: {}", target.poster_error));
                 }
             }
             if !mapping.supported {
                 failures.push("output unsupported".into());
-            }
-            if mapping.supported && target.poster_verified {
+            } else {
                 let callback = litewall_core::output_topology::OutputCallback {
                     output: media.identity,
                     topology: self.topology_id,
@@ -2606,6 +2615,9 @@ impl Controller {
                     }
                     Err(error) => failures.push(format!("host: {}", capability_message(&error))),
                 }
+            }
+            if !target.dynamic && !target.poster_error.is_empty() {
+                failures.push(format!("poster: {}", target.poster_error));
             }
             self.targets.push(target);
         }
@@ -3810,7 +3822,9 @@ impl Controller {
                 self.taskbar_dirty_at = None;
                 let tb_sig = self.taskbar.status_signature();
                 self.taskbar_status_sig = tb_sig;
-                self.taskbar_recheck_until = if self.taskbar_status_sig.2 == 0 {
+                self.taskbar_recheck_until = if litewall_win::session::windows_build() >= 22000
+                    && self.taskbar_status_sig.2 == 0
+                {
                     Some(Instant::now() + Duration::from_secs(20))
                 } else {
                     None
@@ -4120,19 +4134,22 @@ impl Controller {
             return;
         }
         let path = std::path::Path::new(previous);
-        if let Ok(poster_dir) = paths::poster_directory() {
-            if path.parent() == Some(&poster_dir)
-                && path
-                    .file_name()
-                    .map(|name| {
-                        let name = name.to_string_lossy();
-                        name.len() >= 46 && name.starts_with("poster-{")
-                    })
-                    .unwrap_or(false)
-                && !wallpaper::poster_file_in_use(previous)
-            {
-                let _ = std::fs::remove_file(path);
-            }
+        let in_poster_dir = paths::poster_directory()
+            .ok()
+            .is_some_and(|dir| path.parent() == Some(&dir))
+            || paths::legacy_poster_directory()
+                .is_some_and(|dir| path.parent() == Some(&dir));
+        if in_poster_dir
+            && path
+                .file_name()
+                .map(|name| {
+                    let name = name.to_string_lossy();
+                    name.len() >= 46 && name.starts_with("poster-{")
+                })
+                .unwrap_or(false)
+            && !wallpaper::poster_file_in_use(previous)
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -4900,6 +4917,7 @@ impl Controller {
             } else {
                 50
             };
+            let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
             if self.taskbar_settings.enabled {
                 let circuit_paused = self.taskbar_recreate_times.len() >= 2
                     && self.taskbar_dirty_at.is_some_and(|at| Instant::now() < at);
@@ -4935,6 +4953,21 @@ impl Controller {
                         self.taskbar_dirty = true;
                     } else {
                         deadline = Some(deadline.map_or(fs_poll, |value| value.min(fs_poll)));
+                    }
+                } else if !circuit_paused
+                    && !session_blocked
+                    && litewall_win::session::windows_build() < 22000
+                {
+                    // Explorer on Windows 10 periodically resets taskbar composition on hover/flyouts.
+                    let win10_keepalive = self
+                        .taskbar_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(500);
+                    if Instant::now() >= win10_keepalive {
+                        self.taskbar_dirty = true;
+                    } else {
+                        deadline =
+                            Some(deadline.map_or(win10_keepalive, |value| value.min(win10_keepalive)));
                     }
                 }
                 if self.taskbar_dirty {

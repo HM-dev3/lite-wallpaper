@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.2 — Bug-Fix Update: Live Video Playback & Windows 10 Taskbar Fixes
+
+- **Live Video & Image Startup (#16):** Live Direct3D 11 / DirectComposition playback now attaches independently even when Windows rejects static wallpaper verification (e.g., Windows Spotlight, Slideshow, Span, or Group Policy restrictions). Moved managed composed posters from `Pictures\LiteWallpaper` (often locked or redirected by OneDrive / Controlled Folder Access) to `%LOCALAPPDATA%\LiteWallpaper\posters`, added `PerMonitorV2` DPI context + `IDesktopWallpaper::Enable(true)` + async readback retry + single-monitor `SystemParametersInfoW` fallback + normalized Unicode/canonical path comparison, and preserved legacy `Pictures\LiteWallpaper` cleanup/restore compatibility.
+- **Windows 10 Taskbar Glass Styles (#19):** Replaced the `ACCENT_DISABLED` fallback (which turned the Windows 10 taskbar pitch black for `Shelf`, `Pill`, `Islands`, and `Prism`) with monochrome Windows 10 acrylic glass (`ACCENT_ENABLE_ACRYLICBLURBEHIND` with non-zero alpha on build >= 17134, blur fallback earlier). Clamped Windows 10 horizontal `SetWindowRgn` insets to `<= 4` DIPs so the Start button is never clipped, added fullscreen reset and `SWP_FRAMECHANGED`/`RedrawWindow` restore repainting, and added a lightweight 500ms keep-alive reapply on Windows 10 so Explorer hover/flyouts do not flash the bar back to black.
+- **Windows 10 Start Menu Clarity (#19):** Custom Start Menu styling relies on Windows 11 XAML Diagnostics; Studio now disables and unchecks Start Menu controls on Windows 10 and displays *"Windows 11 required · Native Windows 10 Start Menu is kept"*.
+- **Includes All 3.0.1 Fixes (#10–#12, #17):** Retains Start Menu / Phone Link clipping fixes, multi-monitor Taskbar Live Stats HUD bounds, Smart App Control policy-block fallback & activation retries, RustyFiles compatibility, radial wheel auto-hide, and vertical/portrait display detection.
+
 ## 3.0.1 — Bug-Fix Update: Start Menu & Phone Link Clipping, Multi-Monitor HUD & Stability
 
 - **Start Menu & Phone Link Clipping (#17):** Removed forced width/height/alignment clamps from outer Windows 11 Start Menu flex containers (`StartBlendedFlexFrame` / `FrameRoot`), switched work-area DPI measurement to the Start `CoreWindow` monitor (`MonitorFromWindow` + dynamic `GetDpiForWindow`), and added live Phone Link companion detection/styling so neither the Start Menu nor companion sidebar clips across DPIs or screen sizes.

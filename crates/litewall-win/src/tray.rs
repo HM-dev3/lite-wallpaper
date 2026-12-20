@@ -383,6 +383,26 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v302_fits_budget_and_mentions_both_fixes() {
+        let msg = format_update_balloon(
+            "Bug-Fix Update: Live Video Playback & Windows 10 Taskbar Fixes",
+            &[
+                "Fixed live video & image startup when static wallpaper fails (#16).".into(),
+                "Fixed black Windows 10 taskbar; all glass styles now work (#19).".into(),
+                "Stored posters locally in AppData to avoid OneDrive & Spotlight blocks.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("#16"));
+        assert!(msg.contains("#19"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

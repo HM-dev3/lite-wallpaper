@@ -1,9 +1,9 @@
-# Known Limitations — Lite Wallpaper 3.0.1
+# Known Limitations — Lite Wallpaper 3.0.2
 
 ## Verification scope
 - Verified locally on Windows 11 x64 with full workspace compilation (`--release`, static MSVC CRT), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), full `cargo test --workspace` suite (75+ tests), Setup Wizard `--verify-payload` & `check-package.ps1` integrity checks, and UI/Setup visual captures.
 - Live desktop host parenting (`Progman`/`WorkerW`) requires an interactive `WinSta0\Default` user desktop session with Explorer running.
-- Windows 10 Explorer `WorkerW` fallback, physical hot-plug/HDR panels, S3/Modern Standby hardware transitions, and multi-GPU laptops beyond the test machine depend on system drivers and are guarded by static fallback when unsupported.
+- Windows 10 Explorer `WorkerW` fallback, physical hot-plug/HDR panels, S3/Modern Standby hardware transitions, and multi-GPU laptops beyond the test machine depend on system drivers and are guarded by static fallback when unsupported. On Windows 10, custom Taskbar styles use native monochrome acrylic glass (`ACCENT_ENABLE_ACRYLICBLURBEHIND`, build ≥ 17134) while custom Start Menu styling remains Windows 11-only.
 
 ## Displays
 - Supports up to two unambiguous SDR outputs, each up to `3840×2160` (`4K`). Panels exceeding `3840×2160`, active HDR/ACM, monitor cloning/spanning, or >2 active outputs fall back safely to static wallpaper management.

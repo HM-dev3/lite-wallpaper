@@ -24,7 +24,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow,
-    ReleaseDC, SetWindowRgn, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    RedrawWindow, ReleaseDC, SetWindowRgn, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -48,8 +49,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, GWL_EXSTYLE, GW_HWNDPREV, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, IsZoomed, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -1416,6 +1418,174 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
     HRESULT(E_FAIL_HR)
 }
 
+fn pack_abgr(rgb: u32, alpha: u8) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    (u32::from(alpha) << 24) | (b << 16) | (g << 8) | r
+}
+
+fn lerp_u8(low: u8, high: u8, pct: u8) -> u8 {
+    let p = u32::from(pct.min(100));
+    ((u32::from(low) * (100 - p) + u32::from(high) * p + 50) / 100) as u8
+}
+
+/// Computes `(accent_state, accent_flags, gradient_abgr)` for Win32 `WCA_ACCENT_POLICY`
+/// on Windows 10 and Windows 11 fallback mode. All tint colors remain strictly monochrome
+/// (`R == G == B`), and `ACCENT_ENABLE_ACRYLICBLURBEHIND` always keeps alpha >= 1.
+pub(crate) fn win32_accent_policy(
+    style: &str,
+    opacity: u8,
+    light_theme: bool,
+    build: u32,
+) -> (u32, u32, u32) {
+    let acrylic_supported = build >= 17134;
+    let pct = opacity.min(100);
+    match style {
+        "normal" => (ACCENT_DISABLED, 0, 0),
+        "opaque" => {
+            let rgb = if light_theme { 0x00F3_F3F3 } else { 0x001C_1C1C };
+            (ACCENT_ENABLE_GRADIENT, 2, pack_abgr(rgb, 0xFF))
+        }
+        "clear" | "tinted" => (
+            ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            2,
+            accent_abgr(0x0000_0000, pct, "clear"),
+        ),
+        "blur" => (ACCENT_ENABLE_BLURBEHIND, 0, 0),
+        "shelf" | "dock" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00E8_E8E8 } else { 0x0014_1414 };
+                let alpha = lerp_u8(0x44, 0xE6, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "pill" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00DF_DFDF } else { 0x0010_1010 };
+                let alpha = lerp_u8(0x5C, 0xEB, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "islands" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00D4_D4D4 } else { 0x000C_0C0C };
+                let alpha = lerp_u8(0x72, 0xF2, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "prism" | "tiles" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00F2_F2F2 } else { 0x002C_2C2C };
+                let alpha = lerp_u8(0x4E, 0xE0, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "acrylic" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00E6_E6E6 } else { 0x0014_1414 };
+                let alpha = lerp_u8(0x40, 0xE6, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        // Safe fallback: never pass ACCENT_DISABLED for an active taskbar style.
+        _ => (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0),
+    }
+}
+
+/// Computes `(floating, margin_x, margin_y, corner_radius)` for Win32 `SetWindowRgn`.
+/// On Windows 10 (`build < 22000`), `margin_x` is clamped to `<= 4` DIPs so the
+/// flush-left Windows 10 Start button is never clipped.
+pub(crate) fn win32_floating_params(
+    style: &str,
+    settings: &TaskbarSettings,
+    build: u32,
+) -> (bool, u16, u16, u16) {
+    let clamp_mx = |mx: u16| -> u16 {
+        if build < 22000 {
+            mx.min(4)
+        } else {
+            mx
+        }
+    };
+    match style {
+        "normal" | "opaque" => (false, 0, 0, 0),
+        "clear" => {
+            if settings.floating {
+                (
+                    true,
+                    clamp_mx(settings.margin_x),
+                    settings.margin_y,
+                    settings.corner_radius.max(12),
+                )
+            } else {
+                (false, 0, 0, 0)
+            }
+        }
+        "shelf" | "dock" => {
+            if settings.floating || settings.corner_radius > 0 {
+                (
+                    true,
+                    clamp_mx(settings.margin_x),
+                    settings.margin_y.clamp(1, 4),
+                    if settings.corner_radius > 0 {
+                        settings.corner_radius
+                    } else {
+                        10
+                    },
+                )
+            } else {
+                (false, 0, 0, 0)
+            }
+        }
+        "pill" => (
+            true,
+            clamp_mx(settings.margin_x.max(4)),
+            settings.margin_y.clamp(2, 4),
+            if settings.corner_radius > 0 {
+                settings.corner_radius
+            } else {
+                16
+            },
+        ),
+        "islands" => (
+            true,
+            clamp_mx(settings.margin_x.max(4)),
+            settings.margin_y.clamp(3, 5),
+            if settings.corner_radius > 0 {
+                settings.corner_radius
+            } else {
+                14
+            },
+        ),
+        "prism" | "tiles" => (
+            true,
+            clamp_mx(if settings.floating {
+                settings.margin_x
+            } else {
+                3
+            }),
+            settings.margin_y.clamp(2, 4),
+            if settings.corner_radius > 0 {
+                settings.corner_radius
+            } else {
+                10
+            },
+        ),
+        _ => (false, 0, 0, 0),
+    }
+}
+
 fn win11_swca_style(fallback_win32: bool, tap_attached: bool, primary_style: &str) -> &str {
     if fallback_win32 {
         primary_style
@@ -1430,7 +1600,8 @@ fn win11_swca_style(fallback_win32: bool, tap_attached: bool, primary_style: &st
 
 #[derive(Clone, PartialEq, Eq)]
 struct AppliedTaskbarState {
-    style: String,
+    accent_state: u32,
+    accent_flags: u32,
     abgr: u32,
     rgn_sig: (bool, u16, u16, u16, i32, i32, u32),
     border_suppressed: bool,
@@ -1598,34 +1769,32 @@ impl TaskbarController {
                     }
                     continue;
                 }
-                let abgr = if fallback_win32 {
-                    accent_abgr(tint_rgb, settings.opacity, &primary_style)
-                } else {
-                    0
-                };
+                let light_theme = read_system_uses_light_theme();
                 let dpi = dpi_for_window(bar.hwnd);
                 let w = bar.rect.right - bar.rect.left;
                 let h = bar.rect.bottom - bar.rect.top;
-                let use_floating_rgn = fallback_win32 && tap_floating;
+                let desired_style =
+                    win11_swca_style(fallback_win32, tap_attached, &primary_style);
+                let (accent_state, accent_flags, abgr) = if fallback_win32 {
+                    win32_accent_policy(desired_style, settings.opacity, light_theme, build)
+                } else {
+                    win32_accent_policy(desired_style, 0, light_theme, build)
+                };
+                let (use_floating_rgn, rgn_mx, rgn_my, rgn_radius) = if fallback_win32 {
+                    win32_floating_params(&primary_style, settings, build)
+                } else {
+                    (false, 0, 0, 0)
+                };
                 let rgn_sig = if use_floating_rgn {
-                    (
-                        true,
-                        settings.margin_x,
-                        settings.margin_y,
-                        settings.corner_radius,
-                        w,
-                        h,
-                        dpi,
-                    )
+                    (true, rgn_mx, rgn_my, rgn_radius, w, h, dpi)
                 } else {
                     (false, 0, 0, 0, 0, 0, 0)
                 };
                 let want_border_suppressed =
                     (tap_attached || fallback_win32) && tap_hide_border;
-                let desired_style =
-                    win11_swca_style(fallback_win32, tap_attached, &primary_style).to_string();
                 let desired = AppliedTaskbarState {
-                    style: desired_style,
+                    accent_state,
+                    accent_flags,
                     abgr,
                     rgn_sig,
                     border_suppressed: want_border_suppressed,
@@ -1633,13 +1802,17 @@ impl TaskbarController {
                 let prev = self.applied.get(&key);
                 if force
                     || exited_fullscreen
-                    || prev.is_none_or(|p| p.style != desired.style || p.abgr != desired.abgr)
+                    || prev.is_none_or(|p| {
+                        p.accent_state != desired.accent_state
+                            || p.accent_flags != desired.accent_flags
+                            || p.abgr != desired.abgr
+                    })
                 {
-                    Self::apply_composition(bar.hwnd, &desired.style, desired.abgr);
+                    Self::apply_policy(bar.hwnd, desired.accent_state, desired.accent_flags, desired.abgr);
                 }
                 if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
                     if use_floating_rgn {
-                        Self::apply_region_floating(bar, settings, true, dpi);
+                        Self::apply_region_floating(bar, true, rgn_mx, rgn_my, rgn_radius, dpi);
                     } else {
                         unsafe {
                             let _ = SetWindowRgn(bar.hwnd, None, true);
@@ -1658,8 +1831,15 @@ impl TaskbarController {
             return;
         }
 
+        let light_theme = read_system_uses_light_theme();
         for (index, (bar, &is_fs)) in bars.iter().zip(&bar_fullscreen).enumerate() {
+            let key = bar.hwnd.0 as isize;
             if is_fs {
+                if self.applied.remove(&key).is_some()
+                    && unsafe { IsWindow(Some(bar.hwnd)) }.as_bool()
+                {
+                    Self::reset_window(bar.hwnd, build);
+                }
                 continue;
             }
             let maximized = if settings.maximized_style == "same" {
@@ -1671,44 +1851,30 @@ impl TaskbarController {
             if index == 0 {
                 primary_style = style.to_string();
             }
-            let bar_tint = if style == "opaque" {
-                if read_system_uses_light_theme() {
-                    0x00F3_F3F3
-                } else {
-                    0x001C_1C1C
-                }
-            } else {
-                0x0000_0000
-            };
-            let abgr = accent_abgr(bar_tint, settings.opacity, style);
+            let (accent_state, accent_flags, abgr) =
+                win32_accent_policy(style, settings.opacity, light_theme, build);
             let dpi = dpi_for_window(bar.hwnd);
             let w = bar.rect.right - bar.rect.left;
             let h = bar.rect.bottom - bar.rect.top;
-            let bar_floating = settings.floating && style != "opaque" && style != "normal";
+            let (bar_floating, rgn_mx, rgn_my, rgn_radius) =
+                win32_floating_params(style, settings, build);
             let rgn_sig = if bar_floating {
-                (
-                    true,
-                    settings.margin_x,
-                    settings.margin_y,
-                    settings.corner_radius,
-                    w,
-                    h,
-                    dpi,
-                )
+                (true, rgn_mx, rgn_my, rgn_radius, w, h, dpi)
             } else {
                 (false, 0, 0, 0, 0, 0, 0)
             };
             let desired = AppliedTaskbarState {
-                style: style.into(),
+                accent_state,
+                accent_flags,
                 abgr,
                 rgn_sig,
                 border_suppressed: false,
             };
-            let key = bar.hwnd.0 as isize;
             let prev = self.applied.get(&key);
-            Self::apply_composition(bar.hwnd, &desired.style, desired.abgr);
+            // Re-apply composition on Windows 10 so Explorer hover/flyout resets don't linger.
+            Self::apply_policy(bar.hwnd, desired.accent_state, desired.accent_flags, desired.abgr);
             if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
-                Self::apply_region_floating(bar, settings, bar_floating, dpi);
+                Self::apply_region_floating(bar, bar_floating, rgn_mx, rgn_my, rgn_radius, dpi);
             }
             self.applied.insert(key, desired);
         }
@@ -1744,29 +1910,40 @@ impl TaskbarController {
     }
 
     fn reset_window(hwnd: HWND, build: u32) {
-        Self::apply_composition(hwnd, "normal", 0);
+        Self::apply_policy(hwnd, ACCENT_DISABLED, 0, 0);
         unsafe {
             let _ = SetWindowRgn(hwnd, None, true);
         }
         if build >= 22000 {
             Self::apply_dwm_border(hwnd, false);
+        } else {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+                );
+            }
         }
     }
 
-    fn apply_composition(hwnd: HWND, style: &str, abgr: u32) {
+    fn apply_policy(hwnd: HWND, accent_state: u32, accent_flags: u32, abgr: u32) {
         let Some(swca) = swca_fn() else {
             return;
         };
-        let accent_state = match style {
-            "clear" | "tinted" => ACCENT_ENABLE_TRANSPARENTGRADIENT,
-            "blur" => ACCENT_ENABLE_BLURBEHIND,
-            "acrylic" => ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            "opaque" => ACCENT_ENABLE_GRADIENT,
-            _ => ACCENT_DISABLED,
-        };
         let mut policy = AccentPolicy {
             accent_state,
-            accent_flags: if accent_state == ACCENT_DISABLED { 0 } else { 2 },
+            accent_flags,
             gradient_color: abgr,
             animation_id: 0,
         };
@@ -1795,8 +1972,10 @@ impl TaskbarController {
 
     fn apply_region_floating(
         bar: &TaskbarWindow,
-        settings: &TaskbarSettings,
         floating: bool,
+        margin_x: u16,
+        margin_y: u16,
+        corner_radius: u16,
         dpi: u32,
     ) {
         if !floating {
@@ -1808,9 +1987,9 @@ impl TaskbarController {
         let w = bar.rect.right - bar.rect.left;
         let h = bar.rect.bottom - bar.rect.top;
         let scale = |v: u16| ((i32::from(v) * dpi as i32) + 48) / 96;
-        let mx = scale(settings.margin_x);
-        let my = scale(settings.margin_y);
-        let diam = (scale(settings.corner_radius) * 2).max(2);
+        let mx = scale(margin_x);
+        let my = scale(margin_y);
+        let diam = (scale(corner_radius) * 2).max(2);
 
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -2052,6 +2231,76 @@ mod tests {
         assert_eq!(win11_swca_style(false, true, "normal"), "normal");
         assert_eq!(win11_swca_style(false, false, "clear"), "normal");
         assert_eq!(win11_swca_style(true, false, "opaque"), "opaque");
+    }
+
+    #[test]
+    fn win32_accent_policy_supports_all_styles_monochrome_and_nonzero_acrylic_alpha() {
+        let is_mono = |abgr: u32| {
+            let r = abgr & 0xFF;
+            let g = (abgr >> 8) & 0xFF;
+            let b = (abgr >> 16) & 0xFF;
+            r == g && g == b
+        };
+
+        assert_eq!(win32_accent_policy("normal", 0, false, 19045), (ACCENT_DISABLED, 0, 0));
+        let (op_state, op_flags, op_abgr) = win32_accent_policy("opaque", 0, false, 19045);
+        assert_eq!((op_state, op_flags, op_abgr >> 24), (ACCENT_ENABLE_GRADIENT, 2, 0xFF));
+        assert!(is_mono(op_abgr));
+
+        for build in [19045u32, 16299u32, 26100u32] {
+            for light in [false, true] {
+                for style in ["clear", "pill", "islands", "shelf", "prism", "unknown-future"] {
+                    let (st0, _f0, c0) = win32_accent_policy(style, 0, light, build);
+                    assert_ne!(
+                        st0, ACCENT_DISABLED,
+                        "style {style} on build {build} fell back to ACCENT_DISABLED"
+                    );
+                    assert!(is_mono(c0), "non-monochrome tint for {style} build {build}: 0x{c0:08X}");
+                    if st0 == ACCENT_ENABLE_ACRYLICBLURBEHIND {
+                        assert!((c0 >> 24) >= 1, "zero acrylic alpha for {style}");
+                        let (st50, _, c50) = win32_accent_policy(style, 50, light, build);
+                        let (st100, _, c100) = win32_accent_policy(style, 100, light, build);
+                        assert_eq!(st50, ACCENT_ENABLE_ACRYLICBLURBEHIND);
+                        assert_eq!(st100, ACCENT_ENABLE_ACRYLICBLURBEHIND);
+                        assert!((c0 >> 24) < (c50 >> 24) && (c50 >> 24) < (c100 >> 24));
+                        assert!(is_mono(c50) && is_mono(c100));
+                    }
+                    if build < 17134 && matches!(style, "pill" | "islands" | "shelf" | "prism") {
+                        assert_eq!(st0, ACCENT_ENABLE_BLURBEHIND);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn win32_floating_params_clamps_win10_margins_and_differentiates_styles() {
+        let mut s = TaskbarSettings::default();
+        s.margin_x = 12;
+        s.margin_y = 4;
+        s.corner_radius = 0;
+
+        assert_eq!(win32_floating_params("normal", &s, 19045), (false, 0, 0, 0));
+        assert_eq!(win32_floating_params("opaque", &s, 19045), (false, 0, 0, 0));
+        assert_eq!(win32_floating_params("clear", &s, 19045), (false, 0, 0, 0));
+        assert_eq!(win32_floating_params("shelf", &s, 19045), (false, 0, 0, 0));
+
+        let (pf, pmx, pmy, pr) = win32_floating_params("pill", &s, 19045);
+        let (isf, ismx, ismy, isr) = win32_floating_params("islands", &s, 19045);
+        let (prf, prmx, prmy, prr) = win32_floating_params("prism", &s, 19045);
+        assert!(pf && isf && prf);
+        assert!(pmx <= 4 && ismx <= 4 && prmx <= 4);
+        assert_eq!((pmy, pr), (4, 16));
+        assert_eq!((ismy, isr), (4, 14));
+        assert_eq!((prmy, prr), (4, 10));
+
+        // On Windows 11 fallback, larger horizontal margin is preserved.
+        let (pf11, pmx11, _, _) = win32_floating_params("pill", &s, 26100);
+        assert!(pf11);
+        assert_eq!(pmx11, 12);
+
+        s.floating = true;
+        assert_eq!(win32_floating_params("clear", &s, 19045), (true, 4, 4, 12));
     }
 
     #[test]

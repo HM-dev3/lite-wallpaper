@@ -117,8 +117,17 @@ pub fn data_directory() -> Result<PathBuf> {
     }
 }
 
+pub fn legacy_poster_directory() -> Option<PathBuf> {
+    known_folder_pictures()
+        .ok()
+        .map(|path| path.join("LiteWallpaper"))
+}
+
 pub fn poster_directory() -> Result<PathBuf> {
-    known_folder_pictures().map(|path| path.join("LiteWallpaper"))
+    match data_directory() {
+        Ok(path) => Ok(path.join("posters")),
+        Err(_) => known_folder_pictures().map(|path| path.join("LiteWallpaper")),
+    }
 }
 
 fn known_folder_pictures() -> Result<PathBuf> {
