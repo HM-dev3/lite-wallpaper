@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.3 — Bug-Fix Update: Update Link Fix, Live Video & Windows 10 Taskbar
+
+- **Update Link Fix:** GitHub Releases API JSON contains both `"url"` (raw JSON REST endpoint) and `"html_url"` (human webpage). `parse_release_manifest` previously checked `"url"` first, causing **Download Update ↗** and tray update notifications to open raw JSON in the browser instead of the GitHub Releases page. `parse_release_manifest` now prefers `"html_url"`, `sanitize_release_url` rewrites any `api.github.com/repos/...` URL to `https://github.com/.../releases/tag/v...`, `UpdateState::from_json` auto-heals cached `update-state.json` entries on load, and `open_https_url` sanitizes URLs before opening.
+- **Update Modal Truncation Polish:** Lowered bullet label rect height in Studio's *"What's New & Fixed"* modal (`22.0` -> `20.0`) so long items cleanly truncate with a single-line ellipsis instead of vertically clipping on narrow windows.
+- **Includes All 3.0.2 & 3.0.1 Fixes (#10–#12, #16, #17, #19):** Retains live video/image startup independent of static wallpaper verification, AppData poster storage, monochrome Windows 10 acrylic glass taskbar across all styles, Windows 11-only Start Menu clarity, Start Menu / Phone Link clipping fixes, multi-monitor HUD bounds, Smart App Control fallback/activation retries, RustyFiles compatibility, radial wheel auto-hide, and portrait display detection.
+
 ## 3.0.2 — Bug-Fix Update: Live Video Playback & Windows 10 Taskbar Fixes
 
 - **Live Video & Image Startup (#16):** Live Direct3D 11 / DirectComposition playback now attaches independently even when Windows rejects static wallpaper verification (e.g., Windows Spotlight, Slideshow, Span, or Group Policy restrictions). Moved managed composed posters from `Pictures\LiteWallpaper` (often locked or redirected by OneDrive / Controlled Folder Access) to `%LOCALAPPDATA%\LiteWallpaper\posters`, added `PerMonitorV2` DPI context + `IDesktopWallpaper::Enable(true)` + async readback retry + single-monitor `SystemParametersInfoW` fallback + normalized Unicode/canonical path comparison, and preserved legacy `Pictures\LiteWallpaper` cleanup/restore compatibility.

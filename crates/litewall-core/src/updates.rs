@@ -228,8 +228,37 @@ pub fn extract_highlights(raw: &str) -> Vec<String> {
     out
 }
 
-/// Supports both the compact Cloudflare Worker JSON (`version`, `url`, `notes`)
-/// and raw GitHub Releases API JSON (`tag_name`, `html_url`, `body`).
+/// Rewrites raw GitHub API release URLs (`https://api.github.com/repos/<owner>/<repo>/...`)
+/// into the human-readable GitHub Releases webpage URL.
+pub fn sanitize_release_url(raw: &str, version: &str) -> String {
+    let trimmed = raw.trim();
+    const API_PREFIX: &str = "https://api.github.com/repos/";
+    if trimmed.len() >= API_PREFIX.len()
+        && trimmed[..API_PREFIX.len()].eq_ignore_ascii_case(API_PREFIX)
+    {
+        let rest = &trimmed[API_PREFIX.len()..];
+        let mut segments = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(owner), Some(repo)) = (segments.next(), segments.next()) {
+            let valid_seg = |s: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            };
+            if valid_seg(owner) && valid_seg(repo) {
+                if let Some(norm) = normalize_version(version) {
+                    return format!("https://github.com/{owner}/{repo}/releases/tag/v{norm}");
+                }
+                return format!("https://github.com/{owner}/{repo}/releases/latest");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Supports both raw GitHub Releases API JSON (`tag_name`, `html_url`, `body`)
+/// and the compact Cloudflare Worker JSON (`version`, `url`, `notes`).
+/// Always prefers `html_url` over `url` because GitHub API responses use `url`
+/// for the raw JSON endpoint rather than the human webpage.
 pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
     let doc = Json::parse(body).ok()?;
     if !doc.is_object() {
@@ -242,11 +271,10 @@ pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
         .str_field("version")
         .or_else(|| doc.str_field("tag_name"))?;
     let version = normalize_version(version_raw)?;
-    let url = doc
-        .str_field("url")
-        .or_else(|| doc.str_field("html_url"))?
-        .trim()
-        .to_string();
+    let raw_url = doc
+        .str_field("html_url")
+        .or_else(|| doc.str_field("url"))?;
+    let url = sanitize_release_url(raw_url, &version);
     if !safe_link(&url) {
         return None;
     }
@@ -308,7 +336,7 @@ impl UpdateState {
             .to_string();
         let available = doc.get("available").and_then(|node| {
             let version = normalize_version(node.str_field("version")?)?;
-            let url = node.str_field("url")?.trim().to_string();
+            let url = sanitize_release_url(node.str_field("url")?, &version);
             if !safe_link(&url) {
                 return None;
             }
@@ -373,9 +401,13 @@ mod tests {
         );
         assert_eq!(info.notes, "Performance update");
 
-        let gh = r#"{"tag_name":"v3.0.0","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.0","body":"\uFEFF## Lite Wallpaper 3.0.0\nAdaptive CPU Engine, Glass Taskbar, 31 Widgets & Smooth Crossfade!\n\n### Highlights\n- **Adaptive Engine:** Auto-scales GPU/CPU budget on older laptops.\n- **Smooth Crossfade:** Hardware transition between wallpapers (#9).\n- `LiteWallpaper-3.0.0-Setup.exe` — Windows installer\n- See [CHANGELOG.md](https://github.com/HM-dev3/lite-wallpaper/blob/main/CHANGELOG.md) for more.","draft":false,"prerelease":false}"#;
+        let gh = r#"{"tag_name":"v3.0.0","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/489976076","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.0","body":"\uFEFF## Lite Wallpaper 3.0.0\nAdaptive CPU Engine, Glass Taskbar, 31 Widgets & Smooth Crossfade!\n\n### Highlights\n- **Adaptive Engine:** Auto-scales GPU/CPU budget on older laptops.\n- **Smooth Crossfade:** Hardware transition between wallpapers (#9).\n- `LiteWallpaper-3.0.0-Setup.exe` — Windows installer\n- See [CHANGELOG.md](https://github.com/HM-dev3/lite-wallpaper/blob/main/CHANGELOG.md) for more.","draft":false,"prerelease":false}"#;
         let info_gh = parse_release_manifest(gh).expect("gh manifest");
         assert_eq!(info_gh.version, "3.0.0");
+        assert_eq!(
+            info_gh.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.0"
+        );
         assert_eq!(
             info_gh.notes,
             "Adaptive CPU Engine, Glass Taskbar, 31 Widgets & Smooth Crossfade!"
@@ -461,6 +493,67 @@ mod tests {
         assert!(!info.notes.contains('*'));
         assert!(!info.notes.contains('`'));
         assert_eq!(info.details.len(), 5);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+    }
+
+    #[test]
+    fn github_api_url_never_overrides_html_url_and_cached_api_url_self_heals() {
+        let gh_both = r###"{"tag_name":"v3.0.3","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/489976076","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.3","body":"## Bug-Fix Update\n- Fixed update URL.","draft":false,"prerelease":false}"###;
+        let info = parse_release_manifest(gh_both).expect("gh manifest with both urls");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.3"
+        );
+
+        let gh_api_only = r###"{"tag_name":"v3.0.3","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/489976076","body":"## Bug-Fix Update\n- Fixed update URL.","draft":false,"prerelease":false}"###;
+        let info_api = parse_release_manifest(gh_api_only).expect("api-only manifest");
+        assert_eq!(
+            info_api.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.3"
+        );
+
+        let cached = Json::parse(r#"{"available":{"version":"3.0.2","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/489976076","notes":"Update"},"last_checked_unix":1,"last_notified_version":"3.0.0"}"#).unwrap();
+        let healed = UpdateState::from_json(&cached);
+        assert_eq!(
+            healed.available.expect("healed available").url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.2"
+        );
+
+        assert_eq!(
+            sanitize_release_url(
+                "https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/489976076",
+                ""
+            ),
+            "https://github.com/HM-dev3/lite-wallpaper/releases/latest"
+        );
+    }
+
+    #[test]
+    fn v303_release_notes_parse_cleanly_for_v302_v301_v300_and_v210_clients() {
+        let manifest = r###"{"tag_name":"v3.0.3","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/999999","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.3","body":"## Bug-Fix Update: Update Link Fix, Live Video & Windows 10 Taskbar\n\n### Fixes in 3.0.3\n- Fixed Update button opening raw GitHub API JSON instead of release page.\n- Auto-heals cached update links so tray and Studio open GitHub Releases.\n- Includes all 3.0.2 fixes: live video startup (#16) and Win10 taskbar (#19).\n- Includes all 3.0.1 fixes: Start Menu clipping, HUD overlap, and stability.\n\n### Downloads\n| File | Platform / Purpose |\n| --- | --- |\n| `LiteWallpaper-3.0.3-Setup.exe` | Windows x64 installer |","draft":false,"prerelease":false}"###;
+        let info = parse_release_manifest(manifest).expect("v3.0.3 manifest");
+        assert_eq!(info.version, "3.0.3");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.3"
+        );
+        assert!(is_newer("3.0.2", &info.version));
+        assert!(is_newer("3.0.1", &info.version));
+        assert!(is_newer("3.0.0", &info.version));
+        assert!(is_newer("2.1.0", &info.version));
+        assert_eq!(
+            info.notes,
+            "Bug-Fix Update: Update Link Fix, Live Video & Windows 10 Taskbar"
+        );
+        assert!(info.notes.chars().count() <= 117);
+        assert!(!info.notes.contains("..."));
+        assert!(!info.notes.contains('#'));
+        assert!(!info.notes.contains('*'));
+        assert!(!info.notes.contains('`'));
+        assert_eq!(info.details.len(), 4);
         for d in &info.details {
             assert!(!d.contains("..."), "unexpected truncation: {d}");
             assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));

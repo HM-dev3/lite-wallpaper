@@ -403,6 +403,24 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v303_fits_budget_and_mentions_update_link_fix() {
+        let msg = format_update_balloon(
+            "Bug-Fix Update: Update Link Fix, Live Video & Windows 10 Taskbar",
+            &[
+                "Fixed Update button opening raw GitHub API JSON instead of release page.".into(),
+                "Auto-heals cached update links so tray and Studio open GitHub Releases.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("raw GitHub API JSON"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-3.0.2}"
+VERSION="${VERSION:-3.0.3}"
 ARCH="${ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 if [[ -z "${MULTIARCH:-}" ]]; then
   if command -v dpkg-architecture >/dev/null 2>&1; then

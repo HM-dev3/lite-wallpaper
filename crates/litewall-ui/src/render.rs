@@ -2407,7 +2407,7 @@ pub fn update_modal(
         );
         c.label(
             item,
-            Rect::new(pad_x + 14.0, row_y, content_w - 14.0, 22.0),
+            Rect::new(pad_x + 14.0, row_y, content_w - 14.0, 20.0),
             11.5,
             if idx == 0 { TEXT } else { TEXT2 },
             false,

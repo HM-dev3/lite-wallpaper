@@ -283,11 +283,12 @@ pub fn check_for_update(forced: bool) -> Option<UpdateInfo> {
 }
 
 pub fn open_https_url(hwnd: Option<HWND>, url: &str) -> bool {
-    if !build::safe_link(url) {
+    let cleaned = litewall_core::updates::sanitize_release_url(url, "");
+    if !build::safe_link(&cleaned) {
         return false;
     }
     let op = to_wide("open");
-    let target = to_wide(url);
+    let target = to_wide(&cleaned);
     let res = unsafe {
         ShellExecuteW(
             hwnd,

@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="3.0.3" date="2026-12-20">
+      <description>
+        <p>Bug-fix release fixing the Update button opening raw GitHub API JSON instead of the Releases webpage, auto-healing cached update URLs, and retaining all 3.0.2 and 3.0.1 fixes.</p>
+      </description>
+    </release>
     <release version="3.0.2" date="2026-12-20">
       <description>
         <p>Bug-fix release fixing live video and image playback when Windows static wallpaper verification fails (#16), fixing the black Windows 10 taskbar across all glass styles, and clarifying Windows 11-only Start Menu styling (#19).</p>
