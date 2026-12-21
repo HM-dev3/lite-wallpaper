@@ -1310,6 +1310,11 @@ fn draw_surface(
                     (0xFFFFFF, 0.08 * op),
                     (0xFFFFFF, 0.03 * op),
                 );
+            } else if !data.effective_locked {
+                // Keep a minimal alpha backing while unlocked so UpdateLayeredWindow
+                // delivers drag/hover events across the widget bounds instead of passing
+                // clicks through zero-alpha pixels to the desktop.
+                c.fill_rr(0.5, 0.5, w - 1.0, h - 1.0, rad, 0x000000, 1.5 / 255.0);
             }
         }
     }
@@ -3410,8 +3415,13 @@ fn render_vis_bubble(
     let surf = inst.effective_surface();
     if surf == "nothing" || surf == "obsidian" {
         draw_surface(c, inst, w, h, w * 0.5, data);
-    } else if !data.effective_locked && (data.is_hovered || data.is_dragging) {
-        c.stroke_circle(w * 0.5, h * 0.5, w.min(h) * 0.5 - 2.0, 0xFFFFFF, 0.42, 1.2);
+    } else if !data.effective_locked {
+        // Keep a minimal alpha hit-test disc while unlocked so the widget can be dragged
+        // from anywhere inside its spoke ring, not just the central lens.
+        c.fill_circle(w * 0.5, h * 0.5, w.min(h) * 0.5 - 1.0, 0x000000, 1.5 / 255.0);
+        if data.is_hovered || data.is_dragging {
+            c.stroke_circle(w * 0.5, h * 0.5, w.min(h) * 0.5 - 2.0, 0xFFFFFF, 0.42, 1.2);
+        }
     }
 
     let cx = w * 0.5;
