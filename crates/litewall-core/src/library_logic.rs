@@ -49,7 +49,7 @@ pub fn relink_library_entries(entries: &mut Json, missing: &str, replacement: &m
     }
     let prior = array[old].clone();
     let same = identity(&prior, replacement);
-    for key in ["favorite", "pinned", "recent"] {
+    for key in ["favorite", "pinned", "recent", crate::optimizer::KEEP_ORIGINAL] {
         if let Some(value) = prior.get(key) {
             replacement.set(key, value.clone());
         }

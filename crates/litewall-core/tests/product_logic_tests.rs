@@ -8,8 +8,8 @@ use litewall_core::json::Json;
 use litewall_core::library_logic::relink_library_entries;
 use litewall_core::adaptive::HardwareTier;
 use litewall_core::optimizer::{
-    optimizer_actions, optimizer_target, optimizer_target_for_tier, partial_copy_name,
-    stale_partial_copy, AssetEvidence,
+    keeps_original, optimizer_actions, optimizer_target, optimizer_target_for_tier,
+    partial_copy_name, stale_partial_copy, unlink_prepared_copy, AssetEvidence, KEEP_ORIGINAL,
 };
 use litewall_core::output_selection::{
     enrich_output_identity, merge_assignment, resolve_outputs, resolve_target, PRIMARY_TARGET,
@@ -24,6 +24,51 @@ use litewall_core::speed::{speed_fraction, speed_from_fraction, SPEED_PRESETS};
 use litewall_core::status::{format_control_error, output_status};
 use std::cell::Cell;
 use std::time::{Duration, SystemTime};
+
+#[test]
+fn use_original_choice_survives_repeated_apply_and_relink() {
+    let mut original = Json::object();
+    original
+        .set("path", "clip.mp4")
+        .set("revision", "1")
+        .set("bytes", 10.0);
+    let mut entries = vec![original];
+    assert!(!keeps_original(&entries, "clip.mp4"));
+    entries[0].set(KEEP_ORIGINAL, true);
+    // Reading the choice must not consume it: issue #25 reverted on the second Apply.
+    assert!(keeps_original(&entries, "clip.mp4"));
+    assert!(keeps_original(&entries, "clip.mp4"));
+    assert!(!keeps_original(&entries, "other.mp4"));
+
+    let mut moved = Json::object();
+    moved
+        .set("path", "moved.mp4")
+        .set("revision", "1")
+        .set("bytes", 10.0);
+    let mut library = Json::Array(entries);
+    assert!(relink_library_entries(&mut library, "clip.mp4", &mut moved));
+    let mut entries = library.as_array().cloned().unwrap();
+    assert!(keeps_original(&entries, "moved.mp4"));
+    entries[0].set(KEEP_ORIGINAL, false);
+    assert!(!keeps_original(&entries, "moved.mp4"));
+}
+
+#[test]
+fn removing_a_prepared_copy_unlinks_its_original() {
+    let mut other = Json::object();
+    other.set("path", "other.mp4").set("prepared_path", "keep.mp4");
+    let mut original = Json::object();
+    original
+        .set("path", "clip.mp4")
+        .set("prepared_path", "copy.mp4")
+        .set("prepared_revision", "7");
+    let mut entries = vec![other, original];
+    assert_eq!(unlink_prepared_copy(&mut entries, "clip.mp4"), Some(1));
+    assert_eq!(entries[1].str_field("prepared_path"), Some(""));
+    assert_eq!(entries[1].str_field("prepared_revision"), Some(""));
+    assert_eq!(entries[0].str_field("prepared_path"), Some("keep.mp4"));
+    assert_eq!(unlink_prepared_copy(&mut entries, "gone.mp4"), None);
+}
 
 #[test]
 fn playback_settings_validation_and_round_trip() {
