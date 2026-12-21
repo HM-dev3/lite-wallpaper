@@ -13,8 +13,8 @@ use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
 use litewall_core::optimizer::{
-    keeps_original, optimizer_actions as compute_optimizer_actions, unlink_prepared_copy,
-    OptimizerActions, KEEP_ORIGINAL,
+    auto_optimizes_on_apply, optimizer_actions as compute_optimizer_actions,
+    original_of_automatic_copy, unlink_prepared_copy, OptimizerActions, KEEP_ORIGINAL,
 };
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
@@ -5674,6 +5674,15 @@ impl App {
                             }
                         }
                         self.job("settings", false);
+                        if self.settings.behavior.adaptive_mode == "quality" {
+                            if let Some(original) =
+                                original_of_automatic_copy(&self.library.entries, &self.path)
+                            {
+                                if self.library.fresh(&self.library.entries[original]) {
+                                    self.select_library(original, self.running);
+                                }
+                            }
+                        }
                     }
                 }
                 FULLSCREEN_COMBO | FOCUS_COMBO | COVERED_COMBO | POWER_COMBO => {
@@ -8149,7 +8158,11 @@ impl App {
         }
         let is_already_prepared = !text(&self.preview, "original_path", "").is_empty();
         let auto_optimize = matches!(action, "apply" | "apply-playlist")
-            && !keeps_original(&self.library.entries, &self.path)
+            && auto_optimizes_on_apply(
+                &self.library.entries,
+                &self.path,
+                &self.settings.behavior.adaptive_mode,
+            )
             && !is_already_prepared;
         let (existing_prepared_path, existing_prepared_poster) = if auto_optimize {
             let prepared_path = text(&self.preview, "prepared_path", "");
