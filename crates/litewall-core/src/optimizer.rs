@@ -258,14 +258,35 @@ fn text(value: &Json, key: &str) -> String {
 /// Library entry key recording that the user chose "Use original".
 pub const KEEP_ORIGINAL: &str = "keep_original";
 
-/// True when Apply must play this entry as is instead of an optimized copy.
-pub fn keeps_original(entries: &[Json], path: &str) -> bool {
+/// `Some(true)` after "Use original", `Some(false)` after "Use copy" or Convert,
+/// `None` while the app is free to decide.
+fn playback_choice(entries: &[Json], path: &str) -> Option<bool> {
     entries
         .iter()
         .find(|item| text(item, "path") == path)
         .and_then(|item| item.get(KEEP_ORIGINAL))
         .and_then(Json::as_bool)
-        .unwrap_or(false)
+}
+
+/// True when Apply must play this entry as is instead of an optimized copy.
+pub fn keeps_original(entries: &[Json], path: &str) -> bool {
+    playback_choice(entries, path) == Some(true)
+}
+
+/// The automatic copy is capped at 1080p30, so the quality presets never make one.
+pub fn auto_optimizes_on_apply(entries: &[Json], path: &str, adaptive_mode: &str) -> bool {
+    adaptive_mode != "quality" && !keeps_original(entries, path)
+}
+
+/// The original to return to when a quality preset is chosen while an automatic
+/// copy is selected. A copy the user asked for is left alone.
+pub fn original_of_automatic_copy(entries: &[Json], path: &str) -> Option<usize> {
+    let copy = entries.iter().find(|item| text(item, "path") == path)?;
+    let original = text(copy, "original_path");
+    if original.is_empty() || playback_choice(entries, &original) == Some(false) {
+        return None;
+    }
+    entries.iter().position(|item| text(item, "path") == original)
 }
 
 /// Clears an original's link to its prepared copy. Returns the original's index.

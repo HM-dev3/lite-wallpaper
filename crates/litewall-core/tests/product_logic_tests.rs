@@ -8,8 +8,9 @@ use litewall_core::json::Json;
 use litewall_core::library_logic::relink_library_entries;
 use litewall_core::adaptive::HardwareTier;
 use litewall_core::optimizer::{
-    keeps_original, optimizer_actions, optimizer_target, optimizer_target_for_tier,
-    partial_copy_name, stale_partial_copy, unlink_prepared_copy, AssetEvidence, KEEP_ORIGINAL,
+    auto_optimizes_on_apply, keeps_original, optimizer_actions, optimizer_target,
+    optimizer_target_for_tier, original_of_automatic_copy, partial_copy_name, stale_partial_copy,
+    unlink_prepared_copy, AssetEvidence, KEEP_ORIGINAL,
 };
 use litewall_core::output_selection::{
     enrich_output_identity, merge_assignment, resolve_outputs, resolve_target, PRIMARY_TARGET,
@@ -51,6 +52,30 @@ fn use_original_choice_survives_repeated_apply_and_relink() {
     assert!(keeps_original(&entries, "moved.mp4"));
     entries[0].set(KEEP_ORIGINAL, false);
     assert!(!keeps_original(&entries, "moved.mp4"));
+}
+
+#[test]
+fn quality_presets_play_the_original_instead_of_a_1080p30_copy() {
+    for (preset, optimizes) in [
+        ("balanced", true),
+        ("efficiency", true),
+        ("quality", false),
+        ("always", false),
+    ] {
+        let mode = performance_preset(preset).unwrap().behavior.adaptive_mode;
+        assert_eq!(auto_optimizes_on_apply(&[], "clip.mp4", &mode), optimizes, "{preset}");
+    }
+
+    let mut original = Json::object();
+    original.set("path", "clip.mp4");
+    let mut copy = Json::object();
+    copy.set("path", "copy.mp4").set("original_path", "clip.mp4");
+    let mut entries = vec![copy, original];
+    assert_eq!(original_of_automatic_copy(&entries, "copy.mp4"), Some(1));
+    assert_eq!(original_of_automatic_copy(&entries, "clip.mp4"), None);
+    // "Use copy" is an explicit choice, so a quality preset must not undo it.
+    entries[1].set(KEEP_ORIGINAL, false);
+    assert_eq!(original_of_automatic_copy(&entries, "copy.mp4"), None);
 }
 
 #[test]
