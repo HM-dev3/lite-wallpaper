@@ -51,7 +51,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClassNameW,
+    GetCursorPos,
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
     LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE,
@@ -2154,6 +2155,16 @@ fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool
     }
 }
 
+/// Explorer's `Progman` window. Widget popups are created owned by it, so they stay above the
+/// desktop layer and are hidden or minimized only together with the desktop, not with app windows
+/// on Win+D / Show Desktop. Widgets remain top-level so `UpdateLayeredWindow` keeps working.
+fn desktop_owner_window() -> Option<HWND> {
+    let cls = to_wide("Progman");
+    unsafe { FindWindowW(PCWSTR(cls.as_ptr()), None) }
+        .ok()
+        .filter(|hwnd| !hwnd.0.is_null())
+}
+
 fn ensure_widget_class_registered() -> bool {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     *REGISTERED.get_or_init(|| {
@@ -2211,7 +2222,7 @@ fn create_widget_window(
             0,
             64,
             64,
-            None,
+            desktop_owner_window(),
             None,
             Some(HINSTANCE(hinst.0)),
             Some(payload.cast()),
