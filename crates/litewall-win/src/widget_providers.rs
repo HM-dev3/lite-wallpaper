@@ -2124,6 +2124,13 @@ fn wasapi_loop(
     }
 }
 
+fn read_endpoint_id(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    let pwstr = unsafe { device.GetId() }.ok()?;
+    let id = unsafe { pwstr.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+    id
+}
+
 fn run_wasapi_capture_session(
     enabled: &AtomicBool,
     stop: &AtomicBool,
@@ -2138,6 +2145,7 @@ fn run_wasapi_capture_session(
             .map_err(|_| Error::new("MMDeviceEnumerator"))?;
     let device = unsafe { enum_obj.GetDefaultAudioEndpoint(eRender, eConsole) }
         .map_err(|_| Error::new("GetDefaultAudioEndpoint"))?;
+    let endpoint_id = read_endpoint_id(&device);
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|_| Error::new("Activate IAudioClient"))?;
 
@@ -2180,11 +2188,13 @@ fn run_wasapi_capture_session(
         unsafe { client.GetService() }.map_err(|_| Error::new("GetService IAudioCaptureClient"))?;
     unsafe { client.Start() }.map_err(|_| Error::new("IAudioClient::Start"))?;
 
-    let mut last_sound = Instant::now() - Duration::from_secs(2);
+    let mut last_sound: Option<Instant> = None;
     let mut last_fft = Instant::now();
+    let mut last_endpoint_check = Instant::now();
 
     while !stop.load(Ordering::Acquire) && enabled.load(Ordering::Acquire) {
-        let mut pkt_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+        let mut pkt_frames = unsafe { capture.GetNextPacketSize() }
+            .map_err(|_| Error::new("GetNextPacketSize failed"))?;
         let mut had_signal = false;
 
         while pkt_frames > 0 {
@@ -2210,6 +2220,36 @@ fn run_wasapi_capture_session(
                         ring[*ring_pos] = mono;
                         *ring_pos = (*ring_pos + 1) & 511;
                     }
+                } else if !is_float && bits == 32 {
+                    let samples =
+                        unsafe { std::slice::from_raw_parts(data as *const i32, n * channels) };
+                    for frame in samples.chunks_exact(channels) {
+                        let mono: f32 = frame
+                            .iter()
+                            .map(|&s| (s as f32) / 2_147_483_648.0)
+                            .sum::<f32>()
+                            / (channels as f32);
+                        peak = peak.max(mono.abs());
+                        ring[*ring_pos] = mono;
+                        *ring_pos = (*ring_pos + 1) & 511;
+                    }
+                } else if !is_float && bits == 24 {
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(data, n * channels * 3) };
+                    for frame in bytes.chunks_exact(channels * 3) {
+                        let mut sum = 0.0f32;
+                        for s in frame.chunks_exact(3) {
+                            let v = ((i32::from(s[0]))
+                                | (i32::from(s[1]) << 8)
+                                | (i32::from(s[2] as i8) << 16))
+                                as f32;
+                            sum += v / 8_388_608.0;
+                        }
+                        let mono = sum / (channels as f32);
+                        peak = peak.max(mono.abs());
+                        ring[*ring_pos] = mono;
+                        *ring_pos = (*ring_pos + 1) & 511;
+                    }
                 } else if bits == 16 {
                     let samples =
                         unsafe { std::slice::from_raw_parts(data as *const i16, n * channels) };
@@ -2228,16 +2268,19 @@ fn run_wasapi_capture_session(
                     had_signal = true;
                 }
             }
-            let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-            pkt_frames = unsafe { capture.GetNextPacketSize() }.unwrap_or(0);
+            unsafe { capture.ReleaseBuffer(num_frames) }
+                .map_err(|_| Error::new("ReleaseBuffer failed"))?;
+            pkt_frames = unsafe { capture.GetNextPacketSize() }
+                .map_err(|_| Error::new("GetNextPacketSize failed"))?;
         }
 
         if had_signal {
-            last_sound = Instant::now();
+            last_sound = Some(Instant::now());
             active.store(true, Ordering::Release);
         }
 
-        let is_now_active = last_sound.elapsed() < Duration::from_millis(1200);
+        let is_now_active =
+            last_sound.is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
         if is_now_active {
             if last_fft.elapsed() >= Duration::from_millis(28) {
                 last_fft = Instant::now();
@@ -2250,6 +2293,17 @@ fn run_wasapi_capture_session(
                 active.store(false, Ordering::Release);
                 *smoothed = [0.0; SPECTRUM_BANDS];
                 *bands_out.lock().unwrap() = [0.0; SPECTRUM_BANDS];
+            }
+            if last_endpoint_check.elapsed() >= Duration::from_millis(1500) {
+                last_endpoint_check = Instant::now();
+                if let Ok(cur_dev) = unsafe { enum_obj.GetDefaultAudioEndpoint(eRender, eConsole) }
+                {
+                    let cur_id = read_endpoint_id(&cur_dev);
+                    if cur_id != endpoint_id {
+                        let _ = unsafe { client.Stop() };
+                        return Ok(());
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(65));
         }
