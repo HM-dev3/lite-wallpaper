@@ -255,6 +255,30 @@ fn text(value: &Json, key: &str) -> String {
         .to_string()
 }
 
+/// Library entry key recording that the user chose "Use original".
+pub const KEEP_ORIGINAL: &str = "keep_original";
+
+/// True when Apply must play this entry as is instead of an optimized copy.
+pub fn keeps_original(entries: &[Json], path: &str) -> bool {
+    entries
+        .iter()
+        .find(|item| text(item, "path") == path)
+        .and_then(|item| item.get(KEEP_ORIGINAL))
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+}
+
+/// Clears an original's link to its prepared copy. Returns the original's index.
+pub fn unlink_prepared_copy(entries: &mut [Json], original: &str) -> Option<usize> {
+    let index = entries
+        .iter()
+        .position(|item| text(item, "path") == original)?;
+    entries[index]
+        .set("prepared_path", "")
+        .set("prepared_revision", "");
+    Some(index)
+}
+
 pub fn optimizer_actions(
     entries: &[Json],
     selected: &str,

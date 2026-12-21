@@ -198,6 +198,7 @@ impl Library {
                 "prepared_path",
                 "prepared_revision",
                 "original_path",
+                litewall_core::optimizer::KEEP_ORIGINAL,
             ] {
                 if let Some(value) = old.get(key) {
                     let item_empty = item
@@ -264,7 +265,8 @@ mod tests {
         let mut old = Json::object();
         old.set("path", r"C:\wall\demo.mp4")
             .set("favorite", true)
-            .set("prepared_path", r"C:\wall\prep.mp4");
+            .set("prepared_path", r"C:\wall\prep.mp4")
+            .set("keep_original", true);
         lib.upsert(old).unwrap();
 
         let mut replacement = Json::object();
@@ -273,6 +275,7 @@ mod tests {
             .set("prepared_path", "");
         lib.upsert(replacement).unwrap();
         assert_eq!(lib.entries[0].bool_field("favorite"), Some(true));
+        assert_eq!(lib.entries[0].bool_field("keep_original"), Some(true));
         assert_eq!(
             lib.entries[0].str_field("prepared_path"),
             Some(r"C:\wall\prep.mp4")

@@ -12,7 +12,10 @@ use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK};
 use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
-use litewall_core::optimizer::{optimizer_actions as compute_optimizer_actions, OptimizerActions};
+use litewall_core::optimizer::{
+    keeps_original, optimizer_actions as compute_optimizer_actions, unlink_prepared_copy,
+    OptimizerActions, KEEP_ORIGINAL,
+};
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::Playlist;
@@ -514,7 +517,6 @@ struct App {
     pending_startup_target: Option<bool>,
     last_ui_refresh_poll: Option<Instant>,
     conversion_serial: u32,
-    skip_auto_optimize: bool,
     cancel: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     result: Arc<Mutex<Option<JobResult>>>,
@@ -859,7 +861,6 @@ impl App {
             pending_startup_target: None,
             last_ui_refresh_poll: None,
             conversion_serial: 0,
-            skip_auto_optimize: false,
             cancel: Arc::new(AtomicBool::new(false)),
             worker: None,
             result: Arc::new(Mutex::new(None)),
@@ -7651,8 +7652,10 @@ impl App {
                 optimizer.play_prepared.then_some(optimizer.prepared)
             };
             if let Some(target) = target.filter(|index| *index >= 0) {
-                if id == PLAY_ORIGINAL {
-                    self.skip_auto_optimize = true;
+                // Remember the choice with the wallpaper so every later Apply honors it.
+                if let Ok(original) = usize::try_from(optimizer.original) {
+                    self.library.entries[original].set(KEEP_ORIGINAL, id == PLAY_ORIGINAL);
+                    let _ = self.library.save();
                 }
                 self.select_library(target as usize, true);
             }
@@ -7663,21 +7666,30 @@ impl App {
                 return true;
             }
             let index = optimizer.original as usize;
+            let original = text(&self.library.entries[index], "path", "");
             let copy = text(&self.library.entries[index], "prepared_path", "");
             let prepared_root = std::fs::canonicalize(self.directory.join("Prepared")).ok();
             let target = std::fs::canonicalize(&copy).ok();
             if let (Some(prepared), Some(target)) = (prepared_root, target) {
                 if target.parent() == Some(prepared.as_path()) {
-                    let _ = std::fs::remove_file(&target);
+                    if let Err(error) = std::fs::remove_file(&target) {
+                        self.set(
+                            OPTIMIZATION_INFO,
+                            &format!("Prepared copy could not be removed: {error}"),
+                        );
+                        return true;
+                    }
                     if let Some(entry) = self.library.find(&copy) {
                         self.library.remove(entry);
                     }
-                    if let Some(index) = self.library.find(&self.path) {
-                        self.library.entries[index].set("prepared_path", "");
-                        self.library.entries[index].set("prepared_revision", "");
-                        let _ = self.library.save();
-                    }
+                    let restored = unlink_prepared_copy(&mut self.library.entries, &original);
+                    let _ = self.library.save();
                     self.refresh_library();
+                    if self.path == copy {
+                        if let Some(index) = restored {
+                            self.select_library(index, false);
+                        }
+                    }
                     self.set(
                         OPTIMIZATION_INFO,
                         "Prepared copy removed. Original file and library entry retained.",
@@ -8135,14 +8147,10 @@ impl App {
         if map {
             self.mapping_dirty = false;
         }
-        let skip_auto_optimize = if matches!(action, "apply" | "apply-playlist") {
-            std::mem::take(&mut self.skip_auto_optimize)
-        } else {
-            false
-        };
         let is_already_prepared = !text(&self.preview, "original_path", "").is_empty();
-        let auto_optimize =
-            matches!(action, "apply" | "apply-playlist") && !skip_auto_optimize && !is_already_prepared;
+        let auto_optimize = matches!(action, "apply" | "apply-playlist")
+            && !keeps_original(&self.library.entries, &self.path)
+            && !is_already_prepared;
         let (existing_prepared_path, existing_prepared_poster) = if auto_optimize {
             let prepared_path = text(&self.preview, "prepared_path", "");
             let prepared_rev = text(&self.preview, "prepared_revision", "");
@@ -8468,6 +8476,7 @@ impl App {
                 let revision = text(&result.preview, "revision", "");
                 self.library.entries[entry].set("prepared_path", copy);
                 self.library.entries[entry].set("prepared_revision", revision);
+                self.library.entries[entry].set(KEEP_ORIGINAL, false);
                 let _ = self.library.save();
             }
             self.path = text(&result.preview, "path", "");
