@@ -2018,4 +2018,128 @@ mod tests {
         assert!(p2.x_dip >= 528.0);
         assert!(p2.x_dip + p2.w_dip <= 1152.0);
     }
+
+    #[test]
+    fn hud_width_stays_same_when_metric_values_change() {
+        let mut canvas = PremulHudCanvas::new();
+        let low = TelemetrySample {
+            cpu_pct: 1.0,
+            cpu_ghz: 0.8,
+            ram_pct: 2.0,
+            ram_used_bytes: 200 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 15 * 1024 * 1024 * 1024,
+            gpu_available: true,
+            gpu_pct: 1.0,
+            gpu_vram_used_bytes: 100 * 1024 * 1024,
+            gpu_vram_total_bytes: 8 * 1024 * 1024 * 1024,
+            net_down_bps: 120.0,
+            net_up_bps: 80.0,
+            ssd_available: true,
+            ssd_read_bps: 0.0,
+            ssd_write_bps: 0.0,
+            ssd_active_pct: 0.0,
+        };
+        let high = TelemetrySample {
+            cpu_pct: 100.0,
+            cpu_ghz: 5.8,
+            ram_pct: 99.0,
+            ram_used_bytes: 15 * 1024 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 1024 * 1024 * 1024,
+            gpu_available: true,
+            gpu_pct: 98.0,
+            gpu_vram_used_bytes: 7 * 1024 * 1024 * 1024,
+            gpu_vram_total_bytes: 8 * 1024 * 1024 * 1024,
+            net_down_bps: 900.0 * 1024.0 * 1024.0,
+            net_up_bps: 400.0 * 1024.0 * 1024.0,
+            ssd_available: true,
+            ssd_read_bps: 900.0 * 1024.0 * 1024.0,
+            ssd_write_bps: 400.0 * 1024.0 * 1024.0,
+            ssd_active_pct: 100.0,
+        };
+        let variants = [
+            TaskbarHudSettings::default(),
+            TaskbarHudSettings {
+                cpu_unit: "ghz".into(),
+                ram_unit: "used_total".into(),
+                gpu_unit: "vram_gb".into(),
+                net_unit: "bits".into(),
+                ssd_unit: "rw".into(),
+                compact: true,
+                ..TaskbarHudSettings::default()
+            },
+        ];
+        for settings in &variants {
+            let low_cells = build_hud_cells(settings, &low);
+            let high_cells = build_hud_cells(settings, &high);
+            let (low_normal, low_tight) = measure_hud_columns(&mut canvas, &low_cells, settings);
+            let (high_normal, high_tight) = measure_hud_columns(&mut canvas, &high_cells, settings);
+            assert_eq!(low_normal, high_normal, "normal column widths changed with values");
+            assert_eq!(low_tight, high_tight, "tight column widths changed with values");
+            for style in ["clear", "pill", "islands", "shelf", "prism"] {
+                assert_eq!(
+                    total_hud_width(style, settings.compact, false, &low_normal),
+                    total_hud_width(style, settings.compact, false, &high_normal),
+                    "total dock width changed with values for style {style}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn centered_taskbar_picks_right_pocket_when_it_fits_more_metrics() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![TaskbarLiveBounds {
+                hwnd: 1,
+                bar_width_dip: 1920.0,
+                content_left_dip: 220.0,
+                content_right_dip: 900.0,
+                left_widget_right_dip: 0.0,
+                tray_left_dip: 1700.0,
+            }],
+            ..HudTaskbarContext::default()
+        };
+        let p = solve_hud_placement(
+            1, true, 1920.0, "shelf", &ctx, false, false, 2, false, None, &normal, &tight,
+        )
+        .expect("right pocket fits all five metrics");
+        assert_eq!(p.visible_cell_count, 5);
+        assert!(p.x_dip >= 910.0, "HUD must sit right of the app cluster: {}", p.x_dip);
+        assert!(p.x_dip + p.w_dip <= 1690.0);
+
+        let ctx_fallback = HudTaskbarContext {
+            taskbar_enabled: true,
+            effective_style: "shelf".into(),
+            bar_bounds: vec![TaskbarLiveBounds {
+                hwnd: 1,
+                bar_width_dip: 1920.0,
+                content_left_dip: 220.0,
+                content_right_dip: 900.0,
+                left_widget_right_dip: 0.0,
+                tray_left_dip: 0.0,
+            }],
+            ..HudTaskbarContext::default()
+        };
+        let fallback = solve_hud_placement(
+            1,
+            true,
+            1920.0,
+            "shelf",
+            &ctx_fallback,
+            false,
+            false,
+            2,
+            false,
+            Some(1700.0),
+            &normal,
+            &tight,
+        )
+        .expect("tray window fallback keeps the right pocket usable");
+        assert_eq!(fallback.visible_cell_count, 5);
+        assert_eq!(fallback.x_dip, p.x_dip);
+    }
 }
