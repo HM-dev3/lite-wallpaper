@@ -1,19 +1,22 @@
-# Lite Wallpaper 3.0.3 — Release Notes
+# Lite Wallpaper 3.0.4 — Release Notes
 
-Bug-fix update fixing the Update button and tray notification opening raw GitHub API JSON instead of the GitHub Releases webpage, auto-healing cached update URLs, and including all 3.0.2 and 3.0.1 fixes (#10–#12, #16, #17, #19).
+Bug-fix update adding GPU driver crash protection with persisted Safe GPU Mode (#31), fixing the Windows 11 taskbar white rectangle (#20), fixing Start Menu shrinking after closing Phone Link (#28), hardening update links and seamless in-place upgrades (#27), including community fixes (#21, #25), improving hybrid-GPU monitor reconnection, and adding a creator YouTube welcome screen after install/update.
 
-## Fixes in 3.0.3
+## Fixes in 3.0.4
 
-- **Update Link Fix:** `parse_release_manifest` now prefers GitHub's `html_url` over its raw REST `url` field so clicking **Download Update ↗** (or the tray update notification) opens the human-readable GitHub Releases webpage.
-- **Cached URL Self-Healing:** `sanitize_release_url` rewrites any `api.github.com/repos/...` URL into `https://github.com/.../releases/tag/v...` when loading cached `update-state.json` and before opening links in the browser.
-- **Update Modal Polish:** Tightened bullet label row height (`22.0` -> `20.0`) so long highlights truncate cleanly with a single-line ellipsis on narrow windows.
-- **Includes All 3.0.2 & 3.0.1 Fixes (#10–#12, #16, #17, #19):** Live video/image startup independent of static wallpaper verification, AppData poster storage, monochrome Windows 10 acrylic glass taskbar, Windows 11-only Start Menu clarity, Start Menu / Phone Link clipping fixes, multi-monitor HUD bounds, Smart App Control fallback/activation retries, RustyFiles compatibility, radial wheel auto-hide, and portrait display detection.
+- **GPU Driver Crash Guard (#31):** Persisted Safe GPU Mode (`gpu-safe-mode.json`), 3s TDR recovery cooldown, circuit breaker stopping repeated reset loops, and clamped `DirectCompNv12` `CopySubresourceRegion` bounds.
+- **Taskbar White Rectangle Fix (#20):** Taskbar TAP v22 subclasses legacy Win32 child windows (`ReBarWindow32`, `MSTaskSwWClass`, `TrayNotifyWnd`, `TrayDummySearchControl`, `WorkerW`) to clear GDI redirection-bitmap paints to zero premultiplied alpha, and re-pins SWCA on power/session events.
+- **Start Menu Phone Link Fix (#28):** Start TAP v16 excludes Start chrome wrappers from companion detection, checks ancestor visibility so collapsed companion panels never shrink `MainMenu`, and keeps sizing anchored to the monitor work area.
+- **Update Link & Seamless In-Place Upgrade (#27):** Strict `release_page_url` validation ensures clicks only open official GitHub Releases pages. `Setup.exe` and `Install.ps1` gracefully close a running Studio window to upgrade in place without uninstalling first.
+- **Community Fixes (#21 & #25):** Clear surface widgets stay draggable when unlocked; WASAPI 32-bar equalizer auto-reconnects on endpoint changes and supports 24/32-bit PCM; "Use original" persists across repeated applies and Quality presets skip automatic 1080p30 copies.
+- **Hybrid-GPU Monitor Reconnection & Hibernation Status:** EDID panel key fallback for Advanced Optimus/MUX switches, 350ms settle rebuild on display/device change, and accurate `covered`/`fullscreen` hibernation status.
+- **YouTube Welcome Screen:** Pure-monochrome welcome card shown once after fresh install or update with a **Subscribe on YouTube** button (`https://www.youtube.com/@Hasib_on`) and a 2-second countdown.
 
 ## What Is Included
 
 - `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app. Exits completely (`0 MB`) when closed.
 - `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
-- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v21 / Start v15).
-- `LiteWallpaper-3.0.3-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified portable package.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v22 / Start v16).
+- `LiteWallpaper-3.0.4-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified portable package.
 
 > **Smart App Control & unsigned binary notice:** Because official builds do not yet carry a paid Authenticode signature, Windows 11 Smart App Control in strict *On* mode may block unsigned executables. Verify SHA-256 checksums against `SHA256SUMS.txt` and run `--verify-payload` before installing; see `SECURITY.md`.

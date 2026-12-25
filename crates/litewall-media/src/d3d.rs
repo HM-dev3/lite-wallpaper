@@ -594,6 +594,14 @@ impl AdapterDomain {
     }
 
     pub fn new(adapter: IDXGIAdapter1, identity: ResourceIdentity) -> Result<Self> {
+        Self::new_with_options(adapter, identity, false)
+    }
+
+    pub fn new_with_options(
+        adapter: IDXGIAdapter1,
+        identity: ResourceIdentity,
+        disable_dcomp_nv12: bool,
+    ) -> Result<Self> {
         require(
             identity.id != 0 && identity.generation != 0,
             "valid owning adapter lease",
@@ -696,7 +704,7 @@ impl AdapterDomain {
         });
         let supports_sw_nv12_planes = probe_sw_nv12_planes(&device, feature_level);
         let supports_nv12_srv = probe_nv12_srv(&device, feature_level);
-        let supports_dcomp_nv12 = if is_warp {
+        let supports_dcomp_nv12 = if is_warp || disable_dcomp_nv12 {
             false
         } else {
             probe_dcomp_nv12_cached(adapter_luid, &adapter, &device, feature_level)
@@ -1043,6 +1051,44 @@ pub fn compute_swapchain_size(
         out_h = out_h.max(2);
     }
     (out_w.min(win_w), out_h.min(win_h))
+}
+
+/// Clamps a DirectComposition NV12 copy box against both source texture and destination
+/// swapchain dimensions with even alignment so `CopySubresourceRegion` never writes past
+/// the backbuffer bounds.
+pub(crate) fn clamp_dcomp_copy_box(
+    dbox: D3D11_BOX,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<D3D11_BOX> {
+    let right_max = src_w & !1;
+    let bottom_max = src_h & !1;
+    let dst_w_even = dst_w & !1;
+    let dst_h_even = dst_h & !1;
+    if right_max < 2 || bottom_max < 2 || dst_w_even < 2 || dst_h_even < 2 {
+        return None;
+    }
+    let left = (dbox.left & !1).min(right_max - 2);
+    let top = (dbox.top & !1).min(bottom_max - 2);
+    let right = (dbox.right & !1)
+        .min(right_max)
+        .min(left.saturating_add(dst_w_even));
+    let bottom = (dbox.bottom & !1)
+        .min(bottom_max)
+        .min(top.saturating_add(dst_h_even));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    })
 }
 
 pub fn validate_nv12_planes(
@@ -3591,24 +3637,14 @@ impl VideoPresenter {
                 .backbuffer
                 .as_ref()
                 .ok_or_else(|| Error::new("dcomp backbuffer missing"))?;
-            let right_max = desc.Width & !1;
-            let bottom_max = desc.Height & !1;
-            let left = (self.dcomp_box.left & !1).min(right_max.saturating_sub(2));
-            let top = (self.dcomp_box.top & !1).min(bottom_max.saturating_sub(2));
-            let right = (self.dcomp_box.right & !1).min(right_max);
-            let bottom = (self.dcomp_box.bottom & !1).min(bottom_max);
-            require(
-                right > left && bottom > top,
-                "NV12 dcomp crop bounds",
-            )?;
-            let clamped = D3D11_BOX {
-                left,
-                top,
-                front: 0,
-                right,
-                bottom,
-                back: 1,
-            };
+            let clamped = clamp_dcomp_copy_box(
+                self.dcomp_box,
+                desc.Width,
+                desc.Height,
+                self.swap_width,
+                self.swap_height,
+            )
+            .ok_or_else(|| Error::new("NV12 dcomp crop bounds"))?;
             unsafe {
                 self.domain.context.CopySubresourceRegion(
                     backbuffer,
@@ -4572,5 +4608,36 @@ mod tests {
         let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
         unsafe { context.Unmap(&read_tex, 0) };
         assert!(r >= 245 && g >= 245 && b >= 245 && a == 255, "RGBA=({r},{g},{b},{a})");
+    }
+
+    #[test]
+    fn clamp_dcomp_copy_box_bounds_to_both_source_and_destination() {
+        let raw = D3D11_BOX {
+            left: 1,
+            top: 3,
+            front: 0,
+            right: 1920,
+            bottom: 1080,
+            back: 1,
+        };
+        let clamped = clamp_dcomp_copy_box(raw, 1920, 1080, 1280, 720).expect("valid");
+        assert_eq!(clamped.left, 0);
+        assert_eq!(clamped.top, 2);
+        assert_eq!(clamped.right, 1280);
+        assert_eq!(clamped.bottom, 722);
+        assert_eq!(clamped.left % 2, 0);
+        assert_eq!(clamped.top % 2, 0);
+        assert_eq!(clamped.right % 2, 0);
+        assert_eq!(clamped.bottom % 2, 0);
+        assert!((clamped.right - clamped.left) <= 1280);
+        assert!((clamped.bottom - clamped.top) <= 720);
+        assert!(clamped.right <= 1920 && clamped.bottom <= 1080);
+
+        let smaller_src = clamp_dcomp_copy_box(raw, 640, 360, 1280, 720).expect("valid");
+        assert_eq!(smaller_src.right, 640);
+        assert_eq!(smaller_src.bottom, 360);
+
+        assert!(clamp_dcomp_copy_box(raw, 1, 1080, 1280, 720).is_none());
+        assert!(clamp_dcomp_copy_box(raw, 1920, 1080, 1, 720).is_none());
     }
 }

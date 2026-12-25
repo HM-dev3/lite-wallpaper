@@ -2,7 +2,7 @@ param(
     [string]$BinaryDirectory='target\release',
     [string]$SignedDirectory='',
     [Parameter(Mandatory=$true)][string]$Destination,
-    [string]$Version='3.0.3',
+    [string]$Version='3.0.4',
     [string]$ScreenshotDirectory='',
     [string]$ReportFile=''
 )

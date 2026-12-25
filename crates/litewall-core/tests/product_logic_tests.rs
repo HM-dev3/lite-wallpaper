@@ -13,7 +13,8 @@ use litewall_core::optimizer::{
     unlink_prepared_copy, AssetEvidence, KEEP_ORIGINAL,
 };
 use litewall_core::output_selection::{
-    enrich_output_identity, merge_assignment, resolve_outputs, resolve_target, PRIMARY_TARGET,
+    edid_panel_key, enrich_output_identity, heal_config_assignments, merge_assignment,
+    resolve_outputs, resolve_target, PRIMARY_TARGET,
 };
 use litewall_core::output_topology::OutputMapping;
 use litewall_core::playlist::{Playlist, PlaylistCursor, Rng};
@@ -1748,4 +1749,86 @@ fn adaptive_mode_roundtrips_syncs_validates_and_scales_optimizer_by_tier() {
         HardwareTier::Legacy,
     );
     assert_eq!((legacy_portrait.width, legacy_portrait.height), (720, 1280));
+}
+
+#[test]
+fn edid_panel_key_matches_hybrid_gpu_mux_switch_without_ambiguity() {
+    assert_eq!(
+        edid_panel_key(r"\\?\pci#ven_10de&dev_24a0:47185:5120:0"),
+        Some("47185:5120")
+    );
+    assert_eq!(
+        edid_panel_key(r"\\?\pci#ven_1002&dev_1681:47185:5120:0"),
+        Some("47185:5120")
+    );
+    assert_eq!(edid_panel_key(r"\\?\pci#ven_10de:0:0:0"), None);
+    assert_eq!(edid_panel_key(r"\\?\pci#ven_10de:47185:0:0"), None);
+
+    let igpu = OutputMapping {
+        monitor: r"\\?\display#tmx1400#igpu".into(),
+        stable_identity: r"\\?\pci#ven_1002&dev_1681:47185:5120:0".into(),
+        primary: true,
+        supported: true,
+        ..Default::default()
+    };
+    let mut cfg = Config::default();
+    let mut old_dgpu = OutputAssignment::default();
+    old_dgpu.monitor = r"\\?\display#tmx1400#dgpu".into();
+    old_dgpu.identity = r"\\?\pci#ven_10de&dev_24a0:47185:5120:0".into();
+    old_dgpu.path = "wall.mp4".into();
+    let mut dup_igpu = OutputAssignment::default();
+    dup_igpu.monitor = igpu.monitor.clone();
+    dup_igpu.identity = igpu.stable_identity.clone();
+    dup_igpu.path = "wall-new.mp4".into();
+    cfg.assignments = vec![old_dgpu.clone(), dup_igpu];
+
+    // Single matching EDID resolves the dGPU entry onto the active iGPU output and deduplicates.
+    assert_eq!(
+        resolve_target(
+            &old_dgpu.monitor,
+            &old_dgpu.identity,
+            std::slice::from_ref(&igpu),
+            false
+        ),
+        Some(&igpu)
+    );
+    assert!(heal_config_assignments(&mut cfg, std::slice::from_ref(&igpu)));
+    assert_eq!(cfg.assignments.len(), 1);
+    assert_eq!(cfg.assignments[0].path, "wall-new.mp4");
+
+    // Two identical monitors sharing the same EDID must NOT cross-match.
+    let second_same_edid = OutputMapping {
+        monitor: r"\\?\display#tmx1400#second".into(),
+        stable_identity: r"\\?\pci#ven_1002&dev_1681:47185:5120:1".into(),
+        primary: false,
+        supported: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_target(
+            &old_dgpu.monitor,
+            &old_dgpu.identity,
+            &[igpu.clone(), second_same_edid],
+            false
+        ),
+        None
+    );
+
+    // Zero EDID never falls back across adapters.
+    let zero_edid = OutputMapping {
+        monitor: r"\\?\display#generic#1".into(),
+        stable_identity: r"\\?\pci#ven_1002:0:0:0".into(),
+        primary: true,
+        supported: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_target(
+            r"\\?\display#generic#old",
+            r"\\?\pci#ven_10de:0:0:0",
+            &[zero_edid],
+            false
+        ),
+        None
+    );
 }

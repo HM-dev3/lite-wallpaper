@@ -12,6 +12,9 @@ use litewall_core::config::{infer_media_kind, Command, Config, OutputAssignment}
 use litewall_core::coverage::{
     Certificate, Coalescer, State as CoverageState, Token, CERTIFICATE_AGE_US,
 };
+use litewall_core::gpu_guard::{
+    is_gpu_driver_crash_reason, GpuCrashDecision, GpuCrashGuardState, GPU_STABLE_CLEAR_SECS,
+};
 use litewall_core::output_policy::output_policy;
 use litewall_core::output_selection::{
     heal_config_assignments, merge_assignment_resolved, resolve_outputs, resolve_target,
@@ -264,6 +267,8 @@ pub struct Controller {
     recovery_attempts: u32,
     recovery_count: u64,
     last_ready_at: Option<Instant>,
+    gpu_guard: GpuCrashGuardState,
+    gpu_stable_since: Option<Instant>,
     hotkeys: GlobalHotkeys,
     mouse_trigger: GlobalMouseTrigger,
     radial_capturing: bool,
@@ -338,6 +343,9 @@ impl Controller {
             };
         let initial_adaptive_profile =
             compute_adaptive_profile(preliminary_tier, AdaptiveMode::Auto, 0, false);
+        let gpu_guard = fileio::read_json(&directory.join("gpu-safe-mode.json"), fileio::MESSAGE_LIMIT)
+            .map(|doc| GpuCrashGuardState::from_json(&doc))
+            .unwrap_or_default();
         SHUTDOWN_SIGNALED.store(false, Ordering::Release);
         {
             let mut box_q = inbox().lock().unwrap();
@@ -409,6 +417,8 @@ impl Controller {
             recovery_attempts: 0,
             recovery_count: 0,
             last_ready_at: None,
+            gpu_guard,
+            gpu_stable_since: None,
             hotkeys: GlobalHotkeys::new(),
             mouse_trigger: GlobalMouseTrigger::new(),
             radial_capturing: false,
@@ -2482,6 +2492,8 @@ impl Controller {
         restore_untargeted: bool,
     ) -> Result<()> {
         self.stop_domain();
+        self.hibernated = false;
+        self.hibernate_due_at = None;
         if self.policy.has(policy::RESOURCE_PRESSURE) {
             self.enter_resource_fallback("system low-memory state; static poster required");
             self.attach_tray();
@@ -2690,7 +2702,12 @@ impl Controller {
             };
             bindings.push(binding);
         }
-        match VideoSession::new(self.window, self.config.clone(), bindings) {
+        match VideoSession::new_with_safe_gpu(
+            self.window,
+            self.config.clone(),
+            bindings,
+            self.gpu_guard.safe_gpu_mode,
+        ) {
             Ok(media) => {
                 if self.config.monitor_mode == "span" {
                     let crops = self.compute_span_crops();
@@ -2721,6 +2738,8 @@ impl Controller {
                 let reason = capability_message(&error);
                 if Self::is_resource_pressure_reason(&reason) {
                     self.enter_resource_fallback(&reason);
+                } else if is_gpu_driver_crash_reason(&reason) {
+                    self.handle_gpu_driver_crash(&reason);
                 } else {
                     self.fallback_internal(&reason);
                     let _ = self.schedule_auto_recovery("Automatic playback recovery", &reason);
@@ -3306,6 +3325,53 @@ impl Controller {
         })();
     }
 
+    fn current_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn persist_gpu_guard(&self) {
+        let _ = fileio::write_json(
+            &self.directory.join("gpu-safe-mode.json"),
+            &self.gpu_guard.to_json(),
+        );
+    }
+
+    fn handle_gpu_driver_crash(&mut self, reason: &str) {
+        self.gpu_stable_since = None;
+        let decision = self
+            .gpu_guard
+            .record_crash(Self::current_unix_secs(), reason);
+        self.persist_gpu_guard();
+        match decision {
+            GpuCrashDecision::RecoverInSafeMode { delay_secs } => {
+                self.request_rebuild_after(
+                    &format!("GPU driver reset; switching to Safe GPU Mode: {reason}"),
+                    Duration::from_secs(delay_secs),
+                );
+            }
+            GpuCrashDecision::TripCircuitBreaker { message } => {
+                self.needs_rebuild = false;
+                self.rebuild_at = None;
+                self.fallback_internal(&message);
+            }
+        }
+    }
+
+    fn service_gpu_guard(&mut self) {
+        if self.media.is_some()
+            && !self.gpu_guard.recent_crash_unix.is_empty()
+            && self
+                .gpu_stable_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(GPU_STABLE_CLEAR_SECS))
+        {
+            self.gpu_guard.mark_stable();
+            self.persist_gpu_guard();
+        }
+    }
+
     fn persist_config(&mut self) {
         let _ = fileio::write_json(&self.directory.join("config.json"), &self.config.json());
     }
@@ -3425,6 +3491,9 @@ impl Controller {
                 }
                 next.active = true;
                 self.clear_resource_restore();
+                self.gpu_guard.reset_for_manual_apply();
+                self.persist_gpu_guard();
+                self.gpu_stable_since = None;
                 self.hibernated = false;
                 self.hibernate_due_at = None;
                 self.needs_rebuild = false;
@@ -4100,6 +4169,9 @@ impl Controller {
         self.needs_rebuild = false;
         self.rebuild_at = None;
         self.recovery_attempts = 0;
+        self.gpu_guard.reset_for_manual_apply();
+        self.persist_gpu_guard();
+        self.gpu_stable_since = None;
         self.generations.media_changed();
         self.generations.host += 1;
         self.generations.graphics += 1;
@@ -4465,6 +4537,13 @@ impl Controller {
                 if self.policy.has(policy::RESOURCE_PRESSURE) {
                     why.gates |= policy::RESOURCE_PRESSURE;
                 }
+                if self.hibernated && self.error.is_empty() {
+                    why.gates |= if self.policy.has(FULLSCREEN) {
+                        FULLSCREEN
+                    } else {
+                        DESKTOP_COVERED
+                    };
+                }
             }
             let blocker = playback_blocker(&why);
             if !eligible {
@@ -4798,6 +4877,8 @@ impl Controller {
                     let reason = capability_message(&error);
                     if Self::is_resource_pressure_reason(&reason) {
                         self.enter_resource_fallback(&reason);
+                    } else if is_gpu_driver_crash_reason(&reason) {
+                        self.handle_gpu_driver_crash(&reason);
                     } else {
                         self.fallback_internal(&reason);
                         let _ = self.schedule_auto_recovery("Automatic rebuild recovery", &reason);
@@ -4823,6 +4904,7 @@ impl Controller {
             self.service_auto_switch(AutoSwitchTrigger::Periodic);
             self.service_update_check();
             self.service_adaptive_governor();
+            self.service_gpu_guard();
             if self
                 .run_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -5290,7 +5372,9 @@ impl Controller {
                     self.error.clear();
                     self.recovery_attempts = 0;
                     self.clear_resource_restore();
-                    self.last_ready_at = Some(Instant::now());
+                    let now_ready = Instant::now();
+                    self.last_ready_at = Some(now_ready);
+                    self.gpu_stable_since.get_or_insert(now_ready);
                     self.recompute_adaptive_profile(true);
                     self.notify_ui();
                 }
@@ -5319,8 +5403,11 @@ impl Controller {
                     reason
                 };
                 self.targets[target_idx].dynamic = false;
+                let device_invalid = media.device_invalidated();
                 if Self::is_resource_pressure_reason(&reason) {
                     self.enter_resource_fallback(&reason);
+                } else if device_invalid || is_gpu_driver_crash_reason(&reason) {
+                    self.handle_gpu_driver_crash(&reason);
                 } else if !self.schedule_auto_recovery("Automatic GPU/decoder recovery", &reason) {
                     self.fallback_internal(&reason);
                 }
@@ -5542,7 +5629,7 @@ impl Controller {
                     self.widgets.invalidate_hardware_caches();
                     self.widgets_dirty = true;
                 }
-                self.request_rebuild("display topology changed");
+                self.request_rebuild_after("display topology changed", Duration::from_millis(350));
             }
             QueuedMsg::DeviceChange { event_type } => {
                 // Filter out non-display USB/storage device storms (0x0007 = DBT_DEVNODES_CHANGED).
@@ -5555,10 +5642,24 @@ impl Controller {
                         self.taskbar.mark_force_reapply();
                         self.taskbar_dirty = true;
                     }
+                    if self.start_menu_settings.enabled {
+                        self.start_menu.mark_force_reapply();
+                        self.start_menu_dirty = true;
+                    }
+                    if self.widgets_settings.any_active() {
+                        self.widgets.invalidate_hardware_caches();
+                        self.widgets_dirty = true;
+                    }
+                    if self.radial_settings.enabled && self.radial_settings.floating_button {
+                        self.radial.refresh_trigger_geometry();
+                    }
+                    if self.radial_settings.enabled {
+                        self.radial_vis_dirty = true;
+                    }
                     if self.taskbar_hud_settings.enabled {
                         self.taskbar_hud_dirty = true;
                     }
-                    self.request_rebuild("display topology changed");
+                    self.request_rebuild_after("display topology changed", Duration::from_millis(350));
                 }
             }
             QueuedMsg::WidgetsEvent => {
@@ -5666,7 +5767,8 @@ impl Controller {
 
     fn open_update_url(&self) {
         if let Some(ref info) = self.available_update {
-            let _ = litewall_win::updates::open_https_url(Some(self.window), &info.url);
+            let page = litewall_core::updates::release_page_url(&info.url, &info.version);
+            let _ = litewall_win::updates::open_https_url(Some(self.window), &page);
         }
     }
 

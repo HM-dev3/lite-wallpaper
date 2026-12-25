@@ -1561,10 +1561,7 @@ internal sealed class SetupWizard : Form
                 Dictionary<string, object> manifest = VerifyZipArchive(zip, out prefix);
 
                 SetStage(0.45, "2/4 · Checking running processes & restoring active state...");
-                foreach (var p in Process.GetProcessesByName("LiteWallpaper")) {
-                    p.Dispose();
-                    throw new InvalidOperationException("Close the Lite Wallpaper window, then run Setup again.");
-                }
+                CloseRunningStudio();
 
                 bool emptyStore = !File.Exists(Path.Combine(storeDir, "config.json"))
                     && !File.Exists(Path.Combine(storeDir, "selection.json"))
@@ -1817,6 +1814,40 @@ internal sealed class SetupWizard : Form
             File.WriteAllText(probe, "");
         } finally {
             try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+        }
+    }
+
+    static void CloseRunningStudio()
+    {
+        var uiProcs = Process.GetProcessesByName("LiteWallpaper");
+        if (uiProcs.Length == 0) return;
+        try {
+            foreach (var p in uiProcs) {
+                try {
+                    if (!p.HasExited) {
+                        p.CloseMainWindow();
+                    }
+                } catch { }
+            }
+            var deadline = DateTime.UtcNow.AddMilliseconds(5000);
+            foreach (var p in uiProcs) {
+                try {
+                    while (!p.HasExited) {
+                        int remain = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                        if (remain <= 0 || !p.WaitForExit(Math.Min(remain, 250))) {
+                            if (DateTime.UtcNow >= deadline) {
+                                throw new InvalidOperationException("Close the Lite Wallpaper window, then run Setup again.");
+                            }
+                        }
+                    }
+                } catch (InvalidOperationException) {
+                    throw;
+                } catch { }
+            }
+        } finally {
+            foreach (var p in uiProcs) {
+                try { p.Dispose(); } catch { }
+            }
         }
     }
 

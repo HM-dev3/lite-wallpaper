@@ -1,11 +1,11 @@
-LITE WALLPAPER 3.0.3
+LITE WALLPAPER 3.0.4
 
 A lightweight native Windows live-wallpaper engine powered by pure Rust,
 Direct3D 11, Media Foundation, WASAPI, and Direct2D. Zero C++ runtime DLLs,
 zero WebView or Electron overhead.
 
 QUICK START
-1. Run LiteWallpaper-3.0.3-Setup.exe (or extract the ZIP and run Install.cmd)
+1. Run LiteWallpaper-3.0.4-Setup.exe (or extract the ZIP and run Install.cmd)
    for a per-user installation. You can choose any writable install folder,
    Desktop/Start Menu shortcuts, and Windows startup behavior. No
    administrator permission or VC++ redistributable is required.
@@ -19,7 +19,7 @@ QUICK START
    hardware color controls, startup, playlists, and offline optimization are
    inside the app.
 
-WHAT 3.0.3 INCLUDES
+WHAT 3.0.4 INCLUDES
 - Pure monochrome sunlit Direct2D UI & matching Setup Wizard with sculpted
   3D prism icon embedded uniformly across every executable and shortcut.
 - Adaptive Hardware Efficiency Engine, pre-unlock frame-0 boot priming, and
@@ -45,4 +45,4 @@ installed files, shortcuts, and startup task while preserving
 INTEGRITY
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 against SHA256SUMS.txt or package.json. Verify Setup payload integrity anytime
-with: LiteWallpaper-3.0.3-Setup.exe --verify-payload.
+with: LiteWallpaper-3.0.4-Setup.exe --verify-payload.

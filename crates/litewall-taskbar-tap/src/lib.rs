@@ -40,7 +40,10 @@ use windows::UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandle
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::{
     CloseHandle, E_FAIL, E_NOINTERFACE, E_POINTER, HANDLE, HMODULE, HWND, LPARAM, LRESULT,
-    S_FALSE, S_OK, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    RECT, S_FALSE, S_OK, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, PatBlt, BLACKNESS, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{
@@ -58,7 +61,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetAncestor, GetWindowThreadProcessId, IsWindowVisible, GA_ROOT,
+    FindWindowExW, FindWindowW, GetAncestor, GetClientRect, GetWindowThreadProcessId,
+    IsWindowVisible, GA_ROOT,
 };
 
 #[link(name = "oleaut32")]
@@ -68,7 +72,7 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 21;
+pub const TAP_SHARED_VERSION: u32 = 22;
 pub const TAP_SHARED_SIZE: usize = 512;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -2912,6 +2916,7 @@ struct ThreadUiState {
     handle_to_key: HashMap<u64, usize>,
     root_nodes: Vec<*mut c_void>,
     subclassed_hwnds: HashSet<isize>,
+    subclassed_legacy_hwnds: HashSet<isize>,
     effect_factories: HashMap<EffectFactoryKey, CompositionEffectFactory>,
 }
 
@@ -5178,7 +5183,7 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                             let visible_fill = is_pill
                                 || is_prism
                                 || (cfg.mode == TAP_MODE_CLEAR
-                                    && (cfg.tint_argb != 0 || has_rim))
+                                    && (cfg.tint_argb != 0 || has_rim || target.fill_modified))
                                 || cfg.mode == TAP_MODE_SOLID;
                             let op_val = boxed_double(if visible_fill { 1.0 } else { 0.0 });
                             if !op_val.is_null() {
@@ -5855,6 +5860,7 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
     }
     if active && need_transparent_swca {
         set_all_taskbars_swca(true);
+        invalidate_legacy_taskbar_children_on_ui_thread();
     }
 }
 
@@ -6845,8 +6851,11 @@ unsafe fn set_taskbar_hwnd_swca(
 }
 
 const SUBCLASS_ID: usize = 0x4C57_5442;
+const LEGACY_CHILD_SUBCLASS_ID: usize = 0x4C57_5443;
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SHOWWINDOW: u32 = 0x0018;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_ACTIVATEAPP: u32 = 0x001C;
@@ -6854,10 +6863,27 @@ const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_NCACTIVATE: u32 = 0x0086;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_THEMECHANGED: u32 = 0x031A;
 const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+
+const LEGACY_TASKBAR_CHILD_CLASSES: &[&str] = &[
+    "ReBarWindow32",
+    "MSTaskSwWClass",
+    "TrayNotifyWnd",
+    "TrayDummySearchControl",
+    "WorkerW",
+];
+
+#[cfg(test)]
+pub(crate) fn is_legacy_taskbar_child_class(class_name: &str) -> bool {
+    LEGACY_TASKBAR_CHILD_CLASSES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(class_name))
+}
 
 type SubclassProc =
     unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM, usize, usize) -> LRESULT;
@@ -6924,6 +6950,8 @@ unsafe extern "system" fn tray_subclass_proc(
             | WM_WINDOWPOSCHANGED
             | WM_DISPLAYCHANGE
             | WM_NCACTIVATE
+            | WM_POWERBROADCAST
+            | WM_WTSSESSION_CHANGE
             | WM_DPICHANGED
             | WM_THEMECHANGED
             | WM_DWMCOMPOSITIONCHANGED
@@ -6941,6 +6969,21 @@ unsafe extern "system" fn tray_subclass_proc(
             !sd && cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen
         });
         if should_enforce && IsWindowVisible(hwnd).as_bool() {
+            if matches!(msg, WM_SIZE | WM_DISPLAYCHANGE | WM_THEMECHANGED) {
+                ensure_tray_subclasses_on_ui_thread();
+            }
+            if matches!(
+                msg,
+                WM_SIZE
+                    | WM_DISPLAYCHANGE
+                    | WM_DPICHANGED
+                    | WM_THEMECHANGED
+                    | WM_DWMCOMPOSITIONCHANGED
+                    | WM_POWERBROADCAST
+                    | WM_WTSSESSION_CHANGE
+            ) {
+                invalidate_legacy_taskbar_children_on_ui_thread();
+            }
             if matches!(msg, WM_SIZE | WM_DPICHANGED | WM_DISPLAYCHANGE) {
                 if let Some(ref ctx) = ctx_snap {
                     if matches!(ctx.snapshot().mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF) {
@@ -7030,6 +7073,139 @@ fn collect_taskbar_hwnds() -> Vec<HWND> {
     hwnds
 }
 
+unsafe extern "system" fn legacy_child_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        if let Some(fns) = comctl_subclass_fns() {
+            let _ = (fns.remove_subclass)(hwnd, Some(legacy_child_subclass_proc), uid_subclass);
+        }
+        UI_STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.subclassed_legacy_hwnds.remove(&(hwnd.0 as isize));
+            }
+        });
+        return if let Some(fns) = comctl_subclass_fns() {
+            (fns.def_subclass)(hwnd, msg, wparam, lparam)
+        } else {
+            LRESULT(0)
+        };
+    }
+    if msg == WM_ERASEBKGND || msg == WM_PAINT {
+        let should_enforce = !GLOBAL_SHUTDOWN.load(Ordering::Acquire)
+            && active_context()
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+                .is_some_and(|c| {
+                    let sd = c.shutdown.load(Ordering::Acquire);
+                    let cfg = c.snapshot();
+                    !sd && cfg.enabled
+                        && !cfg.shutdown
+                        && !cfg.paused_for_fullscreen
+                        && c.styled_bars.load(Ordering::Acquire) > 0
+                });
+        if should_enforce {
+            if msg == WM_ERASEBKGND {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut rc = RECT::default();
+                if !hdc.0.is_null() && GetClientRect(hwnd, &mut rc).is_ok() {
+                    let _ = PatBlt(
+                        hdc,
+                        rc.left,
+                        rc.top,
+                        rc.right - rc.left,
+                        rc.bottom - rc.top,
+                        BLACKNESS,
+                    );
+                }
+                return LRESULT(1);
+            }
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.0.is_null() {
+                let _ = PatBlt(
+                    hdc,
+                    ps.rcPaint.left,
+                    ps.rcPaint.top,
+                    ps.rcPaint.right - ps.rcPaint.left,
+                    ps.rcPaint.bottom - ps.rcPaint.top,
+                    BLACKNESS,
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+    }
+    if let Some(fns) = comctl_subclass_fns() {
+        (fns.def_subclass)(hwnd, msg, wparam, lparam)
+    } else {
+        LRESULT(0)
+    }
+}
+
+fn collect_legacy_taskbar_children(tray_hwnd: HWND) -> Vec<HWND> {
+    let mut out = Vec::new();
+    let mut rebars = Vec::new();
+    for &cls in LEGACY_TASKBAR_CHILD_CLASSES {
+        let cls_w = wide_z(cls);
+        let mut after = HWND::default();
+        for _ in 0..8 {
+            let child =
+                match unsafe { FindWindowExW(Some(tray_hwnd), Some(after), PCWSTR(cls_w.as_ptr()), None) }
+                {
+                    Ok(h) => h,
+                    Err(_) => break,
+                };
+            if child.0.is_null() {
+                break;
+            }
+            if cls.eq_ignore_ascii_case("ReBarWindow32") {
+                rebars.push(child);
+            }
+            out.push(child);
+            after = child;
+        }
+    }
+    let mstask_w = wide_z("MSTaskSwWClass");
+    for rebar in rebars {
+        let mut after = HWND::default();
+        for _ in 0..4 {
+            let child =
+                match unsafe { FindWindowExW(Some(rebar), Some(after), PCWSTR(mstask_w.as_ptr()), None) }
+                {
+                    Ok(h) => h,
+                    Err(_) => break,
+                };
+            if child.0.is_null() {
+                break;
+            }
+            out.push(child);
+            after = child;
+        }
+    }
+    out
+}
+
+unsafe fn invalidate_legacy_taskbar_children_on_ui_thread() {
+    let hwnds: Vec<isize> = UI_STATE.with(|cell| {
+        cell.try_borrow()
+            .map(|s| s.subclassed_legacy_hwnds.iter().copied().collect())
+            .unwrap_or_default()
+    });
+    for raw in hwnds {
+        let hwnd = HWND(raw as *mut c_void);
+        if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+    }
+}
+
 unsafe fn ensure_tray_subclasses_on_ui_thread() {
     let Some(fns) = comctl_subclass_fns() else {
         return;
@@ -7054,6 +7230,32 @@ unsafe fn ensure_tray_subclasses_on_ui_thread() {
             });
             diag_log(&format!("Subclassed taskbar hwnd=0x{:X} tid={cur_tid}", key));
         }
+        for child in collect_legacy_taskbar_children(hwnd) {
+            if GetWindowThreadProcessId(child, None) != cur_tid {
+                continue;
+            }
+            let ckey = child.0 as isize;
+            let calready = UI_STATE.with(|cell| {
+                cell.try_borrow()
+                    .map(|s| s.subclassed_legacy_hwnds.contains(&ckey))
+                    .unwrap_or(false)
+            });
+            if !calready
+                && (fns.set_subclass)(
+                    child,
+                    Some(legacy_child_subclass_proc),
+                    LEGACY_CHILD_SUBCLASS_ID,
+                    0,
+                ) != 0
+            {
+                UI_STATE.with(|cell| {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.subclassed_legacy_hwnds.insert(ckey);
+                    }
+                });
+                let _ = InvalidateRect(Some(child), None, true);
+            }
+        }
     }
 }
 
@@ -7061,11 +7263,24 @@ unsafe fn remove_tray_subclasses_on_ui_thread() {
     let Some(fns) = comctl_subclass_fns() else {
         return;
     };
-    let hwnds: Vec<isize> = UI_STATE.with(|cell| {
+    let (hwnds, legacy_hwnds): (Vec<isize>, Vec<isize>) = UI_STATE.with(|cell| {
         cell.try_borrow_mut()
-            .map(|mut s| s.subclassed_hwnds.drain().collect())
+            .map(|mut s| {
+                (
+                    s.subclassed_hwnds.drain().collect(),
+                    s.subclassed_legacy_hwnds.drain().collect(),
+                )
+            })
             .unwrap_or_default()
     });
+    for raw in legacy_hwnds {
+        let hwnd = HWND(raw as *mut c_void);
+        if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
+            let _ =
+                (fns.remove_subclass)(hwnd, Some(legacy_child_subclass_proc), LEGACY_CHILD_SUBCLASS_ID);
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+    }
     for raw in hwnds {
         let hwnd = HWND(raw as *mut c_void);
         if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
@@ -7922,13 +8137,21 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 21);
+        assert_eq!(TAP_SHARED_VERSION, 22);
         assert_eq!(TAP_SHARED_SIZE, 512);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
         assert_eq!(std::mem::offset_of!(TapSharedState, bar_count), 104);
         assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
-        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 15);
+        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 16);
+        assert!(is_legacy_taskbar_child_class("ReBarWindow32"));
+        assert!(is_legacy_taskbar_child_class("mstaskswwclass"));
+        assert!(is_legacy_taskbar_child_class("TrayNotifyWnd"));
+        assert!(is_legacy_taskbar_child_class("TrayDummySearchControl"));
+        assert!(is_legacy_taskbar_child_class("WorkerW"));
+        assert!(!is_legacy_taskbar_child_class("Windows.UI.Composition.DesktopWindowContentBridge"));
+        assert!(!is_legacy_taskbar_child_class("Windows.UI.Input.InputSite.WindowClass"));
+        assert!(!is_legacy_taskbar_child_class("Start"));
         // Centered icons inside a 1706 DIP bar with 12 DIP horizontal padding
         assert_eq!(
             compute_clamped_island_rect(640.4, 1020.2, 12.0, 1706.0),

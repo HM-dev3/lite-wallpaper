@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 21;
+const TAP_SHARED_VERSION: u32 = 22;
 const TAP_SHARED_SIZE: usize = 512;
 const TAP_BAR_SLOTS: usize = 8;
 const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -1227,7 +1227,7 @@ impl Drop for TapBridge {
 
 fn shutdown_legacy_taps(shell_pid: u32) {
     let mut shut_any = false;
-    for legacy_ver in 3u32..=20u32 {
+    for legacy_ver in 3u32..=21u32 {
         let map_w = to_wide(&format!("Local\\LiteWallTap-v{legacy_ver}-{shell_pid}"));
         let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{legacy_ver}-{shell_pid}"));
         unsafe {
@@ -2158,7 +2158,7 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 21);
+        assert_eq!(TAP_SHARED_VERSION, 22);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);

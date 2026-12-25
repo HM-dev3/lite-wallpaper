@@ -421,6 +421,27 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v304_fits_budget_and_mentions_key_fixes() {
+        let msg = format_update_balloon(
+            "Bug-Fix Update: GPU Crash Guard, Start Menu, Taskbar & Update Fixes",
+            &[
+                "Added GPU driver crash guard with persisted Safe GPU Mode (#31).".into(),
+                "Fixed white rectangle artifact on Windows 11 transparent taskbar (#20).".into(),
+                "Fixed Start Menu shrinking after closing Phone Link companion (#28).".into(),
+                "Fixed Update button & seamless in-place upgrades without uninstall (#27).".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("#31"));
+        assert!(msg.contains("#20"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

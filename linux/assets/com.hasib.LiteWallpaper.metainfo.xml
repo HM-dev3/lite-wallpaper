@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="3.0.4" date="2026-12-25">
+      <description>
+        <p>Bug-fix release adding GPU driver crash guard with Safe GPU Mode (#31), fixing the Windows 11 taskbar white rectangle (#20), fixing Start Menu shrinking after closing Phone Link (#28), hardening update links and seamless in-place upgrades (#27), including #21 and #25 fixes, improving hybrid-GPU monitor reconnection, and adding a creator YouTube welcome screen after install/update.</p>
+      </description>
+    </release>
     <release version="3.0.3" date="2026-12-20">
       <description>
         <p>Bug-fix release fixing the Update button opening raw GitHub API JSON instead of the Releases webpage, auto-healing cached update URLs, and retaining all 3.0.2 and 3.0.1 fixes.</p>

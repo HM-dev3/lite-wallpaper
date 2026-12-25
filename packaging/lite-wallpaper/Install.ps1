@@ -113,8 +113,20 @@ foreach ($file in $manifest.files) {
 }
 
 $installedUi = Join-Path $destination 'LiteWallpaper.exe'
-if (Get-Process LiteWallpaper -ErrorAction SilentlyContinue) {
-    throw 'Close the Lite Wallpaper window, then run installation again'
+$uiProcs = @(Get-Process LiteWallpaper -ErrorAction SilentlyContinue)
+if ($uiProcs.Count) {
+    foreach ($p in $uiProcs) {
+        try { [void]$p.CloseMainWindow() } catch {}
+    }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(5000)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $alive = @(Get-Process LiteWallpaper -ErrorAction SilentlyContinue)
+        if (-not $alive.Count) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    if (Get-Process LiteWallpaper -ErrorAction SilentlyContinue) {
+        throw 'Close the Lite Wallpaper window, then run installation again'
+    }
 }
 
 $startupEnabled = Get-LiteStartupEnabled

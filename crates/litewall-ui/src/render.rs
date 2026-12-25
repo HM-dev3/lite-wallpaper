@@ -2233,6 +2233,263 @@ pub fn library_item(c: &mut Canvas, r: Rect, v: &Component, detail: &str, status
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WelcomeModalLayout {
+    pub card: Rect,
+    pub subscribe: Rect,
+    pub cont: Rect,
+    pub progress: Rect,
+}
+
+pub fn welcome_modal_layout(win_w: f32, win_h: f32) -> WelcomeModalLayout {
+    let card_w = (win_w - 48.0).clamp(380.0, 540.0);
+    let card_h = (win_h - 48.0).clamp(310.0, 368.0);
+    let x = ((win_w - card_w) * 0.5).max(16.0);
+    let y = ((win_h - card_h) * 0.5).max(16.0);
+    let card = Rect::new(x, y, card_w, card_h);
+    let pad_x = 32.0;
+    let btn_w = (card_w - pad_x * 2.0).max(200.0);
+    let cont = Rect::new(card.x + pad_x, card.bottom() - 56.0, btn_w, 34.0);
+    let progress = Rect::new(card.x + pad_x, cont.y - 12.0, btn_w, 3.0);
+    let subscribe = Rect::new(card.x + pad_x, progress.y - 50.0, btn_w, 40.0);
+    WelcomeModalLayout {
+        card,
+        subscribe,
+        cont,
+        progress,
+    }
+}
+
+/// Returns:
+/// - `1` = Subscribe on YouTube button
+/// - `2` = Continue button
+/// - `0` = Inside card body (non-interactive)
+/// - `-1` = Outside card backdrop
+pub fn welcome_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
+    let m = welcome_modal_layout(win_w, win_h);
+    if m.subscribe.contains(x, y) {
+        1
+    } else if m.cont.contains(x, y) {
+        2
+    } else if m.card.contains(x, y) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub struct WelcomeModalState<'a> {
+    pub version: &'a str,
+    pub is_update: bool,
+    pub elapsed_ms: u64,
+    pub subscribed_clicked: bool,
+    pub hover_hit: i32,
+    pub pressed_hit: i32,
+}
+
+pub fn welcome_modal(
+    c: &mut Canvas,
+    win_w: f32,
+    win_h: f32,
+    state: &WelcomeModalState<'_>,
+) {
+    let WelcomeModalState {
+        version,
+        is_update,
+        elapsed_ms,
+        subscribed_clicked,
+        hover_hit,
+        pressed_hit,
+    } = *state;
+    const LOCK_MS: u64 = 2000;
+    let m = welcome_modal_layout(win_w, win_h);
+    let unlocked = elapsed_ms >= LOCK_MS;
+    let frac = (elapsed_ms.min(LOCK_MS) as f32) / (LOCK_MS as f32);
+
+    c.offset(0.0, 0.0);
+    c.fill_rgba(Rect::new(0.0, 0.0, win_w, win_h), PURE_BLACK, 0.82, 0.0);
+    c.fill_rgba(
+        Rect::new(m.card.x + 2.0, m.card.y + 10.0, m.card.w, m.card.h),
+        PURE_BLACK,
+        0.70,
+        14.0,
+    );
+    c.fill_linear(m.card, 14.0, (SURFACE_TOP, 0.99), (BG, 0.99));
+    c.fill_radial_light(
+        m.card,
+        m.card.x + m.card.w * 0.5,
+        m.card.y + 22.0,
+        m.card.w * 0.65,
+        170.0,
+        (WHITE, 0.10),
+        (WHITE, 0.02),
+        (WHITE, 0.0),
+    );
+    c.border_sunlit(
+        m.card,
+        14.0,
+        1.2,
+        (WHITE, 0.52),
+        (WHITE, 0.22),
+        (WHITE, 0.08),
+    );
+
+    // Centered monochrome YouTube play emblem.
+    let badge_w = 56.0;
+    let badge_h = 38.0;
+    let badge = Rect::new(
+        m.card.x + (m.card.w - badge_w) * 0.5,
+        m.card.y + 24.0,
+        badge_w,
+        badge_h,
+    );
+    c.fill_linear(badge, 10.0, (SURFACE_HI, 1.0), (SURFACE, 1.0));
+    c.border_sunlit(
+        badge,
+        10.0,
+        1.0,
+        (WHITE, 0.44),
+        (WHITE, 0.18),
+        (WHITE, 0.06),
+    );
+    c.label("▶", Rect::new(badge.x + 2.0, badge.y, badge.w - 2.0, badge.h), 16.0, WHITE, true, true);
+
+    let pad_x = m.card.x + 28.0;
+    let content_w = m.card.w - 56.0;
+    let short = litewall_core::updates::short_version(version);
+    let eyebrow = if is_update {
+        format!("UPDATED TO LITE WALLPAPER {short}")
+    } else {
+        format!("WELCOME TO LITE WALLPAPER {short}")
+    };
+    c.label(
+        &eyebrow,
+        Rect::new(pad_x, badge.bottom() + 14.0, content_w, 14.0),
+        10.0,
+        MUTED,
+        true,
+        true,
+    );
+    c.label(
+        "Support the Creator on YouTube",
+        Rect::new(pad_x, badge.bottom() + 30.0, content_w, 28.0),
+        19.0,
+        WHITE,
+        true,
+        true,
+    );
+    c.label(
+        "Lite Wallpaper is free & open source — built and maintained by Hasib.",
+        Rect::new(pad_x, badge.bottom() + 62.0, content_w, 18.0),
+        11.5,
+        TEXT2,
+        false,
+        true,
+    );
+    c.label(
+        "Subscribe on YouTube (@Hasib_on) for release showcases, guides & updates.",
+        Rect::new(pad_x, badge.bottom() + 80.0, content_w, 18.0),
+        11.5,
+        TEXT2,
+        false,
+        true,
+    );
+
+    let pill_w = 190.0f32.min(content_w);
+    let pill = Rect::new(
+        m.card.x + (m.card.w - pill_w) * 0.5,
+        badge.bottom() + 106.0,
+        pill_w,
+        24.0,
+    );
+    if pill.bottom() + 10.0 <= m.subscribe.y {
+        c.fill(pill, SURFACE, 12.0);
+        c.border(pill, LINE, 1.0, 12.0);
+        c.label("youtube.com/@Hasib_on", pill, 10.5, TEXT2, false, true);
+    }
+
+    // Primary high-contrast monochrome Subscribe CTA.
+    c.fill(
+        m.subscribe,
+        if pressed_hit == 1 {
+            WHITE_PRESS
+        } else if hover_hit == 1 {
+            WHITE_HI
+        } else {
+            WHITE
+        },
+        8.0,
+    );
+    c.label(
+        if subscribed_clicked {
+            "YouTube Channel Opened · Subscribe ✓"
+        } else {
+            "Subscribe on YouTube ↗"
+        },
+        m.subscribe,
+        12.5,
+        INK_DARK,
+        true,
+        true,
+    );
+
+    // 2-second monochrome countdown progress bar.
+    c.fill(m.progress, LINE, 1.5);
+    if frac > 0.0 {
+        let fill_w = (m.progress.w * frac).max(3.0).min(m.progress.w);
+        c.fill(
+            Rect::new(m.progress.x, m.progress.y, fill_w, m.progress.h),
+            WHITE,
+            1.5,
+        );
+    }
+
+    // Secondary Continue button (locked during initial 2-second countdown).
+    if unlocked {
+        c.fill(
+            m.cont,
+            if pressed_hit == 2 {
+                SURFACE_ACTIVE
+            } else if hover_hit == 2 {
+                SURFACE_HI
+            } else {
+                SURFACE
+            },
+            7.0,
+        );
+        c.border(
+            m.cont,
+            if hover_hit == 2 || pressed_hit == 2 {
+                LINE_LIT
+            } else {
+                LINE
+            },
+            1.0,
+            7.0,
+        );
+        c.label(
+            "Continue to Lite Wallpaper →",
+            m.cont,
+            11.5,
+            if hover_hit == 2 { WHITE } else { TEXT },
+            true,
+            true,
+        );
+    } else {
+        let rem = (LOCK_MS - elapsed_ms).div_ceil(1000).clamp(1, 2);
+        c.fill(m.cont, SURFACE_LO, 7.0);
+        c.border(m.cont, LINE_SOFT, 1.0, 7.0);
+        c.label(
+            &format!("Continue in {rem}s…"),
+            m.cont,
+            11.5,
+            MUTED,
+            false,
+            true,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UpdateModalLayout {
     pub card: Rect,
     pub close: Rect,
@@ -2535,6 +2792,32 @@ mod tests {
                 3
             );
             assert_eq!(super::update_modal_hit(2.0, 2.0, w, h), -1);
+        }
+    }
+
+    #[test]
+    fn welcome_modal_layout_fits_and_separates_hit_zones() {
+        for &(w, h) in &[(640.0, 480.0), (960.0, 720.0), (1080.0, 790.0), (1440.0, 900.0)] {
+            let m = super::welcome_modal_layout(w, h);
+            assert!(m.card.x >= 16.0 && m.card.y >= 16.0, "{w}x{h}");
+            assert!(m.card.right() <= w - 16.0 && m.card.bottom() <= h - 16.0, "{w}x{h}");
+            assert!(m.card.contains(m.subscribe.x + 1.0, m.subscribe.y + 1.0));
+            assert!(m.card.contains(m.cont.x + 1.0, m.cont.y + 1.0));
+            assert!(m.subscribe.bottom() < m.progress.y);
+            assert!(m.progress.bottom() < m.cont.y);
+            assert_eq!(
+                super::welcome_modal_hit(m.subscribe.x + 5.0, m.subscribe.y + 5.0, w, h),
+                1
+            );
+            assert_eq!(
+                super::welcome_modal_hit(m.cont.x + 5.0, m.cont.y + 5.0, w, h),
+                2
+            );
+            assert_eq!(
+                super::welcome_modal_hit(m.card.x + 5.0, m.card.y + 5.0, w, h),
+                0
+            );
+            assert_eq!(super::welcome_modal_hit(2.0, 2.0, w, h), -1);
         }
     }
 }

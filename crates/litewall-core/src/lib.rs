@@ -9,6 +9,7 @@ pub mod build;
 pub mod config;
 pub mod coverage;
 pub mod error;
+pub mod gpu_guard;
 pub mod host;
 pub mod ipc;
 pub mod json;

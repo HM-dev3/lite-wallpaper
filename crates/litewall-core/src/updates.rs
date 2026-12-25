@@ -255,6 +255,40 @@ pub fn sanitize_release_url(raw: &str, version: &str) -> String {
     trimmed.to_string()
 }
 
+/// Final guard for every link an update notification, tray click or Studio button opens.
+///
+/// Only pages of this project's own GitHub Releases are ever returned
+/// (`<repo>/releases`, `<repo>/releases/latest`, `<repo>/releases/tag/<tag>`). Raw API
+/// JSON endpoints, other hosts or other repositories fall back to the release page of
+/// `version` (or `releases/latest` when the version is unknown), so a click can never
+/// land on JSON or anywhere except the official GitHub Releases page.
+pub fn release_page_url(raw: &str, version: &str) -> String {
+    let repo = crate::build::REPOSITORY.trim_end_matches('/');
+    let fallback = match normalize_version(version) {
+        Some(v) => format!("{repo}/releases/tag/v{v}"),
+        None => format!("{repo}/releases/latest"),
+    };
+    let cleaned = sanitize_release_url(raw, version);
+    if !safe_link(&cleaned) || cleaned.contains(['?', '#']) {
+        return fallback;
+    }
+    let trimmed = cleaned.trim_end_matches('/');
+    let releases = format!("{repo}/releases");
+    let Some(rest) = trimmed.get(..releases.len()) else {
+        return fallback;
+    };
+    if !rest.eq_ignore_ascii_case(&releases) {
+        return fallback;
+    }
+    match &trimmed[releases.len()..] {
+        "" | "/latest" => cleaned,
+        tail => match tail.strip_prefix("/tag/") {
+            Some(tag) if !tag.is_empty() && !tag.contains('/') => cleaned,
+            _ => fallback,
+        },
+    }
+}
+
 /// Supports both raw GitHub Releases API JSON (`tag_name`, `html_url`, `body`)
 /// and the compact Cloudflare Worker JSON (`version`, `url`, `notes`).
 /// Always prefers `html_url` over `url` because GitHub API responses use `url`
@@ -274,7 +308,10 @@ pub fn parse_release_manifest(body: &str) -> Option<UpdateInfo> {
     let raw_url = doc
         .str_field("html_url")
         .or_else(|| doc.str_field("url"))?;
-    let url = sanitize_release_url(raw_url, &version);
+    if !safe_link(raw_url.trim()) {
+        return None;
+    }
+    let url = release_page_url(raw_url, &version);
     if !safe_link(&url) {
         return None;
     }
@@ -297,6 +334,19 @@ pub fn should_check(state: &UpdateState, now_unix: u64, forced: bool) -> bool {
         return true;
     }
     now_unix.saturating_sub(state.last_checked_unix) >= CHECK_INTERVAL_SECS
+}
+
+/// Returns `true` when the welcome / creator screen should be displayed:
+/// once on every fresh install (`last_seen_version` empty/invalid) and once right
+/// after updating to a new version.
+pub fn should_show_welcome_screen(last_seen_version: &str, current_version: &str) -> bool {
+    let Some(cur) = normalize_version(current_version) else {
+        return false;
+    };
+    match normalize_version(last_seen_version) {
+        Some(seen) => seen != cur,
+        None => true,
+    }
 }
 
 impl UpdateState {
@@ -336,7 +386,7 @@ impl UpdateState {
             .to_string();
         let available = doc.get("available").and_then(|node| {
             let version = normalize_version(node.str_field("version")?)?;
-            let url = sanitize_release_url(node.str_field("url")?, &version);
+            let url = release_page_url(node.str_field("url")?, &version);
             if !safe_link(&url) {
                 return None;
             }
@@ -532,6 +582,56 @@ mod tests {
     }
 
     #[test]
+    fn release_page_url_only_ever_returns_official_release_pages() {
+        let repo = crate::build::REPOSITORY.trim_end_matches('/');
+        let tag = format!("{repo}/releases/tag/v3.0.4");
+        // Official pages pass through untouched.
+        assert_eq!(release_page_url(&tag, "3.0.4"), tag);
+        assert_eq!(
+            release_page_url(&format!("{repo}/releases/latest"), "3.0.4"),
+            format!("{repo}/releases/latest")
+        );
+        assert_eq!(
+            release_page_url(&format!("{repo}/releases"), "3.0.4"),
+            format!("{repo}/releases")
+        );
+        // Raw API JSON, other hosts, other repos, assets, queries and bad input all
+        // collapse to the release page for the announced version.
+        for bad in [
+            "https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/490237826",
+            "https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/latest",
+            "https://example.com/releases/tag/v3.0.4",
+            "https://github.com/someone/else/releases/tag/v3.0.4",
+            "https://github.com/HM-dev3/lite-wallpaper",
+            "https://github.com/HM-dev3/lite-wallpaper/issues/1",
+            "https://github.com/HM-dev3/lite-wallpaper/releases/download/v3.0.4/x.exe",
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.4?x=1",
+            "http://github.com/HM-dev3/lite-wallpaper/releases/latest",
+            "",
+            "not a url",
+        ] {
+            assert_eq!(release_page_url(bad, "3.0.4"), tag, "{bad}");
+        }
+        assert_eq!(
+            release_page_url("https://api.github.com/repos/a/b/releases/1", ""),
+            format!("{repo}/releases/latest")
+        );
+    }
+
+    #[test]
+    fn parsed_and_cached_update_urls_are_always_release_pages() {
+        let repo = crate::build::REPOSITORY.trim_end_matches('/');
+        let manifest = r###"{"tag_name":"v3.0.4","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1","html_url":"https://evil.example/x","body":"## Fix\n- Fixed things."}"###;
+        let info = parse_release_manifest(manifest).expect("manifest");
+        assert_eq!(info.url, format!("{repo}/releases/tag/v3.0.4"));
+        let cached = Json::parse(r#"{"available":{"version":"3.0.4","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/9","notes":"n"}}"#).unwrap();
+        assert_eq!(
+            UpdateState::from_json(&cached).available.unwrap().url,
+            format!("{repo}/releases/tag/v3.0.4")
+        );
+    }
+
+    #[test]
     fn v303_release_notes_parse_cleanly_for_v302_v301_v300_and_v210_clients() {
         let manifest = r###"{"tag_name":"v3.0.3","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/999999","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.3","body":"## Bug-Fix Update: Update Link Fix, Live Video & Windows 10 Taskbar\n\n### Fixes in 3.0.3\n- Fixed Update button opening raw GitHub API JSON instead of release page.\n- Auto-heals cached update links so tray and Studio open GitHub Releases.\n- Includes all 3.0.2 fixes: live video startup (#16) and Win10 taskbar (#19).\n- Includes all 3.0.1 fixes: Start Menu clipping, HUD overlap, and stability.\n\n### Downloads\n| File | Platform / Purpose |\n| --- | --- |\n| `LiteWallpaper-3.0.3-Setup.exe` | Windows x64 installer |","draft":false,"prerelease":false}"###;
         let info = parse_release_manifest(manifest).expect("v3.0.3 manifest");
@@ -554,6 +654,44 @@ mod tests {
         assert!(!info.notes.contains('*'));
         assert!(!info.notes.contains('`'));
         assert_eq!(info.details.len(), 4);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+    }
+
+    #[test]
+    fn welcome_screen_shows_on_fresh_install_and_every_version_update() {
+        assert!(should_show_welcome_screen("", "3.0.4"));
+        assert!(should_show_welcome_screen("3.0.3", "3.0.4"));
+        assert!(!should_show_welcome_screen("3.0.4", "3.0.4"));
+        assert!(!should_show_welcome_screen("v3.0.4", "3.0.4"));
+        assert!(should_show_welcome_screen("3.0.4", "3.0.5"));
+        assert!(!should_show_welcome_screen("3.0.4", "not-a-version"));
+    }
+
+    #[test]
+    fn v304_release_notes_parse_cleanly_for_older_clients() {
+        let manifest = r###"{"tag_name":"v3.0.4","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/999999","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.4","body":"## Bug-Fix Update: GPU Crash Guard, Start Menu, Taskbar & Update Fixes\n\n### Fixes in 3.0.4\n- Added GPU driver crash guard with persisted Safe GPU Mode (#31).\n- Fixed white rectangle artifact on Windows 11 transparent taskbar (#20).\n- Fixed Start Menu shrinking after closing Phone Link companion (#28).\n- Fixed Update button & seamless in-place upgrades without uninstall (#27).\n- Fixed clear widget drag, WASAPI equalizer (#21) & Use Original quality (#25).\n- Improved hybrid-GPU monitor reconnection and hibernated status reporting.\n\n### Downloads\n| File | Platform / Purpose |\n| --- | --- |\n| `LiteWallpaper-3.0.4-Setup.exe` | Windows x64 installer |","draft":false,"prerelease":false}"###;
+        let info = parse_release_manifest(manifest).expect("v3.0.4 manifest");
+        assert_eq!(info.version, "3.0.4");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v3.0.4"
+        );
+        for old in ["3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.1.0"] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert_eq!(
+            info.notes,
+            "Bug-Fix Update: GPU Crash Guard, Start Menu, Taskbar & Update Fixes"
+        );
+        assert!(info.notes.chars().count() <= 117);
+        assert!(!info.notes.contains("..."));
+        assert!(!info.notes.contains('#'));
+        assert!(!info.notes.contains('*'));
+        assert!(!info.notes.contains('`'));
+        assert_eq!(info.details.len(), 6);
         for d in &info.details {
             assert!(!d.contains("..."), "unexpected truncation: {d}");
             assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));

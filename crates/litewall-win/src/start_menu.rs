@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 15;
+const START_TAP_SHARED_VERSION: u32 = 16;
 
 #[repr(C)]
 struct StartTapSharedState {
@@ -631,7 +631,7 @@ impl Drop for StartMenuTapBridge {
     }
 }
 
-const LEGACY_START_TAP_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+const LEGACY_START_TAP_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 fn shutdown_legacy_start_taps(host_pid: u32) {
     let mut shut_any = false;

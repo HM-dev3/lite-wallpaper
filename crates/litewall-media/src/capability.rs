@@ -311,6 +311,7 @@ pub fn error_hint(status: u32) -> &'static str {
         0x887A0005 => "The graphics driver was reset or removed. Update the GPU driver and press Apply to restart playback.",
         0x887A0006 => "The graphics driver stopped responding. Update the GPU driver and try again.",
         0x887A0007 => "The display adapter reset while rendering. Press Apply to restart playback.",
+        0x887A0020 => "The graphics driver reported an internal error. Lite Wallpaper will switch to safe rendering mode.",
         0x8007001F => "A device I/O error occurred while reading the file. Copy it to a local folder and try again.",
         0x800700E8 => "Windows reported a system-resource shortage (no system resources).",
         _ => "",

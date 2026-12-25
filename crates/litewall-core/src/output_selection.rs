@@ -4,6 +4,24 @@ use std::collections::BTreeMap;
 
 pub const PRIMARY_TARGET: &str = "primary";
 
+/// Extracts the non-zero `<mfg>:<prod>` EDID panel key from a `stable_identity` formatted
+/// as `<adapter_path>:<mfg>:<prod>:<connector>`. Used to match the same physical panel
+/// across Hybrid GPU / Advanced Optimus MUX switches when the PCI adapter prefix changes.
+pub fn edid_panel_key(identity: &str) -> Option<&str> {
+    let mut parts = identity.rsplitn(4, ':');
+    let _connector = parts.next()?;
+    let prod = parts.next()?;
+    let mfg = parts.next()?;
+    let valid_nonzero =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.bytes().any(|b| b != b'0');
+    if !valid_nonzero(mfg) || !valid_nonzero(prod) {
+        return None;
+    }
+    let start = identity.len() - _connector.len() - 1 - prod.len() - 1 - mfg.len();
+    let end = identity.len() - _connector.len() - 1;
+    Some(&identity[start..end])
+}
+
 pub fn resolve_target<'a>(
     target: &str,
     identity: &str,
@@ -48,6 +66,21 @@ pub fn resolve_target<'a>(
         }
         if count != 0 {
             return None;
+        }
+        if let Some(key) = edid_panel_key(identity) {
+            count = 0;
+            for mapping in outputs {
+                if edid_panel_key(&mapping.stable_identity) == Some(key) {
+                    matched = Some(mapping);
+                    count += 1;
+                }
+            }
+            if count == 1 {
+                return matched;
+            }
+            if count != 0 {
+                return None;
+            }
         }
     }
     if sole && outputs.len() == 1 {

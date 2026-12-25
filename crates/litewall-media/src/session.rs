@@ -561,6 +561,7 @@ struct MediaShared {
     audio_muted_effective: AtomicBool,
     ignore_dxgi_occlusion: AtomicBool,
     force_software_decode: AtomicBool,
+    safe_gpu_mode: AtomicBool,
     settings_dirty: AtomicBool,
     live_dirty: AtomicBool,
     swap_dirty: AtomicBool,
@@ -677,6 +678,15 @@ impl VideoSession {
         config: Config,
         bindings: Vec<Binding>,
     ) -> Result<Self> {
+        Self::new_with_safe_gpu(control, config, bindings, false)
+    }
+
+    pub fn new_with_safe_gpu(
+        control: windows::Win32::Foundation::HWND,
+        config: Config,
+        bindings: Vec<Binding>,
+        safe_gpu_mode: bool,
+    ) -> Result<Self> {
         if bindings.is_empty() || bindings.len() > 8 {
             return Err(Error::new("qualified output budget"));
         }
@@ -730,6 +740,7 @@ impl VideoSession {
             audio_muted_effective: AtomicBool::new(config.settings.audio.muted),
             ignore_dxgi_occlusion: AtomicBool::new(false),
             force_software_decode: AtomicBool::new(false),
+            safe_gpu_mode: AtomicBool::new(safe_gpu_mode),
             settings_dirty: AtomicBool::new(false),
             live_dirty: AtomicBool::new(false),
             swap_dirty: AtomicBool::new(false),
@@ -2323,11 +2334,12 @@ impl MediaOwner {
             .iter()
             .find(|domain| domain.lease == lease && !domain.closed && domain.native.is_some())
             .and_then(|domain| domain.native.clone());
+        let safe_gpu = self.shared.safe_gpu_mode.load(Ordering::Relaxed);
         let native = match native {
             Some(native) => native,
-            None => Arc::new(AdapterDomain::new(owning, lease.device)?),
+            None => Arc::new(AdapterDomain::new_with_options(owning, lease.device, safe_gpu)?),
         };
-        let force_sw = self.shared.force_software_decode.load(Ordering::Relaxed);
+        let force_sw = safe_gpu || self.shared.force_software_decode.load(Ordering::Relaxed);
         let (mut producer, fanout, sw_attempted) = self.build_producer_for_asset(
             &native,
             asset,
@@ -2970,7 +2982,8 @@ impl MediaOwner {
             sw_attempted: bool,
         }
         let mut prepared = Vec::with_capacity(requests.len());
-        let force_sw = self.shared.force_software_decode.load(Ordering::Relaxed);
+        let force_sw = self.shared.safe_gpu_mode.load(Ordering::Relaxed)
+            || self.shared.force_software_decode.load(Ordering::Relaxed);
         for req in requests {
             let Some(p_idx) = self
                 .presenters
@@ -4081,11 +4094,24 @@ impl MediaOwner {
             return Ok(());
         }
         if let Err(error) = check_hr(result, "content Present1") {
-            let removed = self.domains[domain_index]
+            let removed_err = self.domains[domain_index]
                 .native
                 .as_ref()
-                .is_some_and(|native| unsafe { native.device.GetDeviceRemovedReason() }.is_err());
-            let reason = capability::describe(&error);
+                .and_then(|native| unsafe { native.device.GetDeviceRemovedReason() }.err());
+            let removed = removed_err.is_some();
+            let base = capability::describe(&error);
+            let reason = match removed_err {
+                Some(dev_err) => {
+                    let dev_code = dev_err.code().0 as u32;
+                    let hint = capability::error_hint(dev_code);
+                    if hint.is_empty() {
+                        format!("{base} (device removed HRESULT={dev_code})")
+                    } else {
+                        format!("{base} (device removed HRESULT={dev_code}) {hint}")
+                    }
+                }
+                None => base,
+            };
             if removed || self.shared.bindings().len() <= 1 {
                 self.fail_domain(domain_index, &reason, false);
             } else {
@@ -4262,11 +4288,11 @@ impl MediaOwner {
         if index >= self.domains.len() || self.domains[index].retiring {
             return;
         }
-        let removed = self.domains[index]
+        let removed_err = self.domains[index]
             .native
             .as_ref()
-            .map(|native| unsafe { native.device.GetDeviceRemovedReason() }.is_err())
-            .unwrap_or(false);
+            .and_then(|native| unsafe { native.device.GetDeviceRemovedReason() }.err());
+        let removed = removed_err.is_some();
         if !recovery
             && !removed
             && !self.domains[index].producer.format.is_software()
@@ -4276,10 +4302,21 @@ impl MediaOwner {
         {
             return;
         }
-        let message = if reason.is_empty() {
-            "video could not start".to_string()
-        } else {
-            reason.to_string()
+        let message = match (reason.is_empty(), removed_err) {
+            (true, Some(dev_err)) => {
+                format!("device removed HRESULT={}", dev_err.code().0 as u32)
+            }
+            (false, Some(dev_err)) => {
+                let code = dev_err.code().0 as u32;
+                let needle = format!("HRESULT={code}");
+                if reason.contains(&needle) {
+                    reason.to_string()
+                } else {
+                    format!("{reason} (device removed {needle})")
+                }
+            }
+            (true, None) => "video could not start".to_string(),
+            (false, None) => reason.to_string(),
         };
         let described = capability::describe(&Error::new(&message));
         let lease = self.domains[index].lease;

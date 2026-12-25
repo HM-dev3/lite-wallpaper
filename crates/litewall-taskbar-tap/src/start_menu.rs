@@ -50,7 +50,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 15;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 16;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -263,6 +263,71 @@ unsafe fn monitor_work_area_dips() -> Option<(f64, f64)> {
     Some((px_w / scale, px_h / scale))
 }
 
+/// Widest plausible Phone Link companion pane (DIPs). Anything wider is the Start
+/// frame itself, never a docked companion.
+const MAX_COMPANION_W: f64 = 520.0;
+const MIN_UNNAMED_COMPANION_W: f64 = 160.0;
+
+/// Elements that make up (or contain) the main Start menu and must never be
+/// mistaken for the Phone Link companion pane.
+fn is_start_main_chrome(name: &str, class: &str) -> bool {
+    matches!(
+        name,
+        "MainMenu"
+            | "StartDropShadow"
+            | "DropShadowDismissTarget"
+            | "MainMenuHighContrastBorder"
+            | "MaxHeightEnforcer"
+            | "CloseStartAccessibleButton"
+            | "AnimationRoot"
+            | "FrameRoot"
+            | "RootGrid"
+            | "StartInnerFrame"
+            | "AcrylicBorder"
+            | "AcrylicOverlay"
+            | "NavPanePlaceholder"
+            | "TopLevelHeader"
+    ) || class.ends_with("StartBlendedFlexFrame")
+        || class.ends_with("StartSizingFrame")
+}
+
+unsafe fn is_effectively_visible(vth_statics: *mut c_void, insp: *mut c_void) -> bool {
+    if insp.is_null() || !ui_is_visible(insp) {
+        return false;
+    }
+    if vth_statics.is_null() {
+        return true;
+    }
+    let mut owned_cur: *mut c_void = std::ptr::null_mut();
+    let mut cur = insp;
+    let mut visible = true;
+    for _ in 0..8 {
+        let cls = insp_get_class_name(cur);
+        if cls.ends_with("StartBlendedFlexFrame") || cls.ends_with("StartSizingFrame") {
+            break;
+        }
+        let parent = vth_get_parent(vth_statics, cur);
+        if !owned_cur.is_null() {
+            com_release(owned_cur);
+            owned_cur = std::ptr::null_mut();
+        }
+        if parent.is_null() {
+            break;
+        }
+        if !ui_is_visible(parent) {
+            visible = false;
+            com_release(parent);
+            break;
+        }
+        owned_cur = parent;
+        cur = parent;
+    }
+    if !owned_cur.is_null() {
+        com_release(owned_cur);
+    }
+    visible
+}
+
 unsafe fn detect_visible_companion_width(
     vth_statics: *mut c_void,
     target_do: *mut c_void,
@@ -275,12 +340,14 @@ unsafe fn detect_visible_companion_width(
                     t.kind,
                     StartTargetKind::CompanionSurface | StartTargetKind::CompanionHost
                 ) && !t.insp.is_null()
-                    && ui_is_visible(t.insp)
+                    && is_effectively_visible(vth_statics, t.insp)
                 {
-                    let (aw, _ah) = fe_get_actual_size(t.insp);
-                    let w = if aw >= 80.0 { aw } else { 340.0 };
-                    if w > max_w {
-                        max_w = w;
+                    let (aw, ah) = fe_get_actual_size(t.insp);
+                    if aw >= 80.0 && ah >= 100.0 {
+                        let w = aw.min(MAX_COMPANION_W);
+                        if w > max_w {
+                            max_w = w;
+                        }
                     }
                 }
             }
@@ -290,6 +357,7 @@ unsafe fn detect_visible_companion_width(
     if !vth_statics.is_null() && !target_do.is_null() {
         let mut owned_cur: *mut c_void = std::ptr::null_mut();
         let mut cur_do = target_do;
+        let mut prev_child_key = canonical_iunknown_key(target_do);
         for _ in 0..8 {
             let cls = insp_get_class_name(cur_do);
             let name = fe_get_name(cur_do);
@@ -303,19 +371,15 @@ unsafe fn detect_visible_companion_width(
                     if child.is_null() {
                         continue;
                     }
-                    if ui_is_visible(child) {
+                    let child_key = canonical_iunknown_key(child);
+                    if child_key != 0 && child_key != prev_child_key && ui_is_visible(child) {
                         let cn = fe_get_name(child);
                         let ct = insp_get_class_name(child);
-                        let is_known_chrome = matches!(
-                            cn.as_str(),
-                            "MainMenu"
-                                | "StartDropShadow"
-                                | "DropShadowDismissTarget"
-                                | "MainMenuHighContrastBorder"
-                                | "MaxHeightEnforcer"
-                                | "CloseStartAccessibleButton"
-                                | "AnimationRoot"
-                        );
+                        // `FrameRoot` / `AnimationRoot` / the sizing frames CONTAIN the main
+                        // menu. Counting their width as a "companion" feeds our own previous
+                        // layout back into the next sizing pass and shrinks the menu after
+                        // Phone Link is opened and closed (issue #28).
+                        let is_known_chrome = is_start_main_chrome(cn.as_str(), ct.as_str());
                         if !is_known_chrome {
                             let cn_low = cn.to_ascii_lowercase();
                             let ct_low = ct.to_ascii_lowercase();
@@ -323,11 +387,16 @@ unsafe fn detect_visible_companion_width(
                                 && (cn_low.contains("companion") || ct_low.contains("companion"));
                             let (aw, ah) = fe_get_actual_size(child);
                             if is_companion_named {
-                                let w = if aw >= 80.0 { aw } else { 340.0 };
-                                if w > max_w {
-                                    max_w = w;
+                                if aw >= 80.0 && ah >= 100.0 {
+                                    let w = aw.min(MAX_COMPANION_W);
+                                    if w > max_w {
+                                        max_w = w;
+                                    }
                                 }
-                            } else if aw >= 160.0 && ah >= 200.0 && aw > max_w {
+                            } else if (MIN_UNNAMED_COMPANION_W..=MAX_COMPANION_W).contains(&aw)
+                                && ah >= 200.0
+                                && aw > max_w
+                            {
                                 max_w = aw;
                             }
                         }
@@ -338,6 +407,7 @@ unsafe fn detect_visible_companion_width(
             if cls.ends_with("StartBlendedFlexFrame") {
                 break;
             }
+            let cur_key = canonical_iunknown_key(cur_do);
             let next = vth_get_parent(vth_statics, cur_do);
             if !owned_cur.is_null() {
                 com_release(owned_cur);
@@ -346,6 +416,7 @@ unsafe fn detect_visible_companion_width(
             if next.is_null() {
                 break;
             }
+            prev_child_key = cur_key;
             owned_cur = next;
             cur_do = next;
         }
@@ -404,15 +475,24 @@ unsafe fn inspect_host_frame_context(
     }
 
     let is_classic = saw_classic && !saw_blended;
-    let host_avail = match (root_avail, monitor_work_area_dips()) {
-        (Some((rw, rh)), Some((mw, mh))) => {
-            Some((rw.min((mw - 16.0).max(320.0)), rh.min((mh - 16.0).max(240.0))))
-        }
-        (Some(r), None) => Some(r),
-        (None, Some((mw, mh))) => Some(((mw - 16.0).max(320.0), (mh - 16.0).max(240.0))),
-        (None, None) => None,
-    };
+    let host_avail = resolve_host_avail(root_avail, monitor_work_area_dips());
     (is_classic, host_avail)
+}
+
+/// Space available to the Start frame. The monitor work area is the stable source of
+/// truth: Start's XAML root is resized by Windows while Phone Link docks/undocks, so a
+/// root measurement taken mid-transition (a few hundred DIPs wide) used to shrink the
+/// menu permanently (issue #28). The root size is only a fallback when the monitor
+/// cannot be queried.
+pub(crate) fn resolve_host_avail(
+    root_avail: Option<(f64, f64)>,
+    monitor_avail: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    match (root_avail, monitor_avail) {
+        (_, Some((mw, mh))) => Some(((mw - 16.0).max(320.0), (mh - 16.0).max(240.0))),
+        (Some(r), None) => Some(r),
+        (None, None) => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3587,7 +3667,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 15);
+        assert_eq!(START_TAP_SHARED_VERSION, 16);
     }
 
     #[test]
@@ -3676,6 +3756,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn frame_containers_are_never_mistaken_for_the_phone_link_companion() {
+        // Issue #28: FrameRoot (which contains MainMenu) was counted as a "companion",
+        // so its previous width was fed back into the next sizing pass.
+        for name in [
+            "MainMenu",
+            "FrameRoot",
+            "AnimationRoot",
+            "RootGrid",
+            "StartDropShadow",
+            "MaxHeightEnforcer",
+            "StartInnerFrame",
+            "AcrylicBorder",
+            "AcrylicOverlay",
+            "NavPanePlaceholder",
+            "TopLevelHeader",
+        ] {
+            assert!(
+                is_start_main_chrome(name, "Windows.UI.Xaml.Controls.Grid"),
+                "{name} must be treated as Start chrome"
+            );
+        }
+        assert!(is_start_main_chrome("", "StartMenu.StartBlendedFlexFrame"));
+        assert!(is_start_main_chrome("", "StartMenu.StartSizingFrame"));
+        assert!(!is_start_main_chrome(
+            "CompanionRoot",
+            "Windows.UI.Xaml.Controls.Grid"
+        ));
+        assert!(!is_start_main_chrome("", "Windows.UI.Xaml.Controls.Border"));
+    }
+
+    #[test]
+    fn menu_keeps_its_configured_width_after_companion_closes() {
+        // Closing Phone Link must restore the exact same width as before it was opened.
+        for (label, monitor) in [
+            ("1920@150%", (1280.0, 680.0)),
+            ("1920@125%", (1536.0, 820.0)),
+            ("1366@100%", (1366.0, 728.0)),
+        ] {
+            let host = resolve_host_avail(Some((440.0, 300.0)), Some(monitor));
+            for size in [0u32, SIZE_STANDARD, SIZE_WIDE] {
+                let before = compute_safe_start_dims(STYLE_PRISM, size, false, false, host, None);
+                let with_companion = compute_safe_start_dims(
+                    STYLE_PRISM,
+                    size,
+                    false,
+                    false,
+                    host,
+                    Some(MAX_COMPANION_W),
+                );
+                let after = compute_safe_start_dims(STYLE_PRISM, size, false, false, host, None);
+                assert_eq!(before, after, "{label} size={size}");
+                assert!(with_companion.menu_w + 240.0 <= monitor.0, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn transitional_start_root_size_never_shrinks_host_space() {
+        let monitor = Some((1280.0, 680.0));
+        // A root measured mid-transition (e.g. 440 DIPs wide) must be ignored.
+        assert_eq!(
+            resolve_host_avail(Some((440.0, 300.0)), monitor),
+            Some((1264.0, 664.0))
+        );
+        assert_eq!(
+            resolve_host_avail(None, monitor),
+            Some((1264.0, 664.0))
+        );
+        assert_eq!(
+            resolve_host_avail(Some((900.0, 500.0)), None),
+            Some((900.0, 500.0))
+        );
+        assert_eq!(resolve_host_avail(None, None), None);
+        // Tiny monitors still get the minimum usable area.
+        assert_eq!(
+            resolve_host_avail(None, Some((300.0, 200.0))),
+            Some((320.0, 240.0))
+        );
     }
 
     #[test]
