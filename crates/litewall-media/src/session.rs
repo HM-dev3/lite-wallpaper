@@ -3050,11 +3050,9 @@ impl MediaOwner {
             }
             self.presenters[p_idx].transition_complete = None;
 
-            let transition_ms = if self.adaptive.allow_crossfade {
-                item.req.transition_ms
-            } else {
-                0
-            };
+            // Always honor the transition time chosen in Wallpaper > Crossfade Transition.
+            // It was silently ignored on battery or whenever the adaptive governor was active.
+            let transition_ms = item.req.transition_ms;
             if transition_ms > 0 {
                 let presents = self.presenters[p_idx].presents as u32;
                 let latest_payload = self.domains[old_domain_idx]

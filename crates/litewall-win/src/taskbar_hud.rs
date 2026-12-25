@@ -11,7 +11,8 @@ use crate::taskbar::{
 };
 use crate::telemetry::SystemTelemetry;
 use litewall_core::taskbar_hud::{
-    build_hud_cells, HudMetricCell, TaskbarHudSettings, TelemetrySample,
+    build_hud_cells, HudMetricCell, TaskbarHudSettings, TelemetrySample, ACCENT_CPU, ACCENT_GPU,
+    ACCENT_NET, ACCENT_RAM, ACCENT_SSD,
 };
 use litewall_core::Json;
 use std::collections::{HashMap, HashSet};
@@ -843,7 +844,7 @@ impl TaskbarHudController {
         self.windows.retain(|k, _| keep_keys.contains(k));
 
         let (normal_col_widths, tight_col_widths) =
-            measure_hud_columns(&mut self.canvas, &cells, settings.compact);
+            measure_hud_columns(&mut self.canvas, &cells, settings);
         let mut visible_now = 0u32;
 
         for bar in bars {
@@ -899,11 +900,7 @@ impl TaskbarHudController {
             };
             let hud_h_dip = (bar_h_dip - pad_top_dip - pad_bottom_dip).max(24.0);
 
-            let tray_left_win32_dip = if left_aligned {
-                read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale)
-            } else {
-                None
-            };
+            let tray_left_win32_dip = read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale);
             let Some(placement) = solve_hud_placement(
                 key,
                 bar.is_primary,
@@ -1105,17 +1102,90 @@ fn hud_spacing(style: &str, compact: bool, tight: bool) -> (f32, f32, f32) {
     (inner_pad, prism_stripe, gap)
 }
 
+/// Returns a worst-case `(label, value, compact_text)` template for a metric cell.
+/// Column widths are measured from these fixed templates, not from live values, so the
+/// taskbar dock keeps the same width when numbers change.
+fn hud_width_template(
+    cell: &HudMetricCell,
+    settings: &TaskbarHudSettings,
+) -> (String, String, String) {
+    match cell.accent_kind {
+        ACCENT_CPU => {
+            if settings.cpu_unit == "ghz" {
+                ("CPU".into(), "9.9G".into(), "CPU 9.9G".into())
+            } else {
+                ("CPU".into(), "100%".into(), "CPU 100%".into())
+            }
+        }
+        ACCENT_RAM => {
+            let label = if settings.ram_unit == "free" {
+                "FREE"
+            } else {
+                "RAM"
+            };
+            let (value, compact) = match settings.ram_unit.as_str() {
+                "gb" | "free" => ("99.9G".to_string(), format!("{label} 99.9G")),
+                "used_total" => ("99.9/128G".to_string(), format!("{label} 99.9/128G")),
+                _ => ("100%".to_string(), format!("{label} 100%")),
+            };
+            (label.to_string(), value, compact)
+        }
+        ACCENT_GPU => {
+            let label = if settings.gpu_unit.starts_with("vram") {
+                "VRAM"
+            } else {
+                "GPU"
+            };
+            let value = if settings.gpu_unit == "vram_gb" {
+                "99.9G"
+            } else {
+                "100%"
+            };
+            (
+                label.to_string(),
+                value.to_string(),
+                format!("{label} {value}"),
+            )
+        }
+        ACCENT_NET => match settings.net_unit.as_str() {
+            "bits" => (
+                "↓999Mb".into(),
+                "↑999Mb".into(),
+                "↓999Mb ↑999Mb".into(),
+            ),
+            "total" => ("NET".into(), "999M".into(), "NET 999M".into()),
+            _ => (
+                "↓99.9M".into(),
+                "↑99.9M".into(),
+                "↓99.9M ↑99.9M".into(),
+            ),
+        },
+        ACCENT_SSD => match settings.ssd_unit.as_str() {
+            "rw" => (
+                "R 99.9M".into(),
+                "W 99.9M".into(),
+                "R99.9M W99.9M".into(),
+            ),
+            "pct" => ("SSD".into(), "100%".into(), "SSD 100%".into()),
+            _ => ("SSD".into(), "999M".into(), "SSD 999M".into()),
+        },
+        _ => ("--".into(), "--".into(), "--".into()),
+    }
+}
+
 fn measure_hud_columns(
     canvas: &mut PremulHudCanvas,
     cells: &[HudMetricCell],
-    compact: bool,
+    settings: &TaskbarHudSettings,
 ) -> (Vec<f32>, Vec<f32>) {
+    let compact = settings.compact;
     let mut normal_widths = Vec::with_capacity(cells.len());
     let mut tight_widths = Vec::with_capacity(cells.len());
     for cell in cells {
+        let (label, value, compact_text) = hud_width_template(cell, settings);
         if compact {
-            let measured = canvas.measure_text_width(&cell.compact_text, 10.5, 1);
-            let floor_w = if cell.compact_text.contains('↓') || cell.compact_text.contains('/') {
+            let measured = canvas.measure_text_width(&compact_text, 10.5, 1);
+            let floor_w = if compact_text.contains('↓') || compact_text.contains('/') {
                 86.0
             } else {
                 54.0
@@ -1123,10 +1193,10 @@ fn measure_hud_columns(
             normal_widths.push((measured + 8.0).max(floor_w));
             tight_widths.push(measured + 4.0);
         } else {
-            let top_w = canvas.measure_text_width(&cell.label, 9.0, 1);
-            let bot_w = canvas.measure_text_width(&cell.value, 11.5, 2);
+            let top_w = canvas.measure_text_width(&label, 9.0, 1);
+            let bot_w = canvas.measure_text_width(&value, 11.5, 2);
             let measured = top_w.max(bot_w);
-            let floor_w = if cell.label.len() >= 4 || cell.value.contains('/') {
+            let floor_w = if label.len() >= 4 || value.contains('/') {
                 50.0
             } else {
                 41.0
@@ -1155,7 +1225,10 @@ fn compute_hud_layout(
     style: &str,
     compact: bool,
 ) -> (f32, Vec<f32>) {
-    let (normal, _) = measure_hud_columns(canvas, cells, compact);
+    let (normal, _) = measure_hud_columns(canvas, cells, &TaskbarHudSettings {
+        compact,
+        ..TaskbarHudSettings::default()
+    });
     let total_w = total_hud_width(style, compact, false, &normal);
     (total_w, normal)
 }
@@ -1270,37 +1343,53 @@ fn solve_hud_placement(
             (est_left - gap_to_cluster).min(bar_w_dip * 0.36).max(0.0)
         };
         let avail_left = (safe_right - left_dip).max(0.0);
-        if let Some((k, w, cols, tight)) =
-            fit_cells_in_budget(avail_left, style, compact, normal_widths, tight_widths)
-        {
-            return Some(HudPlacement {
+        let left_pocket = fit_cells_in_budget(avail_left, style, compact, normal_widths, tight_widths)
+            .map(|(k, w, cols, tight)| HudPlacement {
                 x_dip: left_dip,
                 w_dip: w,
                 visible_cell_count: k,
                 col_widths: cols,
                 tight,
             });
-        }
-        // If left pocket is too tight on a crowded centered taskbar, try the right-side pocket.
-        if let Some(b) = live.filter(|b| b.content_right_dip > 0.0 && b.tray_left_dip > 0.0) {
-            let pocket_l = b.content_right_dip + gap_to_cluster;
-            let pocket_r = b.tray_left_dip - gap_to_cluster;
-            let pocket_w = pocket_r - pocket_l;
-            if pocket_w >= 64.0 {
-                if let Some((k, w, cols, tight)) =
-                    fit_cells_in_budget(pocket_w, style, compact, normal_widths, tight_widths)
-                {
-                    return Some(HudPlacement {
+        // The empty gap between the centered app cluster and the system tray usually has more
+        // room than the left pocket. Try both pockets and keep the one with more metrics, so
+        // GPU / Network / SSD do not disappear when the left pocket only fits CPU and RAM.
+        let right_pocket = live
+            .filter(|b| b.content_right_dip > 0.0)
+            .and_then(|b| {
+                let tray_left = if b.tray_left_dip > 1.0 {
+                    b.tray_left_dip
+                } else {
+                    tray_left_win32_dip?
+                };
+                let pocket_l = b.content_right_dip + gap_to_cluster;
+                let pocket_r = tray_left - gap_to_cluster;
+                let pocket_w = pocket_r - pocket_l;
+                if pocket_w < 64.0 {
+                    return None;
+                }
+                fit_cells_in_budget(pocket_w, style, compact, normal_widths, tight_widths).map(
+                    |(k, w, cols, tight)| HudPlacement {
                         x_dip: pocket_r - w,
                         w_dip: w,
                         visible_cell_count: k,
                         col_widths: cols,
                         tight,
-                    });
-                }
+                    },
+                )
+            });
+        return match (left_pocket, right_pocket) {
+            (Some(left), Some(right)) => {
+                let right_is_better = right.visible_cell_count > left.visible_cell_count
+                    || (right.visible_cell_count == left.visible_cell_count
+                        && left.tight
+                        && !right.tight);
+                Some(if right_is_better { right } else { left })
             }
-        }
-        return None;
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        };
     }
 
     // Left-aligned taskbar (Windows 10 or Win11 TaskbarAl=0): dock right next to the system tray / clock.
