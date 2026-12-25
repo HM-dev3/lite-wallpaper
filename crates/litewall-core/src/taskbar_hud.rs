@@ -568,6 +568,45 @@ mod tests {
     }
 
     #[test]
+    fn extreme_metric_values_render_as_expected() {
+        // Net total below 1 KB (1000 B/s) still shows a byte count.
+        assert_eq!(format_rate_bytes(1000.0), "1000B");
+        // Bits above 10 Gbps (1.5375e9 bps -> 12.3e9 bits) show a decimal Gb value.
+        assert_eq!(format_rate_bits(1_537_500_000.0), "12.3Gb");
+        // RAM/VRAM totals above 999 GiB render as full GiB numbers.
+        assert_eq!(format_gb(1024 * 1024 * 1024 * 1024), "1024G");
+        assert_eq!(format_gb_num(512 * 1024 * 1024 * 1024), "512");
+    }
+
+    #[test]
+    fn hud_cells_render_extreme_values() {
+        let sample = TelemetrySample {
+            net_down_bps: 600.0,
+            net_up_bps: 400.0,
+            gpu_available: true,
+            gpu_pct: 0.0,
+            gpu_vram_used_bytes: 512 * 1024 * 1024 * 1024,
+            gpu_vram_total_bytes: 1024 * 1024 * 1024 * 1024,
+            ram_used_bytes: 512 * 1024 * 1024 * 1024,
+            ram_total_bytes: 1024 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let settings = TaskbarHudSettings {
+            show_cpu: false,
+            show_ssd: false,
+            net_unit: "total".into(),
+            ram_unit: "used_total".into(),
+            gpu_unit: "vram_gb".into(),
+            ..TaskbarHudSettings::default()
+        };
+        let cells = build_hud_cells(&settings, &sample);
+        assert_eq!(cells.len(), 3);
+        assert_eq!((cells[0].label.as_str(), cells[0].value.as_str()), ("RAM", "512/1024G"));
+        assert_eq!((cells[1].label.as_str(), cells[1].value.as_str()), ("VRAM", "512G"));
+        assert_eq!((cells[2].label.as_str(), cells[2].value.as_str()), ("NET", "1000B"));
+    }
+
+    #[test]
     fn build_hud_cells_respects_toggles_and_units() {
         let sample = sample_fixture();
         let def = TaskbarHudSettings::default();

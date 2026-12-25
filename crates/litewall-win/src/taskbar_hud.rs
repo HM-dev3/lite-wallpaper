@@ -2088,6 +2088,74 @@ mod tests {
     }
 
     #[test]
+    fn hud_width_stays_same_when_values_are_extreme() {
+        let base = TelemetrySample {
+            cpu_pct: 1.0,
+            cpu_ghz: 0.8,
+            ram_pct: 2.0,
+            ram_used_bytes: 200 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 15 * 1024 * 1024 * 1024,
+            gpu_available: true,
+            gpu_pct: 1.0,
+            gpu_vram_used_bytes: 100 * 1024 * 1024,
+            gpu_vram_total_bytes: 8 * 1024 * 1024 * 1024,
+            net_down_bps: 120.0,
+            net_up_bps: 80.0,
+            ssd_available: true,
+            ssd_read_bps: 0.0,
+            ssd_write_bps: 0.0,
+            ssd_active_pct: 0.0,
+        };
+        let extreme = TelemetrySample {
+            cpu_pct: 100.0,
+            cpu_ghz: 9.9,
+            ram_pct: 100.0,
+            ram_used_bytes: 512 * 1024 * 1024 * 1024,
+            ram_total_bytes: 1024 * 1024 * 1024 * 1024,
+            ram_avail_bytes: 512 * 1024 * 1024 * 1024,
+            gpu_available: true,
+            gpu_pct: 100.0,
+            gpu_vram_used_bytes: 512 * 1024 * 1024 * 1024,
+            gpu_vram_total_bytes: 1024 * 1024 * 1024 * 1024,
+            net_down_bps: 1_537_500_000.0,
+            net_up_bps: 1_537_500_000.0,
+            ssd_available: true,
+            ssd_read_bps: 1_537_500_000.0,
+            ssd_write_bps: 1_537_500_000.0,
+            ssd_active_pct: 100.0,
+        };
+        let variants = [
+            TaskbarHudSettings::default(),
+            TaskbarHudSettings {
+                cpu_unit: "ghz".into(),
+                ram_unit: "used_total".into(),
+                gpu_unit: "vram_gb".into(),
+                net_unit: "bits".into(),
+                ssd_unit: "rw".into(),
+                compact: true,
+                ..TaskbarHudSettings::default()
+            },
+        ];
+        let mut canvas = PremulHudCanvas::new();
+        for settings in &variants {
+            let base_cells = build_hud_cells(settings, &base);
+            let extreme_cells = build_hud_cells(settings, &extreme);
+            let (base_normal, base_tight) = measure_hud_columns(&mut canvas, &base_cells, settings);
+            let (extreme_normal, extreme_tight) =
+                measure_hud_columns(&mut canvas, &extreme_cells, settings);
+            assert_eq!(
+                base_normal, extreme_normal,
+                "normal column widths changed with extreme values"
+            );
+            assert_eq!(
+                base_tight, extreme_tight,
+                "tight column widths changed with extreme values"
+            );
+        }
+    }
+
+    #[test]
     fn centered_taskbar_picks_right_pocket_when_it_fits_more_metrics() {
         let (normal, tight) = fixture_widths();
         let ctx = HudTaskbarContext {
