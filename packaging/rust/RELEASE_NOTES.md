@@ -10,7 +10,7 @@ Bug-fix update adding GPU driver crash protection with persisted Safe GPU Mode (
 - **Update Link & Seamless In-Place Upgrade (#27):** Strict `release_page_url` validation ensures clicks only open official GitHub Releases pages. `Setup.exe` and `Install.ps1` gracefully close a running Studio window to upgrade in place without uninstalling first.
 - **Community Fixes (#21 & #25):** Clear surface widgets stay draggable when unlocked; WASAPI 32-bar equalizer auto-reconnects on endpoint changes and supports 24/32-bit PCM; "Use original" persists across repeated applies and Quality presets skip automatic 1080p30 copies.
 - **Hybrid-GPU Monitor Reconnection & Hibernation Status:** EDID panel key fallback for Advanced Optimus/MUX switches, 350ms settle rebuild on display/device change, and accurate `covered`/`fullscreen` hibernation status.
-- **YouTube Welcome Screen:** Pure-monochrome welcome card shown once after fresh install or update with a **Subscribe on YouTube** button (`https://www.youtube.com/@Hasib_on`) and a 2-second countdown.
+- **YouTube Welcome Screen:** Pure-monochrome welcome card shown once after fresh install or update; clicking **Subscribe on YouTube** (`https://www.youtube.com/@Hasib_on`) unlocks Lite Wallpaper automatically after 2 seconds.
 
 ## What Is Included
 

@@ -584,8 +584,7 @@ struct App {
     update_modal_pressed: i32,
     welcome_modal_open: bool,
     welcome_is_update: bool,
-    welcome_opened_at: Option<Instant>,
-    welcome_subscribed_clicked: bool,
+    welcome_subscribed_at: Option<Instant>,
     welcome_modal_hover: i32,
     welcome_modal_pressed: i32,
     capture_mode: bool,
@@ -935,8 +934,7 @@ impl App {
             update_modal_pressed: 0,
             welcome_modal_open: false,
             welcome_is_update: false,
-            welcome_opened_at: None,
-            welcome_subscribed_clicked: false,
+            welcome_subscribed_at: None,
             welcome_modal_hover: 0,
             welcome_modal_pressed: 0,
             capture_mode,
@@ -1906,13 +1904,27 @@ impl App {
         }
     }
 
-    fn welcome_elapsed_ms(&self) -> u64 {
-        self.welcome_opened_at
-            .map_or(WELCOME_LOCK_MS, |t| t.elapsed().as_millis() as u64)
+    fn welcome_subscribed_elapsed_ms(&self) -> Option<u64> {
+        self.welcome_subscribed_at
+            .map(|t| t.elapsed().as_millis() as u64)
     }
 
-    fn welcome_can_continue(&self) -> bool {
-        self.welcome_elapsed_ms() >= WELCOME_LOCK_MS
+    fn welcome_unlock_ready(&self) -> bool {
+        self.welcome_subscribed_elapsed_ms()
+            .is_some_and(|ms| ms >= WELCOME_LOCK_MS)
+    }
+
+    fn trigger_welcome_subscribe(&mut self) {
+        self.open_external(YOUTUBE_CHANNEL_LINK.url);
+        if self.welcome_subscribed_at.is_none() {
+            self.welcome_subscribed_at = Some(Instant::now());
+            if !self.window.0.is_null() {
+                unsafe {
+                    let _ = SetTimer(Some(self.window), TIMER_WELCOME_COUNTDOWN, 100, None);
+                }
+            }
+        }
+        self.repaint();
     }
 
     fn check_welcome_state(&mut self) {
@@ -1929,15 +1941,9 @@ impl App {
                 || self.directory.join("config.json").is_file()
                 || self.directory.join("selection.json").is_file();
             self.welcome_modal_open = true;
-            self.welcome_opened_at = Some(Instant::now());
-            self.welcome_subscribed_clicked = false;
+            self.welcome_subscribed_at = None;
             self.welcome_modal_hover = 0;
             self.welcome_modal_pressed = 0;
-            if !self.window.0.is_null() {
-                unsafe {
-                    let _ = SetTimer(Some(self.window), TIMER_WELCOME_COUNTDOWN, 100, None);
-                }
-            }
         }
     }
 
@@ -1953,6 +1959,7 @@ impl App {
             }
         }
         self.welcome_modal_open = false;
+        self.welcome_subscribed_at = None;
         self.welcome_modal_hover = 0;
         self.welcome_modal_pressed = 0;
         self.repaint();
@@ -4725,8 +4732,7 @@ impl App {
                 let state = render::WelcomeModalState {
                     version: build::VERSION,
                     is_update: self.welcome_is_update,
-                    elapsed_ms: self.welcome_elapsed_ms(),
-                    subscribed_clicked: self.welcome_subscribed_clicked,
+                    subscribed_elapsed_ms: self.welcome_subscribed_elapsed_ms(),
                     hover_hit: self.welcome_modal_hover,
                     pressed_hit: self.welcome_modal_pressed,
                 };
@@ -5164,7 +5170,10 @@ impl App {
                 }
             }
             WM_CHAR => {
-                if !self.recording_radial_trigger {
+                if !self.recording_radial_trigger
+                    && !self.welcome_modal_open
+                    && !self.update_modal_open
+                {
                     self.character(w.0 as u16);
                 }
                 LRESULT(0)
@@ -5186,6 +5195,9 @@ impl App {
                         self.stop_radial_recording(true);
                     }
                 } else if self.initialized {
+                    if self.welcome_modal_open && self.welcome_unlock_ready() {
+                        self.dismiss_welcome_modal();
+                    }
                     self.job("status", false);
                 }
                 LRESULT(0)
@@ -5213,12 +5225,15 @@ impl App {
                 } else if w.0 == TIMER_DESKTOP_DEBOUNCE {
                     self.flush_desktop_debounce();
                 } else if w.0 == TIMER_WELCOME_COUNTDOWN {
-                    if !self.welcome_modal_open || self.welcome_can_continue() {
+                    if !self.welcome_modal_open {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_WELCOME_COUNTDOWN);
                         }
+                    } else if self.welcome_unlock_ready() {
+                        self.dismiss_welcome_modal();
+                    } else {
+                        self.repaint();
                     }
-                    self.repaint();
                 } else if w.0 == TIMER_UPDATE_GLOW {
                     let window_visible = unsafe {
                         !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
@@ -6007,35 +6022,27 @@ impl App {
 
     fn pointer(&mut self, message: u32, x: f32, y: f32) {
         if self.welcome_modal_open {
+            if self.welcome_unlock_ready() {
+                self.dismiss_welcome_modal();
+                return;
+            }
             let hit = render::welcome_modal_hit(x, y, self.scene.width, self.scene.height);
-            let can_continue = self.welcome_can_continue();
             if message == WM_MOUSEMOVE {
-                let hover = if hit == 1 || (hit == 2 && can_continue) {
-                    hit
-                } else {
-                    0
-                };
+                let hover = if hit == 1 { 1 } else { 0 };
                 if self.welcome_modal_hover != hover {
                     self.welcome_modal_hover = hover;
                     self.repaint();
                 }
             } else if message == WM_LBUTTONDOWN {
-                self.welcome_modal_pressed = if hit == 1 || (hit == 2 && can_continue) {
-                    hit
-                } else {
-                    0
-                };
+                self.welcome_modal_pressed = if hit == 1 { 1 } else { 0 };
                 self.repaint();
             } else if message == WM_LBUTTONUP {
                 let pressed = std::mem::take(&mut self.welcome_modal_pressed);
                 if pressed == 1 && hit == 1 {
-                    self.welcome_subscribed_clicked = true;
-                    self.open_external(YOUTUBE_CHANNEL_LINK.url);
-                } else if pressed == 2 && hit == 2 && can_continue {
-                    self.dismiss_welcome_modal();
-                    return;
+                    self.trigger_welcome_subscribe();
+                } else {
+                    self.repaint();
                 }
-                self.repaint();
             }
             return;
         }
@@ -6288,9 +6295,7 @@ impl App {
 
     fn key(&mut self, key: u32) {
         if self.welcome_modal_open {
-            if self.welcome_can_continue()
-                && (key == VK_RETURN.0 as u32 || key == VK_ESCAPE.0 as u32)
-            {
+            if self.welcome_unlock_ready() {
                 self.dismiss_welcome_modal();
             }
             return;
@@ -9993,7 +9998,7 @@ impl App {
         if std::env::var_os("LITEWALLPAPER_CAPTURE_WELCOME_MODAL").is_some() {
             self.welcome_modal_open = true;
             self.welcome_is_update = true;
-            self.welcome_opened_at = Some(Instant::now() - Duration::from_secs(3));
+            self.welcome_subscribed_at = None;
         }
         self.place();
     }

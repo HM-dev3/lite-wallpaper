@@ -2236,40 +2236,37 @@ pub fn library_item(c: &mut Canvas, r: Rect, v: &Component, detail: &str, status
 pub struct WelcomeModalLayout {
     pub card: Rect,
     pub subscribe: Rect,
-    pub cont: Rect,
     pub progress: Rect,
+    pub status: Rect,
 }
 
 pub fn welcome_modal_layout(win_w: f32, win_h: f32) -> WelcomeModalLayout {
     let card_w = (win_w - 48.0).clamp(380.0, 540.0);
-    let card_h = (win_h - 48.0).clamp(310.0, 368.0);
+    let card_h = (win_h - 48.0).clamp(296.0, 332.0);
     let x = ((win_w - card_w) * 0.5).max(16.0);
     let y = ((win_h - card_h) * 0.5).max(16.0);
     let card = Rect::new(x, y, card_w, card_h);
     let pad_x = 32.0;
     let btn_w = (card_w - pad_x * 2.0).max(200.0);
-    let cont = Rect::new(card.x + pad_x, card.bottom() - 56.0, btn_w, 34.0);
-    let progress = Rect::new(card.x + pad_x, cont.y - 12.0, btn_w, 3.0);
-    let subscribe = Rect::new(card.x + pad_x, progress.y - 50.0, btn_w, 40.0);
+    let status = Rect::new(card.x + pad_x, card.bottom() - 38.0, btn_w, 20.0);
+    let progress = Rect::new(card.x + pad_x, status.y - 12.0, btn_w, 3.0);
+    let subscribe = Rect::new(card.x + pad_x, progress.y - 54.0, btn_w, 42.0);
     WelcomeModalLayout {
         card,
         subscribe,
-        cont,
         progress,
+        status,
     }
 }
 
 /// Returns:
 /// - `1` = Subscribe on YouTube button
-/// - `2` = Continue button
 /// - `0` = Inside card body (non-interactive)
 /// - `-1` = Outside card backdrop
 pub fn welcome_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
     let m = welcome_modal_layout(win_w, win_h);
     if m.subscribe.contains(x, y) {
         1
-    } else if m.cont.contains(x, y) {
-        2
     } else if m.card.contains(x, y) {
         0
     } else {
@@ -2280,8 +2277,7 @@ pub fn welcome_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
 pub struct WelcomeModalState<'a> {
     pub version: &'a str,
     pub is_update: bool,
-    pub elapsed_ms: u64,
-    pub subscribed_clicked: bool,
+    pub subscribed_elapsed_ms: Option<u64>,
     pub hover_hit: i32,
     pub pressed_hit: i32,
 }
@@ -2295,15 +2291,12 @@ pub fn welcome_modal(
     let WelcomeModalState {
         version,
         is_update,
-        elapsed_ms,
-        subscribed_clicked,
+        subscribed_elapsed_ms,
         hover_hit,
         pressed_hit,
     } = *state;
     const LOCK_MS: u64 = 2000;
     let m = welcome_modal_layout(win_w, win_h);
-    let unlocked = elapsed_ms >= LOCK_MS;
-    let frac = (elapsed_ms.min(LOCK_MS) as f32) / (LOCK_MS as f32);
 
     c.offset(0.0, 0.0);
     c.fill_rgba(Rect::new(0.0, 0.0, win_w, win_h), PURE_BLACK, 0.82, 0.0);
@@ -2401,7 +2394,7 @@ pub fn welcome_modal(
         pill_w,
         24.0,
     );
-    if pill.bottom() + 10.0 <= m.subscribe.y {
+    if pill.bottom() + 12.0 <= m.subscribe.y {
         c.fill(pill, SURFACE, 12.0);
         c.border(pill, LINE, 1.0, 12.0);
         c.label("youtube.com/@Hasib_on", pill, 10.5, TEXT2, false, true);
@@ -2420,72 +2413,67 @@ pub fn welcome_modal(
         8.0,
     );
     c.label(
-        if subscribed_clicked {
-            "YouTube Channel Opened · Subscribe ✓"
+        if subscribed_elapsed_ms.is_some() {
+            "YouTube Channel Opened ✓"
         } else {
             "Subscribe on YouTube ↗"
         },
         m.subscribe,
-        12.5,
+        13.0,
         INK_DARK,
         true,
         true,
     );
 
-    // 2-second monochrome countdown progress bar.
-    c.fill(m.progress, LINE, 1.5);
-    if frac > 0.0 {
-        let fill_w = (m.progress.w * frac).max(3.0).min(m.progress.w);
-        c.fill(
-            Rect::new(m.progress.x, m.progress.y, fill_w, m.progress.h),
-            WHITE,
-            1.5,
-        );
+    // 2-second monochrome countdown progress bar (starts only after Subscribe is clicked).
+    if let Some(elapsed_ms) = subscribed_elapsed_ms {
+        c.fill(m.progress, LINE, 1.5);
+        let frac = (elapsed_ms.min(LOCK_MS) as f32) / (LOCK_MS as f32);
+        if frac > 0.0 {
+            let fill_w = (m.progress.w * frac).max(3.0).min(m.progress.w);
+            c.fill(
+                Rect::new(m.progress.x, m.progress.y, fill_w, m.progress.h),
+                WHITE,
+                1.5,
+            );
+        }
+    } else {
+        c.fill(m.progress, LINE_SOFT, 1.5);
     }
 
-    // Secondary Continue button (locked during initial 2-second countdown).
-    if unlocked {
-        c.fill(
-            m.cont,
-            if pressed_hit == 2 {
-                SURFACE_ACTIVE
-            } else if hover_hit == 2 {
-                SURFACE_HI
-            } else {
-                SURFACE
-            },
-            7.0,
-        );
-        c.border(
-            m.cont,
-            if hover_hit == 2 || pressed_hit == 2 {
-                LINE_LIT
-            } else {
-                LINE
-            },
-            1.0,
-            7.0,
-        );
-        c.label(
-            "Continue to Lite Wallpaper →",
-            m.cont,
-            11.5,
-            if hover_hit == 2 { WHITE } else { TEXT },
-            true,
-            true,
-        );
-    } else {
-        let rem = (LOCK_MS - elapsed_ms).div_ceil(1000).clamp(1, 2);
-        c.fill(m.cont, SURFACE_LO, 7.0);
-        c.border(m.cont, LINE_SOFT, 1.0, 7.0);
-        c.label(
-            &format!("Continue in {rem}s…"),
-            m.cont,
-            11.5,
-            MUTED,
-            false,
-            true,
-        );
+    // Status line underneath progress bar — no Later/Continue bypass button.
+    match subscribed_elapsed_ms {
+        None => {
+            c.label(
+                "Click Subscribe on YouTube to unlock Lite Wallpaper.",
+                m.status,
+                11.0,
+                MUTED,
+                false,
+                true,
+            );
+        }
+        Some(elapsed_ms) if elapsed_ms < LOCK_MS => {
+            let rem = (LOCK_MS - elapsed_ms).div_ceil(1000).clamp(1, 2);
+            c.label(
+                &format!("Unlocking Lite Wallpaper in {rem}s…"),
+                m.status,
+                11.0,
+                TEXT,
+                true,
+                true,
+            );
+        }
+        Some(_) => {
+            c.label(
+                "Unlocking Lite Wallpaper…",
+                m.status,
+                11.0,
+                WHITE,
+                true,
+                true,
+            );
+        }
     }
 }
 
@@ -2802,22 +2790,36 @@ mod tests {
             assert!(m.card.x >= 16.0 && m.card.y >= 16.0, "{w}x{h}");
             assert!(m.card.right() <= w - 16.0 && m.card.bottom() <= h - 16.0, "{w}x{h}");
             assert!(m.card.contains(m.subscribe.x + 1.0, m.subscribe.y + 1.0));
-            assert!(m.card.contains(m.cont.x + 1.0, m.cont.y + 1.0));
+            assert!(m.card.contains(m.progress.x + 1.0, m.progress.y + 1.0));
+            assert!(m.card.contains(m.status.x + 1.0, m.status.y + 1.0));
             assert!(m.subscribe.bottom() < m.progress.y);
-            assert!(m.progress.bottom() < m.cont.y);
+            assert!(m.progress.bottom() < m.status.y);
             assert_eq!(
                 super::welcome_modal_hit(m.subscribe.x + 5.0, m.subscribe.y + 5.0, w, h),
                 1
             );
             assert_eq!(
-                super::welcome_modal_hit(m.cont.x + 5.0, m.cont.y + 5.0, w, h),
-                2
+                super::welcome_modal_hit(m.status.x + 5.0, m.status.y + 5.0, w, h),
+                0
             );
             assert_eq!(
                 super::welcome_modal_hit(m.card.x + 5.0, m.card.y + 5.0, w, h),
                 0
             );
             assert_eq!(super::welcome_modal_hit(2.0, 2.0, w, h), -1);
+            let mut y = m.card.y + 4.0;
+            while y < m.card.bottom() - 4.0 {
+                let mut x = m.card.x + 4.0;
+                while x < m.card.right() - 4.0 {
+                    let hit = super::welcome_modal_hit(x, y, w, h);
+                    assert!(
+                        hit == 0 || hit == 1,
+                        "unexpected hit {hit} at ({x}, {y}) for {w}x{h}"
+                    );
+                    x += 16.0;
+                }
+                y += 16.0;
+            }
         }
     }
 }
