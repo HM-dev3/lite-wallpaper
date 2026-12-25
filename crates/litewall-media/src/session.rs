@@ -506,6 +506,9 @@ struct PresenterRecord {
     transition_last_sample: Option<SamplePayload>,
     transition_complete: Option<windows::Win32::Graphics::Direct3D11::ID3D11Query>,
     transition_next_tick: i64,
+    /// Crossfade time selected in Wallpaper > Crossfade Transition, kept so a video loop
+    /// restart can fade from the last frame of the old loop into the first frame of the new one.
+    transition_ms: u32,
     traced_revision: u64,
     retired: bool,
     preunlock_priming: bool,
@@ -532,6 +535,18 @@ impl Default for AdaptiveDirective {
             boot_boost: false,
         }
     }
+}
+
+/// Returns true when a video loop restart should crossfade from the last frame of the
+/// previous loop into the first frame of the next one.
+fn should_fade_loop(
+    is_video: bool,
+    transition_ms: u32,
+    presents: u64,
+    frame_in_flight: bool,
+    transition_running: bool,
+) -> bool {
+    is_video && transition_ms > 0 && presents > 0 && !frame_in_flight && !transition_running
 }
 
 pub struct MediaSwapRequest {
@@ -2126,6 +2141,7 @@ impl MediaOwner {
             transition_last_sample: None,
             transition_complete: None,
             transition_next_tick: 0,
+            transition_ms: 0,
             traced_revision: u64::MAX,
             retired: false,
             preunlock_priming: false,
@@ -3049,6 +3065,7 @@ impl MediaOwner {
                 }
             }
             self.presenters[p_idx].transition_complete = None;
+            self.presenters[p_idx].transition_ms = item.req.transition_ms;
 
             // Always honor the transition time chosen in Wallpaper > Crossfade Transition.
             // It was silently ignored on battery or whenever the adaptive governor was active.
@@ -4793,6 +4810,8 @@ impl MediaOwner {
                     .as_ref()
                     .map(|fanout| fanout.token())
                     .unwrap_or_default();
+                let is_video = matches!(self.domains[index].producer.media, DomainMedia::Video);
+                let loop_format = self.domains[index].producer.format.clone();
                 for presenter in &mut self.presenters {
                     if presenter.domain == index && !presenter.retired {
                         let previous = presenter.identity;
@@ -4804,6 +4823,32 @@ impl MediaOwner {
                             state.pending = false;
                             state.due = None;
                             state.retry_at = None;
+                        }
+                        // Snapshot the last presented frame of the old loop, then switch to the
+                        // shader backend so the first frame of the new loop blends over it.
+                        let transition_running = presenter
+                            .native
+                            .as_ref()
+                            .is_some_and(|native| native.transition_active());
+                        if should_fade_loop(
+                            is_video,
+                            presenter.transition_ms,
+                            presenter.presents,
+                            presenter.current.is_some(),
+                            transition_running,
+                        ) {
+                            let fit = presenter.fit.clone();
+                            if let Some(native) = presenter.native.as_mut() {
+                                if native.capture_transition_snapshot(presenter.transition_ms) {
+                                    if native.prepare(&loop_format, &fit).is_err() {
+                                        native.clear_transition_state();
+                                    } else {
+                                        presenter.transition_last_sample = None;
+                                        presenter.transition_complete = None;
+                                        presenter.transition_next_tick = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5316,4 +5361,24 @@ fn process_sample(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_fade_loop;
+
+    #[test]
+    fn loop_crossfade_runs_for_video_with_selected_transition() {
+        assert!(should_fade_loop(true, 500, 12, false, false));
+        assert!(should_fade_loop(true, 1000, 1, false, false));
+    }
+
+    #[test]
+    fn loop_crossfade_skips_when_off_busy_or_not_video() {
+        assert!(!should_fade_loop(true, 0, 12, false, false));
+        assert!(!should_fade_loop(false, 500, 12, false, false));
+        assert!(!should_fade_loop(true, 500, 0, false, false));
+        assert!(!should_fade_loop(true, 500, 12, true, false));
+        assert!(!should_fade_loop(true, 500, 12, false, true));
+    }
 }
