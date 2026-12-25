@@ -33,6 +33,10 @@ if ((Test-Path $journal) -and @((Get-Content $journal -Raw | ConvertFrom-Json)).
     throw 'Reconnect displays and complete Stop/restore before uninstalling'
 }
 Remove-LiteStartupTask $engine
+$welcomeState = Join-Path $env:LOCALAPPDATA 'LiteWallpaper\welcome-state.json'
+if (Test-Path -LiteralPath $welcomeState) {
+    Remove-Item -LiteralPath $welcomeState -Force -ErrorAction SilentlyContinue
+}
 
 $installKey = 'HKCU:\Software\LiteWallpaper'
 $registeredPath = Get-ItemPropertyValue -LiteralPath $installKey -Name 'InstallPath' -ErrorAction SilentlyContinue

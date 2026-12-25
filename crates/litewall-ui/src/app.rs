@@ -57,8 +57,8 @@ use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, 
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint, FillRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject, BITMAPINFO,
-    BI_RGB, DIB_RGB_COLORS, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient, SelectObject, UpdateWindow,
+    BITMAPINFO, BI_RGB, DIB_RGB_COLORS, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     PAINTSTRUCT,
 };
 use windows::Win32::System::DataExchange::{
@@ -1915,16 +1915,21 @@ impl App {
     }
 
     fn trigger_welcome_subscribe(&mut self) {
-        self.open_external(YOUTUBE_CHANNEL_LINK.url);
         if self.welcome_subscribed_at.is_none() {
             self.welcome_subscribed_at = Some(Instant::now());
             if !self.window.0.is_null() {
                 unsafe {
-                    let _ = SetTimer(Some(self.window), TIMER_WELCOME_COUNTDOWN, 100, None);
+                    let _ = SetTimer(Some(self.window), TIMER_WELCOME_COUNTDOWN, 50, None);
                 }
             }
         }
         self.repaint();
+        if !self.window.0.is_null() {
+            unsafe {
+                let _ = UpdateWindow(self.window);
+            }
+        }
+        self.open_external(YOUTUBE_CHANNEL_LINK.url);
     }
 
     fn check_welcome_state(&mut self) {
@@ -1932,14 +1937,24 @@ impl App {
             return;
         }
         let welcome_path = self.directory.join("welcome-state.json");
-        let last_seen = fileio::read_json(&welcome_path, fileio::MESSAGE_LIMIT)
-            .ok()
-            .map(|doc| text(&doc, "last_seen_version", ""))
+        let doc = fileio::read_json(&welcome_path, fileio::MESSAGE_LIMIT).ok();
+        let last_seen_version = doc
+            .as_ref()
+            .map(|d| text(d, "last_seen_version", ""))
             .unwrap_or_default();
-        if litewall_core::updates::should_show_welcome_screen(&last_seen, build::VERSION) {
-            self.welcome_is_update = !last_seen.is_empty()
+        let last_seen_commit = doc
+            .as_ref()
+            .map(|d| text(d, "last_seen_commit", ""))
+            .unwrap_or_default();
+        if litewall_core::updates::should_show_welcome_screen_for_build(
+            &last_seen_version,
+            &last_seen_commit,
+            build::VERSION,
+            build::COMMIT,
+        ) {
+            self.welcome_is_update = !last_seen_version.is_empty()
                 || self.directory.join("config.json").is_file()
-                || self.directory.join("selection.json").is_file();
+                || !self.library.entries.is_empty();
             self.welcome_modal_open = true;
             self.welcome_subscribed_at = None;
             self.welcome_modal_hover = 0;
@@ -1951,7 +1966,8 @@ impl App {
         let mut state = Json::object();
         state
             .set("schema", 1)
-            .set("last_seen_version", build::VERSION);
+            .set("last_seen_version", build::VERSION)
+            .set("last_seen_commit", build::COMMIT);
         let _ = fileio::write_json(&self.directory.join("welcome-state.json"), &state);
         if !self.window.0.is_null() {
             unsafe {
@@ -5082,6 +5098,7 @@ impl App {
                 self.hovered = 0;
                 self.hovered_item = -1;
                 self.update_modal_hover = 0;
+                self.welcome_modal_hover = 0;
                 self.repaint();
                 LRESULT(0)
             }
@@ -5143,6 +5160,7 @@ impl App {
             WM_CAPTURECHANGED => {
                 self.pressed = 0;
                 self.drag_pane = 0;
+                self.welcome_modal_pressed = 0;
                 if self.tb_pending
                     || self.sm_pending
                     || self.radial_pending
@@ -5238,7 +5256,7 @@ impl App {
                     let window_visible = unsafe {
                         !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
                     };
-                    if window_visible && !self.update_modal_open {
+                    if window_visible && !self.update_modal_open && !self.welcome_modal_open {
                         if let Some(widget) = self.controls.get(&UPDATE_BUTTON) {
                             if widget.visible {
                                 let s = self.dpi as f32 / 96.0;
@@ -6033,10 +6051,20 @@ impl App {
                     self.welcome_modal_hover = hover;
                     self.repaint();
                 }
-            } else if message == WM_LBUTTONDOWN {
-                self.welcome_modal_pressed = if hit == 1 { 1 } else { 0 };
+            } else if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+                if hit == 1 {
+                    self.welcome_modal_pressed = 1;
+                    unsafe {
+                        SetCapture(self.window);
+                    }
+                } else {
+                    self.welcome_modal_pressed = 0;
+                }
                 self.repaint();
             } else if message == WM_LBUTTONUP {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 let pressed = std::mem::take(&mut self.welcome_modal_pressed);
                 if pressed == 1 && hit == 1 {
                     self.trigger_welcome_subscribe();
@@ -8054,6 +8082,12 @@ impl App {
     }
 
     fn handle_drop_files(&mut self, hdrop: HDROP) {
+        if self.welcome_modal_open {
+            unsafe {
+                DragFinish(hdrop);
+            }
+            return;
+        }
         let supported = |candidate: &Path| {
             let ext = candidate
                 .extension()
@@ -9995,10 +10029,14 @@ impl App {
                 self.update_modal_open = true;
             }
         }
-        if std::env::var_os("LITEWALLPAPER_CAPTURE_WELCOME_MODAL").is_some() {
+        if let Some(mode) = std::env::var_os("LITEWALLPAPER_CAPTURE_WELCOME_MODAL") {
             self.welcome_modal_open = true;
             self.welcome_is_update = true;
-            self.welcome_subscribed_at = None;
+            if mode == "countdown" {
+                self.welcome_subscribed_at = Some(Instant::now() - Duration::from_millis(900));
+            } else {
+                self.welcome_subscribed_at = None;
+            }
         }
         self.place();
     }

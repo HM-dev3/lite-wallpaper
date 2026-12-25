@@ -1647,6 +1647,10 @@ internal sealed class SetupWizard : Form
                 RefreshShellIcons(refreshTargets);
 
                 SetStage(0.92, "4/4 · Configuring startup integration & verifying build identity...");
+                try {
+                    string welcomeState = Path.Combine(storeDir, "welcome-state.json");
+                    if (File.Exists(welcomeState)) File.Delete(welcomeState);
+                } catch { }
                 if (emptyStore) {
                     string selFile = Path.Combine(storeDir, "selection.json");
                     Directory.CreateDirectory(storeDir);

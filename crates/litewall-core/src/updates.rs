@@ -349,6 +349,28 @@ pub fn should_show_welcome_screen(last_seen_version: &str, current_version: &str
     }
 }
 
+/// Returns `true` when the welcome / creator screen should be displayed for the
+/// running `(current_version, current_commit)` build: on fresh install, on any
+/// version change, or when the installed build commit changed (e.g. replaced build).
+pub fn should_show_welcome_screen_for_build(
+    last_seen_version: &str,
+    last_seen_commit: &str,
+    current_version: &str,
+    current_commit: &str,
+) -> bool {
+    if should_show_welcome_screen(last_seen_version, current_version) {
+        return true;
+    }
+    if normalize_version(current_version).is_none() {
+        return false;
+    }
+    let cur_commit = current_commit.trim();
+    if cur_commit.is_empty() {
+        return false;
+    }
+    !last_seen_commit.trim().eq_ignore_ascii_case(cur_commit)
+}
+
 impl UpdateState {
     pub fn to_json(&self) -> Json {
         let mut root = Json::object();
@@ -668,6 +690,26 @@ mod tests {
         assert!(!should_show_welcome_screen("v3.0.4", "3.0.4"));
         assert!(should_show_welcome_screen("3.0.4", "3.0.5"));
         assert!(!should_show_welcome_screen("3.0.4", "not-a-version"));
+    }
+
+    #[test]
+    fn welcome_screen_for_build_detects_replaced_same_version_commits() {
+        assert!(should_show_welcome_screen_for_build("", "", "3.0.4", "cd1d1f3"));
+        assert!(should_show_welcome_screen_for_build(
+            "3.0.3", "aaa1111", "3.0.4", "bbb2222"
+        ));
+        assert!(should_show_welcome_screen_for_build(
+            "3.0.4", "", "3.0.4", "cd1d1f3"
+        ));
+        assert!(should_show_welcome_screen_for_build(
+            "3.0.4", "dce747d", "3.0.4", "cd1d1f3"
+        ));
+        assert!(!should_show_welcome_screen_for_build(
+            "3.0.4", "CD1D1F3", "3.0.4", "cd1d1f3"
+        ));
+        assert!(!should_show_welcome_screen_for_build(
+            "3.0.4", "dce747d", "not-a-version", "cd1d1f3"
+        ));
     }
 
     #[test]

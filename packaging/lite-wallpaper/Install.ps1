@@ -251,6 +251,10 @@ try {
 } catch { }
 
 Write-Host "Installed Lite Wallpaper in $destFull"
+$welcomeState = Join-Path $env:LOCALAPPDATA 'LiteWallpaper\welcome-state.json'
+if (Test-Path -LiteralPath $welcomeState) {
+    Remove-Item -LiteralPath $welcomeState -Force -ErrorAction SilentlyContinue
+}
 if ($emptyStore) {
     $storeDir = Join-Path $env:LOCALAPPDATA 'LiteWallpaper'
     New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
