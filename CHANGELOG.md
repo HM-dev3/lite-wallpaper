@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.0.2 — Dynamic Island Controls & Peek, Windows 10 Taskbar Fix, Script-Free ZIP & Lock Screen
+
+- **Dynamic Island Controls & Placement (#39):** Added configurable hover delay (`0–1500 ms`), modifier-hover (`Ctrl`/`Alt`/`Shift`) and click-only triggers, global toggle hotkey, 6 anchor presets plus `Alt+Drag` free custom positioning, per-app hide and auto-reposition rules, and a clean 2-tab Studio UI (`Style & Modules` | `Trigger & Placement`).
+- **Edge Mode Closing Kitten Peek (#43):** In `auto-reveal` (Edge) mode, removing hover or collapsing via hotkey pauses briefly (`800 ms`) on the compact kitten/mascot pill before gliding smoothly back into the top edge.
+- **Windows 10 Taskbar Fix & Diagnostics (#42):** Excluded click-through (`WS_EX_TRANSPARENT`) and Windows 10 shell overlays from fullscreen detection so full-monitor overlays no longer pause taskbar styling; used `0x0100_0000` alpha for Windows 10 `Clear` so `udwm.dll` never resets to the accent color; added automatic fallback + Studio guidance when Windows `EnableTransparency` is Off; tightened Windows 10 Explorer reset recovery (`250 ms` keepalive / `30 ms` event debounce); and surfaced `swca_ok`, `swca_error`, `fullscreen_paused`, and `transparency_enabled` diagnostics in Studio and `last-status.json`.
+- **Script-Free Windows Packaging & Native Uninstall (#40):** Removed all 5 legacy `.cmd`/`.ps1` helper scripts from `LiteWallpaper-4.0.2-windows-x64.zip` and Setup payloads (which triggered `Trojan:Script/Wacatac.B!ml` heuristics), replaced them with native Win32/COM `LiteWallpaper.exe --uninstall`, cleaned up legacy scripts during upgrades, and enforced a zero-script check in `package-rust.ps1` and `check-package.ps1`.
+- **Sun & Moon Arc Auto-Location (#41):** Removed the hardcoded `"34.5,69.2,Kabul"` default and offline fallback in favor of automatic geolocation detection, legacy `"Kabul"` config migration, persisted weather coordinates, and custom city or `lat,lon,label` support.
+- **Lock Screen Live Wallpaper Overhaul:** Improved Live Standby video playback, sync, and instant wake behavior across displays.
+
 ## 4.0.1 — Dynamic Island Fullscreen & CPU Fix, Editable Notes/Quotes & One-Click Updates
 
 - **Dynamic Island Fullscreen Detection & Glitch Fixes:**

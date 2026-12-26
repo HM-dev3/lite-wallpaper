@@ -14,8 +14,9 @@ use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::widgets::{
     active_lrc_window, bcd_clock_columns, days_until_date, dot_glyph_5x7, kanji_weekday,
     month_calendar_grid, parse_countdown_param, parse_dock_entries, parse_quote_entry,
-    parse_world_cities, solar_lunar_snapshot, word_clock_state, year_month_day_progress,
-    WeatherGlyphKind, WidgetInstance, CURATED_MINIMAL_QUOTES, WORD_CLOCK_ROWS,
+    parse_sun_moon_param, parse_world_cities, solar_lunar_snapshot, word_clock_state,
+    year_month_day_progress, SunMoonParam, WeatherGlyphKind, WidgetInstance,
+    CURATED_MINIMAL_QUOTES, WORD_CLOCK_ROWS,
 };
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -5281,10 +5282,35 @@ fn render_sun_moon_arc(
     pal: &Palette,
 ) {
     draw_surface(c, inst, w, h, 14.0, data);
-    let mut parts = inst.param.split(',');
-    let lat = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(34.5);
-    let lon = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(69.2);
-    let city = parts.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Solar");
+    let (lat, lon, city) = match parse_sun_moon_param(&inst.param) {
+        SunMoonParam::Coords { lat, lon, label } => {
+            (lat, lon, label.unwrap_or_else(|| "LOCAL".into()))
+        }
+        SunMoonParam::Auto => {
+            if let Some(wd) = data.weather {
+                let c_label = if wd.city.trim().is_empty() {
+                    "LOCAL".to_string()
+                } else {
+                    wd.city.trim().to_string()
+                };
+                (wd.lat.unwrap_or(0.0), wd.lon.unwrap_or(0.0), c_label)
+            } else {
+                (0.0, 0.0, "LOCAL".into())
+            }
+        }
+        SunMoonParam::City(ref req_city) => {
+            if let Some(wd) = data.weather {
+                let c_label = if wd.city.trim().is_empty() {
+                    req_city.clone()
+                } else {
+                    wd.city.trim().to_string()
+                };
+                (wd.lat.unwrap_or(0.0), wd.lon.unwrap_or(0.0), c_label)
+            } else {
+                (0.0, 0.0, req_city.clone())
+            }
+        }
+    };
     let local_h = f64::from(data.hour24) + f64::from(data.minute) / 60.0;
     let (sun_t, moon_illum, moon_label) =
         solar_lunar_snapshot(lat, lon, data.year, data.month, data.day, local_h);

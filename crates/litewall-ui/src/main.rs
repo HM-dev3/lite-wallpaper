@@ -105,6 +105,16 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args_os()
         .map(|value| value.to_string_lossy().to_string())
         .collect();
+    if args.iter().skip(1).any(|a| a == "--uninstall") {
+        let quiet = args.iter().skip(1).any(|a| a == "--quiet");
+        return match litewall_win::uninstall::run_uninstall(quiet) {
+            Ok(code) => std::process::ExitCode::from(code as u8),
+            Err(error) => {
+                eprintln!("Lite Wallpaper: {error}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     let media_command = matches!(
         args.get(1).map(String::as_str),
         Some("--optimize" | "--analyze" | "--preview")

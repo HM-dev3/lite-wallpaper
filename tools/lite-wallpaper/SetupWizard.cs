@@ -1636,6 +1636,12 @@ internal sealed class SetupWizard : Form
                     foreach (string staleFile in Directory.GetFiles(destFull, "*.old-*")) {
                         try { File.Delete(staleFile); } catch { }
                     }
+                    foreach (string legacyScript in new[] { "Install.cmd", "Install.ps1", "Uninstall.cmd", "Uninstall.ps1", "StartupTask.ps1" }) {
+                        string legacyPath = Path.Combine(destFull, legacyScript);
+                        if (File.Exists(legacyPath)) {
+                            try { File.Delete(legacyPath); } catch { }
+                        }
+                    }
                 } catch { }
                 foreach (Dictionary<string, object> file in (IEnumerable)manifest["files"]) {
                     string name = (string)file["name"];
@@ -2004,7 +2010,7 @@ internal sealed class SetupWizard : Form
             key.SetValue("DisplayName", "Lite Wallpaper", RegistryValueKind.String);
             key.SetValue("DisplayVersion", (string)manifest["version"], RegistryValueKind.String);
             key.SetValue("InstallLocation", destFull, RegistryValueKind.String);
-            key.SetValue("UninstallString", "\"" + Path.Combine(destFull, "Uninstall.cmd") + "\"", RegistryValueKind.String);
+            key.SetValue("UninstallString", "\"" + installedUi + "\" --uninstall", RegistryValueKind.String);
             key.SetValue("DisplayIcon", installedUi + ",0", RegistryValueKind.String);
             key.SetValue("NoModify", 1, RegistryValueKind.DWord);
             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);

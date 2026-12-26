@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, IsWindowVisible, IsZoomed, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
     GW_HWNDPREV, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -240,6 +240,27 @@ pub(crate) fn read_system_uses_light_theme() -> bool {
     status.0 == 0 && dword == 1
 }
 
+/// Returns whether Windows Personalize "Transparency effects" (`EnableTransparency`) is enabled.
+/// Defaults to `true` when the registry value is absent so fresh setups attempt native glass/acrylic.
+pub(crate) fn read_system_transparency_enabled() -> bool {
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = to_wide("EnableTransparency");
+    let mut dword = 1u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut dword as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    !(status.0 == 0 && dword == 0)
+}
+
 fn hwnd_class(hwnd: HWND) -> String {
     let mut buf = [0u16; 96];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -340,6 +361,7 @@ unsafe fn window_taskbar_target(
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if (!allow_toolwindow && (ex_style & WS_EX_TOOLWINDOW.0) != 0)
         || (ex_style & WS_EX_NOACTIVATE.0) != 0
+        || (ex_style & WS_EX_TRANSPARENT.0) != 0
     {
         return None;
     }
@@ -368,10 +390,18 @@ unsafe fn window_taskbar_target(
             | "Shell_InputSwitchTopLevelWindow"
             | "ImmersiveLauncher"
             | "EdgeUiInputTopWndClass"
+            | "EdgeUiInputWndClass"
             | "DummyDWMListenerWindow"
             | "Windows.UI.Input.InputSite.WindowClass"
             | "Windows.UI.Composition.DesktopWindowContentBridge"
             | "Shell_InputSwitchDismissOverlay"
+            | "Shell_LightDismissOverlay"
+            | "Shell_Dim"
+            | "LockScreenBackstopFrame"
+            | "Windows.Internal.Shell.TabProxyWindow"
+            | "TaskListThumbnailWnd"
+            | "NotifyIconOverflowWindow"
+            | "Xaml_WindowedPopupClass"
     ) {
         return None;
     }
@@ -1550,100 +1580,99 @@ fn lerp_u8(low: u8, high: u8, pct: u8) -> u8 {
 /// Computes `(accent_state, accent_flags, gradient_abgr)` for Win32 `WCA_ACCENT_POLICY`
 /// on Windows 10 and Windows 11 fallback mode. All tint colors remain strictly monochrome
 /// (`R == G == B`), and `ACCENT_ENABLE_ACRYLICBLURBEHIND` always keeps alpha >= 1.
+#[cfg(test)]
 pub(crate) fn win32_accent_policy(
     style: &str,
     opacity: u8,
     light_theme: bool,
     build: u32,
 ) -> (u32, u32, u32) {
+    win32_accent_policy_with_transparency(style, opacity, light_theme, build, true)
+}
+
+/// Variant of `win32_accent_policy` that accounts for Windows 10's global
+/// `EnableTransparency` toggle and avoids `0x0000_0000` gradient resets on Windows 10.
+pub(crate) fn win32_accent_policy_with_transparency(
+    style: &str,
+    opacity: u8,
+    light_theme: bool,
+    build: u32,
+    transparency_enabled: bool,
+) -> (u32, u32, u32) {
     let acrylic_supported = build >= 17134;
+    let is_win10 = build < 22000;
+    let translucent_fallback = is_win10 && !transparency_enabled;
     let pct = opacity.min(100);
+    let glass_policy = |rgb: u32, alpha: u8| -> (u32, u32, u32) {
+        if translucent_fallback {
+            (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, pack_abgr(rgb, alpha.max(1)))
+        } else if acrylic_supported {
+            (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha.max(1)))
+        } else {
+            (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+        }
+    };
     match style {
         "normal" => (ACCENT_DISABLED, 0, 0),
         "opaque" => {
             let rgb = if light_theme { 0x00F3_F3F3 } else { 0x001C_1C1C };
             (ACCENT_ENABLE_GRADIENT, 2, pack_abgr(rgb, 0xFF))
         }
-        "clear" | "tinted" => (
-            ACCENT_ENABLE_TRANSPARENTGRADIENT,
-            2,
-            accent_abgr(0x0000_0000, pct, "clear"),
-        ),
-        "blur" => (ACCENT_ENABLE_BLURBEHIND, 0, 0),
-        "shelf" => {
-            if acrylic_supported {
+        "clear" | "tinted" => {
+            let mut abgr = accent_abgr(0x0000_0000, pct, "clear");
+            // Windows 10 udwm.dll can ignore alpha=0 and fall back to the opaque accent color.
+            if is_win10 && abgr == 0 {
+                abgr = 0x0100_0000;
+            }
+            (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, abgr)
+        }
+        "blur" => {
+            if translucent_fallback {
                 let rgb = if light_theme { 0x00E8_E8E8 } else { 0x0014_1414 };
-                let alpha = lerp_u8(0x44, 0xE6, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+                let alpha = lerp_u8(0x50, 0xD8, pct).max(1);
+                (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, pack_abgr(rgb, alpha))
             } else {
                 (ACCENT_ENABLE_BLURBEHIND, 0, 0)
             }
+        }
+        "shelf" => {
+            let rgb = if light_theme { 0x00E8_E8E8 } else { 0x0014_1414 };
+            glass_policy(rgb, lerp_u8(0x44, 0xE6, pct))
         }
         "rail" | "prism" | "tiles" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00E4_E4E4 } else { 0x000A_0A0A };
-                let alpha = lerp_u8(0x28, 0xD0, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00E4_E4E4 } else { 0x000A_0A0A };
+            glass_policy(rgb, lerp_u8(0x28, 0xD0, pct))
         }
         "frame" | "nothing" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00EC_ECEC } else { 0x000C_0C0C };
-                let alpha = lerp_u8(0x1E, 0xCC, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00EC_ECEC } else { 0x000C_0C0C };
+            glass_policy(rgb, lerp_u8(0x1E, 0xCC, pct))
         }
         "dock" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00F2_F2F2 } else { 0x002E_2E2E };
-                let alpha = lerp_u8(0x64, 0xEA, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00F2_F2F2 } else { 0x002E_2E2E };
+            glass_policy(rgb, lerp_u8(0x64, 0xEA, pct))
         }
         "notch" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00EC_ECEC } else { 0x0008_0808 };
-                let alpha = lerp_u8(0xCC, 0xF5, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00EC_ECEC } else { 0x0008_0808 };
+            glass_policy(rgb, lerp_u8(0xCC, 0xF5, pct))
         }
         "pill" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00DF_DFDF } else { 0x0010_1010 };
-                let alpha = lerp_u8(0x5C, 0xEB, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00DF_DFDF } else { 0x0010_1010 };
+            glass_policy(rgb, lerp_u8(0x5C, 0xEB, pct))
         }
         "islands" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00D4_D4D4 } else { 0x000C_0C0C };
-                let alpha = lerp_u8(0x72, 0xF2, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00D4_D4D4 } else { 0x000C_0C0C };
+            glass_policy(rgb, lerp_u8(0x72, 0xF2, pct))
         }
         "acrylic" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00E6_E6E6 } else { 0x0014_1414 };
-                let alpha = lerp_u8(0x40, 0xE6, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
+            let rgb = if light_theme { 0x00E6_E6E6 } else { 0x0014_1414 };
+            glass_policy(rgb, lerp_u8(0x40, 0xE6, pct))
         }
         // Safe fallback: never pass ACCENT_DISABLED for an active taskbar style.
-        _ => (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0),
+        _ => (
+            ACCENT_ENABLE_TRANSPARENTGRADIENT,
+            2,
+            if is_win10 { 0x0100_0000 } else { 0 },
+        ),
     }
 }
 
@@ -1795,6 +1824,10 @@ pub struct TaskbarController {
     checked_resident_restore: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    last_swca_ok: bool,
+    last_swca_err: u32,
+    swca_missing: bool,
+    last_transparency_enabled: bool,
 }
 
 impl Default for TaskbarController {
@@ -1818,6 +1851,10 @@ impl TaskbarController {
             checked_resident_restore: false,
             adaptive_tint_rgb: 0,
             wallpaper_is_light: false,
+            last_swca_ok: true,
+            last_swca_err: 0,
+            swca_missing: false,
+            last_transparency_enabled: true,
         }
     }
 
@@ -1974,9 +2011,15 @@ impl TaskbarController {
                 let desired_style =
                     win11_swca_style(fallback_win32, tap_attached, &primary_style);
                 let (accent_state, accent_flags, abgr) = if fallback_win32 {
-                    win32_accent_policy(desired_style, settings.opacity, light_theme, build)
+                    win32_accent_policy_with_transparency(
+                        desired_style,
+                        settings.opacity,
+                        light_theme,
+                        build,
+                        true,
+                    )
                 } else {
-                    win32_accent_policy(desired_style, 0, light_theme, build)
+                    win32_accent_policy_with_transparency(desired_style, 0, light_theme, build, true)
                 };
                 let (use_floating_rgn, rgn_mx, rgn_my, rgn_radius) = if fallback_win32 {
                     win32_floating_params(&primary_style, settings, build)
@@ -2006,7 +2049,12 @@ impl TaskbarController {
                             || p.abgr != desired.abgr
                     })
                 {
-                    Self::apply_policy(bar.hwnd, desired.accent_state, desired.accent_flags, desired.abgr);
+                    let _ = Self::apply_policy(
+                        bar.hwnd,
+                        desired.accent_state,
+                        desired.accent_flags,
+                        desired.abgr,
+                    );
                 }
                 if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
                     if use_floating_rgn {
@@ -2030,6 +2078,12 @@ impl TaskbarController {
         }
 
         let light_theme = read_system_uses_light_theme();
+        let transparency_enabled = read_system_transparency_enabled();
+        self.last_transparency_enabled = transparency_enabled;
+        let mut any_bar_updated = false;
+        let mut swca_all_ok = true;
+        let mut swca_err = 0u32;
+        let mut swca_missing = false;
         for (index, (bar, &is_fs)) in bars.iter().zip(&bar_fullscreen).enumerate() {
             let key = bar.hwnd.0 as isize;
             if is_fs {
@@ -2049,8 +2103,13 @@ impl TaskbarController {
             if index == 0 {
                 primary_style = style.to_string();
             }
-            let (accent_state, accent_flags, abgr) =
-                win32_accent_policy(style, settings.opacity, light_theme, build);
+            let (accent_state, accent_flags, abgr) = win32_accent_policy_with_transparency(
+                style,
+                settings.opacity,
+                light_theme,
+                build,
+                transparency_enabled,
+            );
             let dpi = dpi_for_window(bar.hwnd);
             let w = bar.rect.right - bar.rect.left;
             let h = bar.rect.bottom - bar.rect.top;
@@ -2069,12 +2128,43 @@ impl TaskbarController {
                 border_suppressed: false,
             };
             let prev = self.applied.get(&key);
+            let policy_changed = force
+                || exited_fullscreen
+                || prev.is_none_or(|p| {
+                    p.accent_state != desired.accent_state
+                        || p.accent_flags != desired.accent_flags
+                        || p.abgr != desired.abgr
+                });
             // Re-apply composition on Windows 10 so Explorer hover/flyout resets don't linger.
-            Self::apply_policy(bar.hwnd, desired.accent_state, desired.accent_flags, desired.abgr);
+            let (ok, err, missing) =
+                Self::apply_policy(bar.hwnd, desired.accent_state, desired.accent_flags, desired.abgr);
+            any_bar_updated = true;
+            if missing {
+                swca_missing = true;
+                swca_all_ok = false;
+            } else if !ok {
+                swca_all_ok = false;
+                swca_err = err;
+            }
+            if policy_changed {
+                unsafe {
+                    let _ = RedrawWindow(
+                        Some(bar.hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_FRAME,
+                    );
+                }
+            }
             if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
                 Self::apply_region_floating(bar, bar_floating, rgn_mx, rgn_my, rgn_radius, dpi);
             }
             self.applied.insert(key, desired);
+        }
+        if any_bar_updated {
+            self.last_swca_ok = swca_all_ok;
+            self.last_swca_err = swca_err;
+            self.swca_missing = swca_missing;
         }
 
         self.last_effective = primary_style;
@@ -2112,7 +2202,7 @@ impl TaskbarController {
     }
 
     fn reset_window(hwnd: HWND, build: u32) {
-        Self::apply_policy(hwnd, ACCENT_DISABLED, 0, 0);
+        let _ = Self::apply_policy(hwnd, ACCENT_DISABLED, 0, 0);
         unsafe {
             let _ = SetWindowRgn(hwnd, None, true);
         }
@@ -2138,9 +2228,9 @@ impl TaskbarController {
         }
     }
 
-    fn apply_policy(hwnd: HWND, accent_state: u32, accent_flags: u32, abgr: u32) {
+    fn apply_policy(hwnd: HWND, accent_state: u32, accent_flags: u32, abgr: u32) -> (bool, u32, bool) {
         let Some(swca) = swca_fn() else {
-            return;
+            return (false, 0, true);
         };
         let mut policy = AccentPolicy {
             accent_state,
@@ -2153,9 +2243,9 @@ impl TaskbarController {
             pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
             cb_data: std::mem::size_of::<AccentPolicy>(),
         };
-        unsafe {
-            let _ = swca(hwnd, &mut data);
-        }
+        let ok = unsafe { swca(hwnd, &mut data) != 0 };
+        let err = if ok { 0 } else { crate::error::last_error() };
+        (ok, err, false)
     }
 
     fn apply_dwm_border(hwnd: HWND, suppress: bool) {
@@ -2267,7 +2357,7 @@ impl TaskbarController {
     /// Returns a zero-allocation summary signature for the runtime polling loop.
     pub fn status_signature(&self) -> (bool, TapStatus, u32, u8) {
         let telem = self.tap.telemetry(self.tap_wanted);
-        let style_tag = match self.last_effective.as_str() {
+        let mut style_tag = match self.last_effective.as_str() {
             "clear" => 1,
             "islands" => 3,
             "shelf" => 4,
@@ -2277,6 +2367,18 @@ impl TaskbarController {
             "notch" => 10,
             _ => 0,
         };
+        if self.swca_missing {
+            style_tag |= 0x10;
+        }
+        if self.was_fullscreen {
+            style_tag |= 0x20;
+        }
+        if !self.last_swca_ok {
+            style_tag |= 0x40;
+        }
+        if !self.last_transparency_enabled {
+            style_tag |= 0x80;
+        }
         (self.active, telem.status, telem.bg_fill_count, style_tag)
     }
 
@@ -2303,7 +2405,24 @@ impl TaskbarController {
         let note = if !self.active {
             "Default Windows taskbar".to_string()
         } else if windows_build() < 22000 {
-            format!("Active · {style_label} (Windows 10)")
+            if self.monitor_count == 0 {
+                "Waiting for Windows taskbar...".to_string()
+            } else if self.was_fullscreen {
+                "Paused · Fullscreen app active (Windows 10)".to_string()
+            } else if self.swca_missing {
+                "Taskbar composition API unavailable (Windows 10)".to_string()
+            } else if !self.last_swca_ok {
+                format!(
+                    "Taskbar update blocked (Win32 err {}) · check elevated Explorer / conflicting styler",
+                    self.last_swca_err
+                )
+            } else if !self.last_transparency_enabled {
+                format!(
+                    "Active · {style_label} (Windows 10 · enable Transparency effects in Windows Settings for blur)"
+                )
+            } else {
+                format!("Active · {style_label} (Windows 10)")
+            }
         } else {
             match tap_status {
                 TapStatus::Attached => {
@@ -2342,7 +2461,11 @@ impl TaskbarController {
             .set("vtc_apply_ok", f64::from(telem.vtc_apply_ok))
             .set("diag_advise_hr", f64::from(telem.diag_advise_hr))
             .set("status_note", note)
-            .set("windows_build", f64::from(windows_build()));
+            .set("windows_build", f64::from(windows_build()))
+            .set("fullscreen_paused", self.was_fullscreen)
+            .set("transparency_enabled", self.last_transparency_enabled)
+            .set("swca_ok", self.last_swca_ok)
+            .set("swca_error", f64::from(self.last_swca_err));
         obj
     }
 }
@@ -2593,5 +2716,36 @@ mod tests {
         assert!(is_fullscreen_rect_and_style(mon, mon, work_normal, false, borderless));
         // Maximized window covering full monitor when taskbar is visible IS fullscreen.
         assert!(is_fullscreen_rect_and_style(mon, mon, work_normal, true, normal_chrome));
+    }
+
+    #[test]
+    fn win10_clear_alpha_and_transparency_off_fallback_stay_monochrome() {
+        let is_mono = |abgr: u32| {
+            let r = abgr & 0xFF;
+            let g = (abgr >> 8) & 0xFF;
+            let b = (abgr >> 16) & 0xFF;
+            r == g && g == b
+        };
+
+        // On Windows 10, Clear opacity 0 uses alpha=1 (0x0100_0000) so udwm.dll never resets to accent.
+        let (st10, fl10, c10) = win32_accent_policy_with_transparency("clear", 0, false, 19045, true);
+        assert_eq!((st10, fl10, c10), (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0x0100_0000));
+        assert!(is_mono(c10));
+
+        // On Windows 11, Clear opacity 0 stays 0x0000_0000.
+        let (st11, fl11, c11) = win32_accent_policy_with_transparency("clear", 0, false, 26100, true);
+        assert_eq!((st11, fl11, c11), (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2, 0));
+
+        // When Windows 10 Transparency effects are disabled, blur/acrylic styles fall back cleanly.
+        for light in [false, true] {
+            for style in ["dock", "tiles", "islands", "shelf", "notch", "blur"] {
+                let (st, fl, abgr) =
+                    win32_accent_policy_with_transparency(style, 0, light, 19045, false);
+                assert_eq!(st, ACCENT_ENABLE_TRANSPARENTGRADIENT, "style {style}");
+                assert_eq!(fl, 2, "style {style}");
+                assert!((abgr >> 24) >= 1, "zero alpha for {style}");
+                assert!(is_mono(abgr), "non-monochrome tint for {style}: 0x{abgr:08X}");
+            }
+        }
     }
 }

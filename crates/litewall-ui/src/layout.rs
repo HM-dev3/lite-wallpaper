@@ -87,6 +87,7 @@ pub const DESKTOP_TAB_TASKBAR: i32 = 0;
 pub const DESKTOP_TAB_START_MENU: i32 = 1;
 pub const DESKTOP_TAB_STATS: i32 = 2;
 pub const DESKTOP_TAB_TOP_BAR: i32 = 3;
+pub const DESKTOP_TAB_TOP_BAR_BEHAVIOR: i32 = 30;
 pub const DESKTOP_TAB_LOCK_SCREEN: i32 = 4;
 pub const DESKTOP_TAB_CURSORS: i32 = 5;
 pub const DESKTOP_TAB_WHEEL: i32 = 6;
@@ -112,6 +113,19 @@ pub const BTN_TOPBAR_PREVIEW_MODE: i32 = 771;
 pub const BTN_FOOTER_AUTO_OPT: i32 = 772;
 pub const BTN_GUIDE: i32 = 773;
 pub const YT_HELP_BUTTON: i32 = 774;
+pub const BTN_TOPBAR_SUBTAB_STYLE: i32 = 782;
+pub const BTN_TOPBAR_SUBTAB_BEHAVIOR: i32 = 783;
+pub const BTN_TOPBAR_TRIGGER_BASE: i32 = 784;
+pub const LBL_TOPBAR_DELAY: i32 = 788;
+pub const SLD_TOPBAR_DELAY: i32 = 789;
+pub const BTN_TOPBAR_HOTKEY: i32 = 790;
+pub const BTN_TOPBAR_HOTKEY_CLEAR: i32 = 791;
+pub const BTN_TOPBAR_POS_BASE: i32 = 792;
+pub const LBL_TOPBAR_POS_HINT: i32 = 798;
+pub const EDT_TOPBAR_HIDE_APPS: i32 = 799;
+pub const EDT_TOPBAR_MOVE_APPS: i32 = 800;
+pub const BTN_TOPBAR_MOVEPOS_BASE: i32 = 801;
+pub const LBL_TOPBAR_APPS_TIP: i32 = 807;
 pub const LIBRARY_ROW_HEIGHT: f32 = 66.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
@@ -483,7 +497,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             put(677, Pane::Center, c_w - 138.0, py + 52.0, 122.0, 30.0);
             put(675, Pane::Center, 16.0, py + 88.0, c_w - 32.0, 20.0);
             scene.center_height = (py + 114.0).min(content_h);
-        } else if inspector_tab == DESKTOP_TAB_TOP_BAR {
+        } else if inspector_tab == DESKTOP_TAB_TOP_BAR
+            || inspector_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR
+        {
             let py = preview_h + 18.0;
             let prev_w = 122.0;
             let rst_w = 72.0;
@@ -560,35 +576,45 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             put(688, Pane::Right, pad + riw - 96.0, 370.0, 96.0, 28.0);
             scene.right_height = 416.0;
         } else if inspector_tab == DESKTOP_TAB_TOP_BAR {
+            let sub_w = (riw - 6.0) / 2.0;
+            put(BTN_TOPBAR_SUBTAB_STYLE, Pane::Right, pad, 4.0, sub_w, 24.0);
+            put(
+                BTN_TOPBAR_SUBTAB_BEHAVIOR,
+                Pane::Right,
+                pad + sub_w + 6.0,
+                4.0,
+                sub_w,
+                24.0,
+            );
             let mode_w = (riw - 12.0) / 3.0;
             for (idx, id) in [644, 645, 780].into_iter().enumerate() {
-                put(id, Pane::Right, pad + idx as f32 * (mode_w + 6.0), 22.0, mode_w, 22.0);
+                put(id, Pane::Right, pad + idx as f32 * (mode_w + 6.0), 45.0, mode_w, 21.0);
             }
             for (idx, id) in [781, 646, 733].into_iter().enumerate() {
-                put(id, Pane::Right, pad + idx as f32 * (mode_w + 6.0), 47.0, mode_w, 22.0);
+                put(id, Pane::Right, pad + idx as f32 * (mode_w + 6.0), 69.0, mode_w, 21.0);
             }
             let surf_w = (riw - 24.0) / 5.0;
             for (idx, id) in [647, 648, 649, 650, 734].into_iter().enumerate() {
-                put(id, Pane::Right, pad + idx as f32 * (surf_w + 6.0), 82.0, surf_w, 22.0);
+                put(id, Pane::Right, pad + idx as f32 * (surf_w + 6.0), 107.0, surf_w, 21.0);
             }
             let quad_w = (rhalf - 12.0) / 4.0;
             for idx in 0..4 {
-                put(735 + idx, Pane::Right, pad + idx as f32 * (quad_w + 4.0), 120.0, quad_w, 22.0);
+                put(735 + idx, Pane::Right, pad + idx as f32 * (quad_w + 4.0), 145.0, quad_w, 21.0);
                 put(
                     739 + idx,
                     Pane::Right,
                     pad + rhalf + 14.0 + idx as f32 * (quad_w + 4.0),
-                    120.0,
+                    145.0,
                     quad_w,
-                    22.0,
+                    21.0,
                 );
             }
             let sw_w = (riw - 42.0) / 8.0;
             for idx in 0..8 {
-                put(743 + idx, Pane::Right, pad + idx as f32 * (sw_w + 6.0), 160.0, sw_w, 22.0);
+                put(743 + idx, Pane::Right, pad + idx as f32 * (sw_w + 6.0), 183.0, sw_w, 20.0);
             }
-            put(651, Pane::Right, pad, 188.0, riw, 14.0);
-            put(652, Pane::Right, pad, 203.0, riw, 20.0);
+            put(651, Pane::Right, pad, 208.0, riw, 13.0);
+            put(652, Pane::Right, pad, 221.0, riw, 18.0);
             let rows: [(i32, i32); 6] = [
                 (653, 654),
                 (655, 656),
@@ -598,13 +624,88 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 (661, 664),
             ];
             for (r, (left_id, right_id)) in rows.into_iter().enumerate() {
-                let y = 250.0 + r as f32 * 26.0;
-                put(left_id, Pane::Right, pad, y, rhalf, 24.0);
-                put(right_id, Pane::Right, pad + rhalf + 14.0, y, rhalf, 24.0);
+                let y = 260.0 + r as f32 * 24.0;
+                put(left_id, Pane::Right, pad, y, rhalf, 22.0);
+                put(right_id, Pane::Right, pad + rhalf + 14.0, y, rhalf, 22.0);
             }
-            put(662, Pane::Right, pad, 416.0, riw, 14.0);
-            put(663, Pane::Right, pad, 432.0, riw, 20.0);
-            scene.right_height = 474.0;
+            put(662, Pane::Right, pad, 408.0, riw, 13.0);
+            put(663, Pane::Right, pad, 421.0, riw, 18.0);
+            scene.right_height = 450.0;
+        } else if inspector_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR {
+            let sub_w = (riw - 6.0) / 2.0;
+            put(BTN_TOPBAR_SUBTAB_STYLE, Pane::Right, pad, 4.0, sub_w, 24.0);
+            put(
+                BTN_TOPBAR_SUBTAB_BEHAVIOR,
+                Pane::Right,
+                pad + sub_w + 6.0,
+                4.0,
+                sub_w,
+                24.0,
+            );
+            let trig_w = (riw - 18.0) / 4.0;
+            for idx in 0..4 {
+                put(
+                    BTN_TOPBAR_TRIGGER_BASE + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (trig_w + 6.0),
+                    48.0,
+                    trig_w,
+                    24.0,
+                );
+            }
+            put(LBL_TOPBAR_DELAY, Pane::Right, pad, 78.0, riw, 13.0);
+            put(SLD_TOPBAR_DELAY, Pane::Right, pad, 92.0, riw, 20.0);
+            put(BTN_TOPBAR_HOTKEY, Pane::Right, pad, 132.0, riw - 86.0, 26.0);
+            put(
+                BTN_TOPBAR_HOTKEY_CLEAR,
+                Pane::Right,
+                pad + riw - 78.0,
+                132.0,
+                78.0,
+                26.0,
+            );
+            let pos_w = (riw - 12.0) / 3.0;
+            for idx in 0..3 {
+                put(
+                    BTN_TOPBAR_POS_BASE + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (pos_w + 6.0),
+                    186.0,
+                    pos_w,
+                    24.0,
+                );
+                put(
+                    BTN_TOPBAR_POS_BASE + 3 + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (pos_w + 6.0),
+                    214.0,
+                    pos_w,
+                    24.0,
+                );
+            }
+            put(LBL_TOPBAR_POS_HINT, Pane::Right, pad, 242.0, riw, 16.0);
+            put(EDT_TOPBAR_HIDE_APPS, Pane::Right, pad, 284.0, riw, 26.0);
+            put(EDT_TOPBAR_MOVE_APPS, Pane::Right, pad, 332.0, riw, 26.0);
+            for idx in 0..3 {
+                put(
+                    BTN_TOPBAR_MOVEPOS_BASE + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (pos_w + 6.0),
+                    378.0,
+                    pos_w,
+                    22.0,
+                );
+                put(
+                    BTN_TOPBAR_MOVEPOS_BASE + 3 + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (pos_w + 6.0),
+                    404.0,
+                    pos_w,
+                    22.0,
+                );
+            }
+            put(LBL_TOPBAR_APPS_TIP, Pane::Right, pad, 432.0, riw, 16.0);
+            scene.right_height = 458.0;
         } else if inspector_tab == DESKTOP_TAB_START_MENU {
             let sm_style_w = (riw - 16.0) / 3.0;
             for index in 0..3 {
@@ -899,7 +1000,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
 mod tests {
     use super::{
         layout, Pane, DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU,
-        DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_WHEEL,
+        DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR,
+        DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL,
         INSPECTOR_TAB_ADJUST, INSPECTOR_TAB_PLAYBACK, PAGE_DESKTOP, PAGE_PREFERENCES,
         PAGE_WALLPAPER, PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL,
     };
@@ -915,6 +1017,7 @@ mod tests {
                         DESKTOP_TAB_TASKBAR,
                         DESKTOP_TAB_START_MENU,
                         DESKTOP_TAB_TOP_BAR,
+                        DESKTOP_TAB_TOP_BAR_BEHAVIOR,
                         DESKTOP_TAB_CURSORS,
                         DESKTOP_TAB_LOCK_SCREEN,
                         DESKTOP_TAB_STATS,
@@ -1007,6 +1110,7 @@ mod tests {
                         DESKTOP_TAB_TASKBAR,
                         DESKTOP_TAB_START_MENU,
                         DESKTOP_TAB_TOP_BAR,
+                        DESKTOP_TAB_TOP_BAR_BEHAVIOR,
                         DESKTOP_TAB_CURSORS,
                         DESKTOP_TAB_LOCK_SCREEN,
                         DESKTOP_TAB_STATS,

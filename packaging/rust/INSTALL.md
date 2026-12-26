@@ -1,14 +1,14 @@
-# Install Lite Wallpaper 4.0.1
+# Install Lite Wallpaper 4.0.2
 
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 digests against SHA256SUMS.txt or package.json before installing.
 
 ## Install and use
 
-1. Run `LiteWallpaper-4.0.1-Setup.exe` for the guided per-user installer, OR
-   extract the whole ZIP and run `Install.cmd` (or launch `LiteWallpaper.exe`
-   directly for portable use; keep `LiteWallpaper.Runtime.exe` beside it).
-   No bundled DLLs or administrator rights are required.
+1. Run `LiteWallpaper-4.0.2-Setup.exe` for the guided per-user installer, OR
+   extract the pure native, script-free ZIP and launch `LiteWallpaper.exe`
+   directly for portable use (keep `LiteWallpaper.Runtime.exe` beside it).
+   No `.cmd`/`.ps1` scripts, bundled DLLs, or administrator rights are required.
    Run from Windows File Explorer. Launches from inside another MSIX app are
    rejected so writes are never redirected away from normal Windows login.
 2. Add a local supported video, GIF, or image, select output and framing, then
@@ -24,14 +24,15 @@ with normal privileges and zero UI launch.
 
 ## Upgrade and uninstall
 
-Close the UI window, then run the new Setup executable or `Install.cmd`.
-Previous active wallpaper state, library, playlists, settings, and startup
-choice are preserved automatically while executables and Explorer/Task Manager
-icon caches refresh cleanly. Run `Uninstall.cmd` or Windows Settings > Apps to
-remove binaries, shortcuts, and the startup task while keeping `%LOCALAPPDATA%\LiteWallpaper`.
+Close the UI window, then run the new Setup executable (or extract the new
+portable ZIP over the old folder). Previous active wallpaper state, library,
+playlists, settings, and startup choice are preserved automatically while
+executables and Explorer/Task Manager icon caches refresh cleanly. Use Windows
+Settings > Apps or run `LiteWallpaper.exe --uninstall` to remove binaries,
+shortcuts, and the startup task while keeping `%LOCALAPPDATA%\LiteWallpaper`.
 
 ## Package integrity
 
-`Install.cmd` verifies every file listed in `package.json` against its recorded
-SHA-256 digest before installation. Verify the installer payload standalone with
-`LiteWallpaper-4.0.1-Setup.exe --verify-payload`.
+Every file listed in `package.json` includes a recorded SHA-256 digest (zero
+bundled scripts). Verify the installer payload standalone with
+`LiteWallpaper-4.0.2-Setup.exe --verify-payload`.

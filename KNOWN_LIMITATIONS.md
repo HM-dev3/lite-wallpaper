@@ -1,4 +1,4 @@
-# Known Limitations — Lite Wallpaper 4.0.0
+# Known Limitations — Lite Wallpaper 4.0.2
 
 ## Verification scope
 

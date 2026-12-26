@@ -577,6 +577,14 @@ pub fn make_web_preview(url_or_path: &str, image: &Path) -> Result<Json> {
 }
 
 pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
+    make_preview_scaled(video, image, 1280, 720)
+}
+
+pub fn make_lock_poster(source: &Path, image: &Path) -> Result<Json> {
+    make_preview_scaled(source, image, 3840, 2160)
+}
+
+fn make_preview_scaled(video: &Path, image: &Path, max_w: u32, max_h: u32) -> Result<Json> {
     if media_kind_for_path(video) == "web" {
         return make_web_preview(&video.to_string_lossy(), image);
     }
@@ -593,8 +601,8 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
             gif.still.width,
             gif.still.height,
             image,
-            1280,
-            720,
+            max_w,
+            max_h,
         )?;
         let facts_after = file_facts(video)?;
         if facts_after.size != facts.size || facts_after.modified != facts.modified {
@@ -634,14 +642,14 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
     if kind == "image" {
         let _com = ComInit::new()?;
         let facts = file_facts(video)?;
-        let preview = imaging::read_image_metadata_and_preview(video, 1280, 720)?;
+        let preview = imaging::read_image_metadata_and_preview(video, max_w, max_h)?;
         imaging::save_png_from_bgra(
             &preview.still.pixels,
             preview.still.width,
             preview.still.height,
             image,
-            1280,
-            720,
+            max_w,
+            max_h,
         )?;
         let facts_after = file_facts(video)?;
         if facts_after.size != facts.size || facts_after.modified != facts.modified {
@@ -810,7 +818,7 @@ pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
             }
         }
     }
-    imaging::save_png_from_bgra(&pixels, visible_width, visible_height, image, 1280, 720)?;
+    imaging::save_png_from_bgra(&pixels, visible_width, visible_height, image, max_w, max_h)?;
     let facts_after = file_facts(video)?;
     if facts_after.size != facts.size || facts_after.modified != facts.modified {
         return Err(Error::new("Video changed during preview; choose it again"));

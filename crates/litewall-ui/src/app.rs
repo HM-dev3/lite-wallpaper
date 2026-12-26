@@ -3,11 +3,15 @@ use crate::layout::{
     self, Pane, Rect, Scene, BTN_DESKTOP_TAB_WHEEL, BTN_FOOTER_AUTO_OPT, BTN_GUIDE,
     BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
-    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_PREVIEW_MODE,
-    DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS,
-    DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_PLAYBACK,
-    LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PAGE_PREFERENCES, PLAYLIST_ROW_HEIGHT, PREFS_TAB_ABOUT,
-    PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL, SNOW_BUTTON, SOCIAL_BUTTON_BASE, SUPPORT_BUTTON,
+    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_HOTKEY,
+    BTN_TOPBAR_HOTKEY_CLEAR, BTN_TOPBAR_MOVEPOS_BASE, BTN_TOPBAR_POS_BASE,
+    BTN_TOPBAR_PREVIEW_MODE, BTN_TOPBAR_SUBTAB_BEHAVIOR, BTN_TOPBAR_SUBTAB_STYLE,
+    BTN_TOPBAR_TRIGGER_BASE, DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU,
+    DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_TOP_BAR_BEHAVIOR,
+    DESKTOP_TAB_WHEEL, EDT_TOPBAR_HIDE_APPS, EDT_TOPBAR_MOVE_APPS, INSPECTOR_TAB_PLAYBACK,
+    LBL_TOPBAR_APPS_TIP, LBL_TOPBAR_DELAY, LBL_TOPBAR_POS_HINT, LIBRARY_ROW_HEIGHT, PAGE_DESKTOP,
+    PAGE_PREFERENCES, PLAYLIST_ROW_HEIGHT, PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION,
+    PREFS_TAB_GENERAL, SLD_TOPBAR_DELAY, SNOW_BUTTON, SOCIAL_BUTTON_BASE, SUPPORT_BUTTON,
     UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON, WGT_ACTIVE_ROW_HEIGHT,
     WGT_CATALOG_ROW_HEIGHT, YT_HELP_BUTTON,
 };
@@ -43,8 +47,8 @@ use litewall_core::lock_screen::{
 use litewall_core::cursor::{CursorSettings, CURSOR_COLOR_PRESETS, CURSOR_PACKS};
 use litewall_core::taskbar::{TaskbarSettings, UI_TASKBAR_STYLES};
 use litewall_core::top_bar::{
-    TopBarSettings, TOP_BAR_GLOW_THEMES, TOP_BAR_MASCOTS, TOP_BAR_MODES, TOP_BAR_SCALES,
-    TOP_BAR_SURFACES,
+    format_top_bar_apps, parse_top_bar_apps, TopBarSettings, TOP_BAR_GLOW_THEMES, TOP_BAR_MASCOTS,
+    TOP_BAR_MODES, TOP_BAR_POSITIONS, TOP_BAR_SCALES, TOP_BAR_SURFACES, TOP_BAR_TRIGGERS,
 };
 use litewall_core::web_wallpaper::parse_web_source;
 use litewall_core::taskbar_hud::{
@@ -746,6 +750,7 @@ struct App {
     radial_status_text: String,
     widgets_status_text: String,
     recording_radial_trigger: bool,
+    recording_top_bar_hotkey: bool,
     wgt_category_filter: i32,
     wgt_catalog_view: Vec<usize>,
     wgt_loaded_uid: String,
@@ -1165,6 +1170,7 @@ impl App {
             radial_status_text: "8 shortcuts · Ctrl+Alt+Space".into(),
             widgets_status_text: "Desktop Widgets off · Pick a widget below".into(),
             recording_radial_trigger: false,
+            recording_top_bar_hotkey: false,
             wgt_category_filter: -1,
             wgt_catalog_view: Vec::new(),
             wgt_loaded_uid: String::new(),
@@ -1653,7 +1659,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Sync static poster to Win+L", CHK_LS_SYNC_OS),
         (Kind::Button, "Sync Now", BTN_LS_SYNC_NOW),
         (Kind::Label, "Win+L shows synced poster · Live Lock runs animated overlay + widgets", LBL_LS_STATUS),
-        (Kind::Button, "[ ] Live Lock Screen", CHK_LS_LIVE_STANDBY),
+        (Kind::Button, "[ ] Live Lock Screen (Ctrl+Alt+L)", CHK_LS_LIVE_STANDBY),
         (Kind::Button, "Test Live Lock", BTN_LS_PREVIEW_NOW),
         (Kind::Button, "[ ] Lock Win on wake", CHK_LS_LOCK_ON_WAKE),
         (Kind::Button, "[x] All monitors", CHK_LS_ALL_MONITORS),
@@ -1713,6 +1719,32 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Battery", CHK_TOPBAR_BATTERY),
         (Kind::Button, "[x] Notifications", CHK_TOPBAR_NOTIFS),
         (Kind::Button, "[x] Quick actions", CHK_TOPBAR_QUICK),
+        (Kind::Button, "Style & Modules", BTN_TOPBAR_SUBTAB_STYLE),
+        (Kind::Button, "Trigger & Placement", BTN_TOPBAR_SUBTAB_BEHAVIOR),
+        (Kind::Button, "Hover", BTN_TOPBAR_TRIGGER_BASE),
+        (Kind::Button, "Ctrl+Hover", BTN_TOPBAR_TRIGGER_BASE + 1),
+        (Kind::Button, "Alt+Hover", BTN_TOPBAR_TRIGGER_BASE + 2),
+        (Kind::Button, "Click Only", BTN_TOPBAR_TRIGGER_BASE + 3),
+        (Kind::Label, "Hover delay · 180 ms", LBL_TOPBAR_DELAY),
+        (Kind::Slider, "", SLD_TOPBAR_DELAY),
+        (Kind::Button, "None · Click to set hotkey", BTN_TOPBAR_HOTKEY),
+        (Kind::Button, "Clear", BTN_TOPBAR_HOTKEY_CLEAR),
+        (Kind::Button, "Top L", BTN_TOPBAR_POS_BASE),
+        (Kind::Button, "Top C", BTN_TOPBAR_POS_BASE + 1),
+        (Kind::Button, "Top R", BTN_TOPBAR_POS_BASE + 2),
+        (Kind::Button, "Bot L", BTN_TOPBAR_POS_BASE + 3),
+        (Kind::Button, "Bot C", BTN_TOPBAR_POS_BASE + 4),
+        (Kind::Button, "Bot R", BTN_TOPBAR_POS_BASE + 5),
+        (Kind::Label, "Tip: Hold Alt and drag the pill to place anywhere", LBL_TOPBAR_POS_HINT),
+        (Kind::Edit, "", EDT_TOPBAR_HIDE_APPS),
+        (Kind::Edit, "", EDT_TOPBAR_MOVE_APPS),
+        (Kind::Button, "Top L", BTN_TOPBAR_MOVEPOS_BASE),
+        (Kind::Button, "Top C", BTN_TOPBAR_MOVEPOS_BASE + 1),
+        (Kind::Button, "Top R", BTN_TOPBAR_MOVEPOS_BASE + 2),
+        (Kind::Button, "Bot L", BTN_TOPBAR_MOVEPOS_BASE + 3),
+        (Kind::Button, "Bot C", BTN_TOPBAR_MOVEPOS_BASE + 4),
+        (Kind::Button, "Bot R", BTN_TOPBAR_MOVEPOS_BASE + 5),
+        (Kind::Label, "Examples: chrome, brave, code (press Enter to save)", LBL_TOPBAR_APPS_TIP),
         (Kind::Button, "[ ] All monitors", CHK_TOPBAR_ALL_MONS),
         (Kind::Button, "[x] Hide in fullscreen", CHK_TOPBAR_HIDE_FS),
         (Kind::Label, "Bar height · 32 px", LBL_TOPBAR_HEIGHT),
@@ -2111,6 +2143,19 @@ impl App {
         if let Some(widget) = self.control_mut(EDT_WGT_PARAM) {
             widget.limit = 320;
             widget.hint = "Widget option…".into();
+        }
+        if let Some(widget) = self.control_mut(SLD_TOPBAR_DELAY) {
+            widget.low = 0;
+            widget.high = 1000;
+            widget.value = 180;
+        }
+        if let Some(widget) = self.control_mut(EDT_TOPBAR_HIDE_APPS) {
+            widget.limit = 320;
+            widget.hint = "e.g. chrome, brave".into();
+        }
+        if let Some(widget) = self.control_mut(EDT_TOPBAR_MOVE_APPS) {
+            widget.limit = 320;
+            widget.hint = "e.g. chrome, brave, code".into();
         }
         for (id, name) in [
             (OUTPUT_COMBO, "Display"),
@@ -3629,6 +3674,8 @@ impl App {
                     | "taskbar-restore"
                     | "top-bar-config"
                     | "top-bar-restore"
+                    | "top-bar-capture-on"
+                    | "top-bar-capture-off"
                     | "cursor-config"
                     | "cursor-restore"
                     | "lock-screen-config"
@@ -3671,6 +3718,8 @@ impl App {
                     | "taskbar-restore"
                     | "top-bar-config"
                     | "top-bar-restore"
+                    | "top-bar-capture-on"
+                    | "top-bar-capture-off"
                     | "cursor-config"
                     | "cursor-restore"
                     | "lock-screen-config"
@@ -3879,6 +3928,8 @@ impl App {
             BTN_LS_SOURCE_CURRENT,
             BTN_LS_CHOOSE_WALLPAPER,
             BTN_TOPBAR_PREVIEW_MODE,
+            BTN_TOPBAR_SUBTAB_STYLE,
+            BTN_TOPBAR_SUBTAB_BEHAVIOR,
             BTN_ADD_WEB_URL,
             CHK_TOPBAR_ENABLED,
             BTN_TOPBAR_RESTORE,
@@ -3930,6 +3981,27 @@ impl App {
                 CHK_TOPBAR_MINIMAL,
                 CHK_TOPBAR_ALL_MONS,
                 CHK_TOPBAR_HIDE_FS,
+                BTN_TOPBAR_TRIGGER_BASE,
+                BTN_TOPBAR_TRIGGER_BASE + 1,
+                BTN_TOPBAR_TRIGGER_BASE + 2,
+                BTN_TOPBAR_TRIGGER_BASE + 3,
+                SLD_TOPBAR_DELAY,
+                BTN_TOPBAR_HOTKEY,
+                BTN_TOPBAR_HOTKEY_CLEAR,
+                BTN_TOPBAR_POS_BASE,
+                BTN_TOPBAR_POS_BASE + 1,
+                BTN_TOPBAR_POS_BASE + 2,
+                BTN_TOPBAR_POS_BASE + 3,
+                BTN_TOPBAR_POS_BASE + 4,
+                BTN_TOPBAR_POS_BASE + 5,
+                EDT_TOPBAR_HIDE_APPS,
+                EDT_TOPBAR_MOVE_APPS,
+                BTN_TOPBAR_MOVEPOS_BASE,
+                BTN_TOPBAR_MOVEPOS_BASE + 1,
+                BTN_TOPBAR_MOVEPOS_BASE + 2,
+                BTN_TOPBAR_MOVEPOS_BASE + 3,
+                BTN_TOPBAR_MOVEPOS_BASE + 4,
+                BTN_TOPBAR_MOVEPOS_BASE + 5,
             ])
         {
             if let Some(widget) = self.control_mut(id) {
@@ -4676,6 +4748,48 @@ impl App {
             widget.value = i32::from(bar.height_px);
         }
         self.set(LBL_TOPBAR_HEIGHT, &format!("Bar height · {} px", bar.height_px));
+        if let Some(widget) = self.control_mut(SLD_TOPBAR_DELAY) {
+            widget.value = i32::from(bar.hover_delay_ms.min(1000));
+        }
+        self.set(
+            LBL_TOPBAR_DELAY,
+            &if bar.trigger_mode == "click" {
+                "Hover delay · disabled in Click Only mode".into()
+            } else if bar.hover_delay_ms == 0 {
+                "Hover delay · 0 ms (instant)".into()
+            } else {
+                format!("Hover delay · {} ms", bar.hover_delay_ms)
+            },
+        );
+        let rec_tb_hk = self.recording_top_bar_hotkey;
+        if let Some(widget) = self.control_mut(BTN_TOPBAR_HOTKEY) {
+            widget.text = if rec_tb_hk {
+                "Press shortcut keys… (Esc cancels)".into()
+            } else if bar.hotkey.trim().is_empty() {
+                "None · Click to set hotkey".into()
+            } else {
+                bar.hotkey.clone()
+            };
+        }
+        let pos_hint = if bar.position == "custom" {
+            format!(
+                "Custom ({}%, {}%) · Hold Alt+drag pill to adjust",
+                bar.custom_x_pct, bar.custom_y_pct
+            )
+        } else {
+            "Tip: Hold Alt and drag the pill to place anywhere".into()
+        };
+        self.set(LBL_TOPBAR_POS_HINT, &pos_hint);
+        if self.focused != EDT_TOPBAR_HIDE_APPS {
+            if let Some(widget) = self.control_mut(EDT_TOPBAR_HIDE_APPS) {
+                widget.text = format_top_bar_apps(&bar.hide_apps);
+            }
+        }
+        if self.focused != EDT_TOPBAR_MOVE_APPS {
+            if let Some(widget) = self.control_mut(EDT_TOPBAR_MOVE_APPS) {
+                widget.text = format_top_bar_apps(&bar.reposition_apps);
+            }
+        }
         let top_bar_status = self.top_bar_status_text.clone();
         self.set(LBL_TOPBAR_STATUS, &top_bar_status);
 
@@ -4699,7 +4813,7 @@ impl App {
         let ls = self.lock_screen.clone();
         for (id, checked, label) in [
             (CHK_LS_SYNC_OS, ls.sync_os_lock_wallpaper, "Sync static poster to Win+L"),
-            (CHK_LS_LIVE_STANDBY, ls.live_standby_enabled, "Live Lock Screen"),
+            (CHK_LS_LIVE_STANDBY, ls.live_standby_enabled, "Live Lock Screen (Ctrl+Alt+L)"),
             (CHK_LS_LOCK_ON_WAKE, ls.lock_windows_on_wake, "Lock Win on wake"),
             (CHK_LS_ALL_MONITORS, ls.all_monitors, "All monitors"),
             (CHK_LS_CLOCK, ls.show_clock, "Clock"),
@@ -5458,6 +5572,9 @@ impl App {
             .find(|&&(id, _, _)| id == self.top_bar.glow_theme)
             .map(|&(_, _, rgb)| rgb)
             .unwrap_or(0xFFFFFF);
+        view.top_bar_position = self.top_bar.position.clone();
+        view.top_bar_custom_x_pct = self.top_bar.custom_x_pct;
+        view.top_bar_custom_y_pct = self.top_bar.custom_y_pct;
         view.top_bar_preview_expanded = self.top_bar_preview_expanded;
         view.top_bar_show_media = self.top_bar.show_media;
         view.top_bar_show_brightness = self.top_bar.show_brightness;
@@ -6016,7 +6133,25 @@ impl App {
                         && self.radial.launch_mode == "hover-dwell")
                     || (widget.id == BTN_RADIAL_MODE_BASE + 2 && self.radial.launch_mode == "click")
                     || (widget.id == BTN_DESKTOP_TAB_TB && self.desktop_tab == DESKTOP_TAB_TASKBAR)
-                    || (widget.id == BTN_DESKTOP_TAB_TOP_BAR && self.desktop_tab == DESKTOP_TAB_TOP_BAR)
+                    || (widget.id == BTN_DESKTOP_TAB_TOP_BAR
+                        && (self.desktop_tab == DESKTOP_TAB_TOP_BAR
+                            || self.desktop_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR))
+                    || (widget.id == BTN_TOPBAR_SUBTAB_STYLE
+                        && self.desktop_tab == DESKTOP_TAB_TOP_BAR)
+                    || (widget.id == BTN_TOPBAR_SUBTAB_BEHAVIOR
+                        && self.desktop_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR)
+                    || (widget.id == BTN_TOPBAR_HOTKEY && self.recording_top_bar_hotkey)
+                    || TOP_BAR_TRIGGERS.iter().enumerate().any(|(i, &(tr, _))| {
+                        widget.id == BTN_TOPBAR_TRIGGER_BASE + i as i32
+                            && self.top_bar.trigger_mode == tr
+                    })
+                    || TOP_BAR_POSITIONS.iter().enumerate().any(|(i, &(pos, _))| {
+                        widget.id == BTN_TOPBAR_POS_BASE + i as i32 && self.top_bar.position == pos
+                    })
+                    || TOP_BAR_POSITIONS.iter().enumerate().any(|(i, &(pos, _))| {
+                        widget.id == BTN_TOPBAR_MOVEPOS_BASE + i as i32
+                            && self.top_bar.reposition_position == pos
+                    })
                     || (widget.id == BTN_DESKTOP_TAB_CURSORS && self.desktop_tab == DESKTOP_TAB_CURSORS)
                     || (widget.id == BTN_DESKTOP_TAB_LOCK_SCREEN && self.desktop_tab == DESKTOP_TAB_LOCK_SCREEN)
                     || (widget.id == BTN_DESKTOP_TAB_STATS && self.desktop_tab == DESKTOP_TAB_STATS)
@@ -6553,7 +6688,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             .and_then(|position| args.get(position + 1))
             .and_then(|value| value.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 5);
+            .clamp(0, DESKTOP_TAB_TOP_BAR_BEHAVIOR);
         let size = args
             .iter()
             .position(|value| value == "--size")
@@ -6770,6 +6905,12 @@ impl App {
                         self.stop_radial_recording(true);
                     }
                 }
+                if message == WM_LBUTTONDOWN
+                    && self.recording_top_bar_hotkey
+                    && self.hit(x, y) != BTN_TOPBAR_HOTKEY
+                {
+                    self.stop_top_bar_hotkey_recording(true);
+                }
                 self.pointer(message, x, y);
                 if message == WM_LBUTTONUP
                     && (self.tb_pending
@@ -6833,6 +6974,8 @@ impl App {
             WM_KEYDOWN => {
                 if self.recording_radial_trigger {
                     self.handle_radial_record_key(w.0 as u32);
+                } else if self.recording_top_bar_hotkey {
+                    self.handle_top_bar_record_key(w.0 as u32);
                 } else {
                     self.key(w.0 as u32);
                 }
@@ -6841,6 +6984,9 @@ impl App {
             WM_SYSKEYDOWN => {
                 if self.recording_radial_trigger {
                     self.handle_radial_record_key(w.0 as u32);
+                    LRESULT(0)
+                } else if self.recording_top_bar_hotkey {
+                    self.handle_top_bar_record_key(w.0 as u32);
                     LRESULT(0)
                 } else {
                     unsafe { DefWindowProcW(hwnd, message, w, l) }
@@ -6859,6 +7005,7 @@ impl App {
                         }
                     }
                 } else if !self.recording_radial_trigger
+                    && !self.recording_top_bar_hotkey
                     && !self.welcome_modal_open
                     && !self.setup_modal_open
                     && !self.update_modal_open
@@ -6875,6 +7022,9 @@ impl App {
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
+                if self.recording_top_bar_hotkey {
+                    self.stop_top_bar_hotkey_recording(true);
+                }
                 self.repaint();
                 LRESULT(0)
             }
@@ -6885,6 +7035,9 @@ impl App {
                     self.sync_update_badge();
                     if self.recording_radial_trigger {
                         self.stop_radial_recording(true);
+                    }
+                    if self.recording_top_bar_hotkey {
+                        self.stop_top_bar_hotkey_recording(true);
                     }
                 } else {
                     self.window_active = true;
@@ -7151,6 +7304,9 @@ impl App {
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
+                if self.recording_top_bar_hotkey {
+                    self.stop_top_bar_hotkey_recording(true);
+                }
                 self.closing = true;
                 self.cancel.store(true, Ordering::Relaxed);
                 self.clear_widget_previews();
@@ -7247,6 +7403,26 @@ impl App {
                 }
             }
             PAUSE_APPS_EDIT => self.commit_pause_apps(),
+            EDT_TOPBAR_HIDE_APPS => {
+                self.top_bar.hide_apps = parse_top_bar_apps(&widget.text);
+                let formatted = format_top_bar_apps(&self.top_bar.hide_apps);
+                if let Some(w) = self.control_mut(EDT_TOPBAR_HIDE_APPS) {
+                    w.text = formatted;
+                    w.select_all = false;
+                }
+                self.save_top_bar();
+                self.job("top-bar-config", false);
+            }
+            EDT_TOPBAR_MOVE_APPS => {
+                self.top_bar.reposition_apps = parse_top_bar_apps(&widget.text);
+                let formatted = format_top_bar_apps(&self.top_bar.reposition_apps);
+                if let Some(w) = self.control_mut(EDT_TOPBAR_MOVE_APPS) {
+                    w.text = formatted;
+                    w.select_all = false;
+                }
+                self.save_top_bar();
+                self.job("top-bar-config", false);
+            }
             EDT_WGT_PARAM => {
                 if let Some(idx) = self.selected_widget_index() {
                     self.wgt_inspect_catalog = false;
@@ -7471,12 +7647,15 @@ impl App {
             }
             return;
         }
-        if id == SLD_TOPBAR_OPACITY || id == SLD_TOPBAR_HEIGHT {
+        if id == SLD_TOPBAR_OPACITY || id == SLD_TOPBAR_HEIGHT || id == SLD_TOPBAR_DELAY {
             if let Some(widget) = self.control(SLD_TOPBAR_OPACITY) {
                 self.top_bar.opacity = widget.value.clamp(0, 100) as u8;
             }
             if let Some(widget) = self.control(SLD_TOPBAR_HEIGHT) {
                 self.top_bar.height_px = widget.value.clamp(28, 44) as u16;
+            }
+            if let Some(widget) = self.control(SLD_TOPBAR_DELAY) {
+                self.top_bar.hover_delay_ms = widget.value.clamp(0, 1000) as u16;
             }
             self.set_controls();
             self.top_bar_pending = true;
@@ -7842,6 +8021,9 @@ impl App {
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
+                if self.recording_top_bar_hotkey {
+                    self.stop_top_bar_hotkey_recording(true);
+                }
                 self.page = id - TAB_WALLPAPER;
                 self.place();
                 if self.page == layout::PAGE_PREFERENCES && !self.busy {
@@ -7904,7 +8086,6 @@ impl App {
                 self.save_lock_screen();
                 self.set_controls();
                 self.job("lock-screen-config", false);
-                self.job("lock-screen-sync-now", false);
                 self.repaint();
                 return;
             }
@@ -7920,6 +8101,9 @@ impl App {
                 || id == BTN_DESKTOP_TAB_SM
                 || id == BTN_DESKTOP_TAB_WHEEL
             {
+                if self.recording_top_bar_hotkey {
+                    self.stop_top_bar_hotkey_recording(true);
+                }
                 self.desktop_tab = if id == BTN_DESKTOP_TAB_SM {
                     DESKTOP_TAB_START_MENU
                 } else if id == BTN_DESKTOP_TAB_TOP_BAR {
@@ -8893,6 +9077,70 @@ impl App {
         }
     }
 
+    fn stop_top_bar_hotkey_recording(&mut self, notify_runtime: bool) {
+        if !self.recording_top_bar_hotkey {
+            return;
+        }
+        self.recording_top_bar_hotkey = false;
+        self.set_controls();
+        self.repaint();
+        if notify_runtime {
+            self.job("top-bar-capture-off", false);
+        }
+    }
+
+    fn handle_top_bar_record_key(&mut self, vk: u32) {
+        if vk == VK_ESCAPE.0 as u32 {
+            self.stop_top_bar_hotkey_recording(true);
+            return;
+        }
+        let is_modifier_only = [
+            VK_SHIFT.0,
+            VK_LSHIFT.0,
+            VK_RSHIFT.0,
+            VK_CONTROL.0,
+            VK_LCONTROL.0,
+            VK_RCONTROL.0,
+            VK_MENU.0,
+            VK_LMENU.0,
+            VK_RMENU.0,
+            VK_LWIN.0,
+            VK_RWIN.0,
+        ]
+        .iter()
+        .any(|&m| u32::from(m) == vk);
+        if is_modifier_only {
+            self.set(
+                LBL_TOPBAR_POS_HINT,
+                "Hold Ctrl/Alt/Shift/Win + press a key (Esc cancels)",
+            );
+            return;
+        }
+        let (ctrl, alt, shift, win) = self.current_modifiers();
+        if !(ctrl || alt || shift || win) {
+            self.set(
+                LBL_TOPBAR_POS_HINT,
+                "Add Ctrl, Alt, Shift, or Win to avoid hijacking typing",
+            );
+            self.repaint();
+            return;
+        }
+        if let Some(binding) = TriggerBinding::from_vk(ctrl, alt, shift, win, vk) {
+            if let Some(parsed) = parse_hotkey_binding(&binding.canonical()) {
+                self.recording_top_bar_hotkey = false;
+                self.top_bar.hotkey = parsed.canonical();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.repaint();
+                self.job("top-bar-config", false);
+                return;
+            }
+        }
+        self.set(LBL_TOPBAR_POS_HINT, "Unsupported key combination (Esc cancels)");
+        self.repaint();
+    }
+
     fn stop_radial_recording(&mut self, notify_runtime: bool) {
         if !self.recording_radial_trigger {
             return;
@@ -9243,6 +9491,12 @@ impl App {
                 CHK_LS_CLOCK_24H => self.lock_screen.clock_24h = !self.lock_screen.clock_24h,
                 CHK_LS_SCREENSAVER => {
                     self.lock_screen.screensaver_mode = !self.lock_screen.screensaver_mode;
+                    if self.lock_screen.screensaver_mode {
+                        self.lock_screen.live_standby_enabled = true;
+                        if self.lock_screen.idle_minutes == 0 {
+                            self.lock_screen.idle_minutes = 5;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -9265,6 +9519,8 @@ impl App {
             return true;
         }
         if id == BTN_LS_PREVIEW_NOW {
+            // Allow the background runtime process to raise Live Lock Screen above the taskbar.
+            allow_set_foreground_any();
             self.job("lock-screen-activate", false);
             return true;
         }
@@ -9326,6 +9582,78 @@ impl App {
             self.set_controls();
             self.enabled();
             self.job("cursor-config", false);
+            return true;
+        }
+        if id == BTN_TOPBAR_SUBTAB_STYLE || id == BTN_TOPBAR_SUBTAB_BEHAVIOR {
+            if self.recording_top_bar_hotkey {
+                self.stop_top_bar_hotkey_recording(true);
+            }
+            self.desktop_tab = if id == BTN_TOPBAR_SUBTAB_BEHAVIOR {
+                DESKTOP_TAB_TOP_BAR_BEHAVIOR
+            } else {
+                DESKTOP_TAB_TOP_BAR
+            };
+            self.place();
+            self.set_controls();
+            self.repaint();
+            return true;
+        }
+        if (BTN_TOPBAR_TRIGGER_BASE..BTN_TOPBAR_TRIGGER_BASE + TOP_BAR_TRIGGERS.len() as i32)
+            .contains(&id)
+        {
+            if let Some(&(tr, _)) = TOP_BAR_TRIGGERS.get((id - BTN_TOPBAR_TRIGGER_BASE) as usize) {
+                self.top_bar.trigger_mode = tr.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if id == BTN_TOPBAR_HOTKEY {
+            if self.recording_top_bar_hotkey {
+                self.stop_top_bar_hotkey_recording(true);
+            } else {
+                self.stop_radial_recording(true);
+                self.recording_top_bar_hotkey = true;
+                self.set_controls();
+                self.repaint();
+                self.job("top-bar-capture-on", false);
+            }
+            return true;
+        }
+        if id == BTN_TOPBAR_HOTKEY_CLEAR {
+            self.recording_top_bar_hotkey = false;
+            self.top_bar.hotkey.clear();
+            self.save_top_bar();
+            self.set_controls();
+            self.enabled();
+            self.job("top-bar-config", false);
+            return true;
+        }
+        if (BTN_TOPBAR_POS_BASE..BTN_TOPBAR_POS_BASE + TOP_BAR_POSITIONS.len() as i32)
+            .contains(&id)
+        {
+            if let Some(&(pos, _)) = TOP_BAR_POSITIONS.get((id - BTN_TOPBAR_POS_BASE) as usize) {
+                self.top_bar.position = pos.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if (BTN_TOPBAR_MOVEPOS_BASE..BTN_TOPBAR_MOVEPOS_BASE + TOP_BAR_POSITIONS.len() as i32)
+            .contains(&id)
+        {
+            if let Some(&(pos, _)) = TOP_BAR_POSITIONS.get((id - BTN_TOPBAR_MOVEPOS_BASE) as usize)
+            {
+                self.top_bar.reposition_position = pos.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
             return true;
         }
         if id == CHK_TOPBAR_ENABLED {
@@ -10644,14 +10972,42 @@ impl App {
             .unwrap_or("")
             .to_ascii_lowercase();
         let is_direct_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp");
+        let mut warn_note = String::new();
         let custom_poster = if is_direct_img {
             picked.clone()
         } else {
             let dir = paths::poster_directory().unwrap_or_else(|_| self.directory.join("posters"));
             let _ = std::fs::create_dir_all(&dir);
-            let out = dir.join("lock-custom.png");
-            match media_jobs::make_preview(src, &out) {
-                Ok(_) => out.to_string_lossy().to_string(),
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let out_name = format!("lock-custom-{stamp}.png");
+            let out = dir.join(&out_name);
+            match media_jobs::make_lock_poster(src, &out) {
+                Ok(info) => {
+                    let compat = text(&info, "compatibility", "Native");
+                    if compat != "Native" {
+                        let reason = text(&info, "compatibility_reason", "");
+                        warn_note = if reason.is_empty() {
+                            format!("Warning: {compat}")
+                        } else {
+                            reason
+                        };
+                    }
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if name.starts_with("lock-custom")
+                                && name.ends_with(".png")
+                                && name != out_name
+                            {
+                                let _ = std::fs::remove_file(entry.path());
+                            }
+                        }
+                    }
+                    out.to_string_lossy().to_string()
+                }
                 Err(err) => {
                     self.lock_screen_status_text = format!("Could not read Lock wallpaper: {err}");
                     self.set_controls();
@@ -10666,15 +11022,18 @@ impl App {
         self.ls_custom_preview = imaging::read_still(Path::new(&custom_poster), 640, 360)
             .ok()
             .map(Arc::new);
-        self.lock_screen_status_text = format!(
-            "Lock wallpaper set to {} · Click Sync Now or Test Live Lock",
-            paths::file_name(&picked)
-        );
+        self.lock_screen_status_text = if !warn_note.is_empty() {
+            format!("{} · {}", paths::file_name(&picked), warn_note)
+        } else {
+            format!(
+                "Lock wallpaper set to {} · Syncing Win+L (Ctrl+Alt+L for Live Lock)",
+                paths::file_name(&picked)
+            )
+        };
         self.save_lock_screen();
         self.set_controls();
         self.enabled();
         self.job("lock-screen-config", false);
-        self.job("lock-screen-sync-now", false);
         self.repaint();
     }
 
@@ -11131,6 +11490,12 @@ impl App {
                 "top-bar-restore" => {
                     self.queued_top_bar_action = Some("top-bar-restore");
                 }
+                "top-bar-capture-on" => {
+                    self.queued_top_bar_action = Some("top-bar-capture-on");
+                }
+                "top-bar-capture-off" => {
+                    self.queued_top_bar_action = Some("top-bar-capture-off");
+                }
                 "cursor-config" => {
                     self.queued_cursor_action = Some("cursor-config");
                 }
@@ -11281,6 +11646,8 @@ impl App {
                     | "taskbar-restore"
                     | "top-bar-config"
                     | "top-bar-restore"
+                    | "top-bar-capture-on"
+                    | "top-bar-capture-off"
                     | "cursor-config"
                     | "cursor-restore"
                     | "lock-screen-config"
@@ -12004,8 +12371,11 @@ impl App {
             };
         }
         if let Some(ls_st) = status.get("lock_screen") {
+            let vid_err = text(ls_st, "last_video_error", "");
             let note = text(ls_st, "status_note", "");
-            if !note.is_empty() {
+            if !vid_err.is_empty() {
+                self.lock_screen_status_text = format!("Live video fallback: {vid_err}");
+            } else if !note.is_empty() {
                 self.lock_screen_status_text = note;
             }
         }
@@ -12180,6 +12550,26 @@ impl App {
     }
 }
 
+fn allow_set_foreground_any() {
+    type AllowFn = unsafe extern "system" fn(u32) -> i32;
+    let user32 = to_wide("user32.dll");
+    if let Ok(module) =
+        unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR(user32.as_ptr())) }
+    {
+        if let Some(proc) = unsafe {
+            windows::Win32::System::LibraryLoader::GetProcAddress(
+                module,
+                windows::core::PCSTR(c"AllowSetForegroundWindow".as_ptr().cast()),
+            )
+        } {
+            let f: AllowFn = unsafe { std::mem::transmute::<usize, AllowFn>(proc as usize) };
+            unsafe {
+                let _ = f(0xFFFF_FFFF);
+            }
+        }
+    }
+}
+
 fn is_desktop_tool_action(action: &str) -> bool {
     matches!(
         action,
@@ -12187,6 +12577,8 @@ fn is_desktop_tool_action(action: &str) -> bool {
             | "taskbar-restore"
             | "top-bar-config"
             | "top-bar-restore"
+            | "top-bar-capture-on"
+            | "top-bar-capture-off"
             | "cursor-config"
             | "cursor-restore"
             | "lock-screen-config"
@@ -12938,6 +13330,18 @@ fn run_job(
                     result.reply = status_value(identity);
                 }
             }
+            "top-bar-capture-on" | "top-bar-capture-off" => {
+                let mut payload = Json::object();
+                payload.set("capturing", action == "top-bar-capture-on");
+                let mut command = Command::default();
+                command.verb = "top-bar-capture".into();
+                command.payload = payload;
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
             "cursor-config" => {
                 fileio::write_json(&directory.join("cursor.json"), &context.cursor.json())?;
                 let mut command = Command::default();
@@ -12990,6 +13394,25 @@ fn run_job(
                 command.payload = context.lock_screen.json();
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
+                } else if context.lock_screen.sync_os_lock_wallpaper
+                    || context.lock_screen.live_standby_enabled
+                {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = send_command(identity, &command)
+                        .unwrap_or_else(|_| status_value(identity));
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -12997,10 +13420,30 @@ fn run_job(
             "lock-screen-activate" | "lock-screen-sync-now" => {
                 let mut command = Command::default();
                 command.verb = action.into();
+                if action == "lock-screen-activate" {
+                    let mut payload = Json::object();
+                    payload.set("preview", true);
+                    command.payload = payload;
+                }
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
                 } else {
-                    result.reply = status_value(identity);
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = send_command(identity, &command)
+                        .unwrap_or_else(|_| status_value(identity));
                 }
             }
             "taskbar-hud-config" => {
@@ -13253,7 +13696,11 @@ impl App {
         self.page = page.clamp(0, 4);
         self.inspector_tab = tab.clamp(0, 1);
         if self.page == PAGE_DESKTOP {
-            self.desktop_tab = tab.clamp(0, 5);
+            self.desktop_tab = if tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR {
+                DESKTOP_TAB_TOP_BAR_BEHAVIOR
+            } else {
+                tab.clamp(0, 6)
+            };
         }
         if std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some() {
             self.available_update = updates::check_for_update(true);
@@ -13600,6 +14047,26 @@ mod wiring_tests {
             CHK_TOPBAR_QUICK,
             CHK_TOPBAR_ALL_MONS,
             CHK_TOPBAR_HIDE_FS,
+            BTN_TOPBAR_SUBTAB_STYLE,
+            BTN_TOPBAR_SUBTAB_BEHAVIOR,
+            BTN_TOPBAR_TRIGGER_BASE,
+            BTN_TOPBAR_TRIGGER_BASE + 1,
+            BTN_TOPBAR_TRIGGER_BASE + 2,
+            BTN_TOPBAR_TRIGGER_BASE + 3,
+            BTN_TOPBAR_HOTKEY,
+            BTN_TOPBAR_HOTKEY_CLEAR,
+            BTN_TOPBAR_POS_BASE,
+            BTN_TOPBAR_POS_BASE + 1,
+            BTN_TOPBAR_POS_BASE + 2,
+            BTN_TOPBAR_POS_BASE + 3,
+            BTN_TOPBAR_POS_BASE + 4,
+            BTN_TOPBAR_POS_BASE + 5,
+            BTN_TOPBAR_MOVEPOS_BASE,
+            BTN_TOPBAR_MOVEPOS_BASE + 1,
+            BTN_TOPBAR_MOVEPOS_BASE + 2,
+            BTN_TOPBAR_MOVEPOS_BASE + 3,
+            BTN_TOPBAR_MOVEPOS_BASE + 4,
+            BTN_TOPBAR_MOVEPOS_BASE + 5,
             CHK_HUD_ENABLED,
             BTN_HUD_RESET,
             CHK_HUD_CPU,
@@ -13734,6 +14201,8 @@ mod wiring_tests {
             PLAYLIST_NAME,
             PLAYLIST_INTERVAL,
             PAUSE_APPS_EDIT,
+            EDT_TOPBAR_HIDE_APPS,
+            EDT_TOPBAR_MOVE_APPS,
             EDT_WGT_PARAM,
         ]
         .into_iter()
@@ -13752,6 +14221,7 @@ mod wiring_tests {
             SLD_TB_RADIUS,
             SLD_TOPBAR_OPACITY,
             SLD_TOPBAR_HEIGHT,
+            SLD_TOPBAR_DELAY,
             SLD_CURSOR_SIZE,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
@@ -13781,6 +14251,7 @@ mod wiring_tests {
                 &[
                     layout::DESKTOP_TAB_TASKBAR,
                     layout::DESKTOP_TAB_TOP_BAR,
+                    layout::DESKTOP_TAB_TOP_BAR_BEHAVIOR,
                     layout::DESKTOP_TAB_CURSORS,
                     layout::DESKTOP_TAB_LOCK_SCREEN,
                     layout::DESKTOP_TAB_STATS,

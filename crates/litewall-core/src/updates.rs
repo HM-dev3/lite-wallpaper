@@ -1126,6 +1126,41 @@ mod tests {
     }
 
     #[test]
+    fn v402_release_notes_parse_cleanly_for_v401_and_older_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.0.2","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/999999","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.2","body":"## Dynamic Island Controls & Peek, Windows 10 Taskbar Fix, Script-Free ZIP & Lock Screen!\n\n### What's Fixed in 4.0.2\n- **Dynamic Island Controls (#39):** Hover delay, click/hotkey triggers, placement & per-app rules.\n- **Edge Mode Kitten Peek (#43):** Compact mascot pill briefly peeks on mouse leave before hiding.\n- **Windows 10 Taskbar Fix (#42):** Fixed overlay pause, Clear tint, Transparency fallback & status.\n- **Script-Free ZIP & Native Uninstall (#40):** Removed scripts flagging Defender; native uninstall.\n- **Sun & Moon Auto-Location (#41):** Replaced Kabul default with auto geolocation & custom cities.\n- **Lock Screen Live Wallpaper:** Improved live video standby playback, sync & instant wake.","assets":[{{"name":"LiteWallpaper-4.0.2-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.2/LiteWallpaper-4.0.2-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.2/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.0.2 manifest");
+        assert_eq!(info.version, "4.0.2");
+        assert_eq!(short_version(&info.version), "4.0.2");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.2"
+        );
+        for old in ["4.0.1", "4.0.0", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.1.0"] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert_eq!(
+            info.notes,
+            "Dynamic Island Controls & Peek, Windows 10 Taskbar Fix, Script-Free ZIP & Lock Screen!"
+        );
+        assert!(info.notes.chars().count() <= 117);
+        assert!(!info.notes.contains("..."));
+        assert!(!info.notes.contains('#') && !info.notes.contains('*') && !info.notes.contains('`'));
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.0.2-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),

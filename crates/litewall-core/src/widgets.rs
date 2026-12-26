@@ -666,8 +666,8 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         default_h: 156,
         default_surface: "clear",
         default_accent: 0xF5F5F7,
-        default_param: "34.5,69.2,Kabul",
-        param_label: "Lat,Lon,Label",
+        default_param: "",
+        param_label: "City or Lat,Lon,Label (blank = Auto)",
         summary: "Pure-math solar arc & lunar phase",
         interactive: false,
     },
@@ -1957,6 +1957,54 @@ pub fn bcd_clock_columns(hour: u8, minute: u8, second: u8) -> [u8; 6] {
     ]
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum SunMoonParam {
+    Auto,
+    Coords {
+        lat: f64,
+        lon: f64,
+        label: Option<String>,
+    },
+    City(String),
+}
+
+/// Parses the `sun_moon_arc` widget parameter.
+///
+/// Empty strings, `"auto"`, and the accidental legacy default `"34.5,69.2,Kabul"`
+/// resolve to `SunMoonParam::Auto` so existing users automatically switch to their
+/// own detected location without losing manual `"Kabul"` city lookups.
+pub fn parse_sun_moon_param(param: &str) -> SunMoonParam {
+    let trimmed = param.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return SunMoonParam::Auto;
+    }
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() == 3
+        && parts[0] == "34.5"
+        && parts[1] == "69.2"
+        && parts[2].eq_ignore_ascii_case("kabul")
+    {
+        return SunMoonParam::Auto;
+    }
+    if parts.len() >= 2 {
+        if let (Ok(lat), Ok(lon)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+            if lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+            {
+                let label = parts
+                    .get(2)
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                return SunMoonParam::Coords { lat, lon, label };
+            }
+        }
+    }
+    SunMoonParam::City(trimmed.to_string())
+}
+
 /// Returns `(sun_arc_progress_0_to_1, moon_illum_0_to_1, moon_phase_name)`.
 pub fn solar_lunar_snapshot(
     lat: f64,
@@ -2286,5 +2334,39 @@ mod tests {
             ("Stay focused".into(), "Seneca".into())
         );
         assert_eq!(parse_quote_entry("   ", 0), ("".into(), "CUSTOM".into()));
+    }
+
+    #[test]
+    fn parse_sun_moon_param_migrates_legacy_default_and_parses_all_forms() {
+        assert_eq!(parse_sun_moon_param(""), SunMoonParam::Auto);
+        assert_eq!(parse_sun_moon_param("   "), SunMoonParam::Auto);
+        assert_eq!(parse_sun_moon_param("auto"), SunMoonParam::Auto);
+        assert_eq!(parse_sun_moon_param("AUTO"), SunMoonParam::Auto);
+        assert_eq!(parse_sun_moon_param("34.5,69.2,Kabul"), SunMoonParam::Auto);
+        assert_eq!(parse_sun_moon_param("34.5, 69.2, kabul"), SunMoonParam::Auto);
+        assert_eq!(
+            parse_sun_moon_param("28.6,77.2,New Delhi"),
+            SunMoonParam::Coords {
+                lat: 28.6,
+                lon: 77.2,
+                label: Some("New Delhi".into()),
+            }
+        );
+        assert_eq!(
+            parse_sun_moon_param("51.5,-0.1"),
+            SunMoonParam::Coords {
+                lat: 51.5,
+                lon: -0.1,
+                label: None,
+            }
+        );
+        assert_eq!(
+            parse_sun_moon_param("Tokyo"),
+            SunMoonParam::City("Tokyo".into())
+        );
+        assert_eq!(
+            parse_sun_moon_param("Kabul"),
+            SunMoonParam::City("Kabul".into())
+        );
     }
 }

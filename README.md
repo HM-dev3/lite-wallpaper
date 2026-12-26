@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v4.0.1-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.0.1" />
+    <img src="https://img.shields.io/badge/Release-v4.0.2-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.0.2" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
@@ -25,7 +25,7 @@
 </p>
 
 <p>
-  <a href="#download-v401">Download</a> ·
+  <a href="#download-v402">Download</a> ·
   <a href="#real-live-footage-showcase-v400">Live Footage</a> ·
   <a href="#visual-showcase">Showcase</a> ·
   <a href="#core-engineering-capabilities">Capabilities</a> ·
@@ -110,27 +110,27 @@ Full details: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Download v4.0.1
+## Download v4.0.2
 
 Get the latest official release directly from [GitHub Releases](https://github.com/HM-dev3/lite-wallpaper/releases/latest) (see [CHANGELOG.md](CHANGELOG.md)):
 
 | Artifact | Purpose | Details |
 | --- | --- | --- |
-| **`LiteWallpaper-4.0.1-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
-| **`LiteWallpaper-4.0.1-windows-x64.zip`** | **Portable / Scripted Package** | Extract and run `LiteWallpaper.exe` directly or run `Install.cmd` for automated per-user install with `Uninstall.cmd` |
-| **`lite-wallpaper_4.0.1_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.0.1_amd64.deb` |
-| **`LiteWallpaper-4.0.1-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
+| **`LiteWallpaper-4.0.2-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
+| **`LiteWallpaper-4.0.2-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
+| **`lite-wallpaper_4.0.2_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.0.2_amd64.deb` |
+| **`LiteWallpaper-4.0.2-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
 | **`SHA256SUMS.txt`** | **Integrity Verification** | SHA-256 checksums for all release downloads |
 
 Verify downloaded binaries before installation:
 
 ```powershell
 # Check SHA-256 digests against SHA256SUMS.txt
-Get-FileHash .\LiteWallpaper-4.0.1-Setup.exe -Algorithm SHA256
-Get-FileHash .\LiteWallpaper-4.0.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.0.2-Setup.exe -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.0.2-windows-x64.zip -Algorithm SHA256
 
 # Verify the Setup Wizard's embedded payload & release commit offline
-.\LiteWallpaper-4.0.1-Setup.exe --verify-payload
+.\LiteWallpaper-4.0.2-Setup.exe --verify-payload
 ```
 
 > **Unsigned binary & Smart App Control notice:** Release executables do not carry a paid Authenticode signature yet. Compare SHA-256 checksums, build logs from GitHub Actions CI, and commit provenance from `HM-dev3/lite-wallpaper`. Note that Windows 11 Smart App Control in strict *On* mode may block unsigned binaries even when clean in VirusTotal/Defender. See [SECURITY.md](SECURITY.md).
@@ -347,14 +347,11 @@ flowchart LR
 
 ## Install, Upgrade & CLI Reference
 
-### Interactive Setup vs Scripted Install
+### Interactive Setup vs Portable Mode
 
-1. **Setup Wizard:** Double-click `LiteWallpaper-4.0.1-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
-2. **Silent / Automated PowerShell Install:**
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\LiteWallpaper" -DesktopShortcut -NoLaunch
-   ```
-3. **Uninstall:** Remove via **Settings > Apps > Lite Wallpaper** or run `Uninstall.cmd`. Your library, playlists, widgets, and settings in `%LOCALAPPDATA%\LiteWallpaper` stay intact.
+1. **Setup Wizard:** Double-click `LiteWallpaper-4.0.2-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
+2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.0.2-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
+3. **Uninstall:** Remove natively via **Settings > Apps > Lite Wallpaper** or run `LiteWallpaper.exe --uninstall`. Your library, playlists, widgets, and settings in `%LOCALAPPDATA%\LiteWallpaper` stay intact.
 
 ### Command-Line Interfaces
 
@@ -363,7 +360,7 @@ flowchart LR
 | `LiteWallpaper.exe` | `--capture <out.png> --page <0..4> --tab <0..2> --size <WxH>` | Render deterministic UI page screenshot to PNG |
 | `LiteWallpaper.exe` | `--preview <media> <poster.png> <meta.json>` | Inspect media streams & generate WIC/MF poster frame |
 | `LiteWallpaper.Runtime.exe` | `--start` / `--autostart` / `--status` / `--pause` / `--resume` / `--restore` | Direct headless runtime control and JSON status inspection |
-| `LiteWallpaper-4.0.1-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
+| `LiteWallpaper-4.0.2-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
 
 ---
 
@@ -389,9 +386,9 @@ cargo build --release --workspace
 
 # 4. Package portable ZIP, compile Setup Wizard, and verify bit-for-bit integrity
 $commit = (git rev-parse HEAD).Trim()
-./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.0.1 -Version '4.0.1'
-./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.0.1-windows-x64.zip -OutputExe dist\LiteWallpaper-4.0.1-Setup.exe
-./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.0.1-windows-x64.zip -SetupExe dist\LiteWallpaper-4.0.1-Setup.exe -ExpectCommit $commit -ExpectVersion '4.0.1'
+./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.0.2 -Version '4.0.2'
+./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.0.2-windows-x64.zip -OutputExe dist\LiteWallpaper-4.0.2-Setup.exe
+./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.0.2-windows-x64.zip -SetupExe dist\LiteWallpaper-4.0.2-Setup.exe -ExpectCommit $commit -ExpectVersion '4.0.2'
 ```
 
 ---

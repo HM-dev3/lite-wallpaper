@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.0.2" date="2026-12-26">
+      <description>
+        <p>Bug-fix and usability release adding Dynamic Island hover delay, trigger modes, global hotkey, free positioning, and per-app rules (#39), Edge mode compact mascot peek animation (#43), Windows 10 taskbar overlay-pause, Clear tint, Transparency fallback, and diagnostics fixes (#42), script-free Windows packaging with native uninstall (#40), Sun and Moon Arc auto-location (#41), and improved Lock Screen live wallpaper standby and sync.</p>
+      </description>
+    </release>
     <release version="4.0.1" date="2026-12-26">
       <description>
         <p>Focused bug-fix and performance release fixing Dynamic Island fullscreen detection and idle CPU spin, adding direct inline typing for Focus Sticky Note and Minimal Quote widgets, optimizing hidden HUD telemetry and unfocused Studio timers, improving adaptive CPU spike throttling, and launching the Studio update modal directly from tray notifications.</p>

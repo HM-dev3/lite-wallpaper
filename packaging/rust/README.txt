@@ -1,14 +1,15 @@
-LITE WALLPAPER 4.0.0
+LITE WALLPAPER 4.0.2
 
 A lightweight native Windows live-wallpaper engine powered by pure Rust,
 Direct3D 11, Media Foundation, WASAPI, and Direct2D. Zero C++ runtime DLLs,
 zero WebView or Electron overhead.
 
 QUICK START
-1. Run LiteWallpaper-4.0.0-Setup.exe (or extract the ZIP and run Install.cmd)
-   for a per-user installation. You can choose any writable install folder,
-   Desktop/Start Menu shortcuts, and Windows startup behavior. No
-   administrator permission or VC++ redistributable is required.
+1. Run LiteWallpaper-4.0.2-Setup.exe (or extract the script-free portable ZIP
+   and run LiteWallpaper.exe directly) for a per-user installation. You can
+   choose any writable install folder, Desktop/Start Menu shortcuts, and Windows
+   startup behavior. Zero .cmd/.ps1 scripts, administrator permission, or VC++
+   redistributable are required.
 2. Add local videos (MP4/MKV/MOV/WebM), animated GIFs, or static images
    (up to 8K) via drag-and-drop or + Add wallpaper, pick a display and
    Fill/Fit/Stretch/Center, and click Apply.
@@ -19,30 +20,30 @@ QUICK START
    hardware color controls, startup, playlists, and offline optimization are
    inside the app.
 
-WHAT 4.0.0 INCLUDES
-- Dynamic Island & Top Control Bar (Notch/Dynamic/Twin/Orb/Edge/Menu Bar)
-  with mascots, aura themes, sliders, notifications & fixed Next button.
-- 54 Native Direct2D Desktop Widgets with wallpaper-linked presets (#24) &
-  conditional visibility, plus 8 Animated Cursor Packs (LiteWallpaper.Cursors.pak).
-- Browser/URL & YouTube wallpapers (dynamic Edge WebView2), Lock Screen Win+L
-  sync + Live Standby, Winter Snowfall Studio ambiance & curated defaults.
-- Shared D3D11 GPU device & tight hibernation (up to 85% lower hibernated RAM),
-  Taskbar TAP v33 / Start TAP v28, playlist rotation modes (#25), and fixes
-  for #32, #34, #35, #37, stale maximized wallpaper & Studio close crash.
+WHAT 4.0.2 INCLUDES
+- Dynamic Island Controls (#39): Hover delay, click/hotkey triggers, 6 presets
+  + Alt+Drag free positioning, per-app hide/reposition & 2-tab Studio UI.
+- Edge Mode Kitten Peek (#43) & Lock Screen Live Wallpaper overhaul.
+- Windows 10 Taskbar Fix (#42): Overlay-pause fix, Clear tint, Transparency
+  fallback, faster Explorer recovery & explicit status diagnostics.
+- Script-Free ZIP & Native Uninstall (#40): Zero .cmd/.ps1 scripts; native
+  LiteWallpaper.exe --uninstall & zero-script package verification.
+- Sun & Moon Auto-Location (#41): Auto geolocation & custom cities.
 
 START WITH WINDOWS
 On by default for fresh installs; existing user choices are preserved. Creates
 one current-user Task Scheduler logon task ("Lite Wallpaper Startup") that
 launches LiteWallpaper.Runtime.exe --autostart with normal user privileges and
-no UI. Toggle off in Preferences or run Uninstall.cmd to remove the task.
+no UI. Toggle off in Preferences or run LiteWallpaper.exe --uninstall to remove the task.
 
 UPGRADE AND UNINSTALL
-Close the control window, then run Setup or Install.cmd. Your library,
-settings, playlists, and startup preferences are kept. Uninstall.cmd removes the
-installed files, shortcuts, and startup task while preserving
-%LOCALAPPDATA%\LiteWallpaper and your original media files.
+Close the control window, then run Setup (or extract the new portable ZIP).
+Your library, settings, playlists, and startup preferences are kept. Windows
+Settings > Apps or LiteWallpaper.exe --uninstall removes the installed files,
+shortcuts, and startup task while preserving %LOCALAPPDATA%\LiteWallpaper and
+your original media files.
 
 INTEGRITY
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 against SHA256SUMS.txt or package.json. Verify Setup payload integrity anytime
-with: LiteWallpaper-4.0.0-Setup.exe --verify-payload.
+with: LiteWallpaper-4.0.2-Setup.exe --verify-payload.

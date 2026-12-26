@@ -43,6 +43,118 @@ pub const TOP_BAR_GLOW_THEMES: &[(&str, &str, u32)] = &[
 
 pub const TOP_BAR_SCALES: &[u16] = &[85, 100, 115, 130];
 
+pub const TOP_BAR_TRIGGERS: &[(&str, &str)] = &[
+    ("hover", "Hover"),
+    ("ctrl-hover", "Ctrl+Hover"),
+    ("alt-hover", "Alt+Hover"),
+    ("click", "Click Only"),
+];
+
+pub const TOP_BAR_POSITIONS: &[(&str, &str)] = &[
+    ("top-left", "Top L"),
+    ("top-center", "Top C"),
+    ("top-right", "Top R"),
+    ("bottom-left", "Bot L"),
+    ("bottom-center", "Bot C"),
+    ("bottom-right", "Bot R"),
+];
+
+pub fn normalize_top_bar_app(raw: &str) -> Option<String> {
+    crate::settings::normalize_pause_app(raw)
+}
+
+pub fn parse_top_bar_apps(raw: &str) -> Vec<String> {
+    crate::settings::parse_pause_apps_csv(raw)
+}
+
+pub fn format_top_bar_apps(apps: &[String]) -> String {
+    crate::settings::format_pause_apps_csv(apps)
+}
+
+pub fn top_bar_app_matches(apps: &[String], exe_name: &str) -> bool {
+    crate::settings::matches_pause_app(apps, exe_name)
+}
+
+pub fn is_bottom_position(pos: &str, custom_y_pct: u8) -> bool {
+    match pos {
+        "bottom-left" | "bottom-center" | "bottom-right" => true,
+        "custom" => custom_y_pct >= 50,
+        _ => false,
+    }
+}
+
+/// Computes `(win_left, win_top, bottom_anchored)` in physical screen pixels for
+/// a Dynamic Island / Notch overlay canvas across single/multi-monitor setups and DPIs.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_anchor_window_rect(
+    mon: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    pos: &str,
+    custom_x_pct: u8,
+    custom_y_pct: u8,
+    scale: f32,
+    sc: f32,
+    canvas_w_dip: f32,
+    canvas_h_dip: f32,
+    exp_w_dip: f32,
+    exp_h_dip: f32,
+) -> (i32, i32, bool) {
+    let (mon_l, mon_t, mon_r, mon_b) = mon;
+    let (_work_l, _work_t, _work_r, work_b) = work;
+    let s = scale.max(0.5);
+    let sc_eff = sc.clamp(0.5, 2.0);
+    let px_w = (canvas_w_dip * s).round().max(1.0) as i32;
+    let px_h = (canvas_h_dip * s).round().max(1.0) as i32;
+    let mon_w = (mon_r - mon_l).max(1);
+    let eff_work_b = if work_b > mon_t && work_b <= mon_b {
+        work_b
+    } else {
+        mon_b
+    };
+
+    let half_exp_px = (exp_w_dip * 0.5 * sc_eff * s).round() as i32;
+    let margin_px = (12.0 * s).round() as i32;
+    let mid_cx = mon_l + mon_w / 2;
+    let min_cx = (mon_l + half_exp_px + margin_px).min(mid_cx);
+    let max_cx = (mon_r - half_exp_px - margin_px).max(mid_cx);
+
+    let anchor_cx = match pos {
+        "top-left" | "bottom-left" => min_cx,
+        "top-right" | "bottom-right" => max_cx,
+        "custom" => {
+            let t = f32::from(custom_x_pct.min(100)) / 100.0;
+            (min_cx as f32 + (max_cx - min_cx) as f32 * t).round() as i32
+        }
+        _ => mid_cx,
+    };
+    let win_left = anchor_cx - px_w / 2;
+
+    match pos {
+        "bottom-left" | "bottom-center" | "bottom-right" => (win_left, eff_work_b - px_h, true),
+        "custom" => {
+            let bottom_anchored = custom_y_pct >= 50;
+            let pill_min_y = mon_t + (8.0 * s).round() as i32;
+            let pill_max_y = (eff_work_b - (42.0 * s).round() as i32).max(pill_min_y);
+            let t = f32::from(custom_y_pct.min(100)) / 100.0;
+            let pill_y = (pill_min_y as f32 + (pill_max_y - pill_min_y) as f32 * t).round() as i32;
+            let exp_h_px = (exp_h_dip * sc_eff * s).round() as i32;
+            let win_top = if bottom_anchored {
+                let raw = pill_y + (34.0 * sc_eff * s).round() as i32 + (8.0 * s).round() as i32 - px_h;
+                let min_top = mon_t + exp_h_px - px_h;
+                let max_top = eff_work_b - px_h;
+                raw.clamp(min_top.min(max_top), max_top)
+            } else {
+                let raw = pill_y - (8.0 * s).round() as i32;
+                let min_top = mon_t;
+                let max_top = (eff_work_b - exp_h_px).max(min_top);
+                raw.clamp(min_top, max_top)
+            };
+            (win_left, win_top, bottom_anchored)
+        }
+        _ => (win_left, mon_t, false),
+    }
+}
+
 pub fn normalize_top_bar_scale(pct: u16) -> u16 {
     let mut best = 100u16;
     let mut best_diff = u16::MAX;
@@ -85,6 +197,15 @@ pub struct TopBarSettings {
     pub scale_pct: u16,
     pub minimal_notch: bool,
     pub show_shelf: bool,
+    pub hover_delay_ms: u16,
+    pub trigger_mode: String,
+    pub hotkey: String,
+    pub position: String,
+    pub custom_x_pct: u8,
+    pub custom_y_pct: u8,
+    pub hide_apps: Vec<String>,
+    pub reposition_apps: Vec<String>,
+    pub reposition_position: String,
 }
 
 impl Default for TopBarSettings {
@@ -110,6 +231,15 @@ impl Default for TopBarSettings {
             scale_pct: 100,
             minimal_notch: false,
             show_shelf: true,
+            hover_delay_ms: 180,
+            trigger_mode: "hover".into(),
+            hotkey: String::new(),
+            position: "top-center".into(),
+            custom_x_pct: 50,
+            custom_y_pct: 0,
+            hide_apps: Vec::new(),
+            reposition_apps: Vec::new(),
+            reposition_position: "bottom-right".into(),
         }
     }
 }
@@ -159,7 +289,28 @@ impl TopBarSettings {
             .set("glow_theme", self.glow_theme.clone())
             .set("scale_pct", f64::from(normalize_top_bar_scale(self.scale_pct)))
             .set("minimal_notch", self.minimal_notch)
-            .set("show_shelf", self.show_shelf);
+            .set("show_shelf", self.show_shelf)
+            .set("hover_delay_ms", f64::from(self.hover_delay_ms.min(1500)))
+            .set("trigger_mode", self.trigger_mode.clone())
+            .set("hotkey", self.hotkey.clone())
+            .set("position", self.position.clone())
+            .set("custom_x_pct", f64::from(self.custom_x_pct.min(100)))
+            .set("custom_y_pct", f64::from(self.custom_y_pct.min(100)))
+            .set(
+                "hide_apps",
+                Json::Array(self.hide_apps.iter().cloned().map(Json::from).collect()),
+            )
+            .set(
+                "reposition_apps",
+                Json::Array(
+                    self.reposition_apps
+                        .iter()
+                        .cloned()
+                        .map(Json::from)
+                        .collect(),
+                ),
+            )
+            .set("reposition_position", self.reposition_position.clone());
         v
     }
 
@@ -188,6 +339,15 @@ impl TopBarSettings {
                 "scale_pct",
                 "minimal_notch",
                 "show_shelf",
+                "hover_delay_ms",
+                "trigger_mode",
+                "hotkey",
+                "position",
+                "custom_x_pct",
+                "custom_y_pct",
+                "hide_apps",
+                "reposition_apps",
+                "reposition_position",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -242,8 +402,71 @@ impl TopBarSettings {
         }
         parse_bool(value, "minimal_notch", &mut out.minimal_notch)?;
         parse_bool(value, "show_shelf", &mut out.show_shelf)?;
+        out.hover_delay_ms =
+            parse_u32_range(value, "hover_delay_ms", 0, 1500, u32::from(out.hover_delay_ms))?
+                as u16;
+        out.trigger_mode = field(value, "trigger_mode", &out.trigger_mode)?;
+        if !matches!(
+            out.trigger_mode.as_str(),
+            "hover" | "ctrl-hover" | "alt-hover" | "shift-hover" | "click"
+        ) {
+            out.trigger_mode = "hover".into();
+        }
+        out.hotkey = field(value, "hotkey", &out.hotkey)?;
+        let hk_trim = out.hotkey.trim();
+        if hk_trim.is_empty() {
+            out.hotkey.clear();
+        } else if let Some(parsed) = crate::settings::parse_hotkey_binding(hk_trim) {
+            out.hotkey = parsed.canonical();
+        } else {
+            out.hotkey.clear();
+        }
+        out.position = field(value, "position", &out.position)?;
+        if out.position != "custom"
+            && !TOP_BAR_POSITIONS.iter().any(|&(id, _)| id == out.position)
+        {
+            out.position = "top-center".into();
+        }
+        out.custom_x_pct =
+            parse_u32_range(value, "custom_x_pct", 0, 100, u32::from(out.custom_x_pct))? as u8;
+        out.custom_y_pct =
+            parse_u32_range(value, "custom_y_pct", 0, 100, u32::from(out.custom_y_pct))? as u8;
+        out.hide_apps = parse_app_list_json(value, "hide_apps");
+        out.reposition_apps = parse_app_list_json(value, "reposition_apps");
+        out.reposition_position = field(value, "reposition_position", &out.reposition_position)?;
+        if !TOP_BAR_POSITIONS
+            .iter()
+            .any(|&(id, _)| id == out.reposition_position)
+        {
+            out.reposition_position = "bottom-right".into();
+        }
         Ok(out)
     }
+}
+
+fn parse_app_list_json(value: &Json, key: &str) -> Vec<String> {
+    let Some(v) = value.get(key) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match v {
+        Json::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if let Some(norm) = normalize_top_bar_app(s) {
+                        if !out.contains(&norm) && out.len() < 32 {
+                            out.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        Json::String(csv) => {
+            out = parse_top_bar_apps(csv);
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Centered top-edge hotspot `(x, width)` in DIPs for `auto-reveal` mode so
@@ -335,11 +558,20 @@ mod tests {
         s.scale_pct = 115;
         s.minimal_notch = true;
         s.show_shelf = false;
+        s.hover_delay_ms = 450;
+        s.trigger_mode = "ctrl-hover".into();
+        s.hotkey = "Ctrl+Alt+I".into();
+        s.position = "custom".into();
+        s.custom_x_pct = 72;
+        s.custom_y_pct = 84;
+        s.hide_apps = vec!["chrome.exe".into(), "brave.exe".into()];
+        s.reposition_apps = vec!["code.exe".into()];
+        s.reposition_position = "bottom-left".into();
 
         let parsed = TopBarSettings::parse(&s.json()).unwrap();
         assert_eq!(parsed, s);
 
-        // Legacy JSON missing all new v4.1 keys must parse cleanly with defaults.
+        // Legacy JSON missing all new v4.x keys must parse cleanly with defaults.
         let mut legacy = Json::object();
         legacy
             .set("schema", 1)
@@ -356,6 +588,24 @@ mod tests {
         assert_eq!(parsed_legacy.scale_pct, 100);
         assert!(!parsed_legacy.minimal_notch);
         assert!(parsed_legacy.show_shelf);
+        assert_eq!(parsed_legacy.hover_delay_ms, 180);
+        assert_eq!(parsed_legacy.trigger_mode, "hover");
+        assert_eq!(parsed_legacy.hotkey, "");
+        assert_eq!(parsed_legacy.position, "top-center");
+        assert_eq!(parsed_legacy.custom_x_pct, 50);
+        assert_eq!(parsed_legacy.custom_y_pct, 0);
+        assert!(parsed_legacy.hide_apps.is_empty());
+        assert!(parsed_legacy.reposition_apps.is_empty());
+        assert_eq!(parsed_legacy.reposition_position, "bottom-right");
+
+        // CSV strings are accepted for hide_apps and reposition_apps
+        let mut csv_in = legacy.clone();
+        csv_in.set("hide_apps", "Chrome, BRAVE.EXE, C:\\Apps\\edge.exe");
+        let parsed_csv = TopBarSettings::parse(&csv_in).unwrap();
+        assert_eq!(
+            parsed_csv.hide_apps,
+            vec!["chrome.exe", "brave.exe", "edge.exe"]
+        );
 
         let mut bad_mode = s.json();
         bad_mode.set("mode", "sidebar");
@@ -414,5 +664,137 @@ mod tests {
         // Large dt hitch stays bounded and finite
         let (hv, hvel) = spring_step(210.0, 0.0, 464.0, 5.0, 340.0, 30.0);
         assert!(hv.is_finite() && hvel.is_finite() && hv > 210.0 && hv < 600.0);
+    }
+
+    #[test]
+    fn app_matching_normalizes_paths_case_and_exe_suffix() {
+        let apps = parse_top_bar_apps("Chrome, BRAVE.EXE; C:\\Program Files\\Arc\\arc.exe");
+        assert_eq!(apps, vec!["chrome.exe", "brave.exe", "arc.exe"]);
+        assert!(top_bar_app_matches(&apps, "chrome.exe"));
+        assert!(top_bar_app_matches(&apps, "CHROME"));
+        assert!(top_bar_app_matches(&apps, r"C:\Apps\brave.exe"));
+        assert!(!top_bar_app_matches(&apps, "firefox.exe"));
+    }
+
+    #[test]
+    fn anchor_window_rect_handles_edges_bottom_dpi_secondary_and_custom() {
+        // 1080p @ 100%
+        let (lx, ly, bot) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "top-center",
+            50,
+            0,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        assert_eq!((lx, ly, bot), ((1920 - 740) / 2, 0, false));
+
+        // Top-right stays clear of edge and bottom-right sits above taskbar
+        let (rx, ry, rbot) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "top-right",
+            50,
+            0,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        assert!(rx > lx && ry == 0 && !rbot);
+
+        let (bx, by, bbot) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "bottom-left",
+            50,
+            0,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        assert!(bx < lx && by == 1032 - 312 && bbot);
+
+        // Negative secondary monitor 2560x1440 @ 150%
+        let (sx, sy, sbot) = compute_anchor_window_rect(
+            (-2560, -100, 0, 1340),
+            (-2560, -100, 0, 1270),
+            "bottom-right",
+            50,
+            0,
+            1.5,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        assert!(sx < 0 && sx > -2560 && sy == 1270 - 468 && sbot);
+
+        // Custom y crosses anchor at 50%
+        let (_, cy49, cbot49) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "custom",
+            25,
+            49,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        let (_, cy51, cbot51) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "custom",
+            25,
+            51,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        let (_, cy0, _) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "custom",
+            25,
+            0,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        let (_, cy100, _) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 0, 1920, 1032),
+            "custom",
+            25,
+            100,
+            1.0,
+            1.0,
+            740.0,
+            312.0,
+            468.0,
+            186.0,
+        );
+        assert!(!cbot49 && cbot51);
+        assert!(cy0 >= 0 && cy49 > cy0 && cy51 < cy100 && cy100 <= 1032 - 312);
     }
 }

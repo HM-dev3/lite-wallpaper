@@ -35,8 +35,9 @@ use crate::widget_render::{
 };
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::widgets::{
-    eval_spotlight_math, find_catalog, format_math_result, parse_dock_entries, WidgetInstance,
-    WidgetsSettings, CURATED_MINIMAL_QUOTES, WIDGET_CATALOG,
+    eval_spotlight_math, find_catalog, format_math_result, parse_dock_entries,
+    parse_sun_moon_param, SunMoonParam, WidgetInstance, WidgetsSettings, CURATED_MINIMAL_QUOTES,
+    WIDGET_CATALOG,
 };
 use litewall_core::{Json, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -468,13 +469,39 @@ impl DesktopWidgetsController {
         }
 
         // Configure lazy background workers strictly for currently enabled widgets
-        let need_weather = active_kinds.contains("nothing_weather") || active_kinds.contains("smart_summary");
-        let weather_city = settings
-            .widgets
-            .iter()
-            .find(|w| w.enabled && (w.kind == "nothing_weather" || w.kind == "smart_summary"))
-            .map(|w| w.param.as_str())
-            .unwrap_or("auto");
+        let mut weather_cities: Vec<String> = Vec::new();
+        for w in settings.widgets.iter().filter(|w| w.enabled) {
+            if w.kind == "nothing_weather" || w.kind == "smart_summary" {
+                let q = if w.param.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    w.param.trim().to_string()
+                };
+                if !weather_cities
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&q))
+                {
+                    weather_cities.push(q);
+                }
+            } else if w.kind == "sun_moon_arc" {
+                match parse_sun_moon_param(&w.param) {
+                    SunMoonParam::Auto => {
+                        if !weather_cities.iter().any(|c| c.eq_ignore_ascii_case("auto")) {
+                            weather_cities.push("auto".to_string());
+                        }
+                    }
+                    SunMoonParam::City(city) => {
+                        if !weather_cities
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(&city))
+                        {
+                            weather_cities.push(city);
+                        }
+                    }
+                    SunMoonParam::Coords { .. } => {}
+                }
+            }
+        }
         let need_ticker = active_kinds.contains("nothing_ticker");
         let ticker_syms = settings
             .widgets
@@ -482,10 +509,9 @@ impl DesktopWidgetsController {
             .find(|w| w.enabled && w.kind == "nothing_ticker")
             .map(|w| w.param.as_str())
             .unwrap_or("BTC,NVDA");
-        self.net_feed.configure_for(
+        self.net_feed.configure_for_cities(
             WorkerConsumer::Widgets,
-            need_weather,
-            weather_city,
+            &weather_cities,
             need_ticker,
             ticker_syms,
         );
@@ -907,7 +933,15 @@ impl DesktopWidgetsController {
                 (String::new(), None)
             };
 
-            let wd = self.net_feed.weather(&eff_inst.param);
+            let wd = if eff_inst.kind == "sun_moon_arc" {
+                match parse_sun_moon_param(&eff_inst.param) {
+                    SunMoonParam::Auto => self.net_feed.weather("auto"),
+                    SunMoonParam::City(ref city) => self.net_feed.weather(city),
+                    SunMoonParam::Coords { .. } => None,
+                }
+            } else {
+                self.net_feed.weather(&eff_inst.param)
+            };
             let tickers = if eff_inst.kind == "nothing_ticker" {
                 self.net_feed.tickers(&eff_inst.param)
             } else {
@@ -2487,6 +2521,8 @@ pub fn render_widget_preview_still(
         glyph: WeatherGlyphKind::PartlyCloudy,
         uv_index: 4.0,
         wind_kmh: 11.0,
+        lat: Some(37.7749),
+        lon: Some(-122.4194),
         fetched_epoch_s: 1,
     };
     let tickers = [

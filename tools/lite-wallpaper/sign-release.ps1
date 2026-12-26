@@ -9,9 +9,9 @@ if(-not $cert.HasPrivateKey){throw 'Signing certificate needs its private key'}
 if(-not($cert.EnhancedKeyUsageList | Where-Object ObjectId -eq '1.3.6.1.5.5.7.3.3')){throw 'Code-signing EKU required'}
 $chain=[Security.Cryptography.X509Certificates.X509Chain]::new()
 try{if(-not $chain.Build($cert)){throw 'A trusted, valid signing chain is required; self-signed identity is not a release substitute'}}finally{$chain.Dispose()}
-foreach($name in @('LiteWallpaper.exe','LiteWallpaper.Runtime.exe','Install.ps1','Uninstall.ps1','StartupTask.ps1')){
+foreach($name in @('LiteWallpaper.exe','LiteWallpaper.Runtime.exe','LiteWallpaper.TaskbarTap.dll')){
  $file=Join-Path $PackageDirectory $name
- # Script signing requires the registered PowerShell SIP; fail closed if unavailable.
+ if(-not(Test-Path -LiteralPath $file)){continue}
  & $SignTool sign /sha1 $CertificateThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $file
  if($LASTEXITCODE -ne 0){throw 'SHA256/RFC3161 signing failed'}
  & $SignTool verify /pa /all /v $file

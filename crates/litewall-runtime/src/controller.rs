@@ -122,6 +122,7 @@ const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
 const WIDGETS_EVENT_MESSAGE: u32 = WM_APP + 46;
 const TOP_BAR_EVENT_MSG: u32 = WM_APP + 52;
 const CURSOR_EVENT_MSG: u32 = WM_APP + 53;
+const LOCK_SCREEN_SYNC_DONE_MESSAGE: u32 = WM_APP + 54;
 
 #[derive(Clone, Debug)]
 enum QueuedPower {
@@ -150,6 +151,7 @@ enum QueuedMsg {
     DisplayChange,
     DeviceChange { event_type: u32 },
     WidgetsEvent,
+    LockScreenSyncDone,
     UpdateCheckDone { info: Option<UpdateInfo> },
     Shutdown,
 }
@@ -329,12 +331,21 @@ pub struct Controller {
     top_bar: TopBarController,
     top_bar_fs_mons: Vec<isize>,
     top_bar_fs_checked: Option<Instant>,
+    top_bar_fg_hwnd: isize,
+    top_bar_fg_exe: String,
+    top_bar_fg_checked: Option<Instant>,
+    top_bar_capturing: bool,
     cursor_settings: CursorSettings,
     cursor: CursorController,
     adaptive_tint_poster: String,
     lock_screen_settings: LockScreenSettings,
     lock_screen: LockScreenController,
     lock_media: Option<VideoSession>,
+    lock_media_hosts: Vec<u64>,
+    lock_media_outputs: Vec<OutputIdentity>,
+    lock_media_preview: bool,
+    lock_media_sw_retried: bool,
+    lock_media_source: Option<(String, String, String)>,
     last_idle_trim: Option<Instant>,
     telemetry: SystemTelemetry,
     widgets_settings: WidgetsSettings,
@@ -497,6 +508,10 @@ impl Controller {
             top_bar: TopBarController::with_shared_media(shared_media.clone()),
             top_bar_fs_mons: Vec::new(),
             top_bar_fs_checked: None,
+            top_bar_fg_hwnd: 0,
+            top_bar_fg_exe: String::new(),
+            top_bar_fg_checked: None,
+            top_bar_capturing: false,
             cursor_settings: CursorSettings::default(),
             cursor: CursorController::new(),
             adaptive_tint_poster: String::new(),
@@ -506,6 +521,11 @@ impl Controller {
                 shared_net.clone(),
             ),
             lock_media: None,
+            lock_media_hosts: Vec::new(),
+            lock_media_outputs: Vec::new(),
+            lock_media_preview: false,
+            lock_media_sw_retried: false,
+            lock_media_source: None,
             last_idle_trim: None,
             telemetry: SystemTelemetry::new(),
             widgets_settings: WidgetsSettings::default(),
@@ -660,6 +680,8 @@ impl Controller {
         self.session_snapshot(false);
         self.widgets
             .set_notify_target(self.window, WIDGETS_EVENT_MESSAGE);
+        self.lock_screen
+            .set_notify_target(self.window, LOCK_SCREEN_SYNC_DONE_MESSAGE);
         self.load_desktop_tools();
         Ok(())
     }
@@ -1113,6 +1135,10 @@ impl Controller {
             .lock_screen_settings
             .live_standby_enabled
             .then_some(self.lock_screen_settings.hotkey.as_str());
+        let top_bar_spec = (!self.top_bar_capturing
+            && self.top_bar_settings.enabled
+            && !self.top_bar_settings.hotkey.trim().is_empty())
+        .then_some(self.top_bar_settings.hotkey.as_str());
         self.hotkeys.register_bindings_all(
             self.window,
             wallpaper_hk,
@@ -1124,6 +1150,7 @@ impl Controller {
             ],
             radial_spec,
             lock_spec,
+            top_bar_spec,
         );
         let mouse_binding = radial_spec.and_then(parse_trigger_binding);
         self.mouse_trigger.sync(self.window, mouse_binding.as_ref());
@@ -1534,12 +1561,19 @@ impl Controller {
             HotkeyAction::NextWallpaper => self.tray_action(TrayAction::Next as u32),
             HotkeyAction::PrevWallpaper => self.tray_action(TrayAction::Previous as u32),
             HotkeyAction::RadialMenu => {
-                let own_pid = unsafe { GetCurrentProcessId() };
-                self.radial
-                    .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
+                if !self.lock_screen.is_active() {
+                    let own_pid = unsafe { GetCurrentProcessId() };
+                    self.radial
+                        .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
+                }
             }
             HotkeyAction::LockScreen => {
-                self.activate_lock_screen();
+                self.activate_lock_screen(false);
+            }
+            HotkeyAction::TopBar => {
+                if !self.lock_screen.is_active() {
+                    self.top_bar.toggle_by_hotkey();
+                }
             }
         }
     }
@@ -1980,7 +2014,12 @@ impl Controller {
             target.local_mask = decision.local;
             target.fullscreen_inhibited = full;
             target.true_fullscreen = is_true_fs;
-            let mask = global | decision.local;
+            let lock_pause = if self.lock_screen.is_active() {
+                PAUSED
+            } else {
+                0
+            };
+            let mask = global | decision.local | lock_pause;
             target.media.admission.set_policy_gates(mask, None);
             if decision.release && !target.released {
                 releases.push(index);
@@ -2220,7 +2259,10 @@ impl Controller {
     }
 
     fn hibernation_condition(&self) -> Option<(HibernateTrigger, Duration)> {
-        if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif") {
+        if self.lock_screen.is_active()
+            || !self.config.active
+            || !matches!(self.config.kind.as_str(), "video" | "gif")
+        {
             return None;
         }
         if self.policy.has(policy::DISPLAY_OFF) {
@@ -2801,17 +2843,54 @@ impl Controller {
     }
 
     fn resolve_lock_poster_path(&self) -> Option<std::path::PathBuf> {
-        let candidate = if self.lock_screen_settings.sync_source == "custom"
-            && !self.lock_screen_settings.custom_poster.is_empty()
-        {
-            &self.lock_screen_settings.custom_poster
-        } else if !self.config.poster.is_empty() {
-            &self.config.poster
-        } else {
-            return None;
-        };
-        let p = std::path::PathBuf::from(candidate);
-        p.is_file().then_some(p)
+        Self::resolve_lock_poster_path_for(&self.lock_screen_settings, &self.config)
+    }
+
+    fn resolve_lock_poster_path_for(
+        ls: &LockScreenSettings,
+        cfg: &Config,
+    ) -> Option<std::path::PathBuf> {
+        if ls.sync_source == "custom" {
+            if !ls.custom_poster.is_empty() {
+                let p = std::path::PathBuf::from(&ls.custom_poster);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            if !ls.custom_path.is_empty() && infer_media_kind(&ls.custom_path) == "image" {
+                let p = std::path::PathBuf::from(&ls.custom_path);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        if !cfg.poster.is_empty() {
+            let p = std::path::PathBuf::from(&cfg.poster);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if !cfg.path.is_empty() && infer_media_kind(&cfg.path) == "image" {
+            let p = std::path::PathBuf::from(&cfg.path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for a in &cfg.assignments {
+            if !a.poster.is_empty() {
+                let p = std::path::PathBuf::from(&a.poster);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            if !a.path.is_empty() && infer_media_kind(&a.path) == "image" {
+                let p = std::path::PathBuf::from(&a.path);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
     }
 
     fn maybe_sync_lock_poster(&self) {
@@ -2847,94 +2926,150 @@ impl Controller {
                 cfg.poster.clone(),
             ));
         }
+        for a in &cfg.assignments {
+            if !a.path.is_empty() && std::path::Path::new(&a.path).is_file() {
+                return Some((
+                    a.path.clone(),
+                    infer_media_kind(&a.path).to_string(),
+                    a.poster.clone(),
+                ));
+            }
+        }
         None
     }
 
+    fn user_busy_for_idle_lock(&self) -> bool {
+        matches!(
+            unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() },
+            Ok(
+                windows::Win32::UI::Shell::QUNS_BUSY
+                    | windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN
+                    | windows::Win32::UI::Shell::QUNS_PRESENTATION_MODE
+                    | windows::Win32::UI::Shell::QUNS_QUIET_TIME
+            )
+        )
+    }
+
     fn stop_lock_media(&mut self) {
+        self.lock_media_hosts.clear();
+        self.lock_media_outputs.clear();
         if let Some(mut media) = self.lock_media.take() {
             media.stop();
         }
         self.lock_screen.set_live_video_active(false);
     }
 
-    fn activate_lock_screen(&mut self) {
-        self.stop_lock_media();
-        let poster = self.resolve_lock_poster_path();
-        self.lock_screen.activate(poster.as_deref());
-        if self.lock_screen.is_active() {
-            self.policy.set(SAVER, true);
-            self.publish_policy(false);
-            if let Some((lock_path, lock_kind, lock_poster)) = self.resolve_lock_media_source() {
-                if matches!(lock_kind.as_str(), "video" | "gif") {
-                    let bds = self.lock_screen.backdrop_windows();
-                    if !bds.is_empty() {
-                        let mut lock_cfg = Config::default();
-                        lock_cfg.active = true;
-                        lock_cfg.path = lock_path;
-                        lock_cfg.kind = lock_kind;
-                        lock_cfg.poster = lock_poster;
-                        lock_cfg.fit = "fill".into();
-                        lock_cfg.settings.audio.muted = true;
-                        lock_cfg.settings.fps_cap = 30;
-                        lock_cfg.settings.rate_milli = 1000;
-                        lock_cfg.settings.behavior.covered = "keep".into();
-                        lock_cfg.settings.behavior.fullscreen = "keep".into();
-                        lock_cfg.settings.behavior.focus = "keep".into();
-                        lock_cfg.settings.behavior.power = "keep".into();
-                        let mut bindings = Vec::with_capacity(bds.len());
-                        for (idx, (hwnd, _rc)) in bds.into_iter().take(8).enumerate() {
-                            self.next_host += 1;
-                            self.next_incarnation += 1;
-                            let gen = Generations {
-                                shell: self.topology.birth.max(1),
-                                host: self.next_host,
-                                graphics: 1,
-                                media: self.assignment_epoch.max(1),
-                            };
-                            let rec = Arc::new(OutputRecord::new(
-                                OutputIdentity {
-                                    id: 9000 + idx as u64,
-                                    incarnation: self.next_incarnation,
-                                },
-                                gen,
-                                0,
-                                Certificate::default(),
-                            ));
-                            bindings.push(Binding {
-                                window: hwnd,
-                                output: rec,
-                                fit: "fill".into(),
-                                expected_adapter: 0,
-                                assignment: lock_cfg.clone(),
-                                effective_rate: 1000,
-                                initial_transition_poster: None,
-                            });
-                        }
-                        if let Ok(session) = VideoSession::new_with_safe_gpu(
-                            self.window,
-                            lock_cfg,
-                            bindings,
-                            self.gpu_guard.safe_gpu_mode,
-                        ) {
-                            self.lock_media = Some(session);
-                            self.lock_screen.set_live_video_active(true);
-                        }
-                    }
-                }
+    fn start_lock_media(&mut self, force_software: bool) {
+        let Some((lock_path, lock_kind, lock_poster)) = self.lock_media_source.clone() else {
+            return;
+        };
+        if !matches!(lock_kind.as_str(), "video" | "gif") {
+            return;
+        }
+        let bds = self.lock_screen.backdrop_windows();
+        if bds.is_empty() {
+            return;
+        }
+        let mut lock_cfg = Config::default();
+        lock_cfg.active = true;
+        lock_cfg.path = lock_path;
+        lock_cfg.kind = lock_kind;
+        lock_cfg.poster = lock_poster;
+        lock_cfg.fit = "fill".into();
+        lock_cfg.settings.audio.muted = true;
+        lock_cfg.settings.fps_cap = 30;
+        lock_cfg.settings.rate_milli = 1000;
+        lock_cfg.settings.behavior.transition_ms = 0;
+        lock_cfg.settings.behavior.covered = "keep".into();
+        lock_cfg.settings.behavior.fullscreen = "keep".into();
+        lock_cfg.settings.behavior.focus = "keep".into();
+        lock_cfg.settings.behavior.power = "keep".into();
+        let mut bindings = Vec::with_capacity(bds.len());
+        let mut hosts = Vec::with_capacity(bds.len());
+        let mut outputs = Vec::with_capacity(bds.len());
+        for (idx, (hwnd, _rc)) in bds.into_iter().take(8).enumerate() {
+            self.next_host += 1;
+            self.next_incarnation += 1;
+            let gen = Generations {
+                shell: self.topology.birth.max(1),
+                host: self.next_host,
+                graphics: 1,
+                media: self.assignment_epoch.max(1),
+            };
+            let id = OutputIdentity {
+                id: 9000 + idx as u64,
+                incarnation: self.next_incarnation,
+            };
+            let rec = Arc::new(OutputRecord::new(id, gen, 0, Certificate::default()));
+            hosts.push(gen.host);
+            outputs.push(id);
+            bindings.push(Binding {
+                window: hwnd,
+                output: rec,
+                fit: "fill".into(),
+                expected_adapter: 0,
+                assignment: lock_cfg.clone(),
+                effective_rate: 1000,
+                initial_transition_poster: None,
+            });
+        }
+        match VideoSession::new_for_overlay(self.window, lock_cfg, bindings, force_software) {
+            Ok(session) => {
+                self.lock_media = Some(session);
+                self.lock_media_hosts = hosts;
+                self.lock_media_outputs = outputs;
+                // Keep live_video=false until VideoReady confirms frame 1 presented.
+                self.lock_screen.set_live_video_active(false);
             }
-            self.persist_status_throttled();
+            Err(_) if !force_software => {
+                self.lock_media_sw_retried = true;
+                self.start_lock_media(true);
+            }
+            Err(err) => {
+                self.lock_screen.set_video_error(&err.to_string());
+                self.lock_screen.set_live_video_active(false);
+            }
         }
     }
 
-    fn dismiss_lock_screen(&mut self) {
+    fn activate_lock_screen(&mut self, preview_only: bool) {
         self.stop_lock_media();
+        // Suppress our own topmost overlays while Live Lock Screen owns the screen.
+        self.top_bar.suspend_gpu_surfaces();
+        self.radial.hide_wheel();
+        self.taskbar_hud.restore();
+        let poster = self.resolve_lock_poster_path();
+        self.lock_screen.activate(poster.as_deref(), preview_only);
         if self.lock_screen.is_active() {
-            self.lock_screen.dismiss(false);
-            self.policy.set(SAVER, false);
+            self.lock_media_preview = preview_only;
+            self.lock_media_sw_retried = false;
+            self.lock_media_source = self.resolve_lock_media_source();
+            self.publish_policy(false);
+            self.start_lock_media(false);
+            self.persist_status();
+            self.notify_ui();
+        }
+    }
+
+    fn dismiss_lock_screen_with_os(&mut self, invoke_os_lock: bool) {
+        // ALWAYS stop lock_media before destroying backdrop HWNDs.
+        self.stop_lock_media();
+        self.lock_media_source = None;
+        self.lock_media_sw_retried = false;
+        self.lock_media_preview = false;
+        if self.lock_screen.is_active() {
+            self.lock_screen.dismiss(invoke_os_lock);
+            if self.taskbar_hud_settings.enabled {
+                self.taskbar_hud_dirty = true;
+            }
+            if self.radial_settings.enabled {
+                self.radial_vis_dirty = true;
+            }
             self.publish_policy(false);
             self.top_bar.trim_gpu();
             litewall_win::process::trim_working_set();
-            self.persist_status_throttled();
+            self.persist_status();
+            self.notify_ui();
         }
     }
 
@@ -5021,8 +5156,11 @@ impl Controller {
                 let next = TopBarSettings::parse(&command.payload)?;
                 let _ = fileio::write_json(&self.directory.join("top-bar.json"), &next.json());
                 self.top_bar_settings = next;
+                self.top_bar_capturing = false;
                 let playing = self.config.active && !self.policy.has(PAUSED);
                 self.top_bar.apply(&self.top_bar_settings, playing);
+                self.top_bar_fg_checked = None;
+                self.sync_hotkeys();
                 self.attach_tray();
                 if self.state == "starting" {
                     self.state = "desktop-tools".into();
@@ -5037,7 +5175,18 @@ impl Controller {
                     &self.top_bar_settings.json(),
                 );
                 self.top_bar.restore();
+                self.sync_hotkeys();
                 self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "top-bar-capture" => {
+                let capturing = command
+                    .payload
+                    .get("capturing")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                self.top_bar_capturing = capturing;
+                self.sync_hotkeys();
                 Ok(self.snapshot(false))
             }
             "cursor-config" => {
@@ -5073,11 +5222,12 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "lock-screen-activate" => {
-                self.activate_lock_screen();
+                let preview = command.payload.bool_field("preview").unwrap_or(false);
+                self.activate_lock_screen(preview);
                 Ok(self.snapshot(false))
             }
             "lock-screen-dismiss" => {
-                self.dismiss_lock_screen();
+                self.dismiss_lock_screen_with_os(false);
                 Ok(self.snapshot(false))
             }
             "lock-screen-sync-now" => {
@@ -5085,6 +5235,9 @@ impl Controller {
                     self.lock_screen.sync_os_poster(&p);
                     self.top_bar
                         .push_notification("Lock Screen", "Syncing Windows Lock Screen poster");
+                } else {
+                    self.lock_screen
+                        .set_sync_status("Choose a wallpaper first to sync to Windows Lock Screen");
                 }
                 self.persist_status_throttled();
                 Ok(self.snapshot(false))
@@ -6114,10 +6267,11 @@ impl Controller {
             if self.start_menu_dirty {
                 self.sync_start_menu();
             }
-            if self.radial_vis_dirty
-                || self
-                    .radial_vis_dirty_at
-                    .is_some_and(|at| Instant::now() >= at)
+            if !self.lock_screen.is_active()
+                && (self.radial_vis_dirty
+                    || self
+                        .radial_vis_dirty_at
+                        .is_some_and(|at| Instant::now() >= at))
             {
                 self.sync_radial_visibility();
             }
@@ -6129,28 +6283,31 @@ impl Controller {
                 }
             }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
+            let overlay_blocked = session_blocked || self.lock_screen.is_active();
             let effective_hud = self.effective_hud_settings();
-            let hud_due = self
-                .taskbar_hud
-                .next_deadline(&effective_hud, session_blocked)
-                .is_some_and(|at| Instant::now() >= at);
-            if hud_due {
-                self.sync_taskbar_hud(true);
-            } else if self.taskbar_hud_dirty {
-                self.sync_taskbar_hud(false);
+            if !overlay_blocked {
+                let hud_due = self
+                    .taskbar_hud
+                    .next_deadline(&effective_hud, session_blocked)
+                    .is_some_and(|at| Instant::now() >= at);
+                if hud_due {
+                    self.sync_taskbar_hud(true);
+                } else if self.taskbar_hud_dirty {
+                    self.sync_taskbar_hud(false);
+                }
+                let widgets_due = self
+                    .widgets
+                    .next_deadline(&self.widgets_settings, session_blocked)
+                    .is_some_and(|at| Instant::now() >= at);
+                if widgets_due || self.widgets_dirty {
+                    self.sync_widgets(false);
+                }
+                self.sync_adaptive_wallpaper_tint();
+                if self.cursor_settings.enabled {
+                    self.cursor.tick();
+                }
             }
-            let widgets_due = self
-                .widgets
-                .next_deadline(&self.widgets_settings, session_blocked)
-                .is_some_and(|at| Instant::now() >= at);
-            if widgets_due || self.widgets_dirty {
-                self.sync_widgets(false);
-            }
-            self.sync_adaptive_wallpaper_tint();
-            if self.cursor_settings.enabled {
-                self.cursor.tick();
-            }
-            if self.top_bar_settings.enabled {
+            if self.top_bar_settings.enabled && !overlay_blocked {
                 let playing = self.config.active && !self.policy.has(PAUSED);
                 self.top_bar.set_wallpaper_playing(playing);
                 self.top_bar.set_telemetry(&self.taskbar_hud.last_sample());
@@ -6188,6 +6345,27 @@ impl Controller {
                     self.top_bar_fs_mons.clear();
                     self.top_bar_fs_checked = None;
                 }
+                if !self.top_bar_settings.hide_apps.is_empty()
+                    || !self.top_bar_settings.reposition_apps.is_empty()
+                {
+                    let due_fg = self.visibility_dirty
+                        || self
+                            .top_bar_fg_checked
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(350));
+                    if due_fg {
+                        let fg = unsafe { GetForegroundWindow() };
+                        let fg_raw = fg.0 as isize;
+                        if fg_raw != self.top_bar_fg_hwnd {
+                            self.top_bar_fg_hwnd = fg_raw;
+                            self.top_bar_fg_exe =
+                                foreground_process_name(fg).unwrap_or_default();
+                        }
+                        self.top_bar_fg_checked = Some(Instant::now());
+                    }
+                    self.top_bar.set_foreground_app(Some(&self.top_bar_fg_exe));
+                } else {
+                    self.top_bar.set_foreground_app(None);
+                }
                 let bar_actions = self.top_bar.tick(&self.top_bar_fs_mons);
                 for act in bar_actions {
                     match act {
@@ -6207,10 +6385,15 @@ impl Controller {
                             self.top_bar.push_notification("Wallpaper", "Switched to next");
                         }
                         TopBarAction::ActivateLockScreen => {
-                            self.activate_lock_screen();
+                            self.activate_lock_screen(false);
                         }
                         TopBarAction::OpenStudio => {
                             let _ = self.open_ui();
+                        }
+                        TopBarAction::SettingsChanged(updated) => {
+                            self.top_bar_settings = *updated;
+                            self.sync_hotkeys();
+                            self.persist_status_throttled();
                         }
                     }
                 }
@@ -6396,7 +6579,7 @@ impl Controller {
                     let win10_keepalive = self
                         .taskbar_last_eval
                         .unwrap_or_else(Instant::now)
-                        + Duration::from_millis(500);
+                        + Duration::from_millis(250);
                     if Instant::now() >= win10_keepalive {
                         self.taskbar_dirty = true;
                     } else {
@@ -6449,29 +6632,29 @@ impl Controller {
                 }
             }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
+            let suppress_idle = session_blocked
+                || self.all_outputs_true_fullscreen
+                || exclusive_d3d_fullscreen_active()
+                || self.user_busy_for_idle_lock();
+            let outcome = self.lock_screen.tick(suppress_idle);
+            if outcome.activate_idle {
+                self.activate_lock_screen(false);
+            } else if outcome.dismiss {
+                self.dismiss_lock_screen_with_os(outcome.invoke_os_lock);
+            }
+            let overlay_blocked = session_blocked || self.lock_screen.is_active();
             let effective_hud = self.effective_hud_settings();
             if let Some(hud_due) = self
                 .taskbar_hud
-                .next_deadline(&effective_hud, session_blocked)
+                .next_deadline(&effective_hud, overlay_blocked)
             {
                 deadline = Some(deadline.map_or(hud_due, |value| value.min(hud_due)));
             }
             if let Some(wgt_due) = self
                 .widgets
-                .next_deadline(&self.widgets_settings, session_blocked)
+                .next_deadline(&self.widgets_settings, overlay_blocked)
             {
                 deadline = Some(deadline.map_or(wgt_due, |value| value.min(wgt_due)));
-            }
-            let (idle_lock, lock_dismissed) = self.lock_screen.tick();
-            if idle_lock {
-                self.activate_lock_screen();
-            } else if lock_dismissed {
-                self.stop_lock_media();
-                self.policy.set(SAVER, false);
-                self.publish_policy(false);
-                self.top_bar.trim_gpu();
-                litewall_win::process::trim_working_set();
-                self.persist_status_throttled();
             }
             let web_deep_suspend = self.lock_screen.is_active()
                 || self
@@ -6504,7 +6687,7 @@ impl Controller {
                     self.notify_ui();
                 }
             }
-            if session_blocked {
+            if overlay_blocked {
                 self.top_bar.suspend_gpu_surfaces();
             } else {
                 if let Some(tb_bar_due) = self.top_bar.next_deadline() {
@@ -6794,6 +6977,15 @@ impl Controller {
                 }
             }
             QueuedMsg::VideoReady { host } => {
+                if self.lock_media_hosts.contains(&host) {
+                    if self.lock_screen.is_active() {
+                        self.lock_screen.set_live_video_active(true);
+                        self.lock_screen.set_video_error("");
+                        self.persist_status();
+                        self.notify_ui();
+                    }
+                    return;
+                }
                 if let Some(target) = self
                     .targets
                     .iter_mut()
@@ -6822,6 +7014,34 @@ impl Controller {
                 }
             }
             QueuedMsg::VideoFailed { host } => {
+                if self.lock_media_hosts.contains(&host) {
+                    let reason = if let Some(media) = &self.lock_media {
+                        let err = self
+                            .lock_media_outputs
+                            .iter()
+                            .map(|id| media.output_error(*id))
+                            .find(|s| !s.is_empty())
+                            .unwrap_or_else(|| media.error());
+                        if err.is_empty() {
+                            "Lock screen video failed to start".to_string()
+                        } else {
+                            err
+                        }
+                    } else {
+                        "Lock screen video failed to start".to_string()
+                    };
+                    if !self.lock_media_sw_retried && self.lock_screen.is_active() {
+                        self.lock_media_sw_retried = true;
+                        self.stop_lock_media();
+                        self.start_lock_media(true);
+                    } else {
+                        self.stop_lock_media();
+                        self.lock_screen.set_video_error(&reason);
+                        self.persist_status();
+                        self.notify_ui();
+                    }
+                    return;
+                }
                 let Some(target_idx) = self
                     .targets
                     .iter()
@@ -6902,7 +7122,7 @@ impl Controller {
                 }
             }
             QueuedMsg::RadialMouseTrigger => {
-                if !self.radial_capturing && self.radial_settings.enabled {
+                if !self.radial_capturing && self.radial_settings.enabled && !self.lock_screen.is_active() {
                     let own_pid = unsafe { GetCurrentProcessId() };
                     self.radial
                         .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
@@ -6931,6 +7151,9 @@ impl Controller {
             }
             QueuedMsg::Power(pwr) => match pwr {
                 QueuedPower::Suspend => {
+                    if self.lock_screen.is_active() {
+                        self.dismiss_lock_screen_with_os(false);
+                    }
                     let active = self.media.is_some();
                     let is_media = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
                     self.suspended_restore |= active && self.config.active && is_media;
@@ -6969,6 +7192,16 @@ impl Controller {
                     if guid == GUID_CONSOLE_DISPLAY_STATE {
                         self.policy.set(policy::DISPLAY_OFF, value == 0);
                         display_restored = value != 0;
+                        if let Some(media) = &self.lock_media {
+                            media.set_all_output_gates(if value == 0 {
+                                policy::DISPLAY_OFF
+                            } else {
+                                0
+                            });
+                            if value != 0 {
+                                media.presentation_changed();
+                            }
+                        }
                         if value == 0 {
                             self.taskbar_hud.restore();
                             self.widgets.restore();
@@ -7010,6 +7243,9 @@ impl Controller {
                 let was_locked = self.policy.has(LOCKED);
                 self.session_snapshot(true);
                 let now_locked = self.policy.has(LOCKED);
+                if now_locked && self.lock_screen.is_active() {
+                    self.dismiss_lock_screen_with_os(false);
+                }
                 if was_locked && !now_locked {
                     self.advance_playlists_for_trigger("logon");
                 }
@@ -7051,6 +7287,11 @@ impl Controller {
                 self.ensure_hosts_attached();
             }
             QueuedMsg::DisplayChange => {
+                if self.lock_screen.is_active() {
+                    let prev_preview = self.lock_media_preview;
+                    self.dismiss_lock_screen_with_os(false);
+                    self.activate_lock_screen(prev_preview);
+                }
                 if self.taskbar_settings.enabled {
                     self.taskbar.reset_tap_retries();
                     self.taskbar.mark_force_reapply();
@@ -7113,6 +7354,10 @@ impl Controller {
                 if self.widgets_settings.any_active() {
                     self.widgets_dirty = true;
                 }
+            }
+            QueuedMsg::LockScreenSyncDone => {
+                self.persist_status();
+                self.notify_ui();
             }
             QueuedMsg::UpdateCheckDone { info } => {
                 self.update_check_in_flight = false;
@@ -7427,6 +7672,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         })
     } else if message == WIDGETS_EVENT_MESSAGE {
         Some(QueuedMsg::WidgetsEvent)
+    } else if message == LOCK_SCREEN_SYNC_DONE_MESSAGE {
+        Some(QueuedMsg::LockScreenSyncDone)
     } else if message == WM_QUERYENDSESSION || message == WM_ENDSESSION || message == WM_CLOSE {
         SHUTDOWN_SIGNALED.store(true, Ordering::Release);
         Some(QueuedMsg::Shutdown)
@@ -7544,15 +7791,21 @@ impl Controller {
                         | litewall_win::event_hooks::EVENT_OBJECT_HIDE
                         | litewall_win::event_hooks::EVENT_OBJECT_CLOAKED
                         | litewall_win::event_hooks::EVENT_OBJECT_UNCLOAKED
-                ) || (self.taskbar_settings.maximized_style != "same"
+                ) || ((self.taskbar_settings.maximized_style != "same"
+                    || litewall_win::session::windows_build() < 22000)
                     && matches!(
                         event,
                         litewall_win::event_hooks::EVENT_OBJECT_STATECHANGE
                             | litewall_win::event_hooks::EVENT_OBJECT_REORDER
                     )))))
         {
+            let delay_ms = if litewall_win::session::windows_build() < 22000 {
+                30
+            } else {
+                80
+            };
             self.taskbar_dirty_at
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(80));
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(delay_ms));
         }
         if self.start_menu_settings.enabled
             && event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
@@ -8097,6 +8350,26 @@ mod tests {
         ls.custom_path = tmp.join("missing.mp4").to_string_lossy().into_owned();
         let fallback = Controller::select_lock_media_source(&ls, &cfg).expect("fallback to desk");
         assert_eq!(fallback.0, cfg.path);
+
+        // Per-monitor assignment fallback when global cfg.path is empty
+        let mut per_mon_cfg = super::Config::default();
+        per_mon_cfg.assignments.push(super::OutputAssignment {
+            path: desk_vid.to_string_lossy().into_owned(),
+            poster: custom_img.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        ls.sync_source = "current".into();
+        let from_assign =
+            Controller::select_lock_media_source(&ls, &per_mon_cfg).expect("assignment fallback");
+        assert_eq!(from_assign.0, desk_vid.to_string_lossy());
+        assert_eq!(from_assign.2, custom_img.to_string_lossy());
+
+        // Still-image poster resolution when poster field is empty
+        let mut img_cfg = super::Config::default();
+        img_cfg.path = custom_img.to_string_lossy().into_owned();
+        let resolved_img =
+            Controller::resolve_lock_poster_path_for(&ls, &img_cfg).expect("image path poster");
+        assert_eq!(resolved_img, custom_img);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

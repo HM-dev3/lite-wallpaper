@@ -1363,6 +1363,8 @@ pub struct WeatherData {
     pub glyph: WeatherGlyphKind,
     pub uv_index: f32,
     pub wind_kmh: f32,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
     pub fetched_epoch_s: u64,
 }
 
@@ -1375,6 +1377,8 @@ impl Default for WeatherData {
             glyph: WeatherGlyphKind::Sun,
             uv_index: 0.0,
             wind_kmh: 0.0,
+            lat: None,
+            lon: None,
             fetched_epoch_s: 0,
         }
     }
@@ -1409,8 +1413,7 @@ impl WorkerConsumer {
 
 #[derive(Clone, Debug, Default)]
 struct NetConsumerReq {
-    need_weather: bool,
-    weather_city: String,
+    weather_cities: Vec<String>,
     need_ticker: bool,
     ticker_syms: String,
 }
@@ -1431,11 +1434,11 @@ impl NetFeedShared {
     fn weather_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         for c in &self.consumers {
-            if c.need_weather {
-                let q = if c.weather_city.trim().is_empty() {
+            for city in &c.weather_cities {
+                let q = if city.trim().is_empty() {
                     "auto".to_string()
                 } else {
-                    c.weather_city.trim().to_string()
+                    city.trim().to_string()
                 };
                 if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&q)) {
                     out.push(q);
@@ -1464,7 +1467,9 @@ impl NetFeedShared {
     }
 
     fn any_needed(&self) -> bool {
-        self.consumers.iter().any(|c| c.need_weather || c.need_ticker)
+        self.consumers
+            .iter()
+            .any(|c| !c.weather_cities.is_empty() || c.need_ticker)
     }
 }
 
@@ -1542,11 +1547,39 @@ impl NetFeedWorker {
         need_ticker: bool,
         ticker_syms: &str,
     ) {
-        let q_city = if weather_city.trim().is_empty() {
-            "auto".to_string()
+        let cities: Vec<String> = if need_weather {
+            vec![if weather_city.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                weather_city.trim().to_string()
+            }]
         } else {
-            weather_city.trim().to_string()
+            Vec::new()
         };
+        self.configure_for_cities(consumer, &cities, need_ticker, ticker_syms);
+    }
+
+    pub fn configure_for_cities(
+        &self,
+        consumer: WorkerConsumer,
+        weather_cities: &[String],
+        need_ticker: bool,
+        ticker_syms: &str,
+    ) {
+        let mut norm_cities = Vec::new();
+        for city in weather_cities {
+            let q = if city.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                city.trim().to_string()
+            };
+            if !norm_cities
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&q))
+            {
+                norm_cities.push(q);
+            }
+        }
         let q_tick = if ticker_syms.trim().is_empty() {
             "BTC,NVDA".to_string()
         } else {
@@ -1555,13 +1588,11 @@ impl NetFeedWorker {
         let should_spawn = {
             let mut s = self.core.shared.0.lock().unwrap();
             let slot = &mut s.consumers[consumer.idx()];
-            let changed = slot.need_weather != need_weather
+            let changed = slot.weather_cities != norm_cities
                 || slot.need_ticker != need_ticker
-                || (need_weather && slot.weather_city != q_city)
                 || (need_ticker && slot.ticker_syms != q_tick);
-            slot.need_weather = need_weather;
+            slot.weather_cities = norm_cities;
             slot.need_ticker = need_ticker;
-            slot.weather_city = if need_weather { q_city } else { String::new() };
             slot.ticker_syms = if need_ticker { q_tick } else { String::new() };
             if changed {
                 self.core.shared.1.notify_one();
@@ -1625,7 +1656,7 @@ impl NetFeedWorker {
     fn is_consumer_active(&self, consumer: WorkerConsumer) -> bool {
         let s = self.core.shared.0.lock().unwrap();
         let slot = &s.consumers[consumer.idx()];
-        slot.need_weather || slot.need_ticker
+        !slot.weather_cities.is_empty() || slot.need_ticker
     }
 }
 
@@ -1651,6 +1682,12 @@ fn net_cache_to_json(state: &NetFeedShared) -> Json {
             .set("uv", f64::from(w.uv_index))
             .set("wind", f64::from(w.wind_kmh))
             .set("epoch", w.fetched_epoch_s as f64);
+        if let Some(lat) = w.lat {
+            o.set("lat", lat);
+        }
+        if let Some(lon) = w.lon {
+            o.set("lon", lon);
+        }
         w_map.set(k.clone(), o);
     }
     root.set("weather", w_map);
@@ -1694,6 +1731,8 @@ fn net_cache_from_json(doc: &Json, state: &mut NetFeedShared) {
                 glyph,
                 uv_index: v.num_field("uv").unwrap_or(0.0) as f32,
                 wind_kmh: v.num_field("wind").unwrap_or(0.0) as f32,
+                lat: v.num_field("lat"),
+                lon: v.num_field("lon"),
                 fetched_epoch_s: v.num_field("epoch").unwrap_or(0.0) as u64,
             };
             state.weather.insert(k.clone(), data);
@@ -2023,6 +2062,8 @@ fn fetch_open_meteo_weather(city_param: &str) -> Result<WeatherData> {
         glyph,
         uv_index: uv,
         wind_kmh: wind,
+        lat: Some(lat),
+        lon: Some(lon),
         fetched_epoch_s: unix_now_secs(),
     })
 }
@@ -4857,6 +4898,8 @@ mod tests {
                 glyph: WeatherGlyphKind::Sun,
                 uv_index: 3.0,
                 wind_kmh: 9.0,
+                lat: Some(35.6762),
+                lon: Some(139.6503),
                 fetched_epoch_s: 123456,
             },
         );
@@ -4876,6 +4919,8 @@ mod tests {
         let mut restored = NetFeedShared::default();
         net_cache_from_json(&doc, &mut restored);
         assert_eq!(restored.weather.get("tokyo").unwrap().city, "Tokyo");
+        assert_eq!(restored.weather.get("tokyo").unwrap().lat, Some(35.6762));
+        assert_eq!(restored.weather.get("tokyo").unwrap().lon, Some(139.6503));
         let (ep, quotes) = restored.tickers.get("BTC,NVDA").unwrap();
         assert_eq!(*ep, 123456);
         assert_eq!(quotes.len(), 1);

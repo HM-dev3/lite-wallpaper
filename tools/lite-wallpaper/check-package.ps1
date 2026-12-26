@@ -39,6 +39,8 @@ function Get-ManifestSummary([IO.Compression.ZipArchive]$archive,[string]$expect
     $expectedEntries=@(@($manifest.files.name)+@('package.json')|ForEach-Object {$prefix+$_})
     $extra=@(Compare-Object $expectedEntries @($found.entries|ForEach-Object {$_.FullName.Replace('\','/')}))
     if($extra.Count){$failures.Add("ZIP contents do not match the payload allowlist: $($extra -join ', ')")}
+    $forbiddenScripts=@($found.entries|Where-Object {[IO.Path]::GetExtension($_.Name) -iin @('.cmd','.bat','.ps1','.vbs','.js','.hta')})
+    if($forbiddenScripts.Count){$failures.Add("Package must be script-free; found: $(($forbiddenScripts|ForEach-Object {$_.Name}) -join ', ')")}
     foreach($file in $manifest.files){
         if([IO.Path]::GetFileName($file.name) -ne $file.name){$failures.Add("Invalid manifest file name '$($file.name)'");continue}
         $entry=$archive.GetEntry($prefix+$file.name)

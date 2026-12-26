@@ -32,6 +32,7 @@ pub mod telemetry;
 pub mod top_bar;
 pub mod tray;
 pub mod trigger;
+pub mod uninstall;
 pub mod updates;
 pub mod wallpaper;
 pub mod webview;

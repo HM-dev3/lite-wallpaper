@@ -11,7 +11,7 @@ use crate::layout::{
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
     BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_PREVIEW_MODE,
     DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS,
-    DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT,
+    DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT,
     PAGE_DESKTOP, PAGE_PLAYLISTS, PAGE_PREFERENCES, PAGE_WALLPAPER, PAGE_WIDGETS,
     PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION,
 };
@@ -107,6 +107,9 @@ pub struct View {
     pub top_bar_opacity: u8,
     pub top_bar_scale: u8,
     pub top_bar_glow_rgb: u32,
+    pub top_bar_position: String,
+    pub top_bar_custom_x_pct: u8,
+    pub top_bar_custom_y_pct: u8,
     pub top_bar_preview_expanded: bool,
     pub top_bar_show_media: bool,
     pub top_bar_show_brightness: bool,
@@ -228,6 +231,9 @@ impl Default for View {
             top_bar_opacity: 72,
             top_bar_scale: 100,
             top_bar_glow_rgb: 0xFFFFFF,
+            top_bar_position: "top-center".into(),
+            top_bar_custom_x_pct: 50,
+            top_bar_custom_y_pct: 0,
             top_bar_preview_expanded: true,
             top_bar_show_media: true,
             top_bar_show_brightness: true,
@@ -2138,11 +2144,14 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
 
     match v.inspector_tab {
         DESKTOP_TAB_START_MENU => draw_start_menu_preview(c, stage, v),
-        DESKTOP_TAB_TOP_BAR => {
-            // Photorealistic previews for ALL 6 distinct Island Types (Notch, Dynamic, Twin, Orb, Edge, Menu Bar)
+        DESKTOP_TAB_TOP_BAR | DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
+            // Photorealistic previews for ALL 6 distinct Island Types & Anchor Positions
             let sc = (f32::from(v.top_bar_scale.clamp(80, 130)) / 100.0).clamp(0.8, 1.3);
             let mode = v.top_bar_mode.as_str();
-            let is_notch = mode == "notch";
+            let pos = v.top_bar_position.as_str();
+            let is_bottom = matches!(pos, "bottom-left" | "bottom-center" | "bottom-right")
+                || (pos == "custom" && v.top_bar_custom_y_pct >= 50);
+            let is_notch = mode == "notch" && !is_bottom && pos != "custom";
             let is_edge = mode == "auto-reveal";
             let is_split = mode == "split";
             let is_orb = mode == "orb";
@@ -2177,8 +2186,27 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             } else {
                 (34.0 * sc).min(46.0)
             };
-            let nx = cx - nw * 0.5;
-            let ny = if is_notch || is_full {
+            let min_x = stage.x + 12.0;
+            let max_x = (stage.right() - nw - 12.0).max(min_x);
+            let nx = if is_full {
+                cx - nw * 0.5
+            } else {
+                match pos {
+                    "top-left" | "bottom-left" => min_x,
+                    "top-right" | "bottom-right" => max_x,
+                    "custom" => min_x + (max_x - min_x) * (f32::from(v.top_bar_custom_x_pct.min(100)) / 100.0),
+                    _ => cx - nw * 0.5,
+                }
+            };
+            let ny = if is_full {
+                stage.y
+            } else if pos == "custom" {
+                let top_y = stage.y + 8.0;
+                let bot_y = (stage.bottom() - nh - 28.0).max(top_y);
+                top_y + (bot_y - top_y) * (f32::from(v.top_bar_custom_y_pct.min(100)) / 100.0)
+            } else if is_bottom {
+                stage.bottom() - nh - if is_edge { 26.0 } else { 30.0 }
+            } else if is_notch {
                 stage.y
             } else if is_edge {
                 stage.y + 5.0
@@ -2259,7 +2287,15 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             if v.top_bar_preview_expanded {
                 let hw = (stage.w * 0.78).min(326.0);
                 let hh = 132.0;
-                let hub = Rect::new(cx - hw * 0.5, ny + nh + 22.0, hw, hh);
+                let hx_min = stage.x + 12.0;
+                let hx_max = (stage.right() - hw - 12.0).max(hx_min);
+                let hx = (nx + nw * 0.5 - hw * 0.5).clamp(hx_min, hx_max);
+                let hy = if is_bottom {
+                    (ny - hh - 12.0).max(stage.y + 8.0)
+                } else {
+                    (ny + nh + 16.0).min((stage.bottom() - hh - 26.0).max(stage.y + 8.0))
+                };
+                let hub = Rect::new(hx, hy, hw, hh);
                 c.fill_rgba(Rect::new(hub.x + 2.0, hub.y + 6.0, hub.w, hub.h), PURE_BLACK, 0.45, 18.0);
                 c.fill_rgba(hub, 0x0D0D0D, if v.top_bar_enabled { 0.88 } else { 0.28 }, 18.0);
                 c.border_rgba(hub, WHITE, 0.16, 1.0, 18.0);
@@ -2692,13 +2728,23 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 eyebrow(c, "BACKDROP FINISH", Rect::new(pad + rhalf + 14.0, 310.0, rhalf, 12.0));
             }
             DESKTOP_TAB_TOP_BAR => {
-                eyebrow(c, "MODE", Rect::new(pad, 8.0, riw, 12.0));
-                eyebrow(c, "SURFACE", Rect::new(pad, 70.0, riw, 12.0));
-                eyebrow(c, "MASCOT", Rect::new(pad, 106.0, rhalf, 12.0));
-                eyebrow(c, "SCALE", Rect::new(pad + rhalf + 14.0, 106.0, rhalf, 12.0));
-                eyebrow(c, "AMBIENT GLOW", Rect::new(pad, 146.0, riw, 12.0));
-                whisper_divider(c, pad, 228.0, pad + riw);
-                eyebrow(c, "MODULES & DISPLAY", Rect::new(pad, 234.0, riw, 12.0));
+                eyebrow(c, "MODE", Rect::new(pad, 33.0, riw, 11.0));
+                eyebrow(c, "SURFACE", Rect::new(pad, 95.0, riw, 11.0));
+                eyebrow(c, "MASCOT", Rect::new(pad, 133.0, rhalf, 11.0));
+                eyebrow(c, "SCALE", Rect::new(pad + rhalf + 14.0, 133.0, rhalf, 11.0));
+                eyebrow(c, "AMBIENT GLOW", Rect::new(pad, 171.0, riw, 11.0));
+                whisper_divider(c, pad, 243.0, pad + riw);
+                eyebrow(c, "MODULES & DISPLAY", Rect::new(pad, 247.0, riw, 11.0));
+            }
+            DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
+                eyebrow(c, "OPEN TRIGGER", Rect::new(pad, 35.0, riw, 11.0));
+                eyebrow(c, "GLOBAL HOTKEY", Rect::new(pad, 118.0, riw, 11.0));
+                whisper_divider(c, pad, 166.0, pad + riw);
+                eyebrow(c, "DEFAULT POSITION", Rect::new(pad, 172.0, riw, 11.0));
+                whisper_divider(c, pad, 264.0, pad + riw);
+                eyebrow(c, "HIDE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 270.0, riw, 11.0));
+                eyebrow(c, "MOVE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 318.0, riw, 11.0));
+                eyebrow(c, "MOVE TARGET POSITION", Rect::new(pad, 365.0, riw, 11.0));
             }
             DESKTOP_TAB_START_MENU => {
                 eyebrow(c, "START MENU FINISH (WINDOWS 11)", Rect::new(pad, 14.0, riw, 12.0));
@@ -2736,8 +2782,8 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 DESKTOP_TAB_START_MENU => {
                     "Applies translucent frosted glass directly to the Windows 11 Start Menu. Safe on Windows 10 (automatically skipped)."
                 }
-                DESKTOP_TAB_TOP_BAR => {
-                    "A sleek macOS-style Living Notch or Dynamic Island at the top edge. Toggle Preview mode to compare idle vs expanded hub."
+                DESKTOP_TAB_TOP_BAR | DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
+                    "A sleek macOS-style Living Notch or Dynamic Island. Use Trigger & Placement to tune hover delay, hotkey, hide/move apps, or Alt+drag."
                 }
                 DESKTOP_TAB_CURSORS => {
                     "8 animated user cursor packs loaded natively with .ani loops intact. Click Restore anytime for default Windows pointers."
@@ -3023,7 +3069,9 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         || (610..=614).contains(&v.id)
         || (644..=650).contains(&v.id)
         || (733..=742).contains(&v.id)
-        || (780..=781).contains(&v.id)
+        || (780..=787).contains(&v.id)
+        || (792..=797).contains(&v.id)
+        || (801..=806).contains(&v.id)
         || (753..=758).contains(&v.id)
         || v.id == 633
         || (494..=496).contains(&v.id)

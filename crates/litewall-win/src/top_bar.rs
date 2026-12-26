@@ -32,8 +32,8 @@ use crate::widget_render::WidgetDib;
 use litewall_core::json::Json;
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::top_bar::{
-    glow_theme_rgb, normalize_top_bar_scale, spring_step, spring_step_eps, TopBarSettings,
-    TOP_BAR_GLOW_THEMES,
+    compute_anchor_window_rect, glow_theme_rgb, is_bottom_position, normalize_top_bar_scale,
+    spring_step, spring_step_eps, top_bar_app_matches, TopBarSettings, TOP_BAR_GLOW_THEMES,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -103,7 +103,7 @@ use windows::Win32::System::WinRT::Composition::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, ReleaseCapture, SetCapture, TrackMouseEvent, LASTINPUTINFO,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHAppBarMessage, ShellExecuteW, ABE_TOP, ABM_NEW,
@@ -113,7 +113,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, PostMessageW,
     RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST,
-    SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
     WM_CAPTURECHANGED, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCHITTEST, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -135,8 +135,8 @@ const EXP_W: f32 = 468.0;
 const EXP_H: f32 = 186.0;
 const SPLIT_GAP_IDLE_DIP: f32 = 18.0;
 
-const HOVER_DWELL: Duration = Duration::from_millis(180);
 const AUTO_REVEAL_DWELL: Duration = Duration::from_millis(160);
+const AUTO_REVEAL_CLOSE_PEEK: Duration = Duration::from_millis(800);
 const LEAVE_DWELL: Duration = Duration::from_millis(150);
 const OSD_DURATION: Duration = Duration::from_millis(2200);
 const TOAST_DURATION: Duration = Duration::from_secs(4);
@@ -1028,18 +1028,31 @@ impl CompBarVisuals {
     }
 }
 
-fn scale_to_base_dip(x_dip: f32, y_dip: f32, canvas_w_dip: f32, sc: f32) -> (f32, f32) {
+fn scale_to_base_dip_anchored(
+    x_dip: f32,
+    y_dip: f32,
+    canvas_w_dip: f32,
+    sc: f32,
+    bottom_anchored: bool,
+) -> (f32, f32) {
     let s = if sc.is_finite() && sc > 0.25 { sc } else { 1.0 };
     let cx = canvas_w_dip * 0.5;
-    (cx + (x_dip - cx) / s, y_dip / s)
+    let pivot_y = if bottom_anchored { CANVAS_H_DIP } else { 0.0 };
+    (cx + (x_dip - cx) / s, pivot_y + (y_dip - pivot_y) / s)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+fn scale_to_base_dip(x_dip: f32, y_dip: f32, canvas_w_dip: f32, sc: f32) -> (f32, f32) {
+    scale_to_base_dip_anchored(x_dip, y_dip, canvas_w_dip, sc, false)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopBarAction {
     TogglePlayback,
     NextWallpaper,
     ActivateLockScreen,
     OpenStudio,
+    SettingsChanged(Box<TopBarSettings>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1199,6 +1212,12 @@ enum DragTarget {
     Brightness(f32, f32),
     Volume(f32, f32),
     Seek(f32, f32),
+    Reposition {
+        start_cursor: (i32, i32),
+        start_win_left: i32,
+        start_win_top: i32,
+        moved: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -1222,24 +1241,28 @@ fn compute_comp_rgn_px(
     scale: f32,
     px_w: i32,
     px_h: i32,
+    bottom_anchored: bool,
 ) -> RECT {
-    let (left_dip, right_dip, bottom_dip) =
+    let (left_dip, top_dip, right_dip, bottom_dip) =
         if mode == "auto-reveal" && state == IslandState::Hidden && !animating {
             let sx0 = (canvas_w_dip - AUTO_REVEAL_STRIP_W_DIP) * 0.5 - 4.0;
-            (
-                sx0,
-                sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0,
-                AUTO_REVEAL_STRIP_H_DIP + 6.0,
-            )
+            let (t, b) = if bottom_anchored {
+                (CANVAS_H_DIP - AUTO_REVEAL_STRIP_H_DIP - 6.0, CANVAS_H_DIP)
+            } else {
+                (0.0, AUTO_REVEAL_STRIP_H_DIP + 6.0)
+            };
+            (sx0, t, sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0, b)
         } else {
             let cx = canvas_w_dip * 0.5;
-            let (pad_x, pad_b, env_l, env_r, env_b) =
+            let pivot_y = if bottom_anchored { CANVAS_H_DIP } else { 0.0 };
+            let (pad_x, pad_b, env_l, env_r, env_t, env_b) =
                 if state == IslandState::Expanded || animating {
                     (
                         ear + 16.0,
                         26.0,
                         island_rect.x.min(expanded_rect.x),
                         (island_rect.x + island_rect.w).max(expanded_rect.x + expanded_rect.w),
+                        island_rect.y.min(expanded_rect.y),
                         (island_rect.y + island_rect.h).max(expanded_rect.y + expanded_rect.h),
                     )
                 } else {
@@ -1248,22 +1271,33 @@ fn compute_comp_rgn_px(
                         14.0,
                         island_rect.x,
                         island_rect.x + island_rect.w,
+                        island_rect.y,
                         island_rect.y + island_rect.h,
                     )
                 };
             let sx0 = cx + (env_l - pad_x - cx) * sc;
             let sx1 = cx + (env_r + pad_x - cx) * sc;
-            let sy1 = (env_b + pad_b) * sc;
-            (sx0, sx1, sy1)
+            let sy0 = if bottom_anchored {
+                pivot_y + (env_t - pad_b - pivot_y) * sc
+            } else {
+                0.0
+            };
+            let sy1 = if bottom_anchored {
+                CANVAS_H_DIP
+            } else {
+                (env_b + pad_b) * sc
+            };
+            (sx0, sy0, sx1, sy1)
         };
     let left = (left_dip * scale).floor().clamp(0.0, px_w as f32) as i32;
+    let top = (top_dip * scale).floor().clamp(0.0, px_h as f32) as i32;
     let right = (right_dip * scale).ceil().clamp(0.0, px_w as f32) as i32;
     let bottom = (bottom_dip * scale).ceil().clamp(0.0, px_h as f32) as i32;
     RECT {
         left,
-        top: 0,
+        top: top.min(px_h - 1),
         right: right.max(left + 1).min(px_w),
-        bottom: bottom.max(1).min(px_h),
+        bottom: bottom.max(top + 1).min(px_h),
     }
 }
 
@@ -1272,6 +1306,8 @@ struct BarMonitor {
     mon_left: i32,
     mon_top: i32,
     mon_right: i32,
+    mon_bottom: i32,
+    work_bottom: i32,
     bar_hwnd: HWND,
     dpi: u32,
     width_dip: f32,
@@ -1294,6 +1330,7 @@ struct HitShape {
     is_full_mode: bool,
     is_auto_reveal: bool,
     is_island: bool,
+    bottom_anchored: bool,
     auto_reveal_hidden: bool,
     expanded_or_hovered: bool,
     rect_dip: Frect,
@@ -1437,6 +1474,30 @@ fn island_target_geom_for_mode(
     }
 }
 
+fn island_target_geom_for_pos(
+    mode: &str,
+    state: IslandState,
+    full_h_dip: f32,
+    minimal_idle: bool,
+    bottom_anchored: bool,
+) -> (f32, f32, f32, f32) {
+    let (w, h, r, top_y) = island_target_geom_for_mode(mode, state, full_h_dip, minimal_idle);
+    if !bottom_anchored {
+        return (w, h, r, top_y);
+    }
+    let eff_r = if state == IslandState::Expanded {
+        r
+    } else {
+        (h * 0.5).min(r.max(h * 0.5))
+    };
+    let y = if state == IslandState::Hidden {
+        CANVAS_H_DIP + 6.0
+    } else {
+        CANVAS_H_DIP - 8.0 - h
+    };
+    (w, h, eff_r, y)
+}
+
 fn island_target_geom(
     state: IslandState,
     full_h_dip: f32,
@@ -1458,10 +1519,12 @@ fn point_hits_island_shape(x_dip: f32, y_dip: f32, shape: HitShape) -> bool {
     }
     if shape.is_auto_reveal {
         let sx = (shape.canvas_w_dip - AUTO_REVEAL_STRIP_W_DIP) * 0.5;
-        if x_dip >= sx
-            && x_dip <= sx + AUTO_REVEAL_STRIP_W_DIP
-            && (0.0..=AUTO_REVEAL_STRIP_H_DIP).contains(&y_dip)
-        {
+        let strip_hit = if shape.bottom_anchored {
+            (CANVAS_H_DIP - AUTO_REVEAL_STRIP_H_DIP..=CANVAS_H_DIP).contains(&y_dip)
+        } else {
+            (0.0..=AUTO_REVEAL_STRIP_H_DIP).contains(&y_dip)
+        };
+        if x_dip >= sx && x_dip <= sx + AUTO_REVEAL_STRIP_W_DIP && strip_hit {
             return true;
         }
         if shape.auto_reveal_hidden {
@@ -1470,28 +1533,63 @@ fn point_hits_island_shape(x_dip: f32, y_dip: f32, shape: HitShape) -> bool {
     } else if shape.auto_reveal_hidden {
         return false;
     }
-    let (bx, by) = scale_to_base_dip(x_dip, y_dip, shape.canvas_w_dip, shape.scale_factor);
+    let (bx, by) = scale_to_base_dip_anchored(
+        x_dip,
+        y_dip,
+        shape.canvas_w_dip,
+        shape.scale_factor,
+        shape.bottom_anchored,
+    );
     let pad = if shape.expanded_or_hovered {
         12.0 + shape.extra_ear_dip
     } else {
         2.0 + shape.extra_ear_dip * 0.5
     };
     let r = shape.rect_dip;
-    // In floating `island` mode, extend top edge hit-testing all the way to y = 0 so
-    // sliding the cursor up to the monitor bezel never drops WM_NCHITTEST.
-    let min_y = if shape.is_island {
-        0.0
+    let (min_y, max_y) = if shape.bottom_anchored {
+        (
+            (r.y - pad).max(0.0),
+            if shape.is_island {
+                CANVAS_H_DIP
+            } else {
+                (r.y + r.h + pad).min(CANVAS_H_DIP)
+            },
+        )
     } else {
-        (r.y - pad).max(0.0)
+        (
+            if shape.is_island {
+                0.0
+            } else {
+                (r.y - pad).max(0.0)
+            },
+            (r.y + r.h + pad).max(10.0),
+        )
     };
-    let max_y = (r.y + r.h + pad).max(10.0);
     if bx >= r.x - pad && bx <= r.x + r.w + pad && by >= min_y && by <= max_y {
         return true;
     }
     if shape.expanded_or_hovered && shape.expanded_rect_dip.w > 1.0 {
         let e = shape.expanded_rect_dip;
-        let emin_y = if shape.is_island { 0.0 } else { (e.y - pad).max(0.0) };
-        return bx >= e.x - pad && bx <= e.x + e.w + pad && by >= emin_y && by <= e.y + e.h + pad;
+        let (emin_y, emax_y) = if shape.bottom_anchored {
+            (
+                (e.y - pad).max(0.0),
+                if shape.is_island {
+                    CANVAS_H_DIP
+                } else {
+                    (e.y + e.h + pad).min(CANVAS_H_DIP)
+                },
+            )
+        } else {
+            (
+                if shape.is_island {
+                    0.0
+                } else {
+                    (e.y - pad).max(0.0)
+                },
+                e.y + e.h + pad,
+            )
+        };
+        return bx >= e.x - pad && bx <= e.x + e.w + pad && by >= emin_y && by <= emax_y;
     }
     false
 }
@@ -1770,12 +1868,18 @@ pub struct TopBarController {
     last_gaze_redraw: Option<Instant>,
     last_gpu_trim: Option<Instant>,
     expanded_at: Option<Instant>,
+    auto_reveal_peek_until: Option<Instant>,
     collapsed_by_click: bool,
     user_picked_page: bool,
     hi_res_timer_active: bool,
     last_clock_minute: u32,
     dirty: bool,
     hidden_for_fs: bool,
+    hidden_for_app: bool,
+    repositioned_for_app: bool,
+    hotkey_open: bool,
+    active_position: String,
+    bottom_anchored: bool,
     fs_hidden_since: Option<Instant>,
     comp_suspended: bool,
     actions: VecDeque<TopBarAction>,
@@ -1892,12 +1996,18 @@ impl TopBarController {
             last_gaze_redraw: None,
             last_gpu_trim: None,
             expanded_at: None,
+            auto_reveal_peek_until: None,
             collapsed_by_click: false,
             user_picked_page: false,
             hi_res_timer_active: false,
             last_clock_minute: u32::MAX,
             dirty: false,
             hidden_for_fs: false,
+            hidden_for_app: false,
+            repositioned_for_app: false,
+            hotkey_open: false,
+            active_position: "top-center".into(),
+            bottom_anchored: false,
             fs_hidden_since: None,
             comp_suspended: false,
             actions: VecDeque::new(),
@@ -2106,8 +2216,153 @@ impl TopBarController {
     }
 
     fn save_glow_theme(&self) {
+        self.save_settings_file();
+    }
+
+    fn save_settings_file(&self) {
         if let Ok(dir) = paths::data_directory() {
             let _ = crate::fileio::write_json(&dir.join("top-bar.json"), &self.settings.json());
+        }
+    }
+
+    fn effectively_hidden(&self) -> bool {
+        self.hidden_for_fs || (self.hidden_for_app && !self.hotkey_open)
+    }
+
+    fn effective_pos_spec(&self) -> &str {
+        if self.repositioned_for_app {
+            self.settings.reposition_position.as_str()
+        } else {
+            self.settings.position.as_str()
+        }
+    }
+
+    fn trigger_allows_hover(&self) -> bool {
+        match self.settings.trigger_mode.as_str() {
+            "click" => false,
+            "ctrl-hover" => unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 },
+            "alt-hover" => unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 },
+            "shift-hover" => unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 },
+            _ => true,
+        }
+    }
+
+    pub fn toggle_by_hotkey(&mut self) {
+        if !self.settings.enabled || self.hidden_for_fs || self.settings.mode == "full" {
+            return;
+        }
+        let now = Instant::now();
+        if self.expanded || self.hotkey_open {
+            self.expanded = false;
+            self.pinned = false;
+            self.hotkey_open = false;
+            self.expanded_at = None;
+            self.dots_expanded = false;
+            self.vol_slider_open = false;
+            self.hover_expand_at = None;
+            self.leave_deadline = None;
+            if self.settings.mode == "auto-reveal" && !self.effectively_hidden() {
+                self.auto_reveal_peek_until = Some(now + AUTO_REVEAL_CLOSE_PEEK);
+            }
+            self.sync_island_targets(false);
+            self.dirty = true;
+        } else {
+            if self.comp_suspended && self.settings.enabled {
+                self.comp_suspended = false;
+                self.rebuild_windows();
+            }
+            self.hotkey_open = true;
+            self.collapsed_by_click = false;
+            self.leave_deadline = None;
+            self.hover_expand_at = None;
+            self.open_expanded(now);
+        }
+    }
+
+    pub fn set_foreground_app(&mut self, exe_name: Option<&str>) {
+        if !self.settings.enabled {
+            return;
+        }
+        let next_hide = exe_name
+            .is_some_and(|exe| top_bar_app_matches(&self.settings.hide_apps, exe));
+        let next_repo = exe_name
+            .is_some_and(|exe| top_bar_app_matches(&self.settings.reposition_apps, exe));
+        if next_hide != self.hidden_for_app {
+            self.hidden_for_app = next_hide;
+            if next_hide && !self.hotkey_open {
+                self.expanded = false;
+                self.pinned = false;
+                self.pointer_inside = false;
+                self.hover_expand_at = None;
+                self.leave_deadline = None;
+                self.auto_reveal_peek_until = None;
+                self.dragging = None;
+                self.sync_island_targets(true);
+            }
+            self.dirty = true;
+        }
+        if next_repo != self.repositioned_for_app {
+            self.repositioned_for_app = next_repo;
+            if !matches!(self.dragging, Some((_, DragTarget::Reposition { .. }))) {
+                self.reposition_bars();
+            }
+        }
+    }
+
+    fn reposition_bars(&mut self) {
+        if self.settings.mode == "full" || self.bars.is_empty() {
+            return;
+        }
+        let pos = self.effective_pos_spec().to_string();
+        let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        let mut any_bot = is_bottom_position(&pos, self.settings.custom_y_pct);
+        for bar in &mut self.bars {
+            let scale = bar.dpi as f32 / 96.0;
+            let (wl, wt, bot) = compute_anchor_window_rect(
+                (bar.mon_left, bar.mon_top, bar.mon_right, bar.mon_bottom),
+                (bar.mon_left, bar.mon_top, bar.mon_right, bar.work_bottom),
+                &pos,
+                self.settings.custom_x_pct,
+                self.settings.custom_y_pct,
+                scale,
+                sc,
+                bar.canvas_w_dip,
+                CANVAS_H_DIP,
+                EXP_W,
+                EXP_H,
+            );
+            any_bot = bot;
+            if wl != bar.win_left || wt != bar.win_top {
+                bar.win_left = wl;
+                bar.win_top = wt;
+                bar.has_painted = false;
+                if !bar.bar_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            bar.bar_hwnd,
+                            Some(HWND_TOPMOST),
+                            wl,
+                            wt,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE,
+                        );
+                    }
+                }
+            }
+            if let Some(ref mut c) = bar.comp {
+                c.last_clip_key = [i32::MIN; 7];
+            }
+            bar.last_rgn_px = RECT::default();
+        }
+        let changed = self.active_position != pos || self.bottom_anchored != any_bot;
+        self.active_position = pos;
+        self.bottom_anchored = any_bot;
+        if changed {
+            self.cached_notch_fill = None;
+            self.cached_notch_rim = None;
+            self.sync_island_targets(true);
+            self.dirty = true;
         }
     }
 
@@ -2146,6 +2401,11 @@ impl TopBarController {
 
     pub fn apply(&mut self, settings: &TopBarSettings, wallpaper_playing: bool) {
         self.wallpaper_playing = wallpaper_playing;
+        let pos_changed = self.settings.position != settings.position
+            || self.settings.custom_x_pct != settings.custom_x_pct
+            || self.settings.custom_y_pct != settings.custom_y_pct
+            || self.settings.reposition_position != settings.reposition_position
+            || self.settings.scale_pct != settings.scale_pct;
         let was_enabled = self.settings.enabled;
         let old_wants_bd = self.settings.mode != "full"
             && matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
@@ -2162,9 +2422,12 @@ impl TopBarController {
             self.restore();
             return;
         }
+        self.active_position = self.effective_pos_spec().to_string();
+        self.bottom_anchored =
+            self.settings.mode != "full" && is_bottom_position(&self.active_position, self.settings.custom_y_pct);
         self.load_persistent_state();
         self.media_worker
-            .set_enabled_for(WorkerConsumer::TopBar, settings.show_media && !self.hidden_for_fs);
+            .set_enabled_for(WorkerConsumer::TopBar, settings.show_media && !self.effectively_hidden());
         if !settings.show_shelf && self.page == NotchPage::Shelf {
             self.page = NotchPage::Controls;
         }
@@ -2172,6 +2435,9 @@ impl TopBarController {
             self.rebuild_windows();
             self.sync_island_targets(true);
         } else {
+            if pos_changed {
+                self.reposition_bars();
+            }
             for bar in &mut self.bars {
                 bar.has_painted = false;
                 if let Some(ref mut c) = bar.comp {
@@ -2214,6 +2480,7 @@ impl TopBarController {
         self.last_telemetry_push = None;
         self.last_gaze_redraw = None;
         self.expanded_at = None;
+        self.auto_reveal_peek_until = None;
         self.collapsed_by_click = false;
         self.user_picked_page = false;
         TOP_BAR_INPUT.with(|cell| {
@@ -2225,6 +2492,9 @@ impl TopBarController {
         self.pointer_inside = false;
         self.expanded = false;
         self.pinned = false;
+        self.hotkey_open = false;
+        self.hidden_for_app = false;
+        self.repositioned_for_app = false;
         self.dots_expanded = false;
         self.vol_slider_open = false;
         self.hover_expand_at = None;
@@ -2254,7 +2524,7 @@ impl TopBarController {
     }
 
     fn desired_island_state(&self) -> IslandState {
-        if self.hidden_for_fs {
+        if self.effectively_hidden() {
             return IslandState::Hidden;
         }
         if self.expanded || self.pinned || self.dragging.is_some() {
@@ -2266,7 +2536,10 @@ impl TopBarController {
         if self.toast.is_some() {
             return IslandState::Toast;
         }
-        if self.settings.mode == "auto-reveal" && !self.pointer_inside {
+        if self.settings.mode == "auto-reveal"
+            && !self.pointer_inside
+            && !self.auto_reveal_peek_until.is_some_and(|t| Instant::now() < t)
+        {
             return IslandState::Hidden;
         }
         if self.current_timer_remaining().is_some() {
@@ -2283,7 +2556,7 @@ impl TopBarController {
     }
 
     fn is_notch_mode(&self) -> bool {
-        self.settings.mode == "notch"
+        self.settings.mode == "notch" && !self.bottom_anchored && self.active_position != "custom"
     }
 
     pub fn is_animating(&self) -> bool {
@@ -2375,11 +2648,12 @@ impl TopBarController {
             self.last_compact_state = state;
         }
         self.last_island_state = state;
-        let (tw, th, tr, ty) = island_target_geom_for_mode(
+        let (tw, th, tr, ty) = island_target_geom_for_pos(
             &self.settings.mode,
             state,
             f32::from(self.settings.height_px),
             self.settings.minimal_notch,
+            self.bottom_anchored,
         );
         let ta = if state == IslandState::Hidden { 0.0 } else { 1.0 };
         let te = if state == IslandState::Expanded { 1.0 } else { 0.0 };
@@ -2432,7 +2706,7 @@ impl TopBarController {
     }
 
     fn should_poll_media(&self) -> bool {
-        !self.hidden_for_fs
+        !self.effectively_hidden()
             && (self.settings.mode != "auto-reveal"
                 || self.pointer_inside
                 || self.expanded
@@ -2441,7 +2715,7 @@ impl TopBarController {
     }
 
     fn wave_interval(&self) -> Option<Duration> {
-        if self.hidden_for_fs || self.settings.mode == "full" {
+        if self.effectively_hidden() || self.settings.mode == "full" {
             return None;
         }
         if self.settings.show_media && self.media_info.playing {
@@ -2568,6 +2842,7 @@ impl TopBarController {
                 self.sync_media_from_worker(now, false);
             }
             self.choose_default_page();
+            self.auto_reveal_peek_until = None;
             self.expanded = true;
             self.expanded_at = Some(now);
             self.page_slide.snap(0.0);
@@ -2633,8 +2908,21 @@ impl TopBarController {
         if let Some(hd) = self.hover_expand_at {
             take(hd);
         }
+        if self.pointer_inside
+            && !self.expanded
+            && !self.collapsed_by_click
+            && matches!(
+                self.settings.trigger_mode.as_str(),
+                "ctrl-hover" | "alt-hover" | "shift-hover"
+            )
+        {
+            take(now + Duration::from_millis(75));
+        }
         if let Some(leave) = self.leave_deadline {
             take(leave);
+        }
+        if let Some(peek) = self.auto_reveal_peek_until {
+            take(peek);
         }
         if let Some(ref toast) = self.toast {
             take(toast.expires_at);
@@ -2787,10 +3075,33 @@ impl TopBarController {
                 self.dirty = true;
             }
         }
+        if self.pointer_inside
+            && self.settings.mode != "full"
+            && !self.expanded
+            && !self.collapsed_by_click
+            && !self.effectively_hidden()
+            && matches!(
+                self.settings.trigger_mode.as_str(),
+                "ctrl-hover" | "alt-hover" | "shift-hover"
+            )
+        {
+            if self.trigger_allows_hover() {
+                if self.hover_expand_at.is_none() {
+                    self.hover_expand_at =
+                        Some(now + Duration::from_millis(u64::from(self.settings.hover_delay_ms)));
+                }
+            } else {
+                self.hover_expand_at = None;
+            }
+        }
         if let Some(hd) = self.hover_expand_at {
             if now >= hd {
                 self.hover_expand_at = None;
-                if self.pointer_inside && self.settings.mode != "full" && !self.expanded {
+                if self.pointer_inside
+                    && self.settings.mode != "full"
+                    && !self.expanded
+                    && self.trigger_allows_hover()
+                {
                     self.open_expanded(now);
                 }
             }
@@ -2814,9 +3125,17 @@ impl TopBarController {
                     self.pet_last_dir = 0;
                     self.hover_lift.set_target(0.0);
                     if self.dragging.is_none() && !self.pinned {
+                        let was_expanded = self.expanded;
                         self.expanded = false;
+                        self.hotkey_open = false;
                         self.expanded_at = None;
                         self.user_picked_page = false;
+                        if was_expanded
+                            && self.settings.mode == "auto-reveal"
+                            && !self.effectively_hidden()
+                        {
+                            self.auto_reveal_peek_until = Some(now + AUTO_REVEAL_CLOSE_PEEK);
+                        }
                     }
                     self.sync_island_targets(false);
                     self.last_anim_step = Some(now);
@@ -2824,12 +3143,22 @@ impl TopBarController {
                 }
             }
         }
+        if let Some(peek_until) = self.auto_reveal_peek_until {
+            if now >= peek_until {
+                self.auto_reveal_peek_until = None;
+                self.sync_island_targets(false);
+                self.last_anim_step = Some(now);
+                self.dirty = true;
+            }
+        }
 
         let mut any_bar_fs_changed = false;
         let mut hidden_monitors: Vec<isize> = Vec::new();
+        let hide_for_app_now = self.hidden_for_app && !self.hotkey_open;
         for bar in &mut self.bars {
-            let bar_fs =
-                self.settings.hide_in_fullscreen && fullscreen_monitors.contains(&bar.monitor);
+            let bar_fs = (self.settings.hide_in_fullscreen
+                && fullscreen_monitors.contains(&bar.monitor))
+                || hide_for_app_now;
             if bar_fs != bar.hidden_for_fs {
                 bar.hidden_for_fs = bar_fs;
                 any_bar_fs_changed = true;
@@ -2852,19 +3181,25 @@ impl TopBarController {
                     .retain(|(m, _)| !hidden_monitors.contains(m));
             });
         }
-        let all_fs = !self.bars.is_empty() && self.bars.iter().all(|b| b.hidden_for_fs);
+        let all_fs = !self.bars.is_empty()
+            && self.bars.iter().all(|b| {
+                self.settings.hide_in_fullscreen && fullscreen_monitors.contains(&b.monitor)
+            });
+        let all_hidden = !self.bars.is_empty() && self.bars.iter().all(|b| b.hidden_for_fs);
         let hovered_fs = self
             .hovered_monitor
             .is_some_and(|m| self.settings.hide_in_fullscreen && fullscreen_monitors.contains(&m));
-        if any_bar_fs_changed && (all_fs || hovered_fs) {
+        if any_bar_fs_changed && (all_hidden || hovered_fs) {
             self.expanded = false;
             self.pinned = false;
+            self.hotkey_open = false;
             self.pointer_inside = false;
             self.collapsed_by_click = false;
             self.dots_expanded = false;
             self.vol_slider_open = false;
             self.hover_expand_at = None;
             self.leave_deadline = None;
+            self.auto_reveal_peek_until = None;
             self.dragging = None;
             self.osd = None;
             self.last_osd = None;
@@ -2877,41 +3212,37 @@ impl TopBarController {
         if all_fs != self.hidden_for_fs {
             self.hidden_for_fs = all_fs;
             self.dirty = true;
-            if all_fs {
+        }
+        if all_hidden {
+            if self.fs_hidden_since.is_none() {
                 self.fs_hidden_since = Some(now);
                 self.trim_gpu_throttled();
-            } else {
-                self.fs_hidden_since = None;
-                if self.comp_suspended && self.settings.enabled {
-                    self.comp_suspended = false;
-                    self.rebuild_windows();
-                    self.dirty = true;
-                }
-            }
-        } else if all_fs {
-            if !self.comp_suspended
+            } else if !self.comp_suspended
                 && self
                     .fs_hidden_since
                     .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
             {
                 self.suspend_gpu_surfaces();
             }
-        } else if self.comp_suspended && self.settings.enabled {
-            self.comp_suspended = false;
-            self.rebuild_windows();
-            self.dirty = true;
+        } else {
+            self.fs_hidden_since = None;
+            if self.comp_suspended && self.settings.enabled {
+                self.comp_suspended = false;
+                self.rebuild_windows();
+                self.dirty = true;
+            }
         }
 
         // Defer blocking OS sensor polls while mid-animation so frames stay locked at 60–120 FPS.
         let active_poll = self.should_poll_media() && !self.is_busy_animating();
         self.media_worker.set_enabled_for(
             WorkerConsumer::TopBar,
-            self.settings.show_media && !self.hidden_for_fs && self.should_poll_media(),
+            self.settings.show_media && !self.effectively_hidden() && self.should_poll_media(),
         );
-        if self.settings.show_media && !self.hidden_for_fs && self.should_poll_media() {
+        if self.settings.show_media && !self.effectively_hidden() && self.should_poll_media() {
             self.sync_media_from_worker(now, false);
         }
-        if self.settings.show_volume && !self.hidden_for_fs {
+        if self.settings.show_volume && !self.effectively_hidden() {
             if let Some((vp, vm)) = self.vol_watcher.poll_change(now, active_poll) {
                 if !self.vol_initialized {
                     self.volume_pct = vp;
@@ -2952,7 +3283,7 @@ impl TopBarController {
             if desired != self.last_island_state {
                 self.sync_island_targets(false);
             }
-            if self.is_animating() && !self.hidden_for_fs {
+            if self.is_animating() && !self.effectively_hidden() {
                 self.set_hi_res_timer(self.all_comp_mode());
                 let dt = self
                     .last_anim_step
@@ -3055,6 +3386,13 @@ impl TopBarController {
             .set("mascot", self.settings.mascot.clone())
             .set("glow_theme", self.settings.glow_theme.clone())
             .set("scale_pct", f64::from(self.settings.scale_pct))
+            .set("position", self.settings.position.clone())
+            .set("effective_position", self.active_position.clone())
+            .set("trigger_mode", self.settings.trigger_mode.clone())
+            .set("hover_delay_ms", f64::from(self.settings.hover_delay_ms))
+            .set("hotkey", self.settings.hotkey.clone())
+            .set("hidden_for_app", self.hidden_for_app)
+            .set("repositioned_for_app", self.repositioned_for_app)
             .set("state", state_label)
             .set("mood", self.current_mood.as_str())
             .set("page", f64::from(self.page as u32))
@@ -3067,7 +3405,7 @@ impl TopBarController {
             .set("media_progress", f64::from(media_progress))
             .set("beat_live", self.beat_env.using_live_audio())
             .set("beat_energy", f64::from(self.beat_env.beat_energy()))
-            .set("visible", self.spring_alpha.val > 0.02 && !self.hidden_for_fs)
+            .set("visible", self.spring_alpha.val > 0.02 && !self.effectively_hidden())
             .set("expanded", self.expanded || self.pinned)
             .set("monitors", self.bars.len() as f64)
             .set(
@@ -3076,13 +3414,16 @@ impl TopBarController {
                     "Off".to_string()
                 } else if self.hidden_for_fs {
                     "Hidden in fullscreen".to_string()
+                } else if self.hidden_for_app && !self.hotkey_open {
+                    "Hidden for active app".to_string()
                 } else {
                     format!(
-                        "Active · {} · {} · {} ({}{})",
+                        "Active · {} · {} · {} ({}{}{})",
                         self.settings.mode,
                         self.settings.surface,
-                        self.settings.mascot,
+                        self.active_position,
                         state_label,
+                        if self.repositioned_for_app { " · moved" } else { "" },
                         if gpu_backdrop { " · GPU" } else { "" }
                     )
                 },
@@ -3113,23 +3454,48 @@ impl TopBarController {
                                 return true;
                             }
                         } else if !shape.auto_reveal_hidden {
-                            let (bx, by) =
-                                scale_to_base_dip(lx, ly, shape.canvas_w_dip, shape.scale_factor);
+                            let (bx, by) = scale_to_base_dip_anchored(
+                                lx,
+                                ly,
+                                shape.canvas_w_dip,
+                                shape.scale_factor,
+                                shape.bottom_anchored,
+                            );
                             let pad = 8.0 + shape.extra_ear_dip * 0.35;
                             let r = shape.rect_dip;
+                            let min_y = if shape.bottom_anchored {
+                                (r.y - pad).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let max_y = if shape.bottom_anchored {
+                                CANVAS_H_DIP
+                            } else {
+                                r.y + r.h + pad
+                            };
                             if bx >= r.x - pad
                                 && bx <= r.x + r.w + pad
-                                && by >= 0.0
-                                && by <= r.y + r.h + pad
+                                && by >= min_y
+                                && by <= max_y
                             {
                                 return true;
                             }
                             if self.expanded && shape.expanded_rect_dip.w > 1.0 {
                                 let e = shape.expanded_rect_dip;
+                                let emin_y = if shape.bottom_anchored {
+                                    (e.y - 8.0).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                let emax_y = if shape.bottom_anchored {
+                                    CANVAS_H_DIP
+                                } else {
+                                    e.y + e.h + 8.0
+                                };
                                 if bx >= e.x - 8.0
                                     && bx <= e.x + e.w + 8.0
-                                    && by >= 0.0
-                                    && by <= e.y + e.h + 8.0
+                                    && by >= emin_y
+                                    && by <= emax_y
                                 {
                                     return true;
                                 }
@@ -3194,7 +3560,7 @@ impl TopBarController {
                     let (px, py) = if is_full {
                         (raw_px, raw_py)
                     } else {
-                        scale_to_base_dip(raw_px, raw_py, canvas_w, sc)
+                        scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored)
                     };
                     let was_inside = self.pointer_inside;
                     self.hovered_monitor = Some(mon);
@@ -3238,7 +3604,7 @@ impl TopBarController {
                     }
                     let cx = canvas_w * 0.5;
                     let ngx = ((px - cx) / 55.0).clamp(-1.0, 1.0) * 4.2;
-                    let ngy = ((py - 18.0) / 36.0).clamp(-1.0, 1.0) * 2.2;
+                    let ngy = ((py - (self.spring_y.val + 16.0)) / 36.0).clamp(-1.0, 1.0) * 2.2;
                     if (ngx - self.gaze_x).abs() > 0.25 || (ngy - self.gaze_y).abs() > 0.25 {
                         self.gaze_x = ngx;
                         self.gaze_y = ngy;
@@ -3278,6 +3644,50 @@ impl TopBarController {
                                     self.media_info.set_seek_ratio(ratio, None);
                                     self.dirty = true;
                                 }
+                                DragTarget::Reposition {
+                                    start_cursor,
+                                    start_win_left,
+                                    start_win_top,
+                                    moved,
+                                } => {
+                                    let mut pt = POINT::default();
+                                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                        let dx = pt.x - start_cursor.0;
+                                        let dy = pt.y - start_cursor.1;
+                                        let next_moved = moved || dx.abs() >= 6 || dy.abs() >= 6;
+                                        if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor == mon) {
+                                            let scale = bar.dpi as f32 / 96.0;
+                                            let pw = (bar.canvas_w_dip * scale).round() as i32;
+                                            let ph = (CANVAS_H_DIP * scale).round() as i32;
+                                            let nx = (start_win_left + dx).clamp(bar.mon_left - pw / 2, bar.mon_right - pw / 2);
+                                            let ny = (start_win_top + dy).clamp(bar.mon_top, (bar.work_bottom - ph).max(bar.mon_top));
+                                            if nx != bar.win_left || ny != bar.win_top {
+                                                bar.win_left = nx;
+                                                bar.win_top = ny;
+                                                unsafe {
+                                                    let _ = SetWindowPos(
+                                                        bar.bar_hwnd,
+                                                        Some(HWND_TOPMOST),
+                                                        nx,
+                                                        ny,
+                                                        0,
+                                                        0,
+                                                        SWP_NOACTIVATE | SWP_NOSIZE,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        self.dragging = Some((
+                                            mon,
+                                            DragTarget::Reposition {
+                                                start_cursor,
+                                                start_win_left,
+                                                start_win_top,
+                                                moved: next_moved,
+                                            },
+                                        ));
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -3291,13 +3701,17 @@ impl TopBarController {
                         && !self.collapsed_by_click
                         && !mouse_btn_held
                         && self.hover_expand_at.is_none()
+                        && self.trigger_allows_hover()
                     {
-                        let dwell = if self.settings.mode == "auto-reveal"
+                        let delay_ms = u64::from(self.settings.hover_delay_ms);
+                        let dwell = if delay_ms == 0 {
+                            Duration::ZERO
+                        } else if self.settings.mode == "auto-reveal"
                             && (!was_inside || self.last_island_state == IslandState::Hidden)
                         {
-                            AUTO_REVEAL_DWELL
+                            Duration::from_millis(delay_ms.min(AUTO_REVEAL_DWELL.as_millis() as u64))
                         } else {
-                            HOVER_DWELL
+                            Duration::from_millis(delay_ms)
                         };
                         self.hover_expand_at = Some(now + dwell);
                     }
@@ -3370,7 +3784,7 @@ impl TopBarController {
                     let (px, py) = if is_full {
                         (raw_px, raw_py)
                     } else {
-                        scale_to_base_dip(raw_px, raw_py, canvas_w, sc)
+                        scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored)
                     };
                     if let HitZone::ShelfOpen(idx) = self.hit_test(mon, px, py) {
                         if let Some(it) = self.shelf_items.get(idx) {
@@ -3387,12 +3801,33 @@ impl TopBarController {
                     let (px, py) = if is_full {
                         (raw_px, raw_py)
                     } else {
-                        scale_to_base_dip(raw_px, raw_py, canvas_w, sc)
+                        scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored)
                     };
                     self.hovered_monitor = Some(mon);
                     self.pointer_inside = true;
                     self.leave_deadline = None;
                     self.hover_expand_at = None;
+                    let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+                    if alt_held && !is_full && !self.expanded {
+                        let mut pt = POINT::default();
+                        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                            if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
+                                self.dragging = Some((
+                                    mon,
+                                    DragTarget::Reposition {
+                                        start_cursor: (pt.x, pt.y),
+                                        start_win_left: bar.win_left,
+                                        start_win_top: bar.win_top,
+                                        moved: false,
+                                    },
+                                ));
+                                unsafe {
+                                    SetCapture(bar.bar_hwnd);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let zone = self.hit_test(mon, px, py);
                     match zone {
                         HitZone::ExpandToggle => {
@@ -3404,6 +3839,7 @@ impl TopBarController {
                         HitZone::Collapse => {
                             self.expanded = false;
                             self.pinned = false;
+                            self.hotkey_open = false;
                             self.expanded_at = None;
                             self.collapsed_by_click = true;
                             self.dots_expanded = false;
@@ -3577,18 +4013,62 @@ impl TopBarController {
                     let (px, _) = if is_full {
                         (raw_px, 0.0)
                     } else {
-                        scale_to_base_dip(raw_px, 0.0, canvas_w, sc)
+                        scale_to_base_dip_anchored(raw_px, 0.0, canvas_w, sc, self.bottom_anchored)
                     };
-                    if let Some((_, drag)) = self.dragging.take() {
+                    if let Some((dmon, drag)) = self.dragging.take() {
                         unsafe {
                             let _ = ReleaseCapture();
                         }
-                        if let DragTarget::Seek(x0, x1) = drag {
-                            let ratio = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-                            self.media_info
-                                .set_seek_ratio(ratio, self.media_info.playing.then_some(now));
-                            self.media_seek_hold_until = Some(now + Duration::from_millis(900));
-                            self.media_worker.send_action(MediaAction::Seek(ratio));
+                        match drag {
+                            DragTarget::Seek(x0, x1) => {
+                                let ratio = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+                                self.media_info
+                                    .set_seek_ratio(ratio, self.media_info.playing.then_some(now));
+                                self.media_seek_hold_until = Some(now + Duration::from_millis(900));
+                                self.media_worker.send_action(MediaAction::Seek(ratio));
+                            }
+                            DragTarget::Reposition { moved: true, .. } => {
+                                if let Some(bar) = self.bars.iter().find(|b| b.monitor == dmon) {
+                                    let scale = bar.dpi as f32 / 96.0;
+                                    let pw = (bar.canvas_w_dip * scale).round() as i32;
+                                    let half_exp_px = (EXP_W * 0.5 * sc * scale).round() as i32;
+                                    let margin_px = (12.0 * scale).round() as i32;
+                                    let mid_cx = bar.mon_left + (bar.mon_right - bar.mon_left) / 2;
+                                    let min_cx = (bar.mon_left + half_exp_px + margin_px).min(mid_cx);
+                                    let max_cx = (bar.mon_right - half_exp_px - margin_px).max(mid_cx);
+                                    let cx = bar.win_left + pw / 2;
+                                    let x_pct = if max_cx > min_cx {
+                                        (((cx - min_cx) as f32 / (max_cx - min_cx) as f32) * 100.0)
+                                            .round()
+                                            .clamp(0.0, 100.0) as u8
+                                    } else {
+                                        50
+                                    };
+                                    let pill_min_y = bar.mon_top + (8.0 * scale).round() as i32;
+                                    let pill_max_y = (bar.work_bottom - (42.0 * scale).round() as i32)
+                                        .max(pill_min_y);
+                                    let pill_y = bar.win_top + (self.spring_y.val * sc * scale).round() as i32;
+                                    let y_pct = if pill_max_y > pill_min_y {
+                                        (((pill_y - pill_min_y) as f32
+                                            / (pill_max_y - pill_min_y) as f32)
+                                            * 100.0)
+                                            .round()
+                                            .clamp(0.0, 100.0) as u8
+                                    } else {
+                                        0
+                                    };
+                                    self.settings.position = "custom".into();
+                                    self.settings.custom_x_pct = x_pct;
+                                    self.settings.custom_y_pct = y_pct;
+                                    self.repositioned_for_app = false;
+                                    self.save_settings_file();
+                                    self.reposition_bars();
+                                    self.actions.push_back(TopBarAction::SettingsChanged(
+                                        Box::new(self.settings.clone()),
+                                    ));
+                                }
+                            }
+                            _ => {}
                         }
                         self.dirty = true;
                     }
@@ -3700,7 +4180,10 @@ impl TopBarController {
             .unwrap_or_default();
         let monitors = enum_monitors(self.settings.all_monitors);
         let bar_cls = to_wide(TOP_BAR_CLASS);
-        for (mon, rect, _is_primary) in monitors {
+        let pos_spec = self.effective_pos_spec().to_string();
+        let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        let mut any_bot = false;
+        for (mon, rect, work_rect, _is_primary) in monitors {
             let ex = if use_comp {
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
             } else {
@@ -3733,13 +4216,25 @@ impl TopBarController {
             let dpi = dpi_for_window(bar_hwnd).max(96);
             let scale = dpi as f32 / 96.0;
             let mon_w_dip = (rect.right - rect.left).max(1) as f32 / scale;
-            let (canvas_w_dip, canvas_h_dip, win_left, win_top) = if is_full {
-                (mon_w_dip, f32::from(self.settings.height_px), rect.left, rect.top)
+            let (canvas_w_dip, canvas_h_dip, win_left, win_top, bot_anch) = if is_full {
+                (mon_w_dip, f32::from(self.settings.height_px), rect.left, rect.top, false)
             } else {
-                let cw_px = (CANVAS_W_DIP * scale).round() as i32;
-                let left = rect.left + ((rect.right - rect.left) - cw_px) / 2;
-                (CANVAS_W_DIP, CANVAS_H_DIP, left, rect.top)
+                let (wl, wt, bot) = compute_anchor_window_rect(
+                    (rect.left, rect.top, rect.right, rect.bottom),
+                    (work_rect.left, work_rect.top, work_rect.right, work_rect.bottom),
+                    &pos_spec,
+                    self.settings.custom_x_pct,
+                    self.settings.custom_y_pct,
+                    scale,
+                    sc,
+                    CANVAS_W_DIP,
+                    CANVAS_H_DIP,
+                    EXP_W,
+                    EXP_H,
+                );
+                (CANVAS_W_DIP, CANVAS_H_DIP, wl, wt, bot)
             };
+            any_bot = bot_anch;
             let px_w = (canvas_w_dip * scale).round().max(1.0) as i32;
             let px_h = (canvas_h_dip * scale).round().max(1.0) as i32;
             let comp = if use_comp {
@@ -3793,6 +4288,8 @@ impl TopBarController {
                 mon_left: rect.left,
                 mon_top: rect.top,
                 mon_right: rect.right,
+                mon_bottom: rect.bottom,
+                work_bottom: work_rect.bottom,
                 bar_hwnd: final_hwnd,
                 dpi,
                 width_dip: mon_w_dip,
@@ -3832,6 +4329,8 @@ impl TopBarController {
             }
             self.bars.push(bm);
         }
+        self.active_position = pos_spec;
+        self.bottom_anchored = !is_full && any_bot;
     }
 
     fn render_all(&mut self) {
@@ -3949,7 +4448,7 @@ impl TopBarController {
         };
         let round_stroke = self.cached_round_stroke.as_ref();
         let auto_hidden = !is_full
-            && (self.hidden_for_fs
+            && (self.effectively_hidden()
                 || (self.settings.mode == "auto-reveal" && self.spring_alpha.val < 0.08));
         let wants_backdrop = matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
 
@@ -3957,11 +4456,12 @@ impl TopBarController {
         let mut new_shapes: Vec<(isize, HitShape)> = Vec::new();
         let mut device_lost_luid: Option<u64> = None;
         let comp_factory = comp_fac_opt;
-        let (exp_w, exp_h, _, exp_y) = island_target_geom_for_mode(
+        let (exp_w, exp_h, _, exp_y) = island_target_geom_for_pos(
             &self.settings.mode,
             IslandState::Expanded,
             f32::from(self.settings.height_px),
             self.settings.minimal_notch,
+            self.bottom_anchored,
         );
         let exp_rect = Frect::new((CANVAS_W_DIP - exp_w) * 0.5, exp_y, exp_w, exp_h);
         let is_anim = self.is_busy_animating();
@@ -4019,12 +4519,21 @@ impl TopBarController {
                 full_px
             } else {
                 let cx = CANVAS_W_DIP * 0.5;
+                let pivot_y = if self.bottom_anchored { CANVAS_H_DIP } else { 0.0 };
                 let pad_x = ear + 56.0;
                 let pad_b = 56.0;
                 let sx0 = cx + (island_rect.x - pad_x - cx) * sc;
                 let sx1 = cx + (island_rect.x + island_rect.w + pad_x - cx) * sc;
-                let sy0 = 0.0;
-                let sy1 = (island_rect.y + island_rect.h + pad_b) * sc;
+                let sy0 = if self.bottom_anchored {
+                    pivot_y + (island_rect.y - pad_b - pivot_y) * sc
+                } else {
+                    0.0
+                };
+                let sy1 = if self.bottom_anchored {
+                    CANVAS_H_DIP
+                } else {
+                    (island_rect.y + island_rect.h + pad_b) * sc
+                };
                 let left = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
                 let top = (sy0 * scale).floor().clamp(0.0, px_h as f32) as i32;
                 let right = (sx1 * scale).ceil().clamp(0.0, px_w as f32) as i32;
@@ -4041,13 +4550,21 @@ impl TopBarController {
                 let sx1 = sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0;
                 let strip_l = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
                 let strip_r = (sx1 * scale).ceil().clamp(1.0, px_w as f32) as i32;
-                let strip_b = ((AUTO_REVEAL_STRIP_H_DIP + 4.0) * scale)
-                    .ceil()
-                    .clamp(1.0, px_h as f32) as i32;
                 cur_dirty_px.left = cur_dirty_px.left.min(strip_l);
-                cur_dirty_px.top = 0;
                 cur_dirty_px.right = cur_dirty_px.right.max(strip_r);
-                cur_dirty_px.bottom = cur_dirty_px.bottom.max(strip_b);
+                if self.bottom_anchored {
+                    let strip_t = ((CANVAS_H_DIP - AUTO_REVEAL_STRIP_H_DIP - 4.0) * scale)
+                        .floor()
+                        .clamp(0.0, px_h as f32) as i32;
+                    cur_dirty_px.top = cur_dirty_px.top.min(strip_t);
+                    cur_dirty_px.bottom = px_h;
+                } else {
+                    let strip_b = ((AUTO_REVEAL_STRIP_H_DIP + 4.0) * scale)
+                        .ceil()
+                        .clamp(1.0, px_h as f32) as i32;
+                    cur_dirty_px.top = 0;
+                    cur_dirty_px.bottom = cur_dirty_px.bottom.max(strip_b);
+                }
             }
             let union_px = RECT {
                 left: cur_dirty_px.left.min(bar.last_dirty_px.left).clamp(0, px_w),
@@ -4130,6 +4647,7 @@ impl TopBarController {
                     scale,
                     px_w,
                     px_h,
+                    self.bottom_anchored,
                 );
                 if rgn_px != bar.last_rgn_px {
                     unsafe {
@@ -4173,13 +4691,18 @@ impl TopBarController {
                     if clip_key != comp.last_clip_key {
                         if let Some(ref cfac) = comp_factory {
                             let cx_px = CANVAS_W_DIP * 0.5 * scale;
+                            let pivot_y_px = if self.bottom_anchored {
+                                CANVAS_H_DIP * scale
+                            } else {
+                                0.0
+                            };
                             let px_xform = Matrix3x2 {
                                 M11: scale * sc,
                                 M12: 0.0,
                                 M21: 0.0,
                                 M22: scale * sc,
                                 M31: cx_px * (1.0 - sc),
-                                M32: 0.0,
+                                M32: pivot_y_px * (1.0 - sc),
                             };
                             unsafe {
                                 let base_geo: Option<ID2D1Geometry> = if is_notch {
@@ -4271,6 +4794,7 @@ impl TopBarController {
                         state: self.last_island_state,
                         compact_state: self.last_compact_state,
                         is_notch,
+                        bottom_anchored: self.bottom_anchored,
                         has_live_backdrop,
                         light_mode,
                         glow_rgb,
@@ -4382,6 +4906,7 @@ impl TopBarController {
                     state: self.last_island_state,
                     compact_state: self.last_compact_state,
                     is_notch,
+                    bottom_anchored: self.bottom_anchored,
                     has_live_backdrop: false,
                     light_mode,
                     glow_rgb,
@@ -4503,16 +5028,20 @@ impl TopBarController {
                 self.settings.scale_pct,
             );
             let expanded_rect_dip = if !is_full && (self.expanded || self.pinned) {
-                Frect::new((bar.canvas_w_dip - ew) * 0.5, ey, ew, eh)
+                Frect::new((bar.canvas_w_dip - ew) * 0.5, exp_y, ew, eh)
             } else {
                 Frect::default()
             };
+            let _ = (ew, eh, ey);
             new_shapes.push((
                 bar.monitor,
                 HitShape {
                     is_full_mode: is_full,
                     is_auto_reveal: self.settings.mode == "auto-reveal",
-                    is_island: matches!(self.settings.mode.as_str(), "island" | "split" | "orb"),
+                    is_island: matches!(self.settings.mode.as_str(), "island" | "split" | "orb")
+                        || self.bottom_anchored
+                        || self.active_position == "custom",
+                    bottom_anchored: self.bottom_anchored,
                     auto_reveal_hidden: auto_hidden,
                     expanded_or_hovered: self.expanded || self.pinned || self.pointer_inside,
                     rect_dip: island_rect,
@@ -4564,6 +5093,7 @@ struct NotchDrawCtx<'a> {
     state: IslandState,
     compact_state: IslandState,
     is_notch: bool,
+    bottom_anchored: bool,
     has_live_backdrop: bool,
     light_mode: bool,
     glow_rgb: u32,
@@ -6028,13 +6558,18 @@ fn paint_living_notch_rt(
         1.0
     };
     let cx_px = CANVAS_W_DIP * 0.5 * scale;
+    let pivot_y_px = if ctx.bottom_anchored {
+        CANVAS_H_DIP * scale
+    } else {
+        0.0
+    };
     let base_xform = Matrix3x2 {
         M11: scale * sc,
         M12: 0.0,
         M21: 0.0,
         M22: scale * sc,
         M31: cx_px * (1.0 - sc) + offset_px.0,
-        M32: offset_px.1,
+        M32: pivot_y_px * (1.0 - sc) + offset_px.1,
     };
     let clip_xform = Matrix3x2 {
         M11: scale,
@@ -6067,13 +6602,23 @@ fn paint_living_notch_rt(
         rt.SetTransform(&base_xform);
         if ctx.settings.mode == "auto-reveal" {
             let sx = (CANVAS_W_DIP - AUTO_REVEAL_STRIP_W_DIP) * 0.5;
+            let (st_top, st_bot, bar_top, bar_bot) = if ctx.bottom_anchored {
+                (
+                    CANVAS_H_DIP - AUTO_REVEAL_STRIP_H_DIP,
+                    CANVAS_H_DIP,
+                    CANVAS_H_DIP - 4.0,
+                    CANVAS_H_DIP - 1.5,
+                )
+            } else {
+                (0.0, AUTO_REVEAL_STRIP_H_DIP, 1.5, 4.0)
+            };
             brush.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.006 });
             rt.FillRectangle(
                 &D2D_RECT_F {
                     left: sx,
-                    top: 0.0,
+                    top: st_top,
                     right: sx + AUTO_REVEAL_STRIP_W_DIP,
-                    bottom: AUTO_REVEAL_STRIP_H_DIP,
+                    bottom: st_bot,
                 },
                 brush,
             );
@@ -6082,7 +6627,7 @@ fn paint_living_notch_rt(
                 brush.SetColor(&mono(255, 0.28));
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: gx, top: 1.5, right: gx + 44.0, bottom: 4.0 },
+                        rect: D2D_RECT_F { left: gx, top: bar_top, right: gx + 44.0, bottom: bar_bot },
                         radiusX: 1.25,
                         radiusY: 1.25,
                     },
@@ -6129,7 +6674,11 @@ fn paint_living_notch_rt(
         let aura_boost = 1.0 + 0.35 * ctx.hover_lift;
         let aura_scale = if ctx.settings.surface == "clear" { 0.35 } else { 1.0 } * aura_boost;
         let glow_cx = geom_rect.x + geom_rect.w * 0.5;
-        let glow_cy = geom_rect.y + geom_rect.h;
+        let glow_cy = if ctx.bottom_anchored {
+            geom_rect.y
+        } else {
+            geom_rect.y + geom_rect.h
+        };
         let glow_rx = (geom_rect.w * 0.54).max(34.0);
         let expand_p_raw = ctx.expand_p.clamp(0.0, 1.0);
         let collapsed_ry = 12.0;
@@ -6301,11 +6850,12 @@ fn paint_living_notch_rt(
             };
             let base_a = compact_a * (1.0 - smoothstep(0.0, 0.52, osd_t));
             if base_a > 0.02 {
-                let (bw_t, bh_t, _, by_t) = island_target_geom_for_mode(
+                let (bw_t, bh_t, _, by_t) = island_target_geom_for_pos(
                     &ctx.settings.mode,
                     under_st,
                     f32::from(ctx.settings.height_px),
                     ctx.settings.minimal_notch,
+                    ctx.bottom_anchored,
                 );
                 let br = Frect::new((CANVAS_W_DIP - bw_t) * 0.5, by_t, bw_t, bh_t);
                 let s_base = 0.94 + 0.06 * (1.0 - osd_t);
@@ -6328,11 +6878,12 @@ fn paint_living_notch_rt(
             }
             let osd_a = compact_a * smoothstep(0.22, 0.85, osd_t);
             if osd_a > 0.02 {
-                let (ow, oh, _, oy) = island_target_geom_for_mode(
+                let (ow, oh, _, oy) = island_target_geom_for_pos(
                     &ctx.settings.mode,
                     IslandState::Osd,
                     f32::from(ctx.settings.height_px),
                     ctx.settings.minimal_notch,
+                    ctx.bottom_anchored,
                 );
                 let or = Frect::new((CANVAS_W_DIP - ow) * 0.5, oy, ow, oh);
                 let s_osd = 0.94 + 0.06 * osd_t;
@@ -6363,11 +6914,12 @@ fn paint_living_notch_rt(
             } else {
                 ctx.state
             };
-            let (cw, ch, _, cy_t) = island_target_geom_for_mode(
+            let (cw, ch, _, cy_t) = island_target_geom_for_pos(
                 &ctx.settings.mode,
                 st_compact,
                 f32::from(ctx.settings.height_px),
                 ctx.settings.minimal_notch,
+                ctx.bottom_anchored,
             );
             let cr = if is_morphing {
                 Frect::new((CANVAS_W_DIP - cw) * 0.5, cy_t, cw, ch)
@@ -6403,7 +6955,11 @@ fn paint_living_notch_rt(
     if exp_a > 0.02 {
         let ease = smoothstep(0.45, 1.0, morph_t);
         let s_inner = 0.93 + 0.07 * ease;
-        let y_glide = -7.0 * (1.0 - ease);
+        let y_glide = if ctx.bottom_anchored {
+            7.0 * (1.0 - ease)
+        } else {
+            -7.0 * (1.0 - ease)
+        };
         let rect = Frect::new((CANVAS_W_DIP - EXP_W) * 0.5, geom_rect.y, EXP_W, EXP_H);
         let cx_e = rect.x + rect.w * 0.5;
         let cy_e = rect.y + rect.h * 0.44;
@@ -7199,10 +7755,10 @@ fn paint_full_bar(
     hits
 }
 
-fn enum_monitors(all_monitors: bool) -> Vec<(isize, RECT, bool)> {
+fn enum_monitors(all_monitors: bool) -> Vec<(isize, RECT, RECT, bool)> {
     struct Ctx {
         all: bool,
-        list: Vec<(isize, RECT, bool)>,
+        list: Vec<(isize, RECT, RECT, bool)>,
     }
     unsafe extern "system" fn cb(mon: HMONITOR, _hdc: HDC, _rc: *mut RECT, lparam: LPARAM) -> windows::core::BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -7213,7 +7769,8 @@ fn enum_monitors(all_monitors: bool) -> Vec<(isize, RECT, bool)> {
         if GetMonitorInfoW(mon, &mut info).as_bool() {
             let primary = (info.dwFlags & 1) != 0;
             if ctx.all || primary {
-                ctx.list.push((mon.0 as isize, info.rcMonitor, primary));
+                ctx.list
+                    .push((mon.0 as isize, info.rcMonitor, info.rcWork, primary));
             }
         }
         true.into()
@@ -7351,6 +7908,7 @@ mod tests {
             is_full_mode: false,
             is_auto_reveal: false,
             is_island: true,
+            bottom_anchored: false,
             auto_reveal_hidden: false,
             expanded_or_hovered: false,
             rect_dip: Frect::new(262.0, 6.0, 216.0, 32.0),
@@ -7372,6 +7930,7 @@ mod tests {
             is_full_mode: false,
             is_auto_reveal: true,
             is_island: false,
+            bottom_anchored: false,
             auto_reveal_hidden: true,
             expanded_or_hovered: false,
             rect_dip: Frect::new(strip_cx - 82.0, -10.0, 164.0, 8.0),
@@ -7433,6 +7992,7 @@ mod tests {
             state: IslandState::Expanded,
             compact_state: IslandState::Idle,
             is_notch: false,
+            bottom_anchored: false,
             has_live_backdrop: false,
             light_mode: false,
             glow_rgb: 0x6E78FF,
@@ -7496,6 +8056,32 @@ mod tests {
         let _ = ctrl.tick(&[]);
         assert!(!ctrl.collapsed_by_click);
         assert!(!ctrl.pointer_inside);
+    }
+
+    #[test]
+    fn auto_reveal_collapse_peeks_compact_pill_before_hiding() {
+        let mut ctrl = TopBarController::new();
+        ctrl.settings.enabled = true;
+        ctrl.settings.mode = "auto-reveal".into();
+        ctrl.settings.mascot = "cat".into();
+        ctrl.expanded = true;
+        ctrl.pointer_inside = true;
+        ctrl.sync_island_targets(true);
+        assert_eq!(ctrl.desired_island_state(), IslandState::Expanded);
+
+        ctrl.leave_deadline = Some(Instant::now() - Duration::from_millis(10));
+        let _ = ctrl.tick(&[]);
+        assert!(!ctrl.expanded);
+        assert!(!ctrl.pointer_inside);
+        assert!(ctrl.auto_reveal_peek_until.is_some());
+        assert_eq!(ctrl.desired_island_state(), IslandState::Idle);
+        assert_eq!(ctrl.last_island_state, IslandState::Idle);
+
+        ctrl.auto_reveal_peek_until = Some(Instant::now() - Duration::from_millis(10));
+        let _ = ctrl.tick(&[]);
+        assert!(ctrl.auto_reveal_peek_until.is_none());
+        assert_eq!(ctrl.desired_island_state(), IslandState::Hidden);
+        assert_eq!(ctrl.last_island_state, IslandState::Hidden);
     }
 
     #[test]
@@ -7683,6 +8269,7 @@ mod tests {
                 state: st,
                 compact_state: IslandState::Idle,
                 is_notch: mode_id == "notch",
+                bottom_anchored: false,
                 has_live_backdrop: false,
                 light_mode: light,
                 glow_rgb: if light { 0x4A88FF } else { 0x6E78FF },
@@ -7784,6 +8371,7 @@ mod tests {
             1.0,
             CANVAS_W_DIP as i32,
             CANVAS_H_DIP as i32,
+            false,
         );
         assert!(r_col.right - r_col.left < 320, "collapsed width={}", r_col.right - r_col.left);
         assert!(r_col.bottom < 60, "collapsed height={}", r_col.bottom);
@@ -7800,6 +8388,7 @@ mod tests {
             1.0,
             CANVAS_W_DIP as i32,
             CANVAS_H_DIP as i32,
+            false,
         );
         assert!(r_hidden.bottom <= 20, "hidden strip height={}", r_hidden.bottom);
 
@@ -7815,6 +8404,7 @@ mod tests {
             1.0,
             CANVAS_W_DIP as i32,
             CANVAS_H_DIP as i32,
+            false,
         );
         assert!(r_exp.right - r_exp.left >= 520);
         assert!(r_exp.bottom >= 224);
@@ -7863,6 +8453,7 @@ mod tests {
                 state: IslandState::Expanded,
                 compact_state: IslandState::Media,
                 is_notch: true,
+                bottom_anchored: false,
                 has_live_backdrop: false,
                 light_mode: false,
                 glow_rgb: 0xA86BFF,
@@ -7945,6 +8536,8 @@ mod tests {
             mon_left: 0,
             mon_top: 0,
             mon_right: 1920,
+            mon_bottom: 1080,
+            work_bottom: 1032,
             bar_hwnd: HWND::default(),
             dpi: 96,
             width_dip: 1920.0,
@@ -7990,5 +8583,56 @@ mod tests {
         assert!(ctrl.wave_interval().is_none());
         ctrl.current_mood = MascotMood::Love;
         assert!(ctrl.wave_interval().is_some());
+    }
+
+    #[test]
+    fn bottom_anchored_geometry_region_and_hit_testing_work() {
+        let (bw, bh, _, by) =
+            island_target_geom_for_pos("island", IslandState::Idle, 32.0, false, true);
+        let (_, eh, _, ey) =
+            island_target_geom_for_pos("island", IslandState::Expanded, 32.0, false, true);
+        assert!((by + bh + 8.0 - CANVAS_H_DIP).abs() < 0.01);
+        assert!((ey + eh + 8.0 - CANVAS_H_DIP).abs() < 0.01);
+        assert!(ey < by, "expanded hub must grow upward from bottom anchor");
+
+        let bot_rect = Frect::new((CANVAS_W_DIP - bw) * 0.5, by, bw, bh);
+        let exp_rect = Frect::new((CANVAS_W_DIP - EXP_W) * 0.5, ey, EXP_W, eh);
+        let r_bot = compute_comp_rgn_px(
+            "island",
+            IslandState::Idle,
+            false,
+            bot_rect,
+            exp_rect,
+            CANVAS_W_DIP,
+            1.0,
+            0.0,
+            1.0,
+            CANVAS_W_DIP as i32,
+            CANVAS_H_DIP as i32,
+            true,
+        );
+        assert!(r_bot.top > 200 && r_bot.bottom == CANVAS_H_DIP as i32);
+
+        let shape_bot = HitShape {
+            is_full_mode: false,
+            is_auto_reveal: false,
+            is_island: true,
+            bottom_anchored: true,
+            auto_reveal_hidden: false,
+            expanded_or_hovered: false,
+            rect_dip: bot_rect,
+            expanded_rect_dip: Frect::default(),
+            canvas_w_dip: CANVAS_W_DIP,
+            scale_factor: 1.0,
+            extra_ear_dip: 0.0,
+        };
+        assert!(point_hits_island_shape(CANVAS_W_DIP * 0.5, CANVAS_H_DIP - 2.0, shape_bot));
+        assert!(!point_hits_island_shape(CANVAS_W_DIP * 0.5, 10.0, shape_bot));
+
+        // Verify bottom-pivot inverse scaling matches forward scaling.
+        let (bx, by_inv) = scale_to_base_dip_anchored(CANVAS_W_DIP * 0.5 + 30.0, CANVAS_H_DIP - 26.0, CANVAS_W_DIP, 1.3, true);
+        let expected_y = CANVAS_H_DIP - 26.0 / 1.3;
+        assert!((bx - (CANVAS_W_DIP * 0.5 + 30.0 / 1.3)).abs() < 0.01);
+        assert!((by_inv - expected_y).abs() < 0.01);
     }
 }

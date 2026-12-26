@@ -1,3 +1,26 @@
+# Lite Wallpaper 4.0.2 — Release Notes
+
+Dynamic Island Controls & Peek, Windows 10 Taskbar Fix, Script-Free ZIP & Lock Screen!
+
+## Fixes & Improvements in 4.0.2
+
+- **Dynamic Island Controls (#39):** Hover delay (`0–1500 ms`), modifier-hover/click-only triggers, global toggle hotkey, 6 presets plus `Alt+Drag` free positioning, per-app hide & auto-reposition rules, and a clean 2-tab Studio UI (`Style & Modules` | `Trigger & Placement`).
+- **Edge Mode Kitten Peek (#43):** In Edge (`auto-reveal`) mode, removing hover or collapsing via hotkey pauses briefly (`800 ms`) on the compact kitten/mascot pill before gliding smoothly back into the top edge.
+- **Windows 10 Taskbar Fix (#42):** Excluded click-through (`WS_EX_TRANSPARENT`) & Windows 10 shell overlays from fullscreen detection, fixed Clear `0x0100_0000` alpha handling on Windows 10, added automatic `EnableTransparency == 0` fallback with Studio notice, tightened Explorer reset recovery, and added explicit status diagnostics (`swca_ok`, `swca_error`, `fullscreen_paused`, `transparency_enabled`).
+- **Script-Free ZIP & Native Uninstall (#40):** Removed all legacy `.cmd`/`.ps1` scripts that triggered Defender heuristics, replaced them with native Win32/COM `LiteWallpaper.exe --uninstall`, cleaned up legacy scripts during upgrades, and enforced a zero-script package check.
+- **Sun & Moon Auto-Location (#41):** Replaced the hardcoded Kabul default and offline fallback with automatic geolocation detection, legacy config migration, and custom city or `lat,lon,label` support.
+- **Lock Screen Live Wallpaper:** Improved live video standby playback, sync, and instant wake across devices.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v33 / Start v28).
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.2-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.0.1 — Release Notes
 
 Focused bug-fix, performance, and usability update fixing Dynamic Island fullscreen detection & idle CPU usage, adding direct inline typing for Focus Sticky Note & Minimal Quote widgets, and opening the one-click update modal directly from Windows tray notifications.

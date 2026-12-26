@@ -577,6 +577,7 @@ struct MediaShared {
     ignore_dxgi_occlusion: AtomicBool,
     force_software_decode: AtomicBool,
     safe_gpu_mode: AtomicBool,
+    overlay_mode: AtomicBool,
     settings_dirty: AtomicBool,
     live_dirty: AtomicBool,
     swap_dirty: AtomicBool,
@@ -703,6 +704,28 @@ impl VideoSession {
         bindings: Vec<Binding>,
         safe_gpu_mode: bool,
     ) -> Result<Self> {
+        Self::new_with_options(control, config, bindings, safe_gpu_mode, false, false)
+    }
+
+    pub fn new_for_overlay(
+        control: windows::Win32::Foundation::HWND,
+        config: Config,
+        bindings: Vec<Binding>,
+        force_software: bool,
+    ) -> Result<Self> {
+        // Use BGRA HWND swapchain (Shader -> VideoProcessor -> WARP) instead of
+        // DirectCompNv12 on topmost WS_POPUP lock-screen windows to avoid MPO/layered glitches.
+        Self::new_with_options(control, config, bindings, true, true, force_software)
+    }
+
+    fn new_with_options(
+        control: windows::Win32::Foundation::HWND,
+        config: Config,
+        bindings: Vec<Binding>,
+        safe_gpu_mode: bool,
+        overlay_mode: bool,
+        force_software_decode: bool,
+    ) -> Result<Self> {
         if bindings.is_empty() || bindings.len() > 8 {
             return Err(Error::new("qualified output budget"));
         }
@@ -755,8 +778,9 @@ impl VideoSession {
             fullscreen_active: AtomicBool::new(false),
             audio_muted_effective: AtomicBool::new(config.settings.audio.muted),
             ignore_dxgi_occlusion: AtomicBool::new(false),
-            force_software_decode: AtomicBool::new(false),
+            force_software_decode: AtomicBool::new(force_software_decode),
             safe_gpu_mode: AtomicBool::new(safe_gpu_mode),
+            overlay_mode: AtomicBool::new(overlay_mode),
             settings_dirty: AtomicBool::new(false),
             live_dirty: AtomicBool::new(false),
             swap_dirty: AtomicBool::new(false),
@@ -898,6 +922,19 @@ impl VideoSession {
             }
         }
         Ok(())
+    }
+
+    pub fn set_all_output_gates(&self, gates: u32) {
+        let outputs: Vec<OutputIdentity> = self
+            .shared
+            .bindings()
+            .into_iter()
+            .filter(|c| c.alive.load(Ordering::Relaxed) && !c.remove.load(Ordering::Relaxed))
+            .map(|c| c.binding.output.identity)
+            .collect();
+        for output in outputs {
+            let _ = self.set_output_gates(output, gates, false);
+        }
     }
 
     pub fn issue_output_coverage(
@@ -2032,10 +2069,15 @@ impl MediaOwner {
                 rate = request.rate;
             }
         }
-        let owning = AdapterDomain::owning_adapter(binding.window)?;
+        let overlay_mode = self.shared.overlay_mode.load(Ordering::Relaxed);
+        let (owning, relaxed_ownership) = if overlay_mode {
+            AdapterDomain::owning_adapter_with_fallback(binding.window)?
+        } else {
+            (AdapterDomain::owning_adapter(binding.window)?, false)
+        };
         let description = hr(unsafe { owning.GetDesc1() }, "owning adapter LUID")?;
         let physical = litewall_win::mapping::luid(description.AdapterLuid);
-        if binding.expected_adapter != 0 && binding.expected_adapter != physical {
+        if !overlay_mode && binding.expected_adapter != 0 && binding.expected_adapter != physical {
             return Err(Error::new(format!(
                 "output adapter mapping changed: expected LUID {} but presenter monitor resolves to LUID {}",
                 binding.expected_adapter, physical
@@ -2063,7 +2105,7 @@ impl MediaOwner {
         }
         let domain_index = match selected {
             Some(index) => index,
-            None => self.create_domain(lease, owning, &asset, rate, &binding)?,
+            None => self.create_domain(lease, owning, &asset, rate, &binding, relaxed_ownership)?,
         };
         if self.domains[domain_index].producer.assignment_epoch != binding.output.generations.media
         {
@@ -2229,20 +2271,42 @@ impl MediaOwner {
             pending_since: 0,
         };
         let wide = to_wide(&asset.path);
-        let file = hr(
-            unsafe {
-                CreateFileW(
-                    windows::core::PCWSTR(wide.as_ptr()),
-                    0x8000_0000,
-                    FILE_SHARE_READ,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    None,
-                )
-            },
-            "stable local asset revision lease",
-        )?;
+        let overlay_mode = self.shared.overlay_mode.load(Ordering::Relaxed);
+        let first_file = unsafe {
+            CreateFileW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                0x8000_0000,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        let file = match first_file {
+            Ok(handle) => handle,
+            Err(first_err) if overlay_mode => hr(
+                unsafe {
+                    CreateFileW(
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        0x8000_0000,
+                        windows::Win32::Storage::FileSystem::FILE_SHARE_MODE(0x7),
+                        None,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL,
+                        None,
+                    )
+                },
+                "stable local asset revision lease",
+            )
+            .map_err(|_| Error::new(format!("stable local asset revision lease HRESULT={}", first_err.code().0 as u32)))?,
+            Err(err) => {
+                return Err(Error::new(format!(
+                    "stable local asset revision lease HRESULT={}",
+                    err.code().0 as u32
+                )));
+            }
+        };
         producer.asset_file = Some(
             OwnedHandle::new(file)
                 .ok_or_else(|| Error::new("stable local asset revision lease"))?,
@@ -2389,6 +2453,7 @@ impl MediaOwner {
         asset: &Config,
         rate: i32,
         binding: &Binding,
+        relaxed_ownership: bool,
     ) -> Result<usize> {
         let native = self
             .domains
@@ -2398,9 +2463,15 @@ impl MediaOwner {
         let safe_gpu = self.shared.safe_gpu_mode.load(Ordering::Relaxed);
         let native = match native {
             Some(native) => native,
-            None => Arc::new(AdapterDomain::new_with_options(owning, lease.device, safe_gpu)?),
+            None => Arc::new(AdapterDomain::new_for_overlay(
+                owning,
+                lease.device,
+                safe_gpu,
+                relaxed_ownership,
+            )?),
         };
-        let force_sw = safe_gpu || self.shared.force_software_decode.load(Ordering::Relaxed);
+        let force_sw = self.shared.force_software_decode.load(Ordering::Relaxed)
+            || (safe_gpu && !self.shared.overlay_mode.load(Ordering::Relaxed));
         let (mut producer, fanout, sw_attempted) = self.build_producer_for_asset(
             &native,
             asset,

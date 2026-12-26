@@ -18,7 +18,7 @@ pub const LOCK_WIDGET_SURFACES: &[(&str, &str)] = &[
 ];
 
 pub const LOCK_IDLE_OPTIONS: &[(u16, &str)] = &[
-    (0, "Manual / Hotkey only"),
+    (0, "Manual (Ctrl+Alt+L)"),
     (1, "After 1 min"),
     (3, "After 3 min"),
     (5, "After 5 min"),

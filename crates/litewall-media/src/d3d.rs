@@ -275,6 +275,7 @@ pub struct AdapterDomain {
     pub adapter_name: String,
     pub feature_level: D3D_FEATURE_LEVEL,
     pub is_warp: bool,
+    pub relaxed_ownership: bool,
     pub supports_nv12_srv: bool,
     pub supports_sw_nv12_planes: bool,
     pub supports_dcomp_nv12: bool,
@@ -595,14 +596,54 @@ impl AdapterDomain {
         litewall_win::mapping::dxgi_output_owner(monitor)
     }
 
+    pub fn owning_adapter_with_fallback(
+        window: windows::Win32::Foundation::HWND,
+    ) -> Result<(IDXGIAdapter1, bool)> {
+        if let Ok(adapter) = Self::owning_adapter(window) {
+            return Ok((adapter, false));
+        }
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window)) }.as_bool() {
+            return Err(Error::new("live output window required"));
+        }
+        let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
+            hr(unsafe { CreateDXGIFactory1() }, "DXGI factory")?;
+        let mut first_any: Option<IDXGIAdapter1> = None;
+        for index in 0..16u32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                return Ok((adapter, true));
+            }
+            if first_any.is_none() {
+                first_any = Some(adapter);
+            }
+        }
+        first_any
+            .map(|a| (a, true))
+            .ok_or_else(|| Error::new("no DXGI adapter available for overlay"))
+    }
+
     pub fn new(adapter: IDXGIAdapter1, identity: ResourceIdentity) -> Result<Self> {
-        Self::new_with_options(adapter, identity, false)
+        Self::new_for_overlay(adapter, identity, false, false)
     }
 
     pub fn new_with_options(
         adapter: IDXGIAdapter1,
         identity: ResourceIdentity,
         disable_dcomp_nv12: bool,
+    ) -> Result<Self> {
+        Self::new_for_overlay(adapter, identity, disable_dcomp_nv12, false)
+    }
+
+    pub fn new_for_overlay(
+        adapter: IDXGIAdapter1,
+        identity: ResourceIdentity,
+        disable_dcomp_nv12: bool,
+        relaxed_ownership: bool,
     ) -> Result<Self> {
         require(
             identity.id != 0 && identity.generation != 0,
@@ -743,6 +784,7 @@ impl AdapterDomain {
             adapter_name,
             feature_level,
             is_warp,
+            relaxed_ownership,
             supports_nv12_srv,
             supports_sw_nv12_planes,
             supports_dcomp_nv12,
@@ -802,7 +844,7 @@ impl AdapterDomain {
     }
 
     pub fn owns(&self, window: windows::Win32::Foundation::HWND) -> bool {
-        if self.is_warp {
+        if self.is_warp || self.relaxed_ownership {
             return unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(window)) }
                 .as_bool();
         }
