@@ -1,3 +1,43 @@
+# Lite Wallpaper 4.0.0 — Release Notes
+
+Major v4.0 release built 100% in pure Rust with strict monochrome (`R == G == B`) Direct2D UI, zero unnecessary idle polling timers, static CRT linking, and zero extra bundled DLLs.
+
+## Major New Features in 4.0.0
+
+- **Dynamic Island & Top Control Bar:** Monochrome concave Notch, Dynamic Island, Twin, Orb, Edge, and full Menu Bar modes with GSMTC Now Playing controls, animated mascots (`Eyes`, `Cat`, `Pulse`), ambient aura themes, interactive brightness & volume sliders, battery, clock, and notifications. Includes the **Next** track transport button fix (SMTC `Ok(false)` fallback to extended `VK_MEDIA_NEXT_TRACK` and expanded prev/next hit zones).
+- **54 Native Desktop Widgets & Wallpaper-Linked Presets (#24):** Expands the widget catalog to **54 monochrome widgets** across Productivity/Focus, Audio, Clocks, and System (Todo Checklist, Sticky Note, Pomodoro Studio, Event Countdown, Habit Streak, Vinyl Turntable, Live Synced Lyrics, Per-App WASAPI Volume Mixer, Audio Output Switcher, Binary/BCD Clock, Year & Day Progress, Sun & Moon Arc, Quotes, Clipboard Vault, Top Processes, GitHub Heatmap, Per-Core CPU Matrix, Folder Quick Drawer, Procedural Ambient Soundscape Synth, and Live Currency & Crypto Rates). Adds conditional visibility (`always` / `music` / `battery`) and per-wallpaper linked widget presets.
+- **8 Animated Cursor Packs:** Bundles **8 animated cursor packs** (`Azure Chrome`, `Sakura Aurora`, `My Melody`, `Matrix`, `Kagamine Rin`, `Black Cat`, `Floating Pixel`, `Old School`) in `LiteWallpaper.Cursors.pak` with reactive click shapes, glow, and streaming 64 KB extraction + `.pak-stamp` disk cache.
+- **Browser / URL Wallpapers:** Paste a YouTube link, HTTPS webpage, or local `.html` file as a live desktop wallpaper via a pure-Rust dynamic Edge WebView2 COM host (`EmbeddedBrowserWebView.dll` — zero `WebView2Loader.dll` bundled). Uses chromeless `youtube-nocookie.com/embed` playback with automatic occlusion suspend/resume and audio mute.
+- **Lock Screen Wallpaper Sync & Live Standby:**
+  - *Layer 1 (Real Windows `Win+L` Lock Screen):* Syncs your active wallpaper poster through WinRT `StorageFile::GetFileFromPathAsync` + `LockScreen::SetImageFileAsync` without bypassing `Winlogon` secure desktop boundaries.
+  - *Layer 2 (Interactive Live Standby):* Optional topmost pre-lock overlay (`Ctrl+Alt+L`, idle timer via `GetLastInputInfo`, or `--screensaver` / `/s`) displaying your wallpaper backdrop, monochrome clock/date/weather/battery, and interactive Now Playing controls, with optional `LockWorkStation()` on wake.
+- **Ultra-Low RAM, GPU & Handle Footprint:** Shares the primary hardware `ID3D11Device` between video decode and Dynamic Island `glass`, tightens hibernation timers, adds disk-cached Studio thumbnails, drops idle D2D/cursor/media caches, and shrinks the preloader cache (`32 MB -> 8 MB` with OS file-cache fallback) — reducing hibernated Private Bytes by **84.9%** (`156.7 MB -> 23.59 MB`), Peak WS by **61.2%**, Handles by **65.3%**, and Threads by **44–50%**.
+- **Expanded Taskbar & Start Menu Styles (TAP v33 / Start v28):** Adds `dock`, `rail`, `nothing`, `notch`, and `tiles` taskbar styles with Rim Glow, Adaptive Frost, and Compact Height controls, plus `obsidian`, `bento`, `docked`, and `frame` Start Menu themes with Float Gap.
+- **Winter Snowfall Studio, Curated Defaults & Community Features:** Adds Winter Snowfall ambiance in Studio, post-install Setup Recommendations, curated fresh-install defaults (Radial Wheel unchanged), per-monitor `0°/90°/180°/270°` rotation, Day/Night playlists, and playlist rotation modes (`manual`, `interval`, `startup`, `logon`, `both`, #25).
+
+## Fixes in 4.0.0
+
+- **#35 Critical Taskbar Leak / Stuck State:** `ModifyingGuard` + snapshot guards, `ClearValue` restore, `remove_tray_subclasses_on_ui_thread`, full DWM/region/repaint cleanup, elevated-safe runtime exit watchdog, and disabled-boot shared-memory cleanup.
+- **#37 Windows 10 Widgets Vanishing:** Preserves z-order above Win10 `ClassicWorkerW` when desktop icons are hidden or Studio closes.
+- **#32 Live Stats HUD & #34 Crossfade Transitions:** Fixed HUD width stability and dual-pocket layout so all enabled metrics stay visible without overlap or jitter; removed `allow_crossfade` swap gating and added video loop crossfade (thanks to `@amanjangrawork-lab`, PR #36).
+- **Maximized-App Stale Wallpaper & Studio Exit Crash (`0xc000000d`):** Self-healing poster fallback with verified-poster hibernation gating prevents stale wallpapers behind transparent taskbars when apps maximize; reverse-order D2D/DWrite teardown + `ExitCode` return eliminates Studio close crashes.
+
+## Honest OS & Runtime Notes
+
+- **Lock Screen Security Boundary:** Windows strictly isolates the `Win+L` `Winlogon` secure desktop from user-mode apps. Lite Wallpaper respects OS security by combining native `LockScreen::SetImageFileAsync` image syncing with an optional Live Standby overlay before lock.
+- **Browser Wallpaper Dependency:** Web/URL wallpapers reuse the system Edge WebView2 Runtime dynamically at runtime (no extra DLLs shipped in the package). Interactive webpages use more RAM/CPU than native hardware-decoded video wallpapers; suspend/mute kicks in automatically when occluded or fullscreen.
+- **Smart App Control & unsigned binary notice:** Because official builds do not yet carry a paid Authenticode signature, Windows 11 Smart App Control in strict *On* mode may block unsigned executables. Verify SHA-256 checksums against `SHA256SUMS.txt` and run `--verify-payload` before installing; see `SECURITY.md`.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v33 / Start v28).
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.0-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified portable package.
+
+---
+
 # Lite Wallpaper 3.0.4 — Release Notes
 
 Bug-fix update adding GPU driver crash protection with persisted Safe GPU Mode (#31), fixing the Windows 11 taskbar white rectangle (#20), fixing Start Menu shrinking after closing Phone Link (#28), hardening update links and seamless in-place upgrades (#27), including community fixes (#21, #25), improving hybrid-GPU monitor reconnection, and adding a creator YouTube welcome screen after install/update.

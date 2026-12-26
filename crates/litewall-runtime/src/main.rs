@@ -126,8 +126,30 @@ fn load_json_file(path: &str) -> Result<Json> {
     )
 }
 
+fn any_desktop_tool_enabled(flags: [bool; 8]) -> bool {
+    flags.into_iter().any(|enabled| enabled)
+}
+
 fn run_cli(args: Vec<String>) -> Result<i32> {
-    let command = command_from_args(&args, load_json_file)?;
+    let screensaver_launch = args
+        .iter()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--screensaver") || a.eq_ignore_ascii_case("/s"));
+    let filtered_args: Vec<String> = if screensaver_launch {
+        args.iter()
+            .filter(|a| !a.eq_ignore_ascii_case("--screensaver") && !a.eq_ignore_ascii_case("/s"))
+            .cloned()
+            .collect()
+    } else {
+        args
+    };
+    let command = if screensaver_launch && filtered_args.len() <= 1 {
+        let mut c = litewall_core::config::Command::default();
+        c.verb = "lock-screen-activate".into();
+        c
+    } else {
+        command_from_args(&filtered_args, load_json_file)?
+    };
     if command.verb == "help" {
         println!("Lite Wallpaper beta: --set-video LOCAL.mp4 --poster FRAME.png [--fit fill|fit|stretch] [--run-for 1..3600]\n--set-image IMAGE | --start | --pause | --resume | --stop | --restore | --status | --diagnostics | --fix-fit\n--fix-fit sets the Windows wallpaper fit to Fill when a global Span fit blocks motion (it changes the fit for all displays).");
         return Ok(0);
@@ -387,37 +409,79 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
         }
         let dir = paths::data_directory()?;
         let file = dir.join("config.json");
-        let taskbar_on = dir.join("taskbar.json").is_file()
-            && read_json(&dir.join("taskbar.json"), litewall_win::fileio::MESSAGE_LIMIT)
+        let taskbar_on = if dir.join("taskbar.json").is_file() {
+            read_json(&dir.join("taskbar.json"), litewall_win::fileio::MESSAGE_LIMIT)
                 .and_then(|v| litewall_core::taskbar::TaskbarSettings::parse(&v))
-                .is_ok_and(|s| s.enabled);
-        let start_menu_on = dir.join("start-menu.json").is_file()
-            && read_json(
+                .is_ok_and(|s| s.enabled)
+        } else {
+            litewall_core::taskbar::TaskbarSettings::default().enabled
+        };
+        let start_menu_on = if litewall_win::session::windows_build() < 22000 {
+            false
+        } else if dir.join("start-menu.json").is_file() {
+            read_json(
                 &dir.join("start-menu.json"),
                 litewall_win::fileio::MESSAGE_LIMIT,
             )
             .and_then(|v| litewall_core::start_menu::StartMenuSettings::parse(&v))
-            .is_ok_and(|s| s.enabled);
-        let radial_on = dir.join("radial-wheel.json").is_file()
-            && read_json(&dir.join("radial-wheel.json"), litewall_win::fileio::MESSAGE_LIMIT)
+            .is_ok_and(|s| s.enabled)
+        } else {
+            litewall_core::start_menu::StartMenuSettings::default().enabled
+        };
+        let radial_on = if dir.join("radial-wheel.json").is_file() {
+            read_json(&dir.join("radial-wheel.json"), litewall_win::fileio::MESSAGE_LIMIT)
                 .and_then(|v| litewall_core::radial::RadialSettings::parse(&v))
-                .is_ok_and(|s| s.enabled);
-        let hud_on = dir.join("taskbar-hud.json").is_file()
-            && read_json(&dir.join("taskbar-hud.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                .is_ok_and(|s| s.enabled)
+        } else {
+            litewall_core::radial::RadialSettings::default().enabled
+        };
+        let hud_on = if dir.join("taskbar-hud.json").is_file() {
+            read_json(&dir.join("taskbar-hud.json"), litewall_win::fileio::MESSAGE_LIMIT)
                 .and_then(|v| litewall_core::taskbar_hud::TaskbarHudSettings::parse(&v))
-                .is_ok_and(|s| s.enabled);
-        let widgets_on = dir.join("widgets.json").is_file()
-            && read_json(&dir.join("widgets.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                .is_ok_and(|s| s.enabled)
+        } else {
+            litewall_core::taskbar_hud::TaskbarHudSettings::default().enabled
+        };
+        let widgets_on = if dir.join("widgets.json").is_file() {
+            read_json(&dir.join("widgets.json"), litewall_win::fileio::MESSAGE_LIMIT)
                 .and_then(|v| litewall_core::widgets::WidgetsSettings::parse(&v))
-                .is_ok_and(|s| s.any_active());
-        if command.verb == "autostart"
-            && !file.is_file()
-            && !taskbar_on
-            && !start_menu_on
-            && !radial_on
-            && !hud_on
-            && !widgets_on
-        {
+                .is_ok_and(|s| s.any_active())
+        } else {
+            litewall_core::widgets::WidgetsSettings::default().any_active()
+        };
+        let top_bar_on = if dir.join("top-bar.json").is_file() {
+            read_json(&dir.join("top-bar.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                .and_then(|v| litewall_core::top_bar::TopBarSettings::parse(&v))
+                .is_ok_and(|s| s.enabled)
+        } else {
+            litewall_core::top_bar::TopBarSettings::default().enabled
+        };
+        let cursor_on = if dir.join("cursor.json").is_file() {
+            read_json(&dir.join("cursor.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                .and_then(|v| litewall_core::cursor::CursorSettings::parse(&v))
+                .is_ok_and(|s| s.enabled)
+        } else {
+            litewall_core::cursor::CursorSettings::default().enabled
+        };
+        let lock_screen_on = if dir.join("lock-screen.json").is_file() {
+            read_json(&dir.join("lock-screen.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                .and_then(|v| litewall_core::lock_screen::LockScreenSettings::parse(&v))
+                .is_ok_and(|s| s.sync_os_lock_wallpaper || s.live_standby_enabled)
+        } else {
+            let d = litewall_core::lock_screen::LockScreenSettings::default();
+            d.sync_os_lock_wallpaper || d.live_standby_enabled
+        };
+        let any_tool_on = any_desktop_tool_enabled([
+            taskbar_on,
+            start_menu_on,
+            radial_on,
+            hud_on,
+            widgets_on,
+            top_bar_on,
+            cursor_on,
+            lock_screen_on,
+        ]);
+        if command.verb == "autostart" && !file.is_file() && !any_tool_on {
             record_autostart("inactive:no-assignment", "");
             return Ok(0);
         }
@@ -431,12 +495,9 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
         litewall_core::startup_trace::startup_trace()
             .mark(litewall_core::startup_trace::Stage::ConfigLoaded);
         if command.verb == "autostart"
-            && (!config.active || !matches!(config.kind.as_str(), "video" | "gif" | "image"))
-            && !taskbar_on
-            && !start_menu_on
-            && !radial_on
-            && !hud_on
-            && !widgets_on
+            && (!config.active
+                || !matches!(config.kind.as_str(), "video" | "gif" | "image" | "web"))
+            && !any_tool_on
         {
             record_autostart("inactive", "");
             return Ok(0);
@@ -524,11 +585,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::Apartment;
+    use super::{any_desktop_tool_enabled, Apartment};
 
     #[test]
     fn runtime_initializes_control_com_apartment() {
         let apartment = Apartment::new().expect("control COM apartment");
         drop(apartment);
+    }
+
+    #[test]
+    fn autostart_recognizes_every_standalone_desktop_feature() {
+        assert!(!any_desktop_tool_enabled([false; 8]));
+        for i in 0..8 {
+            let mut flags = [false; 8];
+            flags[i] = true;
+            assert!(
+                any_desktop_tool_enabled(flags),
+                "feature index {i} did not enable autostart"
+            );
+        }
     }
 }

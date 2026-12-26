@@ -62,7 +62,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows_numerics::Matrix3x2;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const OPEN_GRACE_MS: u64 = 160;
@@ -223,18 +222,11 @@ impl PremulCanvas {
             return false;
         };
         let bounds = dib.bounds_rect();
-        if unsafe { t.BindDC(dib.dc, &bounds) }.is_err() {
+        if !crate::d2d_shared::prepare_dc_target(t, dib.dc, &bounds, scale) {
             self.release_surface_caches();
-            crate::d2d_shared::invalidate_target();
             return false;
         }
-        let transform = Matrix3x2 {
-            M11: scale,
-            M22: scale,
-            ..Default::default()
-        };
         unsafe {
-            t.SetTransform(&transform);
             t.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             t.BeginDraw();

@@ -1,6 +1,6 @@
-//! In-process Windows 11 Start Menu XAML Diagnostics TAP styler.
-//! Loaded inside `StartMenuExperienceHost.exe` via `InitializeXamlDiagnosticsEx`
-//! with `init_data = "start|<map_name>|<event_name>"`.
+//! In-process Windows 11 Start Menu & Search Host XAML Diagnostics TAP styler.
+//! Loaded inside `StartMenuExperienceHost.exe` (`"start|<map>|<event>"`) or
+//! `SearchHost.exe` (`"search|<map>|<event>"`) via `InitializeXamlDiagnosticsEx`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -10,9 +10,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::core::{AgileReference, Interface, GUID, HRESULT, PCSTR, PCWSTR};
+use windows::core::{AgileReference, Interface, GUID, HRESULT, HSTRING, PCSTR, PCWSTR};
+use windows::Foundation::Uri;
 use windows::System::{DispatcherQueue, DispatcherQueueHandler, DispatcherQueuePriority};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, S_OK, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, POINT, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
@@ -26,6 +29,7 @@ use windows::Win32::System::Threading::{
     SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+use windows::UI::Color;
 use windows::UI::Core::{CoreDispatcher, CoreDispatcherPriority, DispatchedHandler};
 
 use crate::{
@@ -50,11 +54,21 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 16;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 28;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
-const STYLE_PRISM: u32 = 2;
+const STYLE_DOCKED: u32 = 2;
+const STYLE_BENTO: u32 = 3;
+const STYLE_FRAME: u32 = 4;
+const STYLE_OBSIDIAN: u32 = 5;
+
+const IID_WEBVIEW2_STANDALONE_IWEBVIEW2: GUID =
+    GUID::from_u128(0x59C47E46_CC96_525F_A17C_2C213F988447);
+const IID_ICORE_WEBVIEW2_CONTROLLER2: GUID =
+    GUID::from_u128(0x0069C40B_2E8A_513F_9D9D_E0C2B64F7200);
+const IID_TYPED_EVENT_HANDLER_WV2_NAV_COMPLETED: GUID =
+    GUID::from_u128(0x1C439287_E177_5C29_AF4C_80EF85537A18);
 
 const SIZE_STANDARD: u32 = 1;
 const SIZE_WIDE: u32 = 2;
@@ -88,7 +102,10 @@ pub(crate) struct StartTapSharedState {
     pub(crate) vtc_calls: AtomicU32,
     pub(crate) vtc_apply_ok: AtomicU32,
     pub(crate) diag_advise_hr: AtomicI32,
-    pub(crate) _reserved: [u32; 11],
+    pub(crate) float_gap: AtomicU32,
+    pub(crate) adaptive_tint_rgb: AtomicU32,
+    pub(crate) wallpaper_is_light: AtomicU32,
+    pub(crate) _reserved: [u32; 8],
 }
 const _: () = assert!(std::mem::size_of::<StartTapSharedState>() == 128);
 
@@ -111,12 +128,19 @@ pub(crate) fn compute_safe_start_dims(
     host_avail: Option<(f64, f64)>,
     companion_w: Option<f64>,
 ) -> SafeStartDims {
-    let is_prism = style == STYLE_PRISM;
-    let target_w: f64 = if is_prism {
+    let is_floating = style == STYLE_BENTO;
+    let is_obsidian = style == STYLE_OBSIDIAN;
+    let target_w: f64 = if is_floating {
         match size {
             SIZE_WIDE => 840.0,
             SIZE_STANDARD => 740.0,
             _ => 680.0,
+        }
+    } else if is_obsidian {
+        match size {
+            SIZE_WIDE => 700.0,
+            SIZE_STANDARD => 600.0,
+            _ => 540.0,
         }
     } else {
         match size {
@@ -125,7 +149,7 @@ pub(crate) fn compute_safe_start_dims(
             _ => 580.0,
         }
     };
-    let base_h: f64 = if is_prism {
+    let base_h: f64 = if is_floating {
         match size {
             SIZE_WIDE => 580.0,
             SIZE_STANDARD => 520.0,
@@ -150,7 +174,7 @@ pub(crate) fn compute_safe_start_dims(
             }
         }
     };
-    let extra_h: f64 = if is_prism { 24.0 } else { 0.0 };
+    let extra_h: f64 = if is_floating { 24.0 } else { 0.0 };
     if let Some(cw) = companion_w.filter(|&w| w.is_finite() && w > 0.0) {
         let reserve = cw.max(240.0) + 28.0;
         let (menu_w, frame_root_w, flex_frame_w) =
@@ -506,6 +530,8 @@ struct StartApplySig {
     hide_all_apps: bool,
     hide_search: bool,
     hide_footer: bool,
+    adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
 }
 
 impl StartApplySig {
@@ -520,6 +546,8 @@ impl StartApplySig {
             hide_all_apps: cfg.hide_all_apps,
             hide_search: cfg.hide_search,
             hide_footer: cfg.hide_footer,
+            adaptive_tint_rgb: cfg.adaptive_tint_rgb,
+            wallpaper_is_light: cfg.wallpaper_is_light,
         }
     }
 }
@@ -536,6 +564,9 @@ struct StartConfigSnapshot {
     hide_all_apps: bool,
     hide_search: bool,
     hide_footer: bool,
+    float_gap: u32,
+    adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
     shutdown: bool,
 }
 
@@ -552,6 +583,9 @@ impl StartConfigSnapshot {
             hide_all_apps: s.hide_all_apps.load(Ordering::Acquire) != 0,
             hide_search: s.hide_search.load(Ordering::Acquire) != 0,
             hide_footer: s.hide_footer.load(Ordering::Acquire) != 0,
+            float_gap: s.float_gap.load(Ordering::Acquire).min(24),
+            adaptive_tint_rgb: s.adaptive_tint_rgb.load(Ordering::Acquire) & 0x00FF_FFFF,
+            wallpaper_is_light: s.wallpaper_is_light.load(Ordering::Acquire) != 0,
             shutdown: s.shutdown.load(Ordering::Acquire) != 0,
         }
     }
@@ -561,8 +595,9 @@ static START_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
 static START_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static START_GENERATION: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_START_CTX: OnceLock<Mutex<Option<Arc<StartTapContext>>>> = OnceLock::new();
-static START_DIAG_LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static START_DIAG_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static START_DIAG_LINES: AtomicU32 = AtomicU32::new(0);
+static IS_SEARCH_HOST_PROC: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn next_start_generation() -> u32 {
     loop {
@@ -590,33 +625,53 @@ pub(crate) fn wake_start_worker() {
     }
 }
 
-fn start_diag_path() -> Option<&'static PathBuf> {
-    START_DIAG_LOG_PATH
-        .get_or_init(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|base| PathBuf::from(base).join("LiteWallpaper").join("start-tap-diag.log"))
-        })
-        .as_ref()
+fn start_diag_slot() -> &'static Mutex<Option<PathBuf>> {
+    START_DIAG_LOG_PATH.get_or_init(|| Mutex::new(None))
 }
 
-pub(crate) fn diag_start_log_reset() {
+fn start_diag_path_for(is_search_host: bool) -> Option<PathBuf> {
+    let fname = if is_search_host {
+        "search-tap-diag.log"
+    } else {
+        "start-tap-diag.log"
+    };
+    std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("LiteWallpaper").join(fname))
+}
+
+pub(crate) fn diag_start_log_reset_for(is_search_host: bool) {
+    IS_SEARCH_HOST_PROC.store(is_search_host, Ordering::Release);
     START_DIAG_LINES.store(0, Ordering::Release);
-    if let Some(p) = start_diag_path() {
+    let path_opt = start_diag_path_for(is_search_host);
+    *start_diag_slot().lock().unwrap() = path_opt.clone();
+    if let Some(p) = path_opt {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let pid = std::process::id();
-        let line = format!("[pid={pid}] === LiteWallpaper StartMenu TAP log ===\n");
+        let label = if is_search_host {
+            "SearchHost"
+        } else {
+            "StartMenu"
+        };
+        let line = format!("[pid={pid}] === LiteWallpaper {label} TAP v{START_TAP_SHARED_VERSION} log ===\n");
         let _ = std::fs::write(p, line);
     }
 }
 
 pub(crate) fn diag_start_log(msg: &str) {
     let n = START_DIAG_LINES.fetch_add(1, Ordering::Relaxed);
-    if n >= 420 {
+    if n >= 520 {
         return;
     }
-    if let Some(p) = start_diag_path() {
+    let path_opt = {
+        let mut guard = start_diag_slot().lock().unwrap();
+        if guard.is_none() {
+            *guard = start_diag_path_for(IS_SEARCH_HOST_PROC.load(Ordering::Acquire));
+        }
+        guard.clone()
+    };
+    if let Some(p) = path_opt {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
             let tid = unsafe { GetCurrentThreadId() };
             let _ = writeln!(f, "[tid={tid}] {msg}");
@@ -627,6 +682,7 @@ pub(crate) fn diag_start_log(msg: &str) {
 struct StartTapContext {
     config: Mutex<StartConfigSnapshot>,
     shutdown: AtomicBool,
+    is_search_host: bool,
     diag_ptr: usize,
     shared_addr: AtomicIsize,
     styled_surfaces: AtomicU32,
@@ -790,10 +846,19 @@ pub(crate) enum StartTargetKind {
     SizingFrame,
     SearchBox,
     SearchBoxBg,
+    PinnedCard,
+    PinnedHeader,
+    RecentPill,
+    ShowMorePill,
+    AllAppsHeader,
+    LetterBadge,
     RecommendedSection,
     AllAppsSection,
     FooterSection,
     FooterFrame,
+    SearchPageRoot,
+    SearchHostBoxBg,
+    SearchWebView,
 }
 
 fn is_pinned_container_name(name: &str) -> bool {
@@ -829,11 +894,61 @@ fn is_recommended_name(name: &str, elem_type: &str) -> bool {
     ) || elem_type.ends_with("SuggestionsParentView")
 }
 
-pub(crate) fn classify_start_node(
+pub(crate) fn classify_search_node(
     elem_type: &str,
     elem_name: &str,
     parent_chain: &[(&str, &str)],
 ) -> Option<StartTargetKind> {
+    if elem_type.ends_with("Border")
+        && matches!(elem_name, "AppBorder" | "AccentAppBorder")
+    {
+        return Some(StartTargetKind::MainSurface);
+    }
+    if elem_type.ends_with("Border")
+        && matches!(elem_name, "LayerBorder" | "AccentLayerBorder")
+    {
+        return Some(StartTargetKind::AcrylicOverlay);
+    }
+    if elem_type.ends_with("Border")
+        && matches!(elem_name, "dropshadow" | "RootGridDropShadow")
+    {
+        return Some(StartTargetKind::DropShadow);
+    }
+    if elem_type.eq_ignore_ascii_case("Cortana.UI.Views.TaskbarSearchPage") {
+        return Some(StartTargetKind::SearchPageRoot);
+    }
+    if elem_type.ends_with("Border") && elem_name == "TaskbarSearchBackground" {
+        return Some(StartTargetKind::SearchHostBoxBg);
+    }
+    let direct_parent = parent_chain.first().copied().unwrap_or(("", ""));
+    if (elem_name == "RootGrid"
+        && elem_type.ends_with("Grid")
+        && (direct_parent.0.eq_ignore_ascii_case("Cortana.UI.Views.RichSearchBoxControl")
+            || direct_parent.1 == "SearchBoxControl"))
+        || (elem_name == "BorderElement"
+            && elem_type.ends_with("Border")
+            && parent_chain.iter().any(|&(pt, pn)| {
+                pt.eq_ignore_ascii_case("Cortana.UI.Views.CortanaRichSearchBox")
+                    || pn == "SearchTextBox"
+            }))
+    {
+        return Some(StartTargetKind::SearchBoxBg);
+    }
+    if elem_type.eq_ignore_ascii_case("WebView2Standalone.Controls.WebView2") {
+        return Some(StartTargetKind::SearchWebView);
+    }
+    None
+}
+
+pub(crate) fn classify_start_node_for(
+    elem_type: &str,
+    elem_name: &str,
+    parent_chain: &[(&str, &str)],
+    is_search_host: bool,
+) -> Option<StartTargetKind> {
+    if is_search_host {
+        return classify_search_node(elem_type, elem_name, parent_chain);
+    }
     let under_pinned = parent_chain
         .iter()
         .any(|&(_, pn)| is_pinned_container_name(pn));
@@ -932,13 +1047,33 @@ pub(crate) fn classify_start_node(
     {
         return Some(StartTargetKind::SearchBoxBg);
     }
+    if matches!(elem_name, "PinnedListHeaderGrid" | "ShowMorePinnedGrid")
+        && elem_type.ends_with("Grid")
+    {
+        return Some(StartTargetKind::PinnedHeader);
+    }
+    if elem_name == "Root"
+        && elem_type.ends_with("Grid")
+        && (direct_parent.0.ends_with("PinnedList")
+            || direct_parent.1 == "StartMenuPinnedList")
+    {
+        return Some(StartTargetKind::PinnedCard);
+    }
+    if elem_name == "TopLevelSuggestionsListHeader" && elem_type.ends_with("Grid") {
+        return Some(StartTargetKind::RecentPill);
+    }
+    if elem_name == "ShowMoreSuggestions" && elem_type.ends_with("Grid") {
+        return Some(StartTargetKind::ShowMorePill);
+    }
+    if elem_name == "AllListHeading" && elem_type.ends_with("Grid") {
+        return Some(StartTargetKind::AllAppsHeader);
+    }
     if is_recommended_name(elem_name, elem_type) {
         return Some(StartTargetKind::RecommendedSection);
     }
     if matches!(
         elem_name,
-        "AllListHeading"
-            | "ViewSelectionButton"
+        "ViewSelectionButton"
             | "ShowAllAppsButton"
             | "CloseAllAppsButton"
             | "AllAppsRoot"
@@ -962,13 +1097,19 @@ pub(crate) fn classify_start_node(
     {
         return Some(StartTargetKind::AllAppsSection);
     }
+    if (under_apps_list || under_all_apps_grid)
+        && !under_pinned
+        && !under_recommended
+        && !is_pinned_container_name(elem_name)
+        && (elem_type.ends_with("GridViewHeaderItem") || elem_type.ends_with("ListViewHeaderItem"))
+    {
+        return Some(StartTargetKind::LetterBadge);
+    }
     if under_apps_list
         && !under_pinned
         && !under_recommended
         && !is_pinned_container_name(elem_name)
-        && (elem_type.ends_with("GridViewHeaderItem")
-            || elem_type.ends_with("GridViewItem")
-            || elem_type.ends_with("CategoryView"))
+        && (elem_type.ends_with("GridViewItem") || elem_type.ends_with("CategoryView"))
     {
         return Some(StartTargetKind::AllAppsSection);
     }
@@ -987,12 +1128,22 @@ pub(crate) fn classify_start_node(
 
 #[derive(Default)]
 struct StartTreeRegistry {
+    is_search_host: bool,
     parents: HashMap<u64, u64>,
     descriptors: HashMap<u64, (String, String)>,
     targets: HashMap<u64, StartTargetKind>,
 }
 
 impl StartTreeRegistry {
+    fn new(is_search_host: bool) -> Self {
+        Self {
+            is_search_host,
+            parents: HashMap::new(),
+            descriptors: HashMap::new(),
+            targets: HashMap::new(),
+        }
+    }
+
     fn parent_chain(&self, handle: u64) -> Vec<(String, String)> {
         let mut chain = Vec::new();
         let mut cur = handle;
@@ -1028,7 +1179,7 @@ impl StartTreeRegistry {
             .iter()
             .map(|(t, n)| (t.as_str(), n.as_str()))
             .collect();
-        let kind = classify_start_node(elem_type, elem_name, &refs)?;
+        let kind = classify_start_node_for(elem_type, elem_name, &refs, self.is_search_host)?;
         self.targets.insert(handle, kind);
         Some(kind)
     }
@@ -1164,14 +1315,33 @@ unsafe extern "system" fn spcb_invoke(
         };
         if let Some(target) = state.targets.get_mut(&key) {
             if let Some(snap) = snap_opt.take() {
-                old_snap = match prop_tag {
-                    PROP_VISIBILITY => Some(target.orig_visibility.replace(snap)),
-                    PROP_OPACITY => Some(target.orig_opacity.replace(snap)),
-                    PROP_PANEL_BG | PROP_BORDER_BG | PROP_CTRL_BG => {
-                        Some(target.orig_bg.replace(snap))
+                let keep_existing_unset = cfg.enabled
+                    && !cfg.shutdown
+                    && match prop_tag {
+                        PROP_VISIBILITY => {
+                            target.orig_visibility.captured && target.orig_visibility.local_unset
+                        }
+                        PROP_OPACITY => {
+                            target.orig_opacity.captured && target.orig_opacity.local_unset
+                        }
+                        PROP_PANEL_BG | PROP_BORDER_BG | PROP_CTRL_BG => {
+                            target.orig_bg.captured && target.orig_bg.local_unset
+                        }
+                        _ => false,
                     }
-                    _ => Some(snap),
-                };
+                    && !snap.local_unset;
+                if !keep_existing_unset {
+                    old_snap = match prop_tag {
+                        PROP_VISIBILITY => Some(target.orig_visibility.replace(snap)),
+                        PROP_OPACITY => Some(target.orig_opacity.replace(snap)),
+                        PROP_PANEL_BG | PROP_BORDER_BG | PROP_CTRL_BG => {
+                            Some(target.orig_bg.replace(snap))
+                        }
+                        _ => Some(snap),
+                    };
+                } else {
+                    old_snap = Some(snap);
+                }
             }
             target.applied_sig = None;
             if matches!(
@@ -1240,6 +1410,7 @@ struct StartThreadProps {
     grid_border_brush: *mut c_void,
     grid_border_thickness: *mut c_void,
     grid_corner_radius: *mut c_void,
+    grid_padding: *mut c_void,
     border_bg: *mut c_void,
     border_brush: *mut c_void,
     border_thickness: *mut c_void,
@@ -1250,6 +1421,7 @@ struct StartThreadProps {
     vth_statics: *mut c_void,
     collapsed_box: *mut c_void,
     horiz_center_box: *mut c_void,
+    horiz_left_box: *mut c_void,
     vert_bottom_box: *mut c_void,
     false_box: *mut c_void,
     unset_key: usize,
@@ -1273,6 +1445,7 @@ struct StartPropsCopy {
     grid_border_brush: *mut c_void,
     grid_border_thickness: *mut c_void,
     grid_corner_radius: *mut c_void,
+    grid_padding: *mut c_void,
     border_bg: *mut c_void,
     border_brush: *mut c_void,
     border_thickness: *mut c_void,
@@ -1282,6 +1455,7 @@ struct StartPropsCopy {
     ctrl_border_thickness: *mut c_void,
     vth_statics: *mut c_void,
     collapsed_box: *mut c_void,
+    horiz_left_box: *mut c_void,
     vert_bottom_box: *mut c_void,
     false_box: *mut c_void,
     unset_key: usize,
@@ -1306,6 +1480,7 @@ impl StartThreadProps {
             grid_border_brush: self.grid_border_brush,
             grid_border_thickness: self.grid_border_thickness,
             grid_corner_radius: self.grid_corner_radius,
+            grid_padding: self.grid_padding,
             border_bg: self.border_bg,
             border_brush: self.border_brush,
             border_thickness: self.border_thickness,
@@ -1315,6 +1490,7 @@ impl StartThreadProps {
             ctrl_border_thickness: self.ctrl_border_thickness,
             vth_statics: self.vth_statics,
             collapsed_box: self.collapsed_box,
+            horiz_left_box: self.horiz_left_box,
             vert_bottom_box: self.vert_bottom_box,
             false_box: self.false_box,
             unset_key: self.unset_key,
@@ -1354,6 +1530,7 @@ impl StartThreadProps {
         let grid_border_brush = static_get_dp(grid_st2, 6);
         let grid_border_thickness = static_get_dp(grid_st2, 7);
         let grid_corner_radius = static_get_dp(grid_st2, 8);
+        let grid_padding = static_get_dp(grid_st2, 9);
         let border_brush = static_get_dp(border_st, 6);
         let border_thickness = static_get_dp(border_st, 7);
         let border_bg = static_get_dp(border_st, 8);
@@ -1379,6 +1556,7 @@ impl StartThreadProps {
 
         let mut collapsed_box = std::ptr::null_mut();
         let mut horiz_center_box = std::ptr::null_mut();
+        let mut horiz_left_box = std::ptr::null_mut();
         let mut vert_bottom_box = std::ptr::null_mut();
         let mut false_box = std::ptr::null_mut();
         if let Some(sample) = xaml_reader_load(
@@ -1399,6 +1577,18 @@ impl StartThreadProps {
                 com_release(do_s);
             }
             com_release(sample);
+        }
+        if let Some(sample_left) = xaml_reader_load(
+            "<Border xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" HorizontalAlignment=\"Left\"/>",
+        ) {
+            let do_l = com_qi(sample_left, &IID_IDEPENDENCY_OBJECT);
+            if !do_l.is_null() && !fe_horiz_align.is_null() {
+                horiz_left_box = do_get_value(do_l, fe_horiz_align);
+            }
+            if !do_l.is_null() {
+                com_release(do_l);
+            }
+            com_release(sample_left);
         }
 
         if ui_visibility.is_null() || border_bg.is_null() {
@@ -1423,6 +1613,7 @@ impl StartThreadProps {
                 grid_border_brush,
                 grid_border_thickness,
                 grid_corner_radius,
+                grid_padding,
                 border_bg,
                 border_brush,
                 border_thickness,
@@ -1433,6 +1624,7 @@ impl StartThreadProps {
                 vth_statics,
                 collapsed_box,
                 horiz_center_box,
+                horiz_left_box,
                 vert_bottom_box,
                 false_box,
             ] {
@@ -1461,6 +1653,7 @@ impl StartThreadProps {
             grid_border_brush,
             grid_border_thickness,
             grid_corner_radius,
+            grid_padding,
             border_bg,
             border_brush,
             border_thickness,
@@ -1471,6 +1664,7 @@ impl StartThreadProps {
             vth_statics,
             collapsed_box,
             horiz_center_box,
+            horiz_left_box,
             vert_bottom_box,
             false_box,
             unset_key,
@@ -1498,6 +1692,7 @@ impl Drop for StartThreadProps {
                 self.grid_border_brush,
                 self.grid_border_thickness,
                 self.grid_corner_radius,
+                self.grid_padding,
                 self.border_bg,
                 self.border_brush,
                 self.border_thickness,
@@ -1508,6 +1703,7 @@ impl Drop for StartThreadProps {
                 self.vth_statics,
                 self.collapsed_box,
                 self.horiz_center_box,
+                self.horiz_left_box,
                 self.vert_bottom_box,
                 self.false_box,
             ] {
@@ -1542,6 +1738,10 @@ struct StartTrackedTarget {
     orig_horiz_align: PropSnapshot,
     orig_vert_align: PropSnapshot,
     orig_margin: PropSnapshot,
+    orig_padding: PropSnapshot,
+    wv_iface: *mut c_void,
+    wv_nav_token: i64,
+    orig_wv_bg: Option<Color>,
     bg_modified: bool,
     vis_modified: bool,
     size_modified: bool,
@@ -1552,6 +1752,19 @@ struct StartTrackedTarget {
 impl Drop for StartTrackedTarget {
     fn drop(&mut self) {
         unsafe {
+            if !self.wv_iface.is_null() {
+                if let Some(orig) = self.orig_wv_bg.take() {
+                    let _ = set_webview_default_bg(self.wv_iface, orig, None);
+                }
+                if self.wv_nav_token != 0 {
+                    type RemoveNavFn = unsafe extern "system" fn(*mut c_void, i64) -> HRESULT;
+                    let rem_fn: RemoveNavFn = crate::vtable_slot(self.wv_iface, 22);
+                    let _ = rem_fn(self.wv_iface, self.wv_nav_token);
+                    self.wv_nav_token = 0;
+                }
+                com_release(self.wv_iface);
+                self.wv_iface = std::ptr::null_mut();
+            }
             if !self.do2_iface.is_null() {
                 let vtbl = &**(self.do2_iface as *const *const IDependencyObject2Vtbl);
                 for (dp, token) in self.cb_tokens.drain(..) {
@@ -1679,6 +1892,10 @@ unsafe fn register_start_target_on_ui_thread(
         orig_horiz_align: PropSnapshot::default(),
         orig_vert_align: PropSnapshot::default(),
         orig_margin: PropSnapshot::default(),
+        orig_padding: PropSnapshot::default(),
+        wv_iface: std::ptr::null_mut(),
+        wv_nav_token: 0,
+        orig_wv_bg: None,
         bg_modified: false,
         vis_modified: false,
         size_modified: false,
@@ -1822,56 +2039,96 @@ unsafe fn apply_surface_border_style(
 ) {
     let (fill_brush, mode_used, rim_brush) = match cfg.style {
         STYLE_GLASS => {
-            // Airy glacial light frosted glass distinct from Clear & Prism
+            let base = if cfg.wallpaper_is_light { 0xEEF0F5 } else { 0x111216 };
+            let col = crate::blend_adaptive_tint(base, cfg.adaptive_tint_rgb, 0.24);
             let (fill, mode_used) = liquid_glass_brush(
                 target.insp,
-                12.0,
-                1.22,
-                0xB8CDE6,
-                0.12 + 0.44 * (t as f32),
-                glass_fallback_argb(0xB8CDE6, t, 0x26),
+                28.0,
+                1.30,
+                col,
+                0.46 + 0.34 * (t as f32),
+                glass_fallback_argb(col, t, 0xAE),
             );
             (
                 fill,
                 mode_used,
-                liquid_rim_brush(0xCCFF_FFFF, 0x48FF_FFFF, 0x26FF_FFFF, 0x76FF_FFFF),
+                liquid_rim_brush(0x18FF_FFFF, 0x10FF_FFFF, 0x10FF_FFFF, 0x14FF_FFFF),
             )
         }
-        STYLE_PRISM => {
-            // Futuristic panoramic sapphire crystal + diagonal iridescent rim
+        STYLE_DOCKED => {
+            let base = if cfg.wallpaper_is_light { 0xDCE0E8 } else { 0x10131A };
+            let col = crate::blend_adaptive_tint(base, cfg.adaptive_tint_rgb, 0.34);
             let (fill, mode_used) = liquid_glass_brush(
                 target.insp,
-                16.0,
-                1.42,
-                0x09111F,
-                0.18 + 0.68 * (t as f32),
-                glass_fallback_argb(0x09111F, t, 0x3C),
+                18.0,
+                1.20,
+                col,
+                0.50 + 0.28 * (t as f32),
+                glass_fallback_argb(col, t, 0xA4),
             );
             (
                 fill,
                 mode_used,
-                prismatic_rim_brush(
-                    false,
-                    &[
-                        (0xCC5C_E6FF, 0.0),
-                        (0xE6EB_F8FF, 0.35),
-                        (0xC89B_7BFF, 0.70),
-                        (0xB84A_D8FF, 1.0),
-                    ],
-                ),
+                liquid_rim_brush(0xE8FF_FFFF, 0x48FF_FFFF, 0x12FF_FFFF, 0x00FF_FFFF),
             )
         }
-        _ => {
-            // Clear (0% crystal clear hit-testable tint, deepening smoothly)
-            let fill_argb = if cfg.opacity == 0 {
-                0x0108_0C14
-            } else {
-                glass_fallback_argb(0x080C14, t, 0x04)
-            };
+        STYLE_BENTO => {
+            let base = if cfg.wallpaper_is_light { 0xECEFF6 } else { 0x0E0F14 };
+            let col = crate::blend_adaptive_tint(base, cfg.adaptive_tint_rgb, 0.26);
+            let (fill, mode_used) = liquid_glass_brush(
+                target.insp,
+                22.0,
+                1.35,
+                col,
+                0.52 + 0.30 * (t as f32),
+                glass_fallback_argb(col, t, 0xB4),
+            );
+            (
+                fill,
+                mode_used,
+                liquid_rim_brush(0x38FF_FFFF, 0x16FF_FFFF, 0x16FF_FFFF, 0x24FF_FFFF),
+            )
+        }
+        STYLE_FRAME => {
+            let base = if cfg.wallpaper_is_light { 0xE8ECF4 } else { 0x0E1118 };
+            let col = crate::blend_adaptive_tint(base, cfg.adaptive_tint_rgb, 0.28);
+            let (fill, mode_used) = liquid_glass_brush(
+                target.insp,
+                14.0,
+                1.18,
+                col,
+                0.36 + 0.30 * (t as f32),
+                glass_fallback_argb(col, t, 0x86),
+            );
+            (
+                fill,
+                mode_used,
+                liquid_rim_brush(0xDCFF_FFFF, 0x90FF_FFFF, 0x90FF_FFFF, 0xB8FF_FFFF),
+            )
+        }
+        STYLE_OBSIDIAN => {
+            let fill_argb = 0xFE06_0608u32;
             (
                 solid_brush(fill_argb),
                 3,
-                liquid_rim_brush(0x72FF_FFFF, 0x2AFF_FFFF, 0x20FF_FFFF, 0x42FF_FFFF),
+                liquid_rim_brush(0x2CFF_FFFF, 0x14FF_FFFF, 0x10FF_FFFF, 0x14FF_FFFF),
+            )
+        }
+        _ => {
+            let base = if cfg.wallpaper_is_light { 0xF4F7FC } else { 0x1A1E2A };
+            let col = crate::blend_adaptive_tint(base, cfg.adaptive_tint_rgb, 0.48);
+            let (fill, mode_used) = liquid_glass_brush(
+                target.insp,
+                8.0,
+                1.25,
+                col,
+                0.14 + 0.30 * (t as f32),
+                glass_fallback_argb(col, t, 0x3C),
+            );
+            (
+                fill,
+                mode_used,
+                liquid_rim_brush(0x68FF_FFFF, 0x22FF_FFFF, 0x18FF_FFFF, 0x2CFF_FFFF),
             )
         }
     };
@@ -1888,27 +2145,347 @@ unsafe fn apply_surface_border_style(
         cfg.style, cfg.opacity, mode_used, hr.0 as u32
     ));
     let _ = set_brush_dp(target.do_iface, props.border_brush, rim_brush);
-    let tb = if cfg.style == STYLE_PRISM { 2 } else { 1 };
-    set_boxed_thickness_dp(
-        target.do_iface,
-        props.border_thickness,
-        props.border_thickness,
-        1,
-        tb,
-        1,
-        tb,
-    );
-    set_corner_radius_dp(
-        target.do_iface,
-        props.border_corner_radius,
-        props.border_corner_radius,
-        cfg.corner_radius,
-    );
+    match cfg.style {
+        STYLE_DOCKED => {
+            set_boxed_thickness_dp(
+                target.do_iface,
+                props.border_thickness,
+                props.border_thickness,
+                1,
+                2,
+                1,
+                0,
+            );
+            crate::set_corner_radius_4_dp(
+                target.do_iface,
+                props.border_corner_radius,
+                props.border_corner_radius,
+                cfg.corner_radius,
+                cfg.corner_radius,
+                0,
+                0,
+            );
+        }
+        STYLE_BENTO => {
+            set_boxed_thickness_dp(
+                target.do_iface,
+                props.border_thickness,
+                props.border_thickness,
+                1,
+                1,
+                1,
+                1,
+            );
+            set_corner_radius_dp(
+                target.do_iface,
+                props.border_corner_radius,
+                props.border_corner_radius,
+                cfg.corner_radius.max(24),
+            );
+        }
+        STYLE_FRAME => {
+            set_boxed_thickness_dp(
+                target.do_iface,
+                props.border_thickness,
+                props.border_thickness,
+                2,
+                2,
+                2,
+                2,
+            );
+            set_corner_radius_dp(
+                target.do_iface,
+                props.border_corner_radius,
+                props.border_corner_radius,
+                4,
+            );
+        }
+        STYLE_GLASS | STYLE_OBSIDIAN => {
+            set_boxed_thickness_dp(
+                target.do_iface,
+                props.border_thickness,
+                props.border_thickness,
+                1,
+                1,
+                1,
+                1,
+            );
+            set_corner_radius_dp(
+                target.do_iface,
+                props.border_corner_radius,
+                props.border_corner_radius,
+                cfg.corner_radius.min(18),
+            );
+        }
+        _ => {
+            set_boxed_thickness_dp(
+                target.do_iface,
+                props.border_thickness,
+                props.border_thickness,
+                1,
+                1,
+                1,
+                1,
+            );
+            set_corner_radius_dp(
+                target.do_iface,
+                props.border_corner_radius,
+                props.border_corner_radius,
+                cfg.corner_radius,
+            );
+        }
+    }
     target.bg_modified = true;
 }
 
+fn search_webview_css(cfg: &StartConfigSnapshot) -> String {
+    let (shell_bg, card_bg, hover_bg, border_col, radius_px, text_col, muted_col) = match cfg.style {
+        STYLE_BENTO => (
+            "transparent",
+            "rgba(8, 10, 16, 0.44)",
+            "rgba(255, 255, 255, 0.08)",
+            "rgba(255, 255, 255, 0.14)",
+            "18px",
+            "rgba(246, 248, 252, 0.96)",
+            "rgba(200, 206, 220, 0.72)",
+        ),
+        STYLE_GLASS => (
+            "transparent",
+            "transparent",
+            "rgba(255, 255, 255, 0.09)",
+            "transparent",
+            "12px",
+            "rgba(246, 248, 252, 0.96)",
+            "rgba(200, 206, 220, 0.74)",
+        ),
+        STYLE_DOCKED => (
+            "transparent",
+            "rgba(10, 12, 18, 0.34)",
+            "rgba(255, 255, 255, 0.08)",
+            "rgba(255, 255, 255, 0.12)",
+            "10px",
+            "rgba(246, 248, 252, 0.96)",
+            "rgba(200, 206, 220, 0.72)",
+        ),
+        STYLE_FRAME => (
+            "transparent",
+            "rgba(8, 10, 14, 0.30)",
+            "rgba(255, 255, 255, 0.10)",
+            "rgba(255, 255, 255, 0.72)",
+            "4px",
+            "rgba(250, 250, 252, 0.98)",
+            "rgba(205, 210, 220, 0.76)",
+        ),
+        STYLE_OBSIDIAN => (
+            "#060608",
+            "rgba(18, 18, 22, 0.96)",
+            "rgba(255, 255, 255, 0.08)",
+            "rgba(255, 255, 255, 0.14)",
+            "12px",
+            "rgba(246, 246, 250, 0.96)",
+            "rgba(188, 190, 198, 0.74)",
+        ),
+        _ => (
+            "transparent",
+            "rgba(255, 255, 255, 0.05)",
+            "rgba(255, 255, 255, 0.09)",
+            "rgba(255, 255, 255, 0.14)",
+            "14px",
+            "rgba(248, 250, 254, 0.96)",
+            "rgba(210, 215, 225, 0.76)",
+        ),
+    };
+    format!(
+        "html, body, #root, #qfContainer, .qfContainer, .searchHome, .rootContainer, [data-theme], [class*='background'], [class*='container'], [class*='Container'], [class*='surface'], [class*='Surface'] {{ background: {shell_bg} !important; background-color: {shell_bg} !important; box-shadow: none !important; }} \
+         body {{ color: {text_col} !important; }} \
+         [class*='card'], [class*='Card'], [class*='preview'], [class*='Preview'], .previewPane, .suggGrp, .leftColumn, .rightColumn {{ background: {card_bg} !important; border: 1px solid {border_col} !important; border-radius: {radius_px} !important; box-shadow: none !important; }} \
+         [class*='sugg']:hover, [class*='result']:hover, [role='option']:hover, [role='option'][aria-selected='true'] {{ background: {hover_bg} !important; border-radius: 10px !important; }} \
+         [class*='secondary'], [class*='subtitle'], [class*='Subtitle'], .meta {{ color: {muted_col} !important; }} \
+         ::-webkit-scrollbar {{ width: 6px; }} ::-webkit-scrollbar-thumb {{ background: rgba(255,255,255,0.18); border-radius: 3px; }} ::-webkit-scrollbar-track {{ background: transparent; }}"
+    )
+}
+
+unsafe fn set_webview_default_bg(
+    wv: *mut c_void,
+    color: Color,
+    capture: Option<&mut Option<Color>>,
+) -> bool {
+    if wv.is_null() {
+        return false;
+    }
+    type GetCtrlFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+    let get_ctrl: GetCtrlFn = crate::vtable_slot(wv, 7);
+    let mut ctrl_raw = std::ptr::null_mut();
+    let ctrl_hr = get_ctrl(wv, &mut ctrl_raw);
+    if ctrl_hr.is_err() || ctrl_raw.is_null() {
+        return false;
+    }
+    let ctrl2 = com_qi(ctrl_raw, &IID_ICORE_WEBVIEW2_CONTROLLER2);
+    com_release(ctrl_raw);
+    if ctrl2.is_null() {
+        return false;
+    }
+    if let Some(slot) = capture {
+        if slot.is_none() {
+            type GetBgFn = unsafe extern "system" fn(*mut c_void, *mut Color) -> HRESULT;
+            let get_bg: GetBgFn = crate::vtable_slot(ctrl2, 6);
+            let mut cur = Color { A: 255, R: 0, G: 0, B: 0 };
+            if get_bg(ctrl2, &mut cur).is_ok() {
+                *slot = Some(cur);
+            }
+        }
+    }
+    type PutBgFn = unsafe extern "system" fn(*mut c_void, Color) -> HRESULT;
+    let put_bg: PutBgFn = crate::vtable_slot(ctrl2, 7);
+    let hr = put_bg(ctrl2, color);
+    com_release(ctrl2);
+    diag_start_log(&format!(
+        "SearchWebView DefaultBackgroundColor=({},{},{},{}) hr=0x{:08X}",
+        color.A, color.R, color.G, color.B, hr.0 as u32
+    ));
+    hr.is_ok()
+}
+
+unsafe fn inject_search_webview_css(wv: *mut c_void, cfg: &StartConfigSnapshot, remove: bool) {
+    if wv.is_null() {
+        return;
+    }
+    type GetSourceFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+    type ExecScriptFn =
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
+    let get_src: GetSourceFn = crate::vtable_slot(wv, 10);
+    let mut uri_raw = std::ptr::null_mut();
+    let src_hr = get_src(wv, &mut uri_raw);
+    if src_hr.is_err() || uri_raw.is_null() {
+        return;
+    }
+    let raw_uri = {
+        let uri = Uri::from_raw(uri_raw);
+        uri.RawUri().map(|s| s.to_string()).unwrap_or_default()
+    };
+    let uri_low = raw_uri.to_ascii_lowercase();
+    let is_search_doc = uri_low.contains("searchapp")
+        || uri_low.contains("bing.com")
+        || uri_low.contains("ms-appx-web")
+        || uri_low.starts_with("about:");
+    if !is_search_doc {
+        diag_start_log(&format!("SearchWebView skip uri='{raw_uri}'"));
+        return;
+    }
+    let js = if remove {
+        "(() => { const el = document.getElementById('litewall-search-theme'); if (el) el.remove(); })()"
+            .to_string()
+    } else {
+        let css = search_webview_css(cfg);
+        let escaped = css
+            .replace('\\', "\\\\")
+            .replace('`', "\\`")
+            .replace("${", "\\${");
+        format!(
+            "(() => {{ const id='litewall-search-theme'; let el=document.getElementById(id); if(!el){{ el=document.createElement('style'); el.id=id; (document.head||document.documentElement).appendChild(el); }} el.textContent=`{escaped}`; return 'ok'; }})()"
+        )
+    };
+    let exec_fn: ExecScriptFn = crate::vtable_slot(wv, 9);
+    let h = HSTRING::from(js);
+    let raw_h: *mut c_void = std::mem::transmute_copy(&h);
+    let mut op_raw = std::ptr::null_mut();
+    let hr = exec_fn(wv, raw_h, &mut op_raw);
+    if !op_raw.is_null() {
+        com_release(op_raw);
+    }
+    diag_start_log(&format!(
+        "SearchWebView CSS remove={remove} uri='{raw_uri}' hr=0x{:08X}",
+        hr.0 as u32
+    ));
+}
+
+#[repr(C)]
+struct SearchNavCompletedHandler {
+    vtbl: *const SearchNavCompletedVtbl,
+    refs: AtomicU32,
+    ctx: Arc<StartTapContext>,
+}
+
+#[repr(C)]
+struct SearchNavCompletedVtbl {
+    base: IUnknownVtbl,
+    invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+}
+
+static SEARCH_NAV_VTBL: SearchNavCompletedVtbl = SearchNavCompletedVtbl {
+    base: IUnknownVtbl {
+        query_interface: snv_qi,
+        add_ref: snv_add_ref,
+        release: snv_release,
+    },
+    invoke: snv_invoke,
+};
+
+unsafe extern "system" fn snv_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let id = *riid;
+    if id == IID_IUNKNOWN || id == IID_TYPED_EVENT_HANDLER_WV2_NAV_COMPLETED {
+        snv_add_ref(this);
+        *ppv = this;
+        S_OK
+    } else {
+        *ppv = std::ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn snv_add_ref(this: *mut c_void) -> u32 {
+    (&*(this as *const SearchNavCompletedHandler))
+        .refs
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+unsafe extern "system" fn snv_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *const SearchNavCompletedHandler);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut SearchNavCompletedHandler));
+        OBJECT_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn snv_invoke(
+    this: *mut c_void,
+    sender: *mut c_void,
+    _args: *mut c_void,
+) -> HRESULT {
+    let h = &*(this as *const SearchNavCompletedHandler);
+    if GLOBAL_SHUTDOWN.load(Ordering::Acquire) || h.ctx.shutdown.load(Ordering::Acquire) {
+        return S_OK;
+    }
+    let cfg = h.ctx.snapshot();
+    if cfg.enabled && !cfg.shutdown && !sender.is_null() {
+        let wv = com_qi(sender, &IID_WEBVIEW2_STANDALONE_IWEBVIEW2);
+        if !wv.is_null() {
+            let bg = if cfg.style == STYLE_OBSIDIAN {
+                Color { A: 255, R: 6, G: 6, B: 8 }
+            } else {
+                Color { A: 0, R: 0, G: 0, B: 0 }
+            };
+            let _ = set_webview_default_bg(wv, bg, None);
+            inject_search_webview_css(wv, &cfg, false);
+            com_release(wv);
+        }
+    }
+    S_OK
+}
+
 unsafe fn apply_target_on_ui_thread(
-    ctx: &StartTapContext,
+    ctx: &Arc<StartTapContext>,
     key: usize,
     cfg: &StartConfigSnapshot,
 ) {
@@ -2073,23 +2650,121 @@ unsafe fn apply_target_on_ui_thread(
                 );
             }
             StartTargetKind::SearchBoxBg => {
+                let is_grid = insp_get_class_name(target.insp).ends_with("Grid");
+                if is_grid {
+                    target
+                        .orig_bg
+                        .ensure_captured(target.do_iface, props.panel_bg, unset);
+                    target.orig_border_brush.ensure_captured(
+                        target.do_iface,
+                        props.grid_border_brush,
+                        unset,
+                    );
+                    target.orig_border_thickness.ensure_captured(
+                        target.do_iface,
+                        props.grid_border_thickness,
+                        unset,
+                    );
+                    target.orig_corner_radius.ensure_captured(
+                        target.do_iface,
+                        props.grid_corner_radius,
+                        unset,
+                    );
+                } else {
+                    target
+                        .orig_bg
+                        .ensure_captured(target.do_iface, props.border_bg, unset);
+                    target.orig_border_brush.ensure_captured(
+                        target.do_iface,
+                        props.border_brush,
+                        unset,
+                    );
+                    target.orig_border_thickness.ensure_captured(
+                        target.do_iface,
+                        props.border_thickness,
+                        unset,
+                    );
+                    target.orig_corner_radius.ensure_captured(
+                        target.do_iface,
+                        props.border_corner_radius,
+                        unset,
+                    );
+                }
+            }
+            StartTargetKind::PinnedCard
+            | StartTargetKind::RecentPill
+            | StartTargetKind::ShowMorePill
+            | StartTargetKind::AllAppsHeader => {
                 target
                     .orig_bg
-                    .ensure_captured(target.do_iface, props.border_bg, unset);
-                target
-                    .orig_border_brush
-                    .ensure_captured(target.do_iface, props.border_brush, unset);
+                    .ensure_captured(target.do_iface, props.panel_bg, unset);
+                target.orig_border_brush.ensure_captured(
+                    target.do_iface,
+                    props.grid_border_brush,
+                    unset,
+                );
                 target.orig_border_thickness.ensure_captured(
                     target.do_iface,
-                    props.border_thickness,
+                    props.grid_border_thickness,
                     unset,
                 );
                 target.orig_corner_radius.ensure_captured(
                     target.do_iface,
-                    props.border_corner_radius,
+                    props.grid_corner_radius,
+                    unset,
+                );
+                target
+                    .orig_padding
+                    .ensure_captured(target.do_iface, props.grid_padding, unset);
+                target
+                    .orig_margin
+                    .ensure_captured(target.do_iface, props.fe_margin, unset);
+                target
+                    .orig_horiz_align
+                    .ensure_captured(target.do_iface, props.fe_horiz_align, unset);
+                target
+                    .orig_visibility
+                    .ensure_captured(target.do_iface, props.ui_visibility, unset);
+            }
+            StartTargetKind::PinnedHeader => {
+                target
+                    .orig_visibility
+                    .ensure_captured(target.do_iface, props.ui_visibility, unset);
+            }
+            StartTargetKind::LetterBadge => {
+                target
+                    .orig_visibility
+                    .ensure_captured(target.do_iface, props.ui_visibility, unset);
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, props.ctrl_bg, unset);
+                target.orig_border_brush.ensure_captured(
+                    target.do_iface,
+                    props.ctrl_border_brush,
+                    unset,
+                );
+                target.orig_border_thickness.ensure_captured(
+                    target.do_iface,
+                    props.ctrl_border_thickness,
                     unset,
                 );
             }
+            StartTargetKind::SearchPageRoot => {
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, props.ctrl_bg, unset);
+            }
+            StartTargetKind::SearchHostBoxBg => {
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, props.border_bg, unset);
+                target.orig_border_brush.ensure_captured(
+                    target.do_iface,
+                    props.border_brush,
+                    unset,
+                );
+            }
+            StartTargetKind::SearchWebView => {}
             StartTargetKind::RecommendedSection | StartTargetKind::AllAppsSection => {
                 target
                     .orig_visibility
@@ -2171,9 +2846,19 @@ unsafe fn apply_target_on_ui_thread(
                 StartTargetKind::SearchBoxBg => watch(props.border_bg, PROP_BORDER_BG),
                 StartTargetKind::RecommendedSection
                 | StartTargetKind::AllAppsSection
-                | StartTargetKind::FooterSection => watch(props.ui_visibility, PROP_VISIBILITY),
-                StartTargetKind::FooterFrame => watch(props.panel_bg, PROP_PANEL_BG),
-                StartTargetKind::DropShadow | StartTargetKind::SizingFrame => {}
+                | StartTargetKind::FooterSection
+                | StartTargetKind::PinnedHeader => watch(props.ui_visibility, PROP_VISIBILITY),
+                StartTargetKind::FooterFrame
+                | StartTargetKind::PinnedCard
+                | StartTargetKind::RecentPill
+                | StartTargetKind::ShowMorePill
+                | StartTargetKind::AllAppsHeader => watch(props.panel_bg, PROP_PANEL_BG),
+                StartTargetKind::LetterBadge
+                | StartTargetKind::SearchPageRoot
+                | StartTargetKind::SearchHostBoxBg
+                | StartTargetKind::SearchWebView
+                | StartTargetKind::DropShadow
+                | StartTargetKind::SizingFrame => {}
             }
         }
 
@@ -2240,13 +2925,13 @@ unsafe fn apply_target_on_ui_thread(
             }
             StartTargetKind::AcrylicOverlay => {
                 if active {
-                    if cfg.style == STYLE_PRISM {
+                    if cfg.style == STYLE_BENTO {
                         let sheen = prismatic_rim_brush(
                             false,
                             &[
-                                (0x205C_E6FF, 0.0),
-                                (0x0400_0000, 0.45),
-                                (0x189B_7BFF, 1.0),
+                                (0x10FF_FFFF, 0.0),
+                                (0x0000_0000, 0.45),
+                                (0x08FF_FFFF, 1.0),
                             ],
                         );
                         let _ = set_brush_dp(target.do_iface, props.border_bg, sheen);
@@ -2295,7 +2980,49 @@ unsafe fn apply_target_on_ui_thread(
             }
             StartTargetKind::DropShadow => {
                 if active {
-                    let is_prism = cfg.style == STYLE_PRISM;
+                    if ctx.is_search_host {
+                        let r = match cfg.style {
+                            STYLE_FRAME => 4,
+                            STYLE_BENTO => cfg.corner_radius.max(24),
+                            STYLE_GLASS | STYLE_OBSIDIAN => cfg.corner_radius.min(18),
+                            _ => cfg.corner_radius,
+                        };
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            props.border_corner_radius,
+                            props.border_corner_radius,
+                            r,
+                        );
+                        if cfg.style == STYLE_CLEAR && cfg.opacity <= 15 {
+                            let zero = boxed_double(0.0);
+                            if !zero.is_null() {
+                                let _ = do_set_value(target.do_iface, props.ui_opacity, zero);
+                                com_release(zero);
+                            }
+                        } else {
+                            target
+                                .orig_opacity
+                                .restore(target.do_iface, props.ui_opacity, false);
+                        }
+                        target.bg_modified = true;
+                        target_owned.applied_sig = Some(sig);
+                        let orphan = START_UI_STATE.with(|cell| {
+                            if let Ok(mut state) = cell.try_borrow_mut() {
+                                let still_live = state.in_flight.remove(&key);
+                                if still_live && !state.targets.contains_key(&key) {
+                                    state.targets.insert(key, target_owned);
+                                    return None;
+                                }
+                            }
+                            Some(target_owned)
+                        });
+                        if let Some(dead) = orphan {
+                            drop(dead);
+                        }
+                        return;
+                    }
+                    let is_floating = cfg.style == STYLE_BENTO;
+                    let is_docked = cfg.style == STYLE_DOCKED;
                     let (is_classic, host_avail) = inspect_host_frame_context(
                         props.vth_statics,
                         target.insp,
@@ -2345,7 +3072,25 @@ unsafe fn apply_target_on_ui_thread(
                                 .restore(target.do_iface, props.fe_vert_align, false);
                         }
                     }
-                    if is_prism {
+                    if is_docked {
+                        target
+                            .orig_margin
+                            .restore(target.do_iface, props.fe_margin, false);
+                        crate::set_corner_radius_4_dp(
+                            target.do_iface,
+                            props.border_corner_radius,
+                            props.border_corner_radius,
+                            cfg.corner_radius,
+                            cfg.corner_radius,
+                            0,
+                            0,
+                        );
+                    } else if is_floating || cfg.float_gap > 0 {
+                        let bottom_gap = if is_floating {
+                            cfg.float_gap.max(24)
+                        } else {
+                            cfg.float_gap
+                        };
                         set_boxed_thickness_dp(
                             target.do_iface,
                             props.fe_margin,
@@ -2353,19 +3098,32 @@ unsafe fn apply_target_on_ui_thread(
                             0,
                             0,
                             0,
-                            22,
+                            bottom_gap,
+                        );
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            props.border_corner_radius,
+                            props.border_corner_radius,
+                            cfg.corner_radius,
                         );
                     } else {
                         target
                             .orig_margin
                             .restore(target.do_iface, props.fe_margin, false);
+                        let r = if cfg.style == STYLE_FRAME {
+                            4
+                        } else if cfg.style == STYLE_OBSIDIAN {
+                            cfg.corner_radius.min(18)
+                        } else {
+                            cfg.corner_radius
+                        };
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            props.border_corner_radius,
+                            props.border_corner_radius,
+                            r,
+                        );
                     }
-                    set_corner_radius_dp(
-                        target.do_iface,
-                        props.border_corner_radius,
-                        props.border_corner_radius,
-                        cfg.corner_radius,
-                    );
                     if cfg.style == STYLE_CLEAR && cfg.opacity <= 15 {
                         let zero = boxed_double(0.0);
                         if !zero.is_null() {
@@ -2404,7 +3162,8 @@ unsafe fn apply_target_on_ui_thread(
             }
             StartTargetKind::SizingFrame => {
                 if active {
-                    let is_prism = cfg.style == STYLE_PRISM;
+                    let is_floating = cfg.style == STYLE_BENTO;
+                    let is_docked = cfg.style == STYLE_DOCKED;
                     let (is_classic, host_avail) = inspect_host_frame_context(
                         props.vth_statics,
                         target.insp,
@@ -2553,7 +3312,8 @@ unsafe fn apply_target_on_ui_thread(
                         }
                     }
                     if obj_name == "MainMenu" {
-                        if is_prism {
+                        if is_floating {
+                            let bottom_gap = cfg.float_gap.max(24);
                             set_boxed_thickness_dp(
                                 target.do_iface,
                                 props.fe_margin,
@@ -2561,7 +3321,21 @@ unsafe fn apply_target_on_ui_thread(
                                 0,
                                 0,
                                 0,
-                                22,
+                                bottom_gap,
+                            );
+                        } else if is_docked {
+                            target
+                                .orig_margin
+                                .restore(target.do_iface, props.fe_margin, false);
+                        } else if cfg.float_gap > 0 {
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.fe_margin,
+                                props.border_thickness,
+                                0,
+                                0,
+                                0,
+                                cfg.float_gap,
                             );
                         } else {
                             target
@@ -2570,12 +3344,31 @@ unsafe fn apply_target_on_ui_thread(
                         }
                     }
                     if obj_name == "RootGrid" || obj_name == "MainMenu" {
-                        set_corner_radius_dp(
-                            target.do_iface,
-                            props.grid_corner_radius,
-                            props.border_corner_radius,
-                            cfg.corner_radius,
-                        );
+                        if is_docked {
+                            crate::set_corner_radius_4_dp(
+                                target.do_iface,
+                                props.grid_corner_radius,
+                                props.border_corner_radius,
+                                cfg.corner_radius,
+                                cfg.corner_radius,
+                                0,
+                                0,
+                            );
+                        } else {
+                            let r = if cfg.style == STYLE_FRAME {
+                                4
+                            } else if cfg.style == STYLE_OBSIDIAN {
+                                cfg.corner_radius.min(18)
+                            } else {
+                                cfg.corner_radius
+                            };
+                            set_corner_radius_dp(
+                                target.do_iface,
+                                props.grid_corner_radius,
+                                props.border_corner_radius,
+                                r,
+                            );
+                        }
                     }
                     target.size_modified = true;
                 } else if target.size_modified {
@@ -2651,20 +3444,27 @@ unsafe fn apply_target_on_ui_thread(
                             // Preserve original WinRT brush class on interactive search box controls
                             // so hover/focus ColorAnimations never throw 0x800F1000.
                             let (bg_argb, rim_argb) = match cfg.style {
-                                STYLE_PRISM => (
-                                    ((0x38u32 + (t * 86.0).round() as u32).min(0x9A) << 24)
-                                        | 0x0D1A2E,
-                                    0x8260_DCFFu32,
+                                STYLE_BENTO => (
+                                    ((0x4Eu32 + (t * 48.0).round() as u32).min(0x88) << 24)
+                                        | 0x090A0E,
+                                    0x2EFF_FFFFu32,
                                 ),
                                 STYLE_GLASS => (
-                                    ((0x24u32 + (t * 64.0).round() as u32).min(0x78) << 24)
-                                        | 0xDCE6F2,
-                                    0x76FF_FFFFu32,
+                                    ((0x42u32 + (t * 44.0).round() as u32).min(0x78) << 24)
+                                        | 0x08090C,
+                                    0x0000_0000u32,
                                 ),
+                                STYLE_DOCKED => (
+                                    ((0x3Eu32 + (t * 68.0).round() as u32).min(0x98) << 24)
+                                        | 0x161820,
+                                    0x5CFF_FFFFu32,
+                                ),
+                                STYLE_FRAME => (0x240C_0E14u32, 0xDCFF_FFFFu32),
+                                STYLE_OBSIDIAN => (0xF211_1114u32, 0x2CFF_FFFFu32),
                                 _ => (
-                                    ((0x34u32 + (t * 88.0).round() as u32).min(0x96) << 24)
-                                        | 0x141B28,
-                                    0x3CFF_FFFFu32,
+                                    ((0x1Eu32 + (t * 56.0).round() as u32).min(0x68) << 24)
+                                        | 0xEEF2FA,
+                                    0x42FF_FFFFu32,
                                 ),
                             };
                             let _ = set_type_matched_brush_dp(
@@ -2709,42 +3509,64 @@ unsafe fn apply_target_on_ui_thread(
                 }
             }
             StartTargetKind::SearchBoxBg => {
+                let is_grid = insp_get_class_name(target.insp).ends_with("Grid");
+                let (bg_dp, rim_dp, thick_dp, cr_dp) = if is_grid {
+                    (
+                        props.panel_bg,
+                        props.grid_border_brush,
+                        props.grid_border_thickness,
+                        props.grid_corner_radius,
+                    )
+                } else {
+                    (
+                        props.border_bg,
+                        props.border_brush,
+                        props.border_thickness,
+                        props.border_corner_radius,
+                    )
+                };
                 if active && !cfg.hide_search {
-                    // Preserve original WinRT brush class so VisualState ColorAnimations never throw 0x800F1000.
                     let (bg_argb, rim_argb, radius) = match cfg.style {
-                        STYLE_PRISM => (
-                            ((0x38u32 + (t * 86.0).round() as u32).min(0x9A) << 24) | 0x0D1A2E,
-                            0x8260_DCFFu32,
+                        STYLE_BENTO => (
+                            ((0x4Eu32 + (t * 48.0).round() as u32).min(0x88) << 24) | 0x090A0E,
+                            0x2EFF_FFFFu32,
                             20u32,
                         ),
                         STYLE_GLASS => (
-                            ((0x24u32 + (t * 64.0).round() as u32).min(0x78) << 24) | 0xDCE6F2,
-                            0x76FF_FFFFu32,
-                            16u32,
+                            ((0x42u32 + (t * 44.0).round() as u32).min(0x78) << 24) | 0x08090C,
+                            0x0000_0000u32,
+                            10u32,
                         ),
+                        STYLE_DOCKED => (
+                            ((0x3Eu32 + (t * 68.0).round() as u32).min(0x98) << 24) | 0x161820,
+                            0x5CFF_FFFFu32,
+                            12u32,
+                        ),
+                        STYLE_FRAME => (0x240C_0E14u32, 0xDCFF_FFFFu32, 4u32),
+                        STYLE_OBSIDIAN => (0xF211_1114u32, 0x2CFF_FFFFu32, 14u32),
                         _ => (
-                            ((0x34u32 + (t * 88.0).round() as u32).min(0x96) << 24) | 0x141B28,
-                            0x3CFF_FFFFu32,
+                            ((0x1Eu32 + (t * 56.0).round() as u32).min(0x68) << 24) | 0xEEF2FA,
+                            0x42FF_FFFFu32,
                             16u32,
                         ),
                     };
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
-                        props.border_bg,
+                        bg_dp,
                         &target.orig_bg,
                         bg_argb,
                         true,
                     );
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
-                        props.border_brush,
+                        rim_dp,
                         &target.orig_border_brush,
                         rim_argb,
                         true,
                     );
                     set_boxed_thickness_dp(
                         target.do_iface,
-                        props.border_thickness,
+                        thick_dp,
                         props.border_thickness,
                         1,
                         1,
@@ -2753,27 +3575,351 @@ unsafe fn apply_target_on_ui_thread(
                     );
                     set_corner_radius_dp(
                         target.do_iface,
-                        props.border_corner_radius,
+                        cr_dp,
                         props.border_corner_radius,
                         radius,
                     );
+                    target.bg_modified = true;
+                } else if target.bg_modified {
+                    target.orig_bg.restore(target.do_iface, bg_dp, false);
+                    target
+                        .orig_border_brush
+                        .restore(target.do_iface, rim_dp, false);
+                    target
+                        .orig_border_thickness
+                        .restore(target.do_iface, thick_dp, false);
+                    target
+                        .orig_corner_radius
+                        .restore(target.do_iface, cr_dp, false);
+                    target.bg_modified = false;
+                }
+            }
+            StartTargetKind::PinnedHeader => {
+                if active && cfg.style == STYLE_BENTO {
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else if target.vis_modified {
+                    target
+                        .orig_visibility
+                        .restore(target.do_iface, props.ui_visibility, false);
+                    target.vis_modified = false;
+                }
+            }
+            StartTargetKind::PinnedCard => {
+                if active && cfg.style == STYLE_BENTO {
+                    let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x4408_0A10);
+                    let _ =
+                        set_solid_brush_dp(target.do_iface, props.grid_border_brush, 0x26FF_FFFF);
+                    set_boxed_thickness_dp(
+                        target.do_iface,
+                        props.grid_border_thickness,
+                        props.border_thickness,
+                        1,
+                        1,
+                        1,
+                        1,
+                    );
+                    set_corner_radius_dp(
+                        target.do_iface,
+                        props.grid_corner_radius,
+                        props.border_corner_radius,
+                        22,
+                    );
+                    set_boxed_thickness_dp(
+                        target.do_iface,
+                        props.grid_padding,
+                        props.border_thickness,
+                        12,
+                        10,
+                        12,
+                        10,
+                    );
+                    set_boxed_thickness_dp(
+                        target.do_iface,
+                        props.fe_margin,
+                        props.border_thickness,
+                        18,
+                        4,
+                        18,
+                        8,
+                    );
+                    target.bg_modified = true;
+                } else if target.bg_modified {
+                    target.orig_bg.restore(target.do_iface, props.panel_bg, false);
+                    target
+                        .orig_border_brush
+                        .restore(target.do_iface, props.grid_border_brush, false);
+                    target.orig_border_thickness.restore(
+                        target.do_iface,
+                        props.grid_border_thickness,
+                        false,
+                    );
+                    target.orig_corner_radius.restore(
+                        target.do_iface,
+                        props.grid_corner_radius,
+                        false,
+                    );
+                    target
+                        .orig_padding
+                        .restore(target.do_iface, props.grid_padding, false);
+                    target
+                        .orig_margin
+                        .restore(target.do_iface, props.fe_margin, false);
+                    target.bg_modified = false;
+                }
+            }
+            StartTargetKind::RecentPill | StartTargetKind::ShowMorePill => {
+                if active && cfg.hide_recommended {
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else {
+                    if target.vis_modified {
+                        target
+                            .orig_visibility
+                            .restore(target.do_iface, props.ui_visibility, false);
+                        target.vis_modified = false;
+                    }
+                    if active && cfg.style == STYLE_BENTO {
+                        let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x3C08_0A10);
+                        let _ = set_solid_brush_dp(
+                            target.do_iface,
+                            props.grid_border_brush,
+                            0x22FF_FFFF,
+                        );
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            props.grid_border_thickness,
+                            props.border_thickness,
+                            1,
+                            1,
+                            1,
+                            1,
+                        );
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            props.grid_corner_radius,
+                            props.border_corner_radius,
+                            14,
+                        );
+                        let px = if target.kind == StartTargetKind::RecentPill {
+                            14
+                        } else {
+                            10
+                        };
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            props.grid_padding,
+                            props.border_thickness,
+                            px,
+                            4,
+                            px,
+                            4,
+                        );
+                        if target.kind == StartTargetKind::RecentPill
+                            && !props.fe_horiz_align.is_null()
+                            && !props.horiz_left_box.is_null()
+                        {
+                            let _ = do_set_value(
+                                target.do_iface,
+                                props.fe_horiz_align,
+                                props.horiz_left_box,
+                            );
+                        }
+                        target.bg_modified = true;
+                    } else if target.bg_modified {
+                        target.orig_bg.restore(target.do_iface, props.panel_bg, false);
+                        target
+                            .orig_border_brush
+                            .restore(target.do_iface, props.grid_border_brush, false);
+                        target.orig_border_thickness.restore(
+                            target.do_iface,
+                            props.grid_border_thickness,
+                            false,
+                        );
+                        target.orig_corner_radius.restore(
+                            target.do_iface,
+                            props.grid_corner_radius,
+                            false,
+                        );
+                        target
+                            .orig_padding
+                            .restore(target.do_iface, props.grid_padding, false);
+                        target
+                            .orig_horiz_align
+                            .restore(target.do_iface, props.fe_horiz_align, false);
+                        target.bg_modified = false;
+                    }
+                }
+            }
+            StartTargetKind::AllAppsHeader => {
+                if active && cfg.hide_all_apps {
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else {
+                    if target.vis_modified {
+                        target
+                            .orig_visibility
+                            .restore(target.do_iface, props.ui_visibility, false);
+                        target.vis_modified = false;
+                    }
+                    if active && cfg.style == STYLE_BENTO {
+                        let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x4208_0A10);
+                        let _ = set_solid_brush_dp(
+                            target.do_iface,
+                            props.grid_border_brush,
+                            0x24FF_FFFF,
+                        );
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            props.grid_border_thickness,
+                            props.border_thickness,
+                            1,
+                            1,
+                            1,
+                            1,
+                        );
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            props.grid_corner_radius,
+                            props.border_corner_radius,
+                            18,
+                        );
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            props.grid_padding,
+                            props.border_thickness,
+                            14,
+                            5,
+                            10,
+                            5,
+                        );
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            props.fe_margin,
+                            props.border_thickness,
+                            18,
+                            6,
+                            18,
+                            6,
+                        );
+                        target.bg_modified = true;
+                    } else if target.bg_modified {
+                        target.orig_bg.restore(target.do_iface, props.panel_bg, false);
+                        target
+                            .orig_border_brush
+                            .restore(target.do_iface, props.grid_border_brush, false);
+                        target.orig_border_thickness.restore(
+                            target.do_iface,
+                            props.grid_border_thickness,
+                            false,
+                        );
+                        target.orig_corner_radius.restore(
+                            target.do_iface,
+                            props.grid_corner_radius,
+                            false,
+                        );
+                        target
+                            .orig_padding
+                            .restore(target.do_iface, props.grid_padding, false);
+                        target
+                            .orig_margin
+                            .restore(target.do_iface, props.fe_margin, false);
+                        target.bg_modified = false;
+                    }
+                }
+            }
+            StartTargetKind::LetterBadge => {
+                if active && cfg.hide_all_apps {
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else if target.vis_modified {
+                    target
+                        .orig_visibility
+                        .restore(target.do_iface, props.ui_visibility, false);
+                    target.vis_modified = false;
+                }
+            }
+            StartTargetKind::SearchPageRoot => {
+                if active && !props.ctrl_bg.is_null() {
+                    let _ = set_solid_brush_dp(target.do_iface, props.ctrl_bg, 0x0000_0000);
+                    target.bg_modified = true;
+                } else if target.bg_modified {
+                    target.orig_bg.restore(target.do_iface, props.ctrl_bg, false);
+                    target.bg_modified = false;
+                }
+            }
+            StartTargetKind::SearchHostBoxBg => {
+                if active {
+                    let _ = set_solid_brush_dp(target.do_iface, props.border_bg, 0x0000_0000);
+                    let _ = set_solid_brush_dp(target.do_iface, props.border_brush, 0x0000_0000);
                     target.bg_modified = true;
                 } else if target.bg_modified {
                     target.orig_bg.restore(target.do_iface, props.border_bg, false);
                     target
                         .orig_border_brush
                         .restore(target.do_iface, props.border_brush, false);
-                    target.orig_border_thickness.restore(
-                        target.do_iface,
-                        props.border_thickness,
-                        false,
-                    );
-                    target.orig_corner_radius.restore(
-                        target.do_iface,
-                        props.border_corner_radius,
-                        false,
-                    );
                     target.bg_modified = false;
+                }
+            }
+            StartTargetKind::SearchWebView => {
+                if target.wv_iface.is_null() {
+                    let wv = com_qi(target.insp, &IID_WEBVIEW2_STANDALONE_IWEBVIEW2);
+                    if !wv.is_null() {
+                        target.wv_iface = wv;
+                        OBJECT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        let handler = Box::into_raw(Box::new(SearchNavCompletedHandler {
+                            vtbl: &SEARCH_NAV_VTBL,
+                            refs: AtomicU32::new(1),
+                            ctx: Arc::clone(ctx),
+                        }));
+                        type AddNavFn = unsafe extern "system" fn(
+                            *mut c_void,
+                            *mut c_void,
+                            *mut i64,
+                        ) -> HRESULT;
+                        let add_fn: AddNavFn = crate::vtable_slot(wv, 21);
+                        let mut token = 0i64;
+                        let hr = add_fn(wv, handler as *mut c_void, &mut token);
+                        if hr.is_ok() && token != 0 {
+                            target.wv_nav_token = token;
+                        }
+                        snv_release(handler as *mut c_void);
+                        diag_start_log(&format!(
+                            "SearchWebView hook add_NavigationCompleted hr=0x{:08X} token={token}",
+                            hr.0 as u32
+                        ));
+                    } else {
+                        diag_start_log("SearchWebView QI IWebView2 failed");
+                    }
+                }
+                if !target.wv_iface.is_null() {
+                    if active {
+                        let bg = if cfg.style == STYLE_OBSIDIAN {
+                            Color { A: 255, R: 6, G: 6, B: 8 }
+                        } else {
+                            Color { A: 0, R: 0, G: 0, B: 0 }
+                        };
+                        let _ = set_webview_default_bg(
+                            target.wv_iface,
+                            bg,
+                            Some(&mut target.orig_wv_bg),
+                        );
+                    } else if let Some(orig) = target.orig_wv_bg.take() {
+                        let _ = set_webview_default_bg(target.wv_iface, orig, None);
+                    }
+                    inject_search_webview_css(target.wv_iface, cfg, !active);
                 }
             }
             StartTargetKind::RecommendedSection => {
@@ -2839,37 +3985,146 @@ unsafe fn apply_target_on_ui_thread(
                 }
             }
             StartTargetKind::FooterFrame => {
-                if active && !cfg.hide_footer && cfg.style == STYLE_PRISM {
-                    let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x3C0A_1426);
-                    let _ = set_brush_dp(
-                        target.do_iface,
-                        props.grid_border_brush,
-                        prismatic_rim_brush(true, &[(0x805C_E6FF, 0.0), (0x709B_7BFF, 1.0)]),
-                    );
-                    set_boxed_thickness_dp(
-                        target.do_iface,
-                        props.grid_border_thickness,
-                        props.border_thickness,
-                        1,
-                        1,
-                        1,
-                        1,
-                    );
-                    set_corner_radius_dp(
-                        target.do_iface,
-                        props.grid_corner_radius,
-                        props.border_corner_radius,
-                        12,
-                    );
-                    set_boxed_thickness_dp(
-                        target.do_iface,
-                        props.fe_margin,
-                        props.border_thickness,
-                        18,
-                        2,
-                        18,
-                        12,
-                    );
+                if active
+                    && !cfg.hide_footer
+                    && matches!(
+                        cfg.style,
+                        STYLE_BENTO | STYLE_DOCKED | STYLE_FRAME | STYLE_OBSIDIAN
+                    )
+                {
+                    match cfg.style {
+                        STYLE_BENTO => {
+                            let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x760C_0D12);
+                            let _ = set_solid_brush_dp(
+                                target.do_iface,
+                                props.grid_border_brush,
+                                0x2EFF_FFFF,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.grid_border_thickness,
+                                props.border_thickness,
+                                1,
+                                1,
+                                1,
+                                1,
+                            );
+                            set_corner_radius_dp(
+                                target.do_iface,
+                                props.grid_corner_radius,
+                                props.border_corner_radius,
+                                18,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.fe_margin,
+                                props.border_thickness,
+                                18,
+                                4,
+                                18,
+                                12,
+                            );
+                        }
+                        STYLE_DOCKED => {
+                            let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x5C0C_0C0C);
+                            let _ = set_solid_brush_dp(
+                                target.do_iface,
+                                props.grid_border_brush,
+                                0x26FF_FFFF,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.grid_border_thickness,
+                                props.border_thickness,
+                                0,
+                                1,
+                                0,
+                                0,
+                            );
+                            crate::set_corner_radius_4_dp(
+                                target.do_iface,
+                                props.grid_corner_radius,
+                                props.border_corner_radius,
+                                0,
+                                0,
+                                0,
+                                0,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.fe_margin,
+                                props.border_thickness,
+                                0,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                        STYLE_FRAME => {
+                            let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0x1008_0808);
+                            let _ = set_solid_brush_dp(
+                                target.do_iface,
+                                props.grid_border_brush,
+                                0xDCFF_FFFF,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.grid_border_thickness,
+                                props.border_thickness,
+                                1,
+                                1,
+                                1,
+                                1,
+                            );
+                            set_corner_radius_dp(
+                                target.do_iface,
+                                props.grid_corner_radius,
+                                props.border_corner_radius,
+                                6,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.fe_margin,
+                                props.border_thickness,
+                                12,
+                                2,
+                                12,
+                                10,
+                            );
+                        }
+                        _ => {
+                            let _ = set_solid_brush_dp(target.do_iface, props.panel_bg, 0xE80C_0C0C);
+                            let _ = set_solid_brush_dp(
+                                target.do_iface,
+                                props.grid_border_brush,
+                                0x22FF_FFFF,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.grid_border_thickness,
+                                props.border_thickness,
+                                0,
+                                1,
+                                0,
+                                0,
+                            );
+                            set_corner_radius_dp(
+                                target.do_iface,
+                                props.grid_corner_radius,
+                                props.border_corner_radius,
+                                0,
+                            );
+                            set_boxed_thickness_dp(
+                                target.do_iface,
+                                props.fe_margin,
+                                props.border_thickness,
+                                0,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
                     target.bg_modified = true;
                 } else if target.bg_modified {
                     target.orig_bg.restore(target.do_iface, props.panel_bg, false);
@@ -2920,7 +4175,7 @@ unsafe fn apply_target_on_ui_thread(
     }
 }
 
-unsafe fn apply_all_on_ui_thread(ctx: &StartTapContext, cfg: &StartConfigSnapshot) {
+unsafe fn apply_all_on_ui_thread(ctx: &Arc<StartTapContext>, cfg: &StartConfigSnapshot) {
     let keys: Vec<usize> = START_UI_STATE.with(|cell| {
         cell.try_borrow()
             .map(|s| s.targets.keys().copied().collect())
@@ -2931,7 +4186,14 @@ unsafe fn apply_all_on_ui_thread(ctx: &StartTapContext, cfg: &StartConfigSnapsho
     }
 }
 
-unsafe fn restore_all_on_ui_thread(ctx: &StartTapContext) {
+unsafe fn restore_all_on_ui_thread(ctx: &Arc<StartTapContext>) {
+    START_UI_STATE.with(|cell| {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            for target in state.targets.values_mut() {
+                target.applied_sig = None;
+            }
+        }
+    });
     let off = StartConfigSnapshot {
         enabled: false,
         shutdown: false,
@@ -2940,7 +4202,7 @@ unsafe fn restore_all_on_ui_thread(ctx: &StartTapContext) {
     apply_all_on_ui_thread(ctx, &off);
 }
 
-unsafe fn cleanup_all_on_ui_thread(ctx: &StartTapContext) {
+unsafe fn cleanup_all_on_ui_thread(ctx: &Arc<StartTapContext>) {
     let keys: Vec<usize> = START_UI_STATE.with(|cell| {
         cell.try_borrow()
             .map(|s| s.targets.keys().copied().collect())
@@ -3094,7 +4356,7 @@ unsafe fn walk_subtree_for_start_targets(
                 .iter()
                 .map(|(t, n)| (t.as_str(), n.as_str()))
                 .collect();
-            if let Some(kind) = classify_start_node(&node_type, &node_name, &refs) {
+            if let Some(kind) = classify_start_node_for(&node_type, &node_name, &refs, ctx.is_search_host) {
                 if let Some(k) =
                     register_start_target_on_ui_thread(ctx, handle, insp, kind, &node_name)
                 {
@@ -3226,7 +4488,10 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                 || elem_name == "TopLevelHeader"
                 || elem_name == "AllAppsGrid"
                 || elem_name == "AppsList"
-                || elem_name == "AllAppsPane");
+                || elem_name == "AllAppsPane"
+                || elem_type.eq_ignore_ascii_case("Cortana.UI.Views.TaskbarSearchPage")
+                || elem_name == "SearchBoxControl"
+                || elem_name == "RootGrid");
         drop(reg);
 
         let noisy_item = elem_type.ends_with("GridViewItem")
@@ -3407,6 +4672,7 @@ pub(crate) fn run_start_tap_worker(
     diag_addr: usize,
     init_data: String,
     my_gen: u32,
+    is_search_host: bool,
 ) {
     struct StartWorkerActiveGuard(&'static AtomicBool);
     impl Drop for StartWorkerActiveGuard {
@@ -3526,6 +4792,7 @@ pub(crate) fn run_start_tap_worker(
             let ctx = Arc::new(StartTapContext {
                 config: Mutex::new(initial_cfg),
                 shutdown: AtomicBool::new(false),
+                is_search_host,
                 diag_ptr: diag as usize,
                 shared_addr: AtomicIsize::new(view.Value as isize),
                 styled_surfaces: AtomicU32::new(0),
@@ -3533,8 +4800,8 @@ pub(crate) fn run_start_tap_worker(
                 surface_keys: Mutex::new(HashSet::new()),
                 dispatcher_queues: Mutex::new(HashMap::new()),
                 core_dispatchers: Mutex::new(HashMap::new()),
-                registry: Arc::new(Mutex::new(StartTreeRegistry::default())),
-                tree_dump_budget: AtomicU32::new(80),
+                registry: Arc::new(Mutex::new(StartTreeRegistry::new(is_search_host))),
+                tree_dump_budget: AtomicU32::new(if is_search_host { 160 } else { 80 }),
                 header_dump_budget: AtomicU32::new(32),
             });
 
@@ -3583,7 +4850,7 @@ pub(crate) fn run_start_tap_worker(
                     runtime_proc = OpenProcess(PROCESS_SYNCHRONIZE, false, rt_pid)
                         .ok()
                         .map(HandleGuard);
-                    current_rt_pid = if runtime_proc.is_some() { rt_pid } else { 0 };
+                    current_rt_pid = rt_pid;
                     diag_start_log(&format!(
                         "Start watching runtime_pid={rt_pid} handle_ok={}",
                         runtime_proc.is_some()
@@ -3613,17 +4880,26 @@ pub(crate) fn run_start_tap_worker(
                     .last_hr
                     .store(ctx.last_hr.load(Ordering::Acquire), Ordering::Release);
 
+                let poll_dead_rt = runtime_proc.is_none()
+                    && current_rt_pid != 0
+                    && shared.enabled.load(Ordering::Acquire) != 0;
+                let timeout_ms = if poll_dead_rt { 1000 } else { INFINITE };
                 let mut handles = Vec::with_capacity(3);
                 handles.push(config_event);
                 handles.push(shutdown_wake);
                 if let Some(ref proc_h) = runtime_proc {
                     handles.push(proc_h.0);
                 }
-                let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-                if wait == WAIT_OBJECT_0 {
+                let wait = WaitForMultipleObjects(&handles, false, timeout_ms);
+                let rt_exited_via_poll = wait == WAIT_TIMEOUT
+                    && poll_dead_rt
+                    && !crate::is_runtime_pid_alive(current_rt_pid);
+                if !rt_exited_via_poll && (wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT) {
                     continue;
                 }
-                if runtime_proc.is_some() && wait.0 == WAIT_OBJECT_0.0 + 2 {
+                if rt_exited_via_poll
+                    || (runtime_proc.is_some() && wait.0 == WAIT_OBJECT_0.0 + 2)
+                {
                     diag_start_log(&format!(
                         "Runtime {current_rt_pid} exited -> auto-restoring Start Menu (resident)"
                     ));
@@ -3637,7 +4913,7 @@ pub(crate) fn run_start_tap_worker(
                         ..StartConfigSnapshot::default()
                     };
                     ctx.set_config(off);
-                    dispatch_restore_sync(&ctx, 300);
+                    dispatch_restore_sync(&ctx, 500);
                     continue;
                 }
                 break;
@@ -3667,7 +4943,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 16);
+        assert_eq!(START_TAP_SHARED_VERSION, 28);
     }
 
     #[test]
@@ -3680,7 +4956,7 @@ mod tests {
         assert!(large_compact.clamp_compact_height);
 
         let large_prism_wide = compute_safe_start_dims(
-            STYLE_PRISM,
+            STYLE_BENTO,
             SIZE_WIDE,
             false,
             false,
@@ -3691,8 +4967,19 @@ mod tests {
         assert_eq!(large_prism_wide.frame_root_w, 872.0);
         assert_eq!(large_prism_wide.flex_frame_w, 904.0);
 
+        let large_obsidian = compute_safe_start_dims(
+            STYLE_OBSIDIAN,
+            SIZE_STANDARD,
+            false,
+            false,
+            Some((1707.0, 912.0)),
+            None,
+        );
+        assert_eq!(large_obsidian.menu_w, 600.0);
+        assert!(large_obsidian.menu_w < large_prism_wide.menu_w);
+
         let small_host = compute_safe_start_dims(
-            STYLE_PRISM,
+            STYLE_BENTO,
             SIZE_WIDE,
             false,
             false,
@@ -3707,7 +4994,7 @@ mod tests {
         assert!(small_host.menu_h <= 520.0);
 
         let scaled_150 = compute_safe_start_dims(
-            STYLE_PRISM,
+            STYLE_BENTO,
             SIZE_WIDE,
             false,
             false,
@@ -3799,16 +5086,18 @@ mod tests {
         ] {
             let host = resolve_host_avail(Some((440.0, 300.0)), Some(monitor));
             for size in [0u32, SIZE_STANDARD, SIZE_WIDE] {
-                let before = compute_safe_start_dims(STYLE_PRISM, size, false, false, host, None);
+                let before =
+                    compute_safe_start_dims(STYLE_BENTO, size, false, false, host, None);
                 let with_companion = compute_safe_start_dims(
-                    STYLE_PRISM,
+                    STYLE_BENTO,
                     size,
                     false,
                     false,
                     host,
                     Some(MAX_COMPANION_W),
                 );
-                let after = compute_safe_start_dims(STYLE_PRISM, size, false, false, host, None);
+                let after =
+                    compute_safe_start_dims(STYLE_BENTO, size, false, false, host, None);
                 assert_eq!(before, after, "{label} size={size}");
                 assert!(with_companion.menu_w + 240.0 <= monitor.0, "{label}");
             }
@@ -3978,9 +5267,10 @@ mod tests {
         assert!(reg
             .record_add(5, 8, "Windows.UI.Xaml.Controls.GridView", "AppsList")
             .is_none());
-        assert!(reg
-            .record_add(8, 9, "Windows.UI.Xaml.Controls.Grid", "PinnedListHeaderGrid")
-            .is_none());
+        assert_eq!(
+            reg.record_add(8, 9, "Windows.UI.Xaml.Controls.Grid", "PinnedListHeaderGrid"),
+            Some(StartTargetKind::PinnedHeader)
+        );
         assert!(reg
             .record_add(8, 10, "Windows.UI.Xaml.Controls.GridView", "PinnedList")
             .is_none());
@@ -3989,7 +5279,7 @@ mod tests {
             .is_none());
         assert_eq!(
             reg.record_add(8, 12, "Windows.UI.Xaml.Controls.Grid", "TopLevelSuggestionsListHeader"),
-            Some(StartTargetKind::RecommendedSection)
+            Some(StartTargetKind::RecentPill)
         );
         assert_eq!(
             reg.record_add(8, 13, "Windows.UI.Xaml.Controls.GridView", "RecommendedList"),
@@ -3997,11 +5287,11 @@ mod tests {
         );
         assert_eq!(
             reg.record_add(8, 14, "Windows.UI.Xaml.Controls.Grid", "AllListHeading"),
-            Some(StartTargetKind::AllAppsSection)
+            Some(StartTargetKind::AllAppsHeader)
         );
         assert_eq!(
             reg.record_add(8, 15, "Windows.UI.Xaml.Controls.GridViewHeaderItem", "HeaderA"),
-            Some(StartTargetKind::AllAppsSection)
+            Some(StartTargetKind::LetterBadge)
         );
         assert_eq!(
             reg.record_add(8, 16, "Windows.UI.Xaml.Controls.GridViewItem", "Calculator"),
@@ -4026,5 +5316,58 @@ mod tests {
         assert!(reg
             .record_add(5, 20, "Windows.UI.Xaml.Controls.ItemsControl", "PinnedItemsControl")
             .is_none());
+        assert!(reg
+            .record_add(5, 24, "StartMenu.PinnedList", "StartMenuPinnedList")
+            .is_none());
+        assert_eq!(
+            reg.record_add(24, 22, "Windows.UI.Xaml.Controls.Grid", "Root"),
+            Some(StartTargetKind::PinnedCard)
+        );
+        assert_eq!(
+            reg.record_add(18, 23, "Windows.UI.Xaml.Controls.Grid", "ShowMoreSuggestions"),
+            Some(StartTargetKind::ShowMorePill)
+        );
+    }
+
+    #[test]
+    fn search_host_tree_classifies_surface_search_box_and_webview() {
+        let mut reg = StartTreeRegistry::new(true);
+        assert_eq!(
+            reg.record_add(0, 1, "Cortana.UI.Views.TaskbarSearchPage", ""),
+            Some(StartTargetKind::SearchPageRoot)
+        );
+        assert_eq!(
+            reg.record_add(1, 2, "Windows.UI.Xaml.Controls.Border", "AppBorder"),
+            Some(StartTargetKind::MainSurface)
+        );
+        assert_eq!(
+            reg.record_add(1, 3, "Windows.UI.Xaml.Controls.Border", "LayerBorder"),
+            Some(StartTargetKind::AcrylicOverlay)
+        );
+        assert_eq!(
+            reg.record_add(1, 4, "Windows.UI.Xaml.Controls.Border", "RootGridDropShadow"),
+            Some(StartTargetKind::DropShadow)
+        );
+        assert_eq!(
+            reg.record_add(1, 5, "Windows.UI.Xaml.Controls.Border", "TaskbarSearchBackground"),
+            Some(StartTargetKind::SearchHostBoxBg)
+        );
+        assert_eq!(
+            reg.record_add(1, 6, "Cortana.UI.Views.RichSearchBoxControl", "SearchBoxControl"),
+            None
+        );
+        assert_eq!(
+            reg.record_add(6, 7, "Windows.UI.Xaml.Controls.Grid", "RootGrid"),
+            Some(StartTargetKind::SearchBoxBg)
+        );
+        assert_eq!(
+            reg.record_add(1, 8, "WebView2Standalone.Controls.WebView2", "WebView"),
+            Some(StartTargetKind::SearchWebView)
+        );
+        let css = search_webview_css(&StartConfigSnapshot {
+            style: STYLE_BENTO,
+            ..StartConfigSnapshot::default()
+        });
+        assert!(css.contains("transparent"));
     }
 }

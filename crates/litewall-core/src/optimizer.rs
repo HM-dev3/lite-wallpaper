@@ -278,6 +278,16 @@ pub fn auto_optimizes_on_apply(entries: &[Json], path: &str, adaptive_mode: &str
     adaptive_mode != "quality" && !keeps_original(entries, path)
 }
 
+/// Respects the global "Automatic wallpaper optimization" preference from setup/Preferences.
+pub fn auto_optimizes_on_apply_with_pref(
+    entries: &[Json],
+    path: &str,
+    adaptive_mode: &str,
+    auto_optimize_enabled: bool,
+) -> bool {
+    auto_optimize_enabled && auto_optimizes_on_apply(entries, path, adaptive_mode)
+}
+
 /// The original to return to when a quality preset is chosen while an automatic
 /// copy is selected. A copy the user asked for is left alone.
 pub fn original_of_automatic_copy(entries: &[Json], path: &str) -> Option<usize> {
@@ -367,4 +377,40 @@ pub fn optimizer_actions(
         && text(proposal, "revision") == text(original, "revision")
         && useful == Some(true);
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_optimize_pref_overrides_mode_and_entry() {
+        let mut entry = Json::object();
+        entry.set("path", r"C:\wall\test.mp4");
+        let entries = vec![entry];
+        assert!(auto_optimizes_on_apply_with_pref(
+            &entries,
+            r"C:\wall\test.mp4",
+            "auto",
+            true
+        ));
+        assert!(!auto_optimizes_on_apply_with_pref(
+            &entries,
+            r"C:\wall\test.mp4",
+            "auto",
+            false
+        ));
+        assert!(!auto_optimizes_on_apply_with_pref(
+            &entries,
+            r"C:\wall\test.mp4",
+            "eco",
+            false
+        ));
+        assert!(!auto_optimizes_on_apply_with_pref(
+            &entries,
+            r"C:\wall\test.mp4",
+            "quality",
+            true
+        ));
+    }
 }

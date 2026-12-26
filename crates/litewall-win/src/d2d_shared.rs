@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -19,6 +20,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::HDC;
+use windows_numerics::Matrix3x2;
 
 #[derive(Default)]
 struct SharedD2d {
@@ -27,6 +30,17 @@ struct SharedD2d {
     target: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     generation: u64,
+    last_acquire: Option<std::time::Instant>,
+}
+
+impl Drop for SharedD2d {
+    fn drop(&mut self) {
+        self.brush = None;
+        self.target = None;
+        self.dwrite = None;
+        self.factory = None;
+        self.last_acquire = None;
+    }
 }
 
 thread_local! {
@@ -112,6 +126,7 @@ pub fn acquire() -> Option<(
         if !state.ensure_target_and_brush() {
             return None;
         }
+        state.last_acquire = Some(std::time::Instant::now());
         Some((
             state.factory.clone()?,
             state.dwrite.clone()?,
@@ -143,7 +158,53 @@ pub fn release_target() {
         let mut state = cell.borrow_mut();
         state.brush = None;
         state.target = None;
+        state.last_acquire = None;
     });
+}
+
+/// Returns whether a software `ID2D1DCRenderTarget` is currently held on this thread.
+pub fn has_target() -> bool {
+    SHARED_D2D.with(|cell| cell.borrow().target.is_some())
+}
+
+/// Returns true when a software render target exists and has not been acquired for at least `min_idle`.
+pub fn is_target_idle_for(min_idle: std::time::Duration) -> bool {
+    SHARED_D2D.with(|cell| {
+        let state = cell.borrow();
+        state.target.is_some()
+            && state
+                .last_acquire
+                .is_some_and(|t| t.elapsed() >= min_idle)
+    })
+}
+
+/// Bind a DIB DC to the shared render target, always resetting DPI to 96.0 so
+/// callers never inherit another overlay's `SetDpi` and double-scale coordinates.
+pub fn prepare_dc_target(
+    target: &ID2D1DCRenderTarget,
+    dc: HDC,
+    bounds: &RECT,
+    scale: f32,
+) -> bool {
+    if unsafe { target.BindDC(dc, bounds) }.is_err() {
+        invalidate_target();
+        return false;
+    }
+    let s = if scale.is_finite() && scale > 0.05 {
+        scale
+    } else {
+        1.0
+    };
+    let transform = Matrix3x2 {
+        M11: s,
+        M22: s,
+        ..Default::default()
+    };
+    unsafe {
+        target.SetDpi(96.0, 96.0);
+        target.SetTransform(&transform);
+    }
+    true
 }
 
 /// Release all cached Direct2D and DirectWrite objects on the current thread.
@@ -154,5 +215,49 @@ pub fn release_all() {
         state.target = None;
         state.dwrite = None;
         state.factory = None;
+        state.last_acquire = None;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widget_render::WidgetDib;
+
+    #[test]
+    fn prepare_dc_target_resets_dpi_and_prevents_double_scaling() {
+        let (_f, _dw, rt, _b, _g) = acquire().expect("shared D2D");
+        let dib = WidgetDib::new(120, 48).expect("dib");
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 48,
+        };
+        unsafe {
+            rt.SetDpi(144.0, 144.0);
+        }
+        assert!(prepare_dc_target(&rt, dib.dc, &rc, 1.5));
+        let (mut dx, mut dy) = (0.0f32, 0.0f32);
+        let mut m = Matrix3x2::default();
+        unsafe {
+            rt.GetDpi(&mut dx, &mut dy);
+            rt.GetTransform(&mut m);
+        }
+        assert!((dx - 96.0).abs() < 0.01 && (dy - 96.0).abs() < 0.01);
+        assert!((m.M11 - 1.5).abs() < 0.001 && (m.M22 - 1.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn target_idle_tracking_and_release() {
+        release_target();
+        assert!(!has_target());
+        assert!(!is_target_idle_for(std::time::Duration::ZERO));
+        let _ = acquire().expect("shared D2D");
+        assert!(has_target());
+        assert!(!is_target_idle_for(std::time::Duration::from_secs(60)));
+        assert!(is_target_idle_for(std::time::Duration::ZERO));
+        release_target();
+        assert!(!has_target());
+    }
 }

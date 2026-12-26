@@ -32,6 +32,18 @@ pub const REFRESH_RATES: &[(u16, &str)] = &[
     (2000, "Eco · 2s"),
 ];
 
+pub const HUD_STYLE_PRESETS: &[(&str, &str)] = &[
+    ("minimal", "Minimal"),
+    ("bento", "Bento Glass"),
+    ("dot_matrix", "Dot Matrix"),
+];
+
+pub const HUD_ACCENT_THEMES: &[(&str, &str)] = &[
+    ("mono", "Monochrome"),
+    ("status", "Status LED"),
+    ("wallpaper", "Wallpaper"),
+];
+
 pub const ACCENT_CPU: u8 = 0;
 pub const ACCENT_RAM: u8 = 1;
 pub const ACCENT_GPU: u8 = 2;
@@ -54,6 +66,10 @@ pub struct TaskbarHudSettings {
     pub refresh_ms: u16,
     pub compact: bool,
     pub avoid_widgets: bool,
+    pub style_preset: String,
+    pub accent_theme: String,
+    pub show_clock: bool,
+    pub show_battery: bool,
 }
 
 impl Default for TaskbarHudSettings {
@@ -64,15 +80,19 @@ impl Default for TaskbarHudSettings {
             show_ram: true,
             show_gpu: true,
             show_net: true,
-            show_ssd: true,
+            show_ssd: false,
             cpu_unit: "pct".into(),
             ram_unit: "pct".into(),
             gpu_unit: "pct".into(),
             net_unit: "bytes".into(),
             ssd_unit: "speed".into(),
-            refresh_ms: 2000,
+            refresh_ms: 1000,
             compact: false,
             avoid_widgets: false,
+            style_preset: "minimal".into(),
+            accent_theme: "mono".into(),
+            show_clock: false,
+            show_battery: false,
         }
     }
 }
@@ -127,7 +147,11 @@ impl TaskbarHudSettings {
             .set("ssd_unit", self.ssd_unit.clone())
             .set("refresh_ms", f64::from(self.refresh_ms))
             .set("compact", self.compact)
-            .set("avoid_widgets", self.avoid_widgets);
+            .set("avoid_widgets", self.avoid_widgets)
+            .set("style_preset", self.style_preset.clone())
+            .set("accent_theme", self.accent_theme.clone())
+            .set("show_clock", self.show_clock)
+            .set("show_battery", self.show_battery);
         value
     }
 
@@ -144,6 +168,15 @@ impl TaskbarHudSettings {
         parse_bool(value, "show_ssd", &mut out.show_ssd)?;
         parse_bool(value, "compact", &mut out.compact)?;
         parse_bool(value, "avoid_widgets", &mut out.avoid_widgets)?;
+        parse_bool(value, "show_clock", &mut out.show_clock)?;
+        parse_bool(value, "show_battery", &mut out.show_battery)?;
+
+        if let Some(s) = value.str_field("style_preset") {
+            out.style_preset = normalize_unit(s, HUD_STYLE_PRESETS, "minimal");
+        }
+        if let Some(s) = value.str_field("accent_theme") {
+            out.accent_theme = normalize_unit(s, HUD_ACCENT_THEMES, "mono");
+        }
 
         if let Some(s) = value.str_field("cpu_unit") {
             out.cpu_unit = normalize_unit(s, CPU_UNITS, "pct");
@@ -529,7 +562,8 @@ mod tests {
     #[test]
     fn settings_parse_roundtrip_and_normalization() {
         let mut s = TaskbarHudSettings::default();
-        assert_eq!(s.refresh_ms, 2000);
+        assert_eq!(s.refresh_ms, 1000);
+        assert!(!s.show_ssd);
         s.cpu_unit = "ghz".into();
         s.ram_unit = "used_total".into();
         s.gpu_unit = "vram_gb".into();
@@ -538,11 +572,15 @@ mod tests {
         s.refresh_ms = 500;
         s.compact = true;
         s.avoid_widgets = true;
+        s.style_preset = "bento".into();
+        s.accent_theme = "status".into();
+        s.show_clock = true;
+        s.show_battery = true;
         let round = TaskbarHudSettings::parse(&s.json()).unwrap();
         assert_eq!(round, s);
 
         let noisy = Json::parse(
-            r#"{"enabled":true,"cpu_unit":"BOGUS","ram_unit":"FREE","refresh_ms":250,"show_gpu":false}"#,
+            r#"{"enabled":true,"cpu_unit":"BOGUS","ram_unit":"FREE","refresh_ms":250,"show_gpu":false,"style_preset":"WILD","accent_theme":"NEON"}"#,
         )
         .unwrap();
         let norm = TaskbarHudSettings::parse(&noisy).unwrap();
@@ -550,6 +588,10 @@ mod tests {
         assert_eq!(norm.ram_unit, "free");
         assert_eq!(norm.refresh_ms, 500);
         assert!(!norm.show_gpu);
+        assert_eq!(norm.style_preset, "minimal");
+        assert_eq!(norm.accent_theme, "mono");
+        assert!(!norm.show_clock);
+        assert!(!norm.show_battery);
         assert!(norm.any_metric_enabled());
     }
 
@@ -568,19 +610,55 @@ mod tests {
     }
 
     #[test]
+    fn extreme_metric_values_render_as_expected() {
+        assert_eq!(format_rate_bytes(1000.0), "1000B");
+        assert_eq!(format_rate_bits(1_537_500_000.0), "12.3Gb");
+        assert_eq!(format_gb(1024 * 1024 * 1024 * 1024), "1024G");
+        assert_eq!(format_gb_num(512 * 1024 * 1024 * 1024), "512");
+    }
+
+    #[test]
+    fn hud_cells_render_extreme_values() {
+        let sample = TelemetrySample {
+            net_down_bps: 600.0,
+            net_up_bps: 400.0,
+            gpu_available: true,
+            gpu_pct: 0.0,
+            gpu_vram_used_bytes: 512 * 1024 * 1024 * 1024,
+            gpu_vram_total_bytes: 1024 * 1024 * 1024 * 1024,
+            ram_used_bytes: 512 * 1024 * 1024 * 1024,
+            ram_total_bytes: 1024 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let settings = TaskbarHudSettings {
+            show_cpu: false,
+            show_ssd: false,
+            net_unit: "total".into(),
+            ram_unit: "used_total".into(),
+            gpu_unit: "vram_gb".into(),
+            ..TaskbarHudSettings::default()
+        };
+        let cells = build_hud_cells(&settings, &sample);
+        assert_eq!(cells.len(), 3);
+        assert_eq!((cells[0].label.as_str(), cells[0].value.as_str()), ("RAM", "512/1024G"));
+        assert_eq!((cells[1].label.as_str(), cells[1].value.as_str()), ("VRAM", "512G"));
+        assert_eq!((cells[2].label.as_str(), cells[2].value.as_str()), ("NET", "1000B"));
+    }
+
+    #[test]
     fn build_hud_cells_respects_toggles_and_units() {
         let sample = sample_fixture();
         let def = TaskbarHudSettings::default();
         let cells = build_hud_cells(&def, &sample);
-        assert_eq!(cells.len(), 5);
+        assert_eq!(cells.len(), 4);
         assert_eq!((cells[0].label.as_str(), cells[0].value.as_str()), ("CPU", "14%"));
         assert_eq!((cells[1].label.as_str(), cells[1].value.as_str()), ("RAM", "54%"));
         assert_eq!((cells[2].label.as_str(), cells[2].value.as_str()), ("GPU", "8%"));
         assert_eq!((cells[3].label.as_str(), cells[3].value.as_str()), ("↓1.4M", "↑120K"));
-        assert_eq!((cells[4].label.as_str(), cells[4].value.as_str()), ("SSD", "14.1M"));
 
         let alt = TaskbarHudSettings {
             show_net: false,
+            show_ssd: true,
             cpu_unit: "ghz".into(),
             ram_unit: "used_total".into(),
             gpu_unit: "vram_gb".into(),
@@ -595,6 +673,7 @@ mod tests {
         assert_eq!((cells[3].label.as_str(), cells[3].value.as_str()), ("R 12.0M", "W 2.1M"));
 
         let free_ram = TaskbarHudSettings {
+            show_ssd: true,
             ram_unit: "free".into(),
             net_unit: "total".into(),
             ssd_unit: "pct".into(),
@@ -611,7 +690,10 @@ mod tests {
     #[test]
     fn unavailable_sensors_render_safely() {
         let sample = TelemetrySample::default();
-        let def = TaskbarHudSettings::default();
+        let def = TaskbarHudSettings {
+            show_ssd: true,
+            ..TaskbarHudSettings::default()
+        };
         let cells = build_hud_cells(&def, &sample);
         assert_eq!(cells[2].value, "--");
         assert_eq!(cells[4].value, "--");

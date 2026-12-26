@@ -908,6 +908,7 @@ impl App {
             seconds: 0,
             shuffle: false,
             looped: true,
+            rotation_mode: String::new(),
         });
         self.model.selected_playlist_idx = self.playlists.len() - 1;
         self.save_playlists();

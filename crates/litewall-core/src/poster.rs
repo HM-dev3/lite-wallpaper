@@ -19,6 +19,18 @@ pub fn composed_poster_id(
     height: i32,
     fit: &str,
 ) -> String {
+    composed_poster_id_rotated(source, bytes, modified, width, height, fit, 0)
+}
+
+pub fn composed_poster_id_rotated(
+    source: &str,
+    bytes: u64,
+    modified: u64,
+    width: i32,
+    height: i32,
+    fit: &str,
+    rotation: u16,
+) -> String {
     if source.is_empty()
         || bytes == 0
         || width <= 0
@@ -39,6 +51,13 @@ pub fn composed_poster_id(
         mix(&field.to_le_bytes());
     }
     mix(fit.as_bytes());
+    let norm_rot = match rotation % 360 {
+        90 | 180 | 270 => rotation % 360,
+        _ => 0,
+    };
+    if norm_rot != 0 {
+        mix(&norm_rot.to_le_bytes());
+    }
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(16);
     let mut value = hash;

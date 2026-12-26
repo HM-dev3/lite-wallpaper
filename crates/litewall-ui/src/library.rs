@@ -118,6 +118,20 @@ impl Library {
         let Some(path) = item.get("path").and_then(Json::as_str) else {
             return false;
         };
+        if item.str_field("kind") == Some("web")
+            || litewall_core::web_wallpaper::is_web_source_path(path)
+        {
+            let lower = path.to_ascii_lowercase();
+            let exists = if lower.starts_with("https://") || lower.starts_with("http://") {
+                true
+            } else {
+                std::path::Path::new(path).is_file()
+            };
+            let has_poster = item
+                .str_field("poster")
+                .is_some_and(|p| !p.is_empty() && std::path::Path::new(p).is_file());
+            return exists && has_poster;
+        }
         let Some(poster) = item.get("poster").and_then(Json::as_str) else {
             return false;
         };
@@ -138,6 +152,22 @@ impl Library {
         let Some(path) = item.get("path").and_then(Json::as_str) else {
             return result;
         };
+        if item.str_field("kind") == Some("web")
+            || litewall_core::web_wallpaper::is_web_source_path(path)
+        {
+            let lower = path.to_ascii_lowercase();
+            let exists = if lower.starts_with("https://") || lower.starts_with("http://") {
+                true
+            } else {
+                std::path::Path::new(path).is_file()
+            };
+            result.exists = exists;
+            result.readable = exists;
+            result.fresh = exists;
+            result.playable = exists;
+            result.managed = false;
+            return result;
+        }
         let path = std::path::Path::new(path);
         result.exists = path.is_file();
         result.readable = result.exists && std::fs::File::open(path).is_ok();

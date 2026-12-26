@@ -739,4 +739,33 @@ mod tests {
             assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
         }
     }
+
+    #[test]
+    fn v400_release_notes_parse_cleanly_for_all_previous_clients() {
+        let manifest = r###"{"tag_name":"v4.0.0","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/999999","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.0","body":"## Dynamic Island, 54 Widgets, 8 Animated Cursors, Web Wallpapers & Ultra-Low RAM!\n\n### What's New & Fixed in 4.0.0\n- **Dynamic Island & Control Bar:** Notch/Island media controls, mascots, sliders & notifications.\n- **54 Native Widgets & Presets (#24):** 23 new productivity, audio & clock widgets + wallpaper presets.\n- **8 Animated Cursor Packs & Lock Screen:** Custom cursors, Win+L sync & Live Standby overlay.\n- **Web & YouTube Wallpapers:** Play HTTPS pages, YouTube links & local HTML via Edge WebView2.\n- **Up to 85% Lower Hibernated RAM:** Shared D3D11 GPU device, streaming cache & faster sleep.\n- **All Reported Bugs Fixed (#25, #32, #34, #35, #37):** Taskbar, HUD, crossfade, Win10 & crash fixes.\n\n### Downloads\n| File | Platform / Purpose |\n| --- | --- |\n| `LiteWallpaper-4.0.0-Setup.exe` | Windows x64 installer |","draft":false,"prerelease":false}"###;
+        let info = parse_release_manifest(manifest).expect("v4.0.0 manifest");
+        assert_eq!(info.version, "4.0.0");
+        assert_eq!(short_version(&info.version), "4.0");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.0"
+        );
+        for old in ["3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.1.0"] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert_eq!(
+            info.notes,
+            "Dynamic Island, 54 Widgets, 8 Animated Cursors, Web Wallpapers & Ultra-Low RAM!"
+        );
+        assert!(info.notes.chars().count() <= 117);
+        assert!(!info.notes.contains("..."));
+        assert!(!info.notes.contains('#'));
+        assert!(!info.notes.contains('*'));
+        assert!(!info.notes.contains('`'));
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+    }
 }

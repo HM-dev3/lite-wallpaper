@@ -103,7 +103,8 @@ fn playback_settings_validation_and_round_trip() {
         fresh.behavior,
         performance_preset("balanced").unwrap().behavior
     );
-    assert!(!fresh.behavior.hotkeys);
+    assert!(fresh.behavior.hotkeys);
+    assert_eq!(fresh.fps_cap, 30);
     assert_eq!(
         fresh.behavior.pause_apps,
         vec![
@@ -367,6 +368,7 @@ fn playlist_rotation_and_cursor() {
         seconds: 10,
         shuffle: false,
         looped: false,
+        rotation_mode: String::new(),
     };
     assert_eq!(
         Playlist::parse(&playlist.json()).unwrap().items,
@@ -1114,7 +1116,7 @@ fn v2_audio_fps_cap_center_gif_and_monitor_modes() {
     let mut legacy = Json::object();
     legacy.set("speed", 1.5);
     let parsed_legacy = PlaybackSettings::parse(&legacy).unwrap();
-    assert_eq!(parsed_legacy.fps_cap, 0);
+    assert_eq!(parsed_legacy.fps_cap, 30);
     assert!(parsed_legacy.audio.muted);
     assert_eq!(parsed_legacy.audio.volume, 50);
 

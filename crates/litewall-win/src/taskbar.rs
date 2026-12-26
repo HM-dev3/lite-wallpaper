@@ -10,7 +10,7 @@ use crate::session::windows_build;
 use crate::strings::to_wide;
 use litewall_core::taskbar::{accent_abgr, effective_style, taskbar_tint_argb, TaskbarSettings};
 use litewall_core::Json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 22;
+const TAP_SHARED_VERSION: u32 = 33;
 const TAP_SHARED_SIZE: usize = 512;
 const TAP_BAR_SLOTS: usize = 8;
 const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -125,7 +125,11 @@ struct TapSharedState {
     paused_for_fullscreen: AtomicU32,
     metrics_seq: AtomicU32,
     bar_count: AtomicU32,
-    _reserved: [u32; 5],
+    rim_intensity: AtomicU32,
+    adaptive_frost: AtomicU32,
+    compact_height: AtomicU32,
+    adaptive_tint_rgb: AtomicU32,
+    wallpaper_is_light: AtomicU32,
     bars: [TapBarMetricsSlot; TAP_BAR_SLOTS],
 }
 const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
@@ -243,14 +247,14 @@ fn hwnd_class(hwnd: HWND) -> String {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TaskbarWindow {
-    pub(crate) hwnd: HWND,
-    pub(crate) monitor: HMONITOR,
-    pub(crate) rect: RECT,
-    pub(crate) is_primary: bool,
+pub struct TaskbarWindow {
+    pub hwnd: HWND,
+    pub monitor: HMONITOR,
+    pub rect: RECT,
+    pub is_primary: bool,
 }
 
-pub(crate) fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
+pub fn enum_taskbars(all_monitors: bool) -> Vec<TaskbarWindow> {
     struct Ctx {
         all_monitors: bool,
         found: Vec<TaskbarWindow>,
@@ -454,7 +458,7 @@ unsafe fn hwnd_is_fullscreen_on_monitor(
     work_differs || !IsZoomed(hwnd).as_bool()
 }
 
-pub(crate) fn monitor_has_fullscreen(bar_hwnd: HWND, target_mon: HMONITOR, own_pid: u32) -> bool {
+pub fn monitor_has_fullscreen(bar_hwnd: HWND, target_mon: HMONITOR, own_pid: u32) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if crate::desktop::exclusive_d3d_fullscreen_active()
@@ -534,6 +538,11 @@ struct TapConfigParams {
     hide_border: bool,
     margin_x: u32,
     margin_y: u32,
+    rim_intensity: u32,
+    adaptive_frost: bool,
+    compact_height: bool,
+    adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
     paused_for_fullscreen: bool,
 }
 
@@ -966,6 +975,15 @@ impl TapBridge {
                         .store(u32::from(cfg.hide_border), Ordering::Release);
                     s.margin_x.store(cfg.margin_x, Ordering::Release);
                     s.margin_y.store(cfg.margin_y, Ordering::Release);
+                    s.rim_intensity.store(cfg.rim_intensity, Ordering::Release);
+                    s.adaptive_frost
+                        .store(u32::from(cfg.adaptive_frost), Ordering::Release);
+                    s.compact_height
+                        .store(u32::from(cfg.compact_height), Ordering::Release);
+                    s.adaptive_tint_rgb
+                        .store(cfg.adaptive_tint_rgb & 0x00FF_FFFF, Ordering::Release);
+                    s.wallpaper_is_light
+                        .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
                     s.paused_for_fullscreen
                         .store(u32::from(cfg.paused_for_fullscreen), Ordering::Release);
                     s.seq.store(next_seq, Ordering::Release);
@@ -1108,7 +1126,52 @@ impl TapBridge {
                     std::thread::sleep(Duration::from_millis(8));
                 }
             }
+            return;
         }
+        // Probe any existing resident TAP left behind by an earlier killed/restarted runtime.
+        let shell_pid = Self::current_shell_pid();
+        if shell_pid == 0 {
+            return;
+        }
+        let map_w = to_wide(&format!("Local\\LiteWallTap-v{TAP_SHARED_VERSION}-{shell_pid}"));
+        let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{TAP_SHARED_VERSION}-{shell_pid}"));
+        unsafe {
+            if let Ok(map) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr())) {
+                let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, TAP_SHARED_SIZE);
+                if !view.Value.is_null() {
+                    let s = &*(view.Value as *const TapSharedState);
+                    if s.magic == TAP_SHARED_MAGIC
+                        && s.version.load(Ordering::Acquire) == TAP_SHARED_VERSION
+                    {
+                        let seq = s.seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+                        s.enabled.store(0, Ordering::Release);
+                        s.floating.store(0, Ordering::Release);
+                        s.paused_for_fullscreen.store(0, Ordering::Release);
+                        s.seq.store(seq, Ordering::Release);
+                        if let Ok(ev) = OpenEventW(
+                            EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                            false,
+                            PCWSTR(evt_w.as_ptr()),
+                        ) {
+                            let _ = SetEvent(ev);
+                            let _ = CloseHandle(ev);
+                        }
+                        if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                            while s.applied_seq.load(Ordering::Acquire) < seq
+                                && s.tap_attached.load(Ordering::Acquire) != 0
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(8));
+                            }
+                        }
+                    }
+                    let _ = UnmapViewOfFile(view);
+                }
+                let _ = CloseHandle(map);
+            }
+        }
+        shutdown_legacy_taps(shell_pid);
     }
 
     fn cleanup_ipc(&mut self) {
@@ -1227,7 +1290,7 @@ impl Drop for TapBridge {
 
 fn shutdown_legacy_taps(shell_pid: u32) {
     let mut shut_any = false;
-    for legacy_ver in 3u32..=21u32 {
+    for legacy_ver in 3u32..=32u32 {
         let map_w = to_wide(&format!("Local\\LiteWallTap-v{legacy_ver}-{shell_pid}"));
         let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{legacy_ver}-{shell_pid}"));
         unsafe {
@@ -1453,10 +1516,46 @@ pub(crate) fn win32_accent_policy(
             accent_abgr(0x0000_0000, pct, "clear"),
         ),
         "blur" => (ACCENT_ENABLE_BLURBEHIND, 0, 0),
-        "shelf" | "dock" => {
+        "shelf" => {
             if acrylic_supported {
                 let rgb = if light_theme { 0x00E8_E8E8 } else { 0x0014_1414 };
                 let alpha = lerp_u8(0x44, 0xE6, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "rail" | "prism" | "tiles" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00E4_E4E4 } else { 0x000A_0A0A };
+                let alpha = lerp_u8(0x28, 0xD0, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "frame" | "nothing" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00EC_ECEC } else { 0x000C_0C0C };
+                let alpha = lerp_u8(0x1E, 0xCC, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "dock" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00F2_F2F2 } else { 0x002E_2E2E };
+                let alpha = lerp_u8(0x64, 0xEA, pct).max(1);
+                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
+            } else {
+                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
+            }
+        }
+        "notch" => {
+            if acrylic_supported {
+                let rgb = if light_theme { 0x00EC_ECEC } else { 0x0008_0808 };
+                let alpha = lerp_u8(0xCC, 0xF5, pct).max(1);
                 (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
             } else {
                 (ACCENT_ENABLE_BLURBEHIND, 0, 0)
@@ -1475,15 +1574,6 @@ pub(crate) fn win32_accent_policy(
             if acrylic_supported {
                 let rgb = if light_theme { 0x00D4_D4D4 } else { 0x000C_0C0C };
                 let alpha = lerp_u8(0x72, 0xF2, pct).max(1);
-                (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
-            } else {
-                (ACCENT_ENABLE_BLURBEHIND, 0, 0)
-            }
-        }
-        "prism" | "tiles" => {
-            if acrylic_supported {
-                let rgb = if light_theme { 0x00F2_F2F2 } else { 0x002C_2C2C };
-                let alpha = lerp_u8(0x4E, 0xE0, pct).max(1);
                 (ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, pack_abgr(rgb, alpha))
             } else {
                 (ACCENT_ENABLE_BLURBEHIND, 0, 0)
@@ -1532,7 +1622,7 @@ pub(crate) fn win32_floating_params(
                 (false, 0, 0, 0)
             }
         }
-        "shelf" | "dock" => {
+        "shelf" => {
             if settings.floating || settings.corner_radius > 0 {
                 (
                     true,
@@ -1548,6 +1638,37 @@ pub(crate) fn win32_floating_params(
                 (false, 0, 0, 0)
             }
         }
+        "dock" => (
+            true,
+            clamp_mx(settings.margin_x.max(4)),
+            settings.margin_y.clamp(2, 5),
+            if settings.corner_radius > 0 {
+                settings.corner_radius
+            } else {
+                16
+            },
+        ),
+        "rail" => (false, 0, 0, 0),
+        "frame" | "nothing" => (
+            true,
+            clamp_mx(settings.margin_x.max(4)),
+            settings.margin_y.clamp(2, 5),
+            if settings.corner_radius > 0 {
+                settings.corner_radius.min(8)
+            } else {
+                4
+            },
+        ),
+        "notch" => (
+            true,
+            clamp_mx(settings.margin_x.max(4)),
+            settings.margin_y.clamp(1, 3),
+            if settings.corner_radius > 0 {
+                settings.corner_radius
+            } else {
+                14
+            },
+        ),
         "pill" => (
             true,
             clamp_mx(settings.margin_x.max(4)),
@@ -1617,6 +1738,9 @@ pub struct TaskbarController {
     tap_wanted: bool,
     was_fullscreen: bool,
     force_reapply: bool,
+    checked_resident_restore: bool,
+    adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
 }
 
 impl Default for TaskbarController {
@@ -1637,6 +1761,18 @@ impl TaskbarController {
             tap_wanted: false,
             was_fullscreen: false,
             force_reapply: false,
+            checked_resident_restore: false,
+            adaptive_tint_rgb: 0,
+            wallpaper_is_light: false,
+        }
+    }
+
+    pub fn set_adaptive_tint(&mut self, rgb: u32, is_light: bool) {
+        let masked = rgb & 0x00FF_FFFF;
+        if self.adaptive_tint_rgb != masked || self.wallpaper_is_light != is_light {
+            self.adaptive_tint_rgb = masked;
+            self.wallpaper_is_light = is_light;
+            self.force_reapply = true;
         }
     }
 
@@ -1659,7 +1795,8 @@ impl TaskbarController {
     pub fn apply(&mut self, settings: &TaskbarSettings) {
         let build = windows_build();
         if !settings.enabled {
-            if self.active || !self.applied.is_empty() {
+            if self.active || !self.applied.is_empty() || !self.checked_resident_restore {
+                self.checked_resident_restore = true;
                 self.restore_live();
             }
             self.active = false;
@@ -1670,6 +1807,7 @@ impl TaskbarController {
             self.force_reapply = false;
             return;
         }
+        self.checked_resident_restore = false;
         self.active = true;
         self.last_opacity = settings.opacity;
         let force = std::mem::take(&mut self.force_reapply);
@@ -1724,11 +1862,12 @@ impl TaskbarController {
                 0x0000_0000
             };
             let mode = match primary_style.as_str() {
-                "pill" => 1,
                 "islands" => 2,
                 "opaque" => 3,
-                "shelf" | "dock" => 4,
-                "prism" | "tiles" => 5,
+                "shelf" => 4,
+                "tiles" | "frame" | "nothing" => 5,
+                "dock" | "pill" | "rail" | "prism" => 6,
+                "notch" => 9,
                 _ => 0,
             };
             let tint_argb = taskbar_tint_argb(tint_rgb, settings.opacity, &primary_style);
@@ -1745,6 +1884,11 @@ impl TaskbarController {
                 hide_border: tap_hide_border,
                 margin_x: u32::from(settings.margin_x),
                 margin_y: u32::from(settings.margin_y),
+                rim_intensity: u32::from(settings.rim_intensity.min(100)),
+                adaptive_frost: settings.adaptive_frost,
+                compact_height: settings.compact_height,
+                adaptive_tint_rgb: self.adaptive_tint_rgb,
+                wallpaper_is_light: self.wallpaper_is_light,
                 paused_for_fullscreen: any_fullscreen,
             };
             self.tap_wanted = settings.win11_xaml_tap;
@@ -1884,17 +2028,21 @@ impl TaskbarController {
     }
 
     pub fn restore_live(&mut self) {
-        self.restore_with_wait(0);
+        self.restore_with_wait(250);
     }
 
     pub fn restore(&mut self) {
-        self.restore_with_wait(200);
+        self.restore_with_wait(250);
     }
 
     fn restore_with_wait(&mut self, wait_ms: u64) {
         let build = windows_build();
         self.tap.restore_only(wait_ms);
-        for raw in self.applied.keys().copied().collect::<Vec<_>>() {
+        let mut hwnds: HashSet<isize> = self.applied.keys().copied().collect();
+        for bar in enum_taskbars(true) {
+            hwnds.insert(bar.hwnd.0 as isize);
+        }
+        for raw in hwnds {
             let hwnd = HWND(raw as *mut c_void);
             if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                 Self::reset_window(hwnd, build);
@@ -1916,24 +2064,23 @@ impl TaskbarController {
         }
         if build >= 22000 {
             Self::apply_dwm_border(hwnd, false);
-        } else {
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-                let _ = RedrawWindow(
-                    Some(hwnd),
-                    None,
-                    None,
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
-                );
-            }
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME,
+            );
         }
     }
 
@@ -2068,11 +2215,12 @@ impl TaskbarController {
         let telem = self.tap.telemetry(self.tap_wanted);
         let style_tag = match self.last_effective.as_str() {
             "clear" => 1,
-            "pill" => 2,
             "islands" => 3,
-            "shelf" | "dock" => 4,
-            "prism" | "tiles" => 5,
+            "shelf" => 4,
             "opaque" => 6,
+            "dock" | "pill" | "rail" | "prism" => 7,
+            "tiles" | "frame" | "nothing" => 8,
+            "notch" => 10,
             _ => 0,
         };
         (self.active, telem.status, telem.bg_fill_count, style_tag)
@@ -2090,10 +2238,11 @@ impl TaskbarController {
                     format!("Clear ({}% tint)", self.last_opacity)
                 }
             }
-            "pill" => format!("Pill ({}%)", self.last_opacity),
             "islands" => format!("Islands ({}%)", self.last_opacity),
-            "shelf" | "dock" => format!("Shelf ({}%)", self.last_opacity),
-            "prism" | "tiles" => format!("Prism ({}%)", self.last_opacity),
+            "shelf" => format!("Shelf ({}%)", self.last_opacity),
+            "dock" | "pill" | "rail" | "prism" => format!("Unified ({}%)", self.last_opacity),
+            "tiles" | "frame" | "nothing" => format!("Tiles ({}%)", self.last_opacity),
+            "notch" => format!("Notch ({}%)", self.last_opacity),
             "opaque" => "Solid (Maximized)".to_string(),
             _ => "Default".to_string(),
         };
@@ -2158,7 +2307,7 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 22);
+        assert_eq!(TAP_SHARED_VERSION, 33);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
@@ -2249,7 +2398,17 @@ mod tests {
 
         for build in [19045u32, 16299u32, 26100u32] {
             for light in [false, true] {
-                for style in ["clear", "pill", "islands", "shelf", "prism", "unknown-future"] {
+                for style in [
+                    "clear",
+                    "pill",
+                    "islands",
+                    "shelf",
+                    "notch",
+                    "dock",
+                    "frame",
+                    "rail",
+                    "unknown-future",
+                ] {
                     let (st0, _f0, c0) = win32_accent_policy(style, 0, light, build);
                     assert_ne!(
                         st0, ACCENT_DISABLED,
@@ -2265,7 +2424,12 @@ mod tests {
                         assert!((c0 >> 24) < (c50 >> 24) && (c50 >> 24) < (c100 >> 24));
                         assert!(is_mono(c50) && is_mono(c100));
                     }
-                    if build < 17134 && matches!(style, "pill" | "islands" | "shelf" | "prism") {
+                    if build < 17134
+                        && matches!(
+                            style,
+                            "pill" | "islands" | "shelf" | "notch" | "dock" | "frame" | "rail"
+                        )
+                    {
                         assert_eq!(st0, ACCENT_ENABLE_BLURBEHIND);
                     }
                 }
@@ -2288,11 +2452,16 @@ mod tests {
         let (pf, pmx, pmy, pr) = win32_floating_params("pill", &s, 19045);
         let (isf, ismx, ismy, isr) = win32_floating_params("islands", &s, 19045);
         let (prf, prmx, prmy, prr) = win32_floating_params("prism", &s, 19045);
-        assert!(pf && isf && prf);
-        assert!(pmx <= 4 && ismx <= 4 && prmx <= 4);
+        let (dkf, dkmx, _, dkr) = win32_floating_params("dock", &s, 19045);
+        let (rf, _, _, _) = win32_floating_params("rail", &s, 19045);
+        let (frf, frmx, _, frr) = win32_floating_params("frame", &s, 19045);
+        let (ncf, ncmx, _, ncr) = win32_floating_params("notch", &s, 19045);
+        assert!(pf && isf && prf && dkf && !rf && frf && ncf);
+        assert!(pmx <= 4 && ismx <= 4 && prmx <= 4 && dkmx <= 4 && frmx <= 4 && ncmx <= 4);
         assert_eq!((pmy, pr), (4, 16));
         assert_eq!((ismy, isr), (4, 14));
         assert_eq!((prmy, prr), (4, 10));
+        assert_eq!((dkr, frr, ncr), (16, 4, 14));
 
         // On Windows 11 fallback, larger horizontal margin is preserved.
         let (pf11, pmx11, _, _) = win32_floating_params("pill", &s, 26100);

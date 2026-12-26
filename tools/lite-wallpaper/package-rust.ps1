@@ -2,7 +2,7 @@ param(
     [string]$BinaryDirectory='target\release',
     [string]$SignedDirectory='',
     [Parameter(Mandatory=$true)][string]$Destination,
-    [string]$Version='3.0.4',
+    [string]$Version='4.0.0',
     [string]$ScreenshotDirectory='',
     [string]$ReportFile=''
 )
@@ -38,7 +38,7 @@ if($SignedDirectory){
         Copy-Item -LiteralPath (Join-Path 'packaging\lite-wallpaper' $name) -Destination (Join-Path $out $name)
     }
 }
-foreach($name in @('README.txt','INSTALL.md','KNOWN_LIMITATIONS.md','THIRD_PARTY_NOTICES.md','RUST_THIRD_PARTY_NOTICES.md','RELEASE_NOTES.md')){
+foreach($name in @('README.txt','INSTALL.md','KNOWN_LIMITATIONS.md','THIRD_PARTY_NOTICES.md','RUST_THIRD_PARTY_NOTICES.md','RELEASE_NOTES.md','LiteWallpaper.Cursors.pak')){
     Copy-Item -LiteralPath (Join-Path 'packaging\rust' $name) -Destination (Join-Path $out $name)
 }
 if($ReportFile){Copy-Item -LiteralPath $ReportFile -Destination (Join-Path $out 'RUST_PORT_REPORT.md')}

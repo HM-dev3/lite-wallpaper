@@ -923,6 +923,7 @@ mod tests {
     fn samples_live_hardware_accurately_and_fast() {
         let mut tel = SystemTelemetry::new();
         let settings = TaskbarHudSettings {
+            show_ssd: true,
             cpu_unit: "ghz".into(),
             gpu_unit: "vram_gb".into(),
             ..TaskbarHudSettings::default()

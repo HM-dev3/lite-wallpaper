@@ -305,6 +305,10 @@ fn decode_frame(
 }
 
 pub fn media_kind_for_path(path: &Path) -> &'static str {
+    let raw = path.to_string_lossy();
+    if litewall_core::web_wallpaper::is_web_source_path(&raw) {
+        return "web";
+    }
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
@@ -322,7 +326,260 @@ pub fn query_startup_status() -> bool {
         || litewall_win::startup_task::legacy_startup_enabled()
 }
 
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#x27;", "'")
+}
+
+fn extract_html_tag_text(html: &str, tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let start = lower.find(&open)?;
+    let gt = lower[start..].find('>')? + start + 1;
+    let close = format!("</{tag}>");
+    let end = lower[gt..].find(&close)? + gt;
+    let cleaned = decode_html_entities(html[gt..end].trim())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn extract_meta_image_url(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    for needle in [
+        "property=\"og:image\"",
+        "property='og:image'",
+        "name=\"twitter:image\"",
+        "name='twitter:image'",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(needle) {
+            let hit = search_from + rel;
+            let tag_start = lower[..hit].rfind('<').unwrap_or(hit);
+            let tag_end = lower[hit..].find('>').map(|e| hit + e).unwrap_or(html.len());
+            let tag = &html[tag_start..tag_end];
+            let tag_low = tag.to_ascii_lowercase();
+            if let Some(c_pos) = tag_low.find("content=") {
+                let val_part = tag[c_pos + 8..].trim_start();
+                let url = if let Some(rest) = val_part.strip_prefix('"') {
+                    rest.split('"').next()
+                } else if let Some(rest) = val_part.strip_prefix('\'') {
+                    rest.split('\'').next()
+                } else {
+                    val_part.split_whitespace().next()
+                };
+                if let Some(u) = url {
+                    let clean = decode_html_entities(u.trim());
+                    if clean.starts_with("https://") {
+                        return Some(clean);
+                    }
+                }
+            }
+            search_from = tag_end.saturating_add(1);
+        }
+    }
+    None
+}
+
+fn save_monochrome_web_fallback_poster(image: &Path, is_youtube: bool) -> Result<()> {
+    let w = 1280u32;
+    let h = 720u32;
+    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let max_d = (cx * cx + cy * cy).sqrt();
+    let ring_r = if is_youtube { 66.0f32 } else { 62.0f32 };
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let d = (dx * dx + dy * dy).sqrt();
+            let norm = (d / max_d).clamp(0.0, 1.0);
+            let mut v = 12.0 + (1.0 - norm) * (1.0 - norm) * 26.0;
+            // Subtle crisp ring emblem.
+            if (d - ring_r).abs() <= 2.0 {
+                v = 165.0;
+            } else if is_youtube {
+                // Minimal monochrome play triangle centered inside ring.
+                let px_x = dx + 6.0;
+                let px_y = dy.abs();
+                if (-14.0..=24.0).contains(&px_x) && px_y <= (24.0 - px_x) * 0.58 {
+                    v = 215.0;
+                }
+            } else if d < ring_r - 2.0 {
+                // Minimal meridian cross lines for generic web/HTML source.
+                if dy.abs() <= 1.5 || dx.abs() <= 1.5 || (((dx * 0.72).powi(2) + (dy * 0.92).powi(2)).sqrt() - ring_r * 0.52).abs() <= 1.6 {
+                    v = 120.0;
+                }
+            }
+            let b = v.clamp(0.0, 255.0) as u8;
+            let idx = ((y * w + x) as usize) * 4;
+            px[idx] = b;
+            px[idx + 1] = b;
+            px[idx + 2] = b;
+            px[idx + 3] = 255;
+        }
+    }
+    let _com = ComInit::new()?;
+    imaging::save_png_from_bgra(&px, w, h, image, w, h)
+}
+
+fn download_image_to_png(url: &str, out_png: &Path) -> bool {
+    let Ok(bytes) = litewall_win::updates::fetch_https_bytes(url, 3 * 1024 * 1024, 4_000) else {
+        return false;
+    };
+    if bytes.len() < 512 {
+        return false;
+    }
+    let ext = if bytes.starts_with(b"\x89PNG") {
+        "png"
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "jpg"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "img"
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "litewall-web-thumb-{}-{stamp}.{ext}",
+        std::process::id()
+    ));
+    let wrote = std::fs::write(&tmp, &bytes).is_ok();
+    let ok = if wrote {
+        let decoded = ComInit::new()
+            .and_then(|_com| imaging::read_image_metadata_and_preview(&tmp, 1280, 720))
+            .and_then(|p| {
+                if p.native_width >= 120 && p.native_height >= 90 {
+                    imaging::save_png_from_bgra(
+                        &p.still.pixels,
+                        p.still.width,
+                        p.still.height,
+                        out_png,
+                        1280,
+                        720,
+                    )
+                } else {
+                    Err(Error::new("thumbnail too small"))
+                }
+            });
+        decoded.is_ok()
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&tmp);
+    ok
+}
+
+pub fn make_web_preview(url_or_path: &str, image: &Path) -> Result<Json> {
+    let src = litewall_core::web_wallpaper::parse_web_source(url_or_path)?;
+    if let Some(parent) = image.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut title = src.title.clone();
+    let mut got_thumb = false;
+    let codec = if src.is_youtube { "YouTube" } else { "Web" };
+
+    if src.is_youtube {
+        if let Some(ref vid) = src.youtube_id {
+            for thumb_url in litewall_core::web_wallpaper::youtube_thumbnail_urls(vid) {
+                if download_image_to_png(&thumb_url, image) {
+                    got_thumb = true;
+                    break;
+                }
+            }
+            let oembed_url = litewall_core::web_wallpaper::youtube_oembed_url(vid);
+            if let Ok(bytes) = litewall_win::updates::fetch_https_bytes(&oembed_url, 32 * 1024, 2_500)
+            {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    if let Ok(parsed) = Json::parse(&text) {
+                        if let Some(t) = parsed.str_field("title") {
+                            let clean = t.trim();
+                            if !clean.is_empty() {
+                                title = if clean.chars().count() > 64 {
+                                    format!("{}…", clean.chars().take(63).collect::<String>())
+                                } else {
+                                    clean.to_string()
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if src.raw_url.to_ascii_lowercase().starts_with("https://") {
+        if let Ok(bytes) =
+            litewall_win::updates::fetch_https_bytes(&src.raw_url, 96 * 1024, 2_500)
+        {
+            let html = String::from_utf8_lossy(&bytes);
+            if let Some(t) = extract_html_tag_text(&html, "title") {
+                title = if t.chars().count() > 64 {
+                    format!("{}…", t.chars().take(63).collect::<String>())
+                } else {
+                    t
+                };
+            }
+            if let Some(og) = extract_meta_image_url(&html) {
+                got_thumb = download_image_to_png(&og, image);
+            }
+        }
+    } else if src.resolved_url.starts_with("file://") {
+        if let Ok(text) = std::fs::read_to_string(&src.raw_url) {
+            if let Some(t) = extract_html_tag_text(&text, "title") {
+                title = if t.chars().count() > 64 {
+                    format!("{}…", t.chars().take(63).collect::<String>())
+                } else {
+                    t
+                };
+            }
+        }
+    }
+
+    if !got_thumb {
+        save_monochrome_web_fallback_poster(image, src.is_youtube)?;
+    }
+
+    let mut result = Json::object();
+    result
+        .set("path", src.raw_url)
+        .set("name", title)
+        .set("poster", image.to_string_lossy().to_string())
+        .set("kind", "web")
+        .set("width", 1920.0)
+        .set("height", 1080.0)
+        .set("fps", 60.0)
+        .set("seconds", 0.0)
+        .set("bytes", 0.0)
+        .set("revision", "web-v1")
+        .set("codec", codec)
+        .set("prepared_path", "")
+        .set("prepared_revision", "")
+        .set("profile_candidate", false)
+        .set("compatibility", "WebView2")
+        .set("compatibility_reason", "")
+        .set("preview_available", true)
+        .set("coded_width", 1920.0)
+        .set("coded_height", 1080.0)
+        .set("rate_numerator", 60.0)
+        .set("rate_denominator", 1.0)
+        .set("compatibility_version", 7);
+    Ok(result)
+}
+
 pub fn make_preview(video: &Path, image: &Path) -> Result<Json> {
+    if media_kind_for_path(video) == "web" {
+        return make_web_preview(&video.to_string_lossy(), image);
+    }
     if video.to_string_lossy().starts_with(r"\\") || !video.is_file() {
         return Err(Error::new("Choose an existing local media file"));
     }

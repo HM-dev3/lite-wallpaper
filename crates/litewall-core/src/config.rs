@@ -38,6 +38,9 @@ pub fn keys(object: &Json, allowed: &[&str]) -> Result<()> {
 pub const MAX_ASSIGNMENTS: usize = 8;
 
 pub fn infer_media_kind(path: &str) -> &'static str {
+    if crate::web_wallpaper::is_web_source_path(path) {
+        return "web";
+    }
     let ext = path
         .rsplit('.')
         .next()
@@ -66,6 +69,74 @@ pub fn monitor_mode_valid(mode: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn rotation_valid(rotation: u16) -> Result<()> {
+    if !matches!(rotation, 0 | 90 | 180 | 270) {
+        return Err(Error::new("rotation must be 0, 90, 180 or 270"));
+    }
+    Ok(())
+}
+
+/// Computes normalized `[0..10_000]` source sub-crops for each monitor in Span mode
+/// by first fitting `(src_w, src_h)` to the combined virtual desktop bounds using `fit`,
+/// preventing uneven stretching or double-cropping on mixed landscape+portrait setups.
+pub fn compute_span_crops_for_source(
+    outputs: &[(u64, crate::coverage::Rect)],
+    src_w: u32,
+    src_h: u32,
+    fit: &str,
+) -> Vec<(u64, [i32; 4])> {
+    if outputs.is_empty() {
+        return Vec::new();
+    }
+    let mut v_left = i32::MAX;
+    let mut v_top = i32::MAX;
+    let mut v_right = i32::MIN;
+    let mut v_bottom = i32::MIN;
+    for &(_, b) in outputs {
+        v_left = v_left.min(b.left);
+        v_top = v_top.min(b.top);
+        v_right = v_right.max(b.right);
+        v_bottom = v_bottom.max(b.bottom);
+    }
+    let v_w = (i64::from(v_right) - i64::from(v_left)).max(1) as f64;
+    let v_h = (i64::from(v_bottom) - i64::from(v_top)).max(1) as f64;
+
+    // Visible normalized window inside the source canvas (0..1 on each axis)
+    let (vis_x, vis_y, vis_w, vis_h) = if fit == "fill" && src_w > 0 && src_h > 0 {
+        let src_ar = f64::from(src_w) / f64::from(src_h);
+        let virt_ar = v_w / v_h;
+        if src_ar > virt_ar {
+            let w = (virt_ar / src_ar).clamp(0.01, 1.0);
+            ((1.0 - w) * 0.5, 0.0, w, 1.0)
+        } else {
+            let h = (src_ar / virt_ar).clamp(0.01, 1.0);
+            (0.0, (1.0 - h) * 0.5, 1.0, h)
+        }
+    } else {
+        (0.0, 0.0, 1.0, 1.0)
+    };
+
+    outputs
+        .iter()
+        .map(|&(id, b)| {
+            let rx0 = (f64::from(b.left) - f64::from(v_left)) / v_w;
+            let ry0 = (f64::from(b.top) - f64::from(v_top)) / v_h;
+            let rx1 = (f64::from(b.right) - f64::from(v_left)) / v_w;
+            let ry1 = (f64::from(b.bottom) - f64::from(v_top)) / v_h;
+
+            let l = ((vis_x + rx0 * vis_w) * 10_000.0).round().clamp(0.0, 9_999.0) as i32;
+            let t = ((vis_y + ry0 * vis_h) * 10_000.0).round().clamp(0.0, 9_999.0) as i32;
+            let r = ((vis_x + rx1 * vis_w) * 10_000.0)
+                .round()
+                .clamp(f64::from(l + 1), 10_000.0) as i32;
+            let bt = ((vis_y + ry1 * vis_h) * 10_000.0)
+                .round()
+                .clamp(f64::from(t + 1), 10_000.0) as i32;
+            (id, [l, t, r, bt])
+        })
+        .collect()
+}
+
 fn is_valid_utf8(text: &str) -> bool {
     // String input is always valid UTF-8 in Rust; reject lossy content that the
     // previous wide-character conversion would have refused.
@@ -78,6 +149,7 @@ pub struct OutputAssignment {
     pub path: String,
     pub poster: String,
     pub fit: String,
+    pub rotation: u16,
     pub playlist: String,
     pub identity: String,
     pub settings: PlaybackSettings,
@@ -91,6 +163,7 @@ impl Default for OutputAssignment {
             path: String::new(),
             poster: String::new(),
             fit: "fill".into(),
+            rotation: 0,
             playlist: String::new(),
             identity: String::new(),
             settings: PlaybackSettings::default(),
@@ -107,6 +180,7 @@ impl OutputAssignment {
             .set("path", self.path.clone())
             .set("poster", self.poster.clone())
             .set("fit", self.fit.clone())
+            .set("rotation", f64::from(self.rotation))
             .set("settings", self.settings.json())
             .set("playlist", self.playlist.clone())
             .set("playlist_index", self.playlist_index as f64);
@@ -124,6 +198,7 @@ impl OutputAssignment {
                 "path",
                 "poster",
                 "fit",
+                "rotation",
                 "settings",
                 "playlist",
                 "playlist_index",
@@ -140,6 +215,16 @@ impl OutputAssignment {
             ..Default::default()
         };
         fit_valid(&assignment.fit)?;
+        if let Some(rot) = value.get("rotation") {
+            let n = rot
+                .as_f64()
+                .ok_or_else(|| Error::new("invalid rotation"))?;
+            if !n.is_finite() || n != n.round() || !(0.0..=270.0).contains(&n) {
+                return Err(Error::new("rotation must be 0, 90, 180 or 270"));
+            }
+            assignment.rotation = n as u16;
+            rotation_valid(assignment.rotation)?;
+        }
         if let Some(settings) = value.get("settings") {
             assignment.settings = PlaybackSettings::parse(settings)?;
         }
@@ -167,6 +252,7 @@ pub struct Config {
     pub path: String,
     pub poster: String,
     pub fit: String,
+    pub rotation: u16,
     pub monitor_mode: String,
     pub output: String,
     pub settings: PlaybackSettings,
@@ -181,6 +267,7 @@ impl Default for Config {
             path: String::new(),
             poster: String::new(),
             fit: "fill".into(),
+            rotation: 0,
             monitor_mode: "per-monitor".into(),
             output: String::new(),
             settings: PlaybackSettings::default(),
@@ -200,6 +287,7 @@ impl Config {
             path: self.path.clone(),
             poster: self.poster.clone(),
             fit: self.fit.clone(),
+            rotation: self.rotation,
             playlist: String::new(),
             identity: String::new(),
             settings: self.settings.clone(),
@@ -215,6 +303,7 @@ impl Config {
             .set("path", self.path.clone())
             .set("poster", self.poster.clone())
             .set("fit", self.fit.clone())
+            .set("rotation", f64::from(self.rotation))
             .set("monitor_mode", self.monitor_mode.clone());
         if !self.output.is_empty() {
             value.set("output", self.output.clone());
@@ -241,6 +330,7 @@ impl Config {
                 "path",
                 "poster",
                 "fit",
+                "rotation",
                 "monitor_mode",
                 "output",
                 "settings",
@@ -265,6 +355,16 @@ impl Config {
             ..Default::default()
         };
         fit_valid(&config.fit)?;
+        if let Some(rot) = value.get("rotation") {
+            let n = rot
+                .as_f64()
+                .ok_or_else(|| Error::new("invalid rotation"))?;
+            if !n.is_finite() || n != n.round() || !(0.0..=270.0).contains(&n) {
+                return Err(Error::new("rotation must be 0, 90, 180 or 270"));
+            }
+            config.rotation = n as u16;
+            rotation_valid(config.rotation)?;
+        }
         monitor_mode_valid(&config.monitor_mode)?;
         if let Some(settings) = value.get("settings") {
             config.settings = PlaybackSettings::parse(settings)?;
@@ -290,7 +390,7 @@ impl Config {
                 config.assignments.push(assignment);
             }
         }
-        if !matches!(config.kind.as_str(), "none" | "image" | "gif" | "video") {
+        if !matches!(config.kind.as_str(), "none" | "image" | "gif" | "video" | "web") {
             return Err(Error::new("unsupported wallpaper type"));
         }
         if config.kind != "none" && config.path.is_empty() {
@@ -309,6 +409,7 @@ pub struct Command {
     pub path: String,
     pub poster: String,
     pub fit: String,
+    pub rotation: u16,
     pub monitor_mode: String,
     pub inject: String,
     pub output: String,
@@ -329,6 +430,7 @@ impl Default for Command {
             path: String::new(),
             poster: String::new(),
             fit: "fill".into(),
+            rotation: 0,
             monitor_mode: String::new(),
             inject: String::new(),
             output: String::new(),
@@ -354,6 +456,9 @@ impl Command {
             .set("fit", self.fit.clone())
             .set("run_for", f64::from(self.run_for))
             .set("inject", self.inject.clone());
+        if self.rotation != 0 || self.verb == "rotation" {
+            value.set("rotation", f64::from(self.rotation));
+        }
         if !self.monitor_mode.is_empty() {
             value.set("monitor_mode", self.monitor_mode.clone());
         }
@@ -365,7 +470,7 @@ impl Command {
         }
         if matches!(
             self.verb.as_str(),
-            "settings" | "set-video" | "set-gif" | "set-image"
+            "settings" | "set-video" | "set-gif" | "set-image" | "set-web"
         ) {
             value.set("settings", self.settings.json());
         }
@@ -404,6 +509,7 @@ impl Command {
                 "path",
                 "poster",
                 "fit",
+                "rotation",
                 "monitor_mode",
                 "run_for",
                 "inject",
@@ -429,6 +535,16 @@ impl Command {
             playlist: field(&value, "playlist", "")?,
             ..Default::default()
         };
+        if let Some(rot) = value.get("rotation") {
+            let n = rot
+                .as_f64()
+                .ok_or_else(|| Error::new("invalid rotation"))?;
+            if !n.is_finite() || n != n.round() || !(0.0..=270.0).contains(&n) {
+                return Err(Error::new("rotation must be 0, 90, 180 or 270"));
+            }
+            command.rotation = n as u16;
+            rotation_valid(command.rotation)?;
+        }
         if let Some(dir) = value.get("direction") {
             let n = dir.as_f64().ok_or_else(|| Error::new("invalid direction"))?;
             if !n.is_finite() || n != n.round() || !(-16.0..=16.0).contains(&n) {
@@ -470,7 +586,7 @@ impl Command {
         if command.verb == "assign" && command.assignments.is_empty() {
             return Err(Error::new("Assignments required"));
         }
-        const VERBS: [&str; 37] = [
+        const VERBS: [&str; 48] = [
             "assign",
             "autostart",
             "playlist",
@@ -480,7 +596,9 @@ impl Command {
             "set-video",
             "set-image",
             "set-gif",
+            "set-web",
             "fit",
+            "rotation",
             "monitor-mode",
             "settings",
             "pause",
@@ -508,6 +626,15 @@ impl Command {
             "widgets-config",
             "widgets-restore",
             "widgets-capture",
+            "widget-preset-apply",
+            "top-bar-config",
+            "top-bar-restore",
+            "cursor-config",
+            "cursor-restore",
+            "lock-screen-config",
+            "lock-screen-activate",
+            "lock-screen-dismiss",
+            "lock-screen-sync-now",
         ];
         if !VERBS.contains(&command.verb.as_str()) && command.verb != "fix-fit" {
             return Err(Error::new("unknown command"));
@@ -526,7 +653,7 @@ impl Command {
         }
         if matches!(
             command.verb.as_str(),
-            "set-video" | "set-image" | "set-gif"
+            "set-video" | "set-image" | "set-gif" | "set-web"
         ) && command.path.is_empty()
         {
             return Err(Error::new("asset required"));
@@ -581,6 +708,12 @@ pub fn command_from_args(
         } else if key == "--fit" {
             command.fit = value(&mut index)?;
             fit_seen = true;
+        } else if key == "--rotation" {
+            let text = value(&mut index)?;
+            command.rotation = text
+                .parse::<u16>()
+                .map_err(|_| Error::new("rotation must be 0, 90, 180 or 270"))?;
+            rotation_valid(command.rotation)?;
         } else if key == "--monitor-mode" {
             command.monitor_mode = value(&mut index)?;
         } else if key == "--fix-fit" {
@@ -613,7 +746,7 @@ pub fn command_from_args(
             verb_seen = true;
             if matches!(
                 command.verb.as_str(),
-                "set-video" | "set-image" | "set-gif"
+                "set-video" | "set-image" | "set-gif" | "set-web"
             ) {
                 command.path = value(&mut index)?;
             }
@@ -687,5 +820,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wgt_cap.verb, "widgets-capture");
+
+        let rot = Command::parse(r#"{"command":"rotation","rotation":90,"output":"primary"}"#)
+            .unwrap();
+        assert_eq!(rot.verb, "rotation");
+        assert_eq!(rot.rotation, 90);
+        assert!(Command::parse(r#"{"command":"rotation","rotation":45}"#).is_err());
+
+        let crops = compute_span_crops_for_source(
+            &[
+                (1, crate::coverage::Rect::new(0, 0, 1920, 1080)),
+                (2, crate::coverage::Rect::new(1920, 0, 3000, 1920)),
+            ],
+            3840,
+            2160,
+            "fill",
+        );
+        assert_eq!(crops.len(), 2);
+        assert!(crops[0].1[2] <= 10_000 && crops[1].1[2] <= 10_000);
+        assert!(crops[0].1[0] < crops[1].1[0]);
     }
 }

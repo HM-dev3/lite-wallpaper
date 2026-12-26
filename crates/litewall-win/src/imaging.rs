@@ -1,7 +1,7 @@
 use crate::error::{hr, require};
 use crate::fileio::FileFacts;
 use litewall_core::output_topology::OutputMapping;
-use litewall_core::poster::composed_poster_id;
+use litewall_core::poster::composed_poster_id_rotated;
 use litewall_core::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -315,6 +315,120 @@ pub fn read_image_metadata_and_preview(
     })
 }
 
+/// Decodes an in-memory image buffer (PNG/JPEG/BMP/WebP/etc.) via WIC into a
+/// bounded premultiplied `32bppPBGRA` `Still`, preserving full color & aspect ratio.
+pub fn read_still_from_bytes(bytes: &[u8], max_width: u32, max_height: u32) -> Result<Still> {
+    require(!bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024, "Invalid image buffer size")?;
+    let stream =
+        unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(|| Error::new("Image mem stream"))?;
+    let factory = factory()?;
+    let decoder = hr(
+        unsafe {
+            factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+        },
+        "Image decode",
+    )?;
+    let frame = hr(unsafe { decoder.GetFrame(0) }, "Image frame")?;
+    let (width, height) = frame_size(&frame)?;
+    if width == 0 || height == 0 {
+        return Err(Error::new("Image dimensions"));
+    }
+    let converter = convert_format(&factory, &frame, &GUID_WICPixelFormat32bppPBGRA)?;
+    let mut source: IWICBitmapSource = converter
+        .cast()
+        .map_err(|error| Error::new(format!("Image format HRESULT={}", error.code().0 as u32)))?;
+    let cap_w = max_width.max(1);
+    let cap_h = max_height.max(1);
+    let mut scaled_width = width;
+    let mut scaled_height = height;
+    if width > cap_w || height > cap_h {
+        let factor = (f64::from(cap_w) / f64::from(width)).min(f64::from(cap_h) / f64::from(height));
+        scaled_width = ((f64::from(width) * factor).round() as u32).max(1);
+        scaled_height = ((f64::from(height) * factor).round() as u32).max(1);
+        let scaler = hr(unsafe { factory.CreateBitmapScaler() }, "Image scaler")?;
+        hr(
+            unsafe {
+                scaler.Initialize(
+                    &converter,
+                    scaled_width,
+                    scaled_height,
+                    WICBitmapInterpolationModeFant,
+                )
+            },
+            "Image scale",
+        )?;
+        source = scaler.cast().map_err(|error| {
+            Error::new(format!("Image scale HRESULT={}", error.code().0 as u32))
+        })?;
+    }
+    let stride = scaled_width * 4;
+    let mut pixels = vec![0u8; (stride * scaled_height) as usize];
+    hr(
+        unsafe { source.CopyPixels(std::ptr::null(), stride, &mut pixels) },
+        "Image copy",
+    )?;
+    Ok(Still::new_premultiplied(scaled_width, scaled_height, pixels))
+}
+
+/// Extracts a tasteful dominant RGB (`0xRRGGBB`) from a premultiplied BGRA `Still`
+/// for album-art ambient glow, prioritizing saturated mid-tone pixels.
+pub fn extract_dominant_rgb(still: &Still) -> u32 {
+    let w = still.width as usize;
+    let h = still.height as usize;
+    if w == 0 || h == 0 || still.pixels.len() < w * h * 4 {
+        return 0x7A8CFF;
+    }
+    let cols = 12usize.min(w);
+    let rows = 12usize.min(h);
+    let mut wr = 0.0f32;
+    let mut wg = 0.0f32;
+    let mut wb = 0.0f32;
+    let mut wsum = 0.0f32;
+    let mut ar = 0.0f32;
+    let mut ag = 0.0f32;
+    let mut ab = 0.0f32;
+    let mut asum = 0.0f32;
+    for ry in 0..rows {
+        let y = (ry * h + h / 2) / rows;
+        for rx in 0..cols {
+            let x = (rx * w + w / 2) / cols;
+            let off = (y * w + x) * 4;
+            let a = still.pixels[off + 3];
+            if a < 64 {
+                continue;
+            }
+            let scale = 255.0 / f32::from(a);
+            let b = (f32::from(still.pixels[off]) * scale).clamp(0.0, 255.0);
+            let g = (f32::from(still.pixels[off + 1]) * scale).clamp(0.0, 255.0);
+            let r = (f32::from(still.pixels[off + 2]) * scale).clamp(0.0, 255.0);
+            ar += r;
+            ag += g;
+            ab += b;
+            asum += 1.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if (25.0..=235.0).contains(&luma) {
+                let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+                let weight = 0.2 + sat * sat * 4.0;
+                wr += r * weight;
+                wg += g * weight;
+                wb += b * weight;
+                wsum += weight;
+            }
+        }
+    }
+    let (rr, gg, bb) = if wsum > 0.05 {
+        (wr / wsum, wg / wsum, wb / wsum)
+    } else if asum > 0.0 {
+        (ar / asum, ag / asum, ab / asum)
+    } else {
+        return 0x7A8CFF;
+    };
+    let clamp_u8 = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+    (clamp_u8(rr) << 16) | (clamp_u8(gg) << 8) | clamp_u8(bb)
+}
+
 pub fn load_branding_png(bytes: &[u8]) -> Result<Still> {
     let stream =
         unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(|| Error::new("Brand stream"))?;
@@ -401,6 +515,16 @@ pub fn compose_output_poster(
     fit: &str,
     directory: Option<&Path>,
 ) -> Result<PathBuf> {
+    compose_output_poster_rotated(image, output, fit, 0, directory)
+}
+
+pub fn compose_output_poster_rotated(
+    image: &Path,
+    output: &OutputMapping,
+    fit: &str,
+    rotation: u16,
+    directory: Option<&Path>,
+) -> Result<PathBuf> {
     let width = output.bounds.right - output.bounds.left;
     let height = output.bounds.bottom - output.bounds.top;
     if width <= 0
@@ -409,9 +533,21 @@ pub fn compose_output_poster(
     {
         return Err(Error::new("beta poster pixel budget"));
     }
+    let norm_rot = match rotation % 360 {
+        90 | 180 | 270 => rotation % 360,
+        _ => 0,
+    };
     let facts: FileFacts = crate::fileio::file_facts(image).unwrap_or_default();
     let image_text = image.to_string_lossy().to_string();
-    let id = composed_poster_id(&image_text, facts.size, facts.modified, width, height, fit);
+    let id = composed_poster_id_rotated(
+        &image_text,
+        facts.size,
+        facts.modified,
+        width,
+        height,
+        fit,
+        norm_rot,
+    );
     if id.is_empty() {
         return Err(Error::new("poster composition identity"));
     }
@@ -427,7 +563,35 @@ pub fn compose_output_poster(
     }
     let factory = factory()?;
     let frame = decode_frame(&factory, image)?;
-    let (oriented, source_width, source_height) = orient_frame(&factory, &frame)?;
+    let (exif_oriented, exif_w, exif_h) = orient_frame(&factory, &frame)?;
+    let (oriented, source_width, source_height) = if norm_rot != 0 {
+        let transform = match norm_rot {
+            90 => WICBitmapTransformRotate90,
+            180 => WICBitmapTransformRotate180,
+            270 => WICBitmapTransformRotate270,
+            _ => WICBitmapTransformRotate0,
+        };
+        let rotator = hr(
+            unsafe { factory.CreateBitmapFlipRotator() },
+            "poster user rotator",
+        )?;
+        if unsafe { rotator.Initialize(&exif_oriented, transform) }.is_ok() {
+            let mut rw = 0u32;
+            let mut rh = 0u32;
+            if unsafe { rotator.GetSize(&mut rw, &mut rh) }.is_ok() && rw > 0 && rh > 0 {
+                let src: IWICBitmapSource = rotator.cast().map_err(|error| {
+                    Error::new(format!("rotator source HRESULT={}", error.code().0 as u32))
+                })?;
+                (src, rw, rh)
+            } else {
+                (exif_oriented, exif_w, exif_h)
+            }
+        } else {
+            (exif_oriented, exif_w, exif_h)
+        }
+    } else {
+        (exif_oriented, exif_w, exif_h)
+    };
     if source_width == 0 || source_height == 0 || source_width > 16384 || source_height > 16384 {
         return Err(Error::new("poster source dimensions"));
     }
@@ -1047,6 +1211,48 @@ pub fn decode_gif(path: &Path) -> Result<GifAnimation> {
     })
 }
 
+/// Samples a sparse 16×16 grid of the wallpaper poster via WIC (`< 2 ms`) and
+/// returns `(desaturated_tint_rgb, is_light)` so glass taskbars and Start Menu
+/// subtly "wear" the active wallpaper without harsh neon saturation.
+pub fn sample_wallpaper_ambient_tint(poster_path: &Path) -> Option<(u32, bool)> {
+    let still = read_still(poster_path, 64, 64).ok()?;
+    let w = still.width as usize;
+    let h = still.height as usize;
+    if w == 0 || h == 0 || still.pixels.len() < w * h * 4 {
+        return None;
+    }
+    let cols = 16usize.min(w);
+    let rows = 16usize.min(h);
+    let mut sum_r = 0f32;
+    let mut sum_g = 0f32;
+    let mut sum_b = 0f32;
+    let mut count = 0f32;
+    for ry in 0..rows {
+        let y = (ry * h + h / 2) / rows;
+        for rx in 0..cols {
+            let x = (rx * w + w / 2) / cols;
+            let off = (y * w + x) * 4;
+            sum_b += f32::from(still.pixels[off]);
+            sum_g += f32::from(still.pixels[off + 1]);
+            sum_r += f32::from(still.pixels[off + 2]);
+            count += 1.0;
+        }
+    }
+    if count <= 0.0 {
+        return None;
+    }
+    let avg_r = sum_r / count;
+    let avg_g = sum_g / count;
+    let avg_b = sum_b / count;
+    let luma = (0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b) / 255.0;
+    let is_light = luma > 0.62;
+    // Gently desaturate by 45% toward neutral luma for tasteful glass tinting.
+    let neutral = luma * 255.0;
+    let desat = |c: f32| (c * 0.55 + neutral * 0.45).round().clamp(0.0, 255.0) as u32;
+    let rgb = (desat(avg_r) << 16) | (desat(avg_g) << 8) | desat(avg_b);
+    Some((rgb, is_light))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,6 +1289,38 @@ mod tests {
         let m2 = std::fs::metadata(&p2).unwrap().modified().unwrap();
         assert_eq!(p1, p2);
         assert_eq!(m1, m2, "second call must hit cache instead of rewriting PNG");
+        // Verify ambient tint extraction detects bright vs dark tinted wallpapers.
+        let (rgb, is_light) = sample_wallpaper_ambient_tint(&src).unwrap();
+        assert!(is_light && (rgb & 0xFF) > 150);
+        let dark_src = dir.join("dark.png");
+        let mut dark_px = vec![0u8; 32 * 32 * 4];
+        for px in dark_px.chunks_exact_mut(4) {
+            px[0] = 120; // B
+            px[1] = 30;  // G
+            px[2] = 50;  // R
+            px[3] = 255;
+        }
+        save_png_from_bgra(&dark_px, 32, 32, &dark_src, 32, 32).unwrap();
+        let (drgb, dlight) = sample_wallpaper_ambient_tint(&dark_src).unwrap();
+        assert!(!dlight);
+        assert!((drgb & 0xFF) > ((drgb >> 16) & 0xFF));
+
+        // In-memory album art decode & dominant color extraction (vivid violet PNG).
+        let vivid_src = dir.join("vivid.png");
+        let mut vivid_px = vec![0u8; 32 * 32 * 4];
+        for px in vivid_px.chunks_exact_mut(4) {
+            px[0] = 230; // B
+            px[1] = 80;  // G
+            px[2] = 140; // R
+            px[3] = 255;
+        }
+        save_png_from_bgra(&vivid_px, 32, 32, &vivid_src, 32, 32).unwrap();
+        let raw_png = std::fs::read(&vivid_src).unwrap();
+        let still = read_still_from_bytes(&raw_png, 16, 16).unwrap();
+        assert_eq!((still.width, still.height), (16, 16));
+        let dom = extract_dominant_rgb(&still);
+        let (dr, dg, db) = ((dom >> 16) & 0xFF, (dom >> 8) & 0xFF, dom & 0xFF);
+        assert!(db > dr && dr > dg, "unexpected dominant RGB #{dom:06X}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

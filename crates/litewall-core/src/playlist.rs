@@ -2,6 +2,14 @@ use crate::json::Json;
 use crate::{Error, Result};
 use std::collections::BTreeSet;
 
+pub const PLAYLIST_ROTATION_MODES: &[(&str, &str)] = &[
+    ("manual", "Manual"),
+    ("interval", "Timed"),
+    ("startup", "On Startup"),
+    ("logon", "On Logon"),
+    ("both", "Startup + Timed"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Playlist {
     pub id: String,
@@ -10,6 +18,29 @@ pub struct Playlist {
     pub seconds: u32,
     pub shuffle: bool,
     pub looped: bool,
+    pub rotation_mode: String,
+}
+
+impl Playlist {
+    pub fn effective_rotation_mode(&self) -> &str {
+        match self.rotation_mode.as_str() {
+            "manual" | "interval" | "startup" | "logon" | "both" => self.rotation_mode.as_str(),
+            _ if self.seconds > 0 => "interval",
+            _ => "manual",
+        }
+    }
+
+    pub fn should_auto_rotate_interval(&self) -> bool {
+        self.seconds > 0 && matches!(self.effective_rotation_mode(), "interval" | "both")
+    }
+
+    pub fn should_rotate_on_startup(&self) -> bool {
+        matches!(self.effective_rotation_mode(), "startup" | "both")
+    }
+
+    pub fn should_rotate_on_logon(&self) -> bool {
+        self.effective_rotation_mode() == "logon"
+    }
 }
 
 fn string(value: &Json, key: &str) -> Result<String> {
@@ -47,6 +78,9 @@ impl Playlist {
             .set("seconds", f64::from(self.seconds))
             .set("shuffle", self.shuffle)
             .set("loop", self.looped);
+        if !self.rotation_mode.is_empty() {
+            value.set("rotation_mode", self.effective_rotation_mode());
+        }
         value
     }
 
@@ -98,6 +132,17 @@ impl Playlist {
         }
         playlist.shuffle = boolean(value, "shuffle", false)?;
         playlist.looped = boolean(value, "loop", true)?;
+        if let Some(mode) = value.get("rotation_mode").and_then(Json::as_str) {
+            let low = mode.trim().to_ascii_lowercase();
+            playlist.rotation_mode = if matches!(
+                low.as_str(),
+                "manual" | "interval" | "startup" | "logon" | "both"
+            ) {
+                low
+            } else {
+                String::new()
+            };
+        }
         Ok(playlist)
     }
 }

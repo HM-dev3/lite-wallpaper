@@ -183,8 +183,7 @@ pub fn compute_adaptive_profile(
             HardwareTier::Legacy => [20, 15, 12, 12][lvl as usize],
         },
     };
-    let allow_crossfade =
-        mode != AdaptiveMode::Eco && tier != HardwareTier::Legacy && lvl == 0 && !conserving;
+    let allow_crossfade = tier != HardwareTier::Legacy && lvl < 3;
     let partial_occlusion_pct = if mode == AdaptiveMode::Quality
         || (mode == AdaptiveMode::Auto && tier == HardwareTier::Modern && lvl == 0 && !conserving)
     {

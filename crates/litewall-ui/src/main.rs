@@ -7,6 +7,7 @@ mod layout;
 mod library;
 mod media_jobs;
 mod render;
+mod snow;
 mod social_links;
 
 use litewall_core::{Error, Result};
@@ -100,7 +101,7 @@ fn run_media_command(args: &[String]) -> Option<Result<i32>> {
     None
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args_os()
         .map(|value| value.to_string_lossy().to_string())
         .collect();
@@ -109,20 +110,20 @@ fn main() {
         Some("--optimize" | "--analyze" | "--preview")
     );
     if let Some(result) = run_media_command(&args) {
-        match result {
-            Ok(code) => std::process::exit(code),
-            Err(_) => std::process::exit(2),
-        }
+        return match result {
+            Ok(code) => std::process::ExitCode::from(code as u8),
+            Err(_) => std::process::ExitCode::from(2),
+        };
     }
     if media_command {
         eprintln!("Lite Wallpaper: invalid offline media command arguments");
-        std::process::exit(2);
+        return std::process::ExitCode::from(2);
     }
     match app::run(&args) {
-        Ok(code) => std::process::exit(code),
+        Ok(code) => std::process::ExitCode::from(code as u8),
         Err(error) => {
             eprintln!("Lite Wallpaper: {error}");
-            std::process::exit(2);
+            std::process::ExitCode::from(2)
         }
     }
 }

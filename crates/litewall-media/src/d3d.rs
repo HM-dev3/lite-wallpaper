@@ -257,6 +257,8 @@ impl Drop for StreamInputGuard {
 
 pub struct AdapterDomain {
     pub identity: ResourceIdentity,
+    pub adapter_luid: u64,
+    pub shared_gpu: Option<Arc<litewall_win::gpu_shared::SharedD3dDevice>>,
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub video_device: Option<ID3D11VideoDevice>,
@@ -624,32 +626,27 @@ impl AdapterDomain {
             "resource notifications",
         )?)
         .ok_or_else(|| Error::new("resource notifications"))?;
-        let adapter_base: windows::Win32::Graphics::Dxgi::IDXGIAdapter =
-            adapter.cast().map_err(|error| {
-                Error::new(format!(
-                    "adapter identity HRESULT={}",
-                    error.code().0 as u32
-                ))
-            })?;
         let mut is_warp = false;
-        let (device, context, feature_level) = create_d3d_device_for_adapter(
-            &adapter_base,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        )
-        .or_else(|_| {
-            create_d3d_device_for_adapter(&adapter_base, D3D11_CREATE_DEVICE_BGRA_SUPPORT)
-        })
-        .or_else(|_| {
-            let warp = create_warp_d3d_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
-            is_warp = true;
-            Ok::<_, windows::core::Error>(warp)
-        })
-        .map_err(|error| {
-            Error::new(format!(
-                "D3D11 video device HRESULT={}",
-                error.code().0 as u32
-            ))
-        })?;
+        let (shared_gpu, device, context, feature_level) =
+            match litewall_win::gpu_shared::acquire_for_adapter(&adapter) {
+                Ok(shared) => {
+                    let dev = shared.device.clone();
+                    let ctx = shared.context.clone();
+                    let fl = shared.feature_level;
+                    (Some(shared), dev, ctx, fl)
+                }
+                Err(_) => {
+                    let (dev, ctx, fl) = create_warp_d3d_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+                        .map_err(|error| {
+                            Error::new(format!(
+                                "D3D11 video device HRESULT={}",
+                                error.code().0 as u32
+                            ))
+                        })?;
+                    is_warp = true;
+                    (None, dev, ctx, fl)
+                }
+            };
         let (adapter, budget_adapter) = if is_warp {
             let warp_adapter = device
                 .cast::<IDXGIDevice>()
@@ -730,6 +727,8 @@ impl AdapterDomain {
         let hardware_tier = classify_hardware(&hardware_facts);
         let domain = Self {
             identity,
+            adapter_luid,
+            shared_gpu,
             device,
             context,
             video_device,
@@ -760,13 +759,25 @@ impl AdapterDomain {
         Ok(domain)
     }
 
+    pub fn lock_context(&self) -> Option<litewall_win::gpu_shared::D3dContextGuard<'_>> {
+        self.shared_gpu.as_ref().map(|g| g.lock_context())
+    }
+
     pub fn trim(&self) {
-        unsafe {
-            self.context.ClearState();
-            self.context.Flush();
-        }
-        if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
-            unsafe { dxgi.Trim() };
+        if self.shared_gpu.is_some() {
+            let _guard = self.lock_context();
+            unsafe {
+                self.context.Flush();
+            }
+            litewall_win::gpu_shared::trim_device_only(&self.device);
+        } else {
+            unsafe {
+                self.context.ClearState();
+                self.context.Flush();
+            }
+            if let Ok(dxgi) = self.device.cast::<IDXGIDevice3>() {
+                unsafe { dxgi.Trim() };
+            }
         }
     }
 
@@ -774,6 +785,7 @@ impl AdapterDomain {
         let Some(query) = query else {
             return Ok(true);
         };
+        let _guard = self.lock_context();
         let mut finished = BOOL(0);
         hr(
             unsafe {
@@ -877,11 +889,22 @@ impl Drop for AdapterDomain {
                 }
             }
         }
-        unsafe {
-            self.context.ClearState();
-            self.context.Flush();
+        if unsafe { self.device.GetDeviceRemovedReason().is_err() } {
+            litewall_win::gpu_shared::invalidate(self.adapter_luid);
         }
-        self.trim();
+        if self.shared_gpu.is_some() {
+            let _guard = self.lock_context();
+            unsafe {
+                self.context.Flush();
+            }
+            litewall_win::gpu_shared::trim_device_only(&self.device);
+        } else {
+            unsafe {
+                self.context.ClearState();
+                self.context.Flush();
+            }
+            self.trim();
+        }
     }
 }
 
@@ -1595,6 +1618,7 @@ pub struct VideoPresenter {
     render_scale_pct: u32,
     max_swap_size: (u32, u32),
     pub fit: String,
+    pub user_rotation: u16,
     pub span_crop: Option<RECT>,
     pub last_format: VideoFormat,
     pub last_visual: VisualSettings,
@@ -1677,6 +1701,7 @@ impl VideoPresenter {
             render_scale_pct: 100,
             max_swap_size: (0, 0),
             fit: "fill".into(),
+            user_rotation: 0,
             span_crop: None,
             last_format: VideoFormat::default(),
             last_visual: VisualSettings::default(),
@@ -1766,8 +1791,11 @@ impl VideoPresenter {
                     "transition snapshot BGRA",
                 )?;
                 let tex = tex.ok_or_else(|| Error::new("transition snapshot BGRA"))?;
-                unsafe {
-                    self.domain.context.CopyResource(&tex, &backbuffer);
+                {
+                    let _gpu_lock = self.domain.lock_context();
+                    unsafe {
+                        self.domain.context.CopyResource(&tex, &backbuffer);
+                    }
                 }
                 let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1833,17 +1861,20 @@ impl VideoPresenter {
                     self.nv12_srv_size = (self.swap_width, self.swap_height);
                 }
                 let src_nv12 = self.nv12_srv_tex.as_ref().unwrap();
-                unsafe {
-                    self.domain.context.CopySubresourceRegion(
-                        src_nv12,
-                        0,
-                        0,
-                        0,
-                        0,
-                        &backbuffer,
-                        0,
-                        None,
-                    );
+                {
+                    let _gpu_lock = self.domain.lock_context();
+                    unsafe {
+                        self.domain.context.CopySubresourceRegion(
+                            src_nv12,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &backbuffer,
+                            0,
+                            None,
+                        );
+                    }
                 }
                 let (srv_y, srv_uv) = self.nv12_srv_pair.clone().unwrap();
                 let snap_w = self.swap_width.min(self.width.max(2));
@@ -1928,35 +1959,44 @@ impl VideoPresenter {
                 }];
                 let stride = std::mem::size_of::<QuadVertex>() as u32;
                 let offset = 0u32;
-                unsafe {
-                    ctx.UpdateSubresource(
-                        &shader.cb,
-                        0,
-                        None,
-                        (&params as *const ShaderParams).cast(),
-                        0,
-                        0,
-                    );
-                    ctx.OMSetRenderTargets(Some(&[Some(snap_rtv)]), None);
-                    ctx.RSSetViewports(Some(&vp));
-                    ctx.RSSetState(&shader.rasterizer);
-                    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    ctx.IASetInputLayout(&shader.layout);
-                    ctx.IASetVertexBuffers(
-                        0,
-                        1,
-                        Some(&Some(shader.vb.clone())),
-                        Some(&stride),
-                        Some(&offset),
-                    );
-                    ctx.VSSetShader(&shader.vs, None);
-                    ctx.PSSetShader(&ps, None);
-                    ctx.PSSetConstantBuffers(0, Some(&[Some(shader.cb.clone())]));
-                    ctx.PSSetSamplers(0, Some(&[Some(shader.sampler.clone())]));
-                    ctx.PSSetShaderResources(0, Some(&[Some(srv_y), Some(srv_uv), None]));
-                    ctx.Draw(3, 0);
-                    ctx.PSSetShaderResources(0, Some(&[None, None, None]));
-                    ctx.OMSetRenderTargets(None, None);
+                {
+                    let _gpu_lock = self.domain.lock_context();
+                    unsafe {
+                        ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+                        ctx.OMSetDepthStencilState(None, 0);
+                        ctx.GSSetShader(None, None);
+                        ctx.HSSetShader(None, None);
+                        ctx.DSSetShader(None, None);
+                        ctx.RSSetScissorRects(None);
+                        ctx.UpdateSubresource(
+                            &shader.cb,
+                            0,
+                            None,
+                            (&params as *const ShaderParams).cast(),
+                            0,
+                            0,
+                        );
+                        ctx.OMSetRenderTargets(Some(&[Some(snap_rtv)]), None);
+                        ctx.RSSetViewports(Some(&vp));
+                        ctx.RSSetState(&shader.rasterizer);
+                        ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        ctx.IASetInputLayout(&shader.layout);
+                        ctx.IASetVertexBuffers(
+                            0,
+                            1,
+                            Some(&Some(shader.vb.clone())),
+                            Some(&stride),
+                            Some(&offset),
+                        );
+                        ctx.VSSetShader(&shader.vs, None);
+                        ctx.PSSetShader(&ps, None);
+                        ctx.PSSetConstantBuffers(0, Some(&[Some(shader.cb.clone())]));
+                        ctx.PSSetSamplers(0, Some(&[Some(shader.sampler.clone())]));
+                        ctx.PSSetShaderResources(0, Some(&[Some(srv_y), Some(srv_uv), None]));
+                        ctx.Draw(3, 0);
+                        ctx.PSSetShaderResources(0, Some(&[None, None, None]));
+                        ctx.OMSetRenderTargets(None, None);
+                    }
                 }
                 let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1998,6 +2038,85 @@ impl VideoPresenter {
         }
     }
 
+    pub fn seed_transition_snapshot_from_bgra(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        duration_ms: u32,
+    ) -> bool {
+        self.clear_transition_state();
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if duration_ms == 0 || width == 0 || height == 0 || bgra.len() < expected {
+            return false;
+        }
+        let duration_ms = duration_ms.min(litewall_core::settings::MAX_TRANSITION_MS);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr().cast(),
+            SysMemPitch: width.saturating_mul(4),
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        if unsafe {
+            self.domain
+                .device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let Some(tex) = tex else {
+            return false;
+        };
+        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let mut srv = None;
+        if unsafe {
+            self.domain
+                .device
+                .CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let Some(srv) = srv else {
+            return false;
+        };
+        self.transition_prev_tex = Some(tex);
+        self.transition_prev_srv = Some(srv);
+        self.transition_start_ticks = None;
+        self.transition_duration_ticks = i64::from(duration_ms) * 10_000;
+        self.transition_alpha = 0.0;
+        true
+    }
+
     pub fn advance_transition(&mut self, now_ticks: i64) -> (f32, bool) {
         if !self.transition_active() {
             return (1.0, true);
@@ -2025,6 +2144,10 @@ impl VideoPresenter {
         false
     }
 
+    pub fn effective_rotation(&self, format: &VideoFormat) -> u32 {
+        (format.rotation + u32::from(self.user_rotation)) % 360
+    }
+
     fn vp_can_handle(&self, format: &VideoFormat) -> bool {
         if format.is_bgra
             || self.domain.video_device.is_none()
@@ -2032,7 +2155,7 @@ impl VideoPresenter {
         {
             return false;
         }
-        if format.rotation != 0 && !self.domain.vp_rotation_supported {
+        if self.effective_rotation(format) != 0 && !self.domain.vp_rotation_supported {
             return false;
         }
         let needed_mask = self.compute_active_mask(&self.last_visual);
@@ -2048,7 +2171,7 @@ impl VideoPresenter {
         }
         let can_dcomp = !format.is_bgra
             && !format.is_sw_nv12
-            && format.rotation == 0
+            && self.effective_rotation(format) == 0
             && self.last_visual.neutral()
             && (self.fit == "fill" || self.fit == "stretch")
             && self.domain.supports_dcomp_nv12;
@@ -2080,7 +2203,7 @@ impl VideoPresenter {
                 self.width,
                 self.height,
                 &self.fit,
-                self.last_format.rotation,
+                self.effective_rotation(&self.last_format),
                 false,
                 self.render_scale_pct,
                 self.max_swap_size.0,
@@ -2143,9 +2266,16 @@ impl VideoPresenter {
         self.swap = None;
         self.swap_width = 0;
         self.swap_height = 0;
-        unsafe {
-            self.domain.context.ClearState();
-            self.domain.context.Flush();
+        if self.domain.shared_gpu.is_some() {
+            let _gpu_lock = self.domain.lock_context();
+            unsafe {
+                self.domain.context.Flush();
+            }
+        } else {
+            unsafe {
+                self.domain.context.ClearState();
+                self.domain.context.Flush();
+            }
         }
     }
 
@@ -2187,9 +2317,16 @@ impl VideoPresenter {
             self.capacity = cap;
         } else {
             self.clear_backend_views();
-            unsafe {
-                self.domain.context.ClearState();
-                self.domain.context.Flush();
+            if self.domain.shared_gpu.is_some() {
+                let _gpu_lock = self.domain.lock_context();
+                unsafe {
+                    self.domain.context.Flush();
+                }
+            } else {
+                unsafe {
+                    self.domain.context.ClearState();
+                    self.domain.context.Flush();
+                }
             }
             if self.swap_width != target_w || self.swap_height != target_h {
                 let swap = self
@@ -2287,7 +2424,7 @@ impl VideoPresenter {
             self.width,
             self.height,
             &self.fit,
-            format.rotation,
+            self.effective_rotation(format),
             false,
             self.render_scale_pct,
             self.max_swap_size.0,
@@ -2338,7 +2475,7 @@ impl VideoPresenter {
             self.width,
             self.height,
             &self.fit,
-            format.rotation,
+            self.effective_rotation(format),
             false,
             self.render_scale_pct,
             self.max_swap_size.0,
@@ -2456,6 +2593,27 @@ impl VideoPresenter {
         self.reconfigure_backend()
     }
 
+    /// Updates visual/rotation/scale settings atomically before a single `prepare()` call
+    /// so intermediate `reconfigure_backend()` calls never clobber an active transition snapshot.
+    pub fn prepare_for_swap(
+        &mut self,
+        format: &VideoFormat,
+        fit: &str,
+        visual: &VisualSettings,
+        rotation: u16,
+        render_scale_pct: u32,
+        max_swap_size: (u32, u32),
+    ) -> Result<()> {
+        self.last_visual = *visual;
+        self.user_rotation = match rotation % 360 {
+            90 | 180 | 270 => rotation % 360,
+            _ => 0,
+        };
+        self.render_scale_pct = render_scale_pct.clamp(50, 100);
+        self.max_swap_size = max_swap_size;
+        self.prepare(format, fit)
+    }
+
     fn reconfigure_backend(&mut self) -> Result<()> {
         let format = self.last_format.clone();
         let wanted = self.desired_backend(&format);
@@ -2498,6 +2656,18 @@ impl VideoPresenter {
         self.refresh_geometry();
     }
 
+    pub fn set_user_rotation(&mut self, rotation: u16) {
+        let norm = match rotation % 360 {
+            90 | 180 | 270 => rotation % 360,
+            _ => 0,
+        };
+        if self.user_rotation == norm {
+            return;
+        }
+        self.user_rotation = norm;
+        self.refresh_geometry();
+    }
+
     pub fn set_span_crop(&mut self, crop: Option<RECT>) {
         if self.span_crop == crop {
             return;
@@ -2521,7 +2691,7 @@ impl VideoPresenter {
                     self.width,
                     self.height,
                     &self.fit,
-                    format.rotation,
+                    self.effective_rotation(&format),
                     false,
                     self.render_scale_pct,
                     self.max_swap_size.0,
@@ -2540,7 +2710,7 @@ impl VideoPresenter {
                     self.width,
                     self.height,
                     &self.fit,
-                    format.rotation,
+                    self.effective_rotation(&format),
                     false,
                     self.render_scale_pct,
                     self.max_swap_size.0,
@@ -2595,7 +2765,7 @@ impl VideoPresenter {
             bottom: out_h as i32,
         };
         let effective_rot = if self.rotation_supported {
-            self.last_format.rotation
+            self.effective_rotation(&self.last_format)
         } else {
             0
         };
@@ -2828,6 +2998,7 @@ impl VideoPresenter {
         };
         if self.staging_dynamic {
             if rows > 0 {
+                let _gpu_lock = self.domain.lock_context();
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 hr(
                     unsafe {
@@ -2858,6 +3029,7 @@ impl VideoPresenter {
             }
             return Ok(());
         }
+        let _gpu_lock = self.domain.lock_context();
         if bgra.len() >= full_bytes {
             unsafe {
                 self.domain.context.UpdateSubresource(
@@ -2965,6 +3137,7 @@ impl VideoPresenter {
             self.sw_nv12_size = (even_w, even_h);
         }
 
+        let _gpu_lock = self.domain.lock_context();
         let copy_plane = |tex: &ID3D11Texture2D, src_base: usize, rows: usize| -> Result<()> {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             hr(
@@ -3032,7 +3205,7 @@ impl VideoPresenter {
                 bottom: self.last_format.height.max(1) as i32,
             };
         }
-        let rot = self.last_format.rotation;
+        let rot = self.effective_rotation(&self.last_format);
         let (src, dst) = compute_fit_rects(
             base,
             self.span_crop,
@@ -3109,6 +3282,7 @@ impl VideoPresenter {
             .as_mut()
             .ok_or_else(|| Error::new("shader pipeline missing"))?;
         let ctx = &self.domain.context;
+        let _gpu_lock = self.domain.lock_context();
         if shader.last_params.as_ref() != Some(&params) {
             unsafe {
                 ctx.UpdateSubresource(&shader.cb, 0, None, (&params as *const ShaderParams).cast(), 0, 0);
@@ -3137,6 +3311,13 @@ impl VideoPresenter {
         let offset = 0u32;
         let bind_srvs = [Some(srv0.clone()), srv1.cloned(), prev_srv];
         unsafe {
+            // Reset pipeline state that Direct2D may alter when sharing this immediate context.
+            ctx.OMSetBlendState(None, None, 0xFFFF_FFFF);
+            ctx.OMSetDepthStencilState(None, 0);
+            ctx.GSSetShader(None, None);
+            ctx.HSSetShader(None, None);
+            ctx.DSSetShader(None, None);
+            ctx.RSSetScissorRects(None);
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
             ctx.RSSetViewports(Some(&vp));
             ctx.RSSetState(&shader.rasterizer);
@@ -3273,6 +3454,7 @@ impl VideoPresenter {
             .video_context
             .as_ref()
             .ok_or_else(|| Error::new("video context unavailable"))?;
+        let _gpu_lock = self.domain.lock_context();
         hr(
             unsafe {
                 video_context.VideoProcessorBlt(processor, output_view, frame, &guard.stream)
@@ -3406,10 +3588,13 @@ impl VideoPresenter {
                 self.nv12_srv_size = (desc.Width, desc.Height);
             }
             let dst = self.nv12_srv_tex.as_ref().unwrap();
-            unsafe {
-                self.domain
-                    .context
-                    .CopySubresourceRegion(dst, 0, 0, 0, 0, texture, slice, None);
+            {
+                let _gpu_lock = self.domain.lock_context();
+                unsafe {
+                    self.domain
+                        .context
+                        .CopySubresourceRegion(dst, 0, 0, 0, 0, texture, slice, None);
+                }
             }
             self.nv12_srv_pair.clone().unwrap()
         };
@@ -3645,6 +3830,7 @@ impl VideoPresenter {
                 self.swap_height,
             )
             .ok_or_else(|| Error::new("NV12 dcomp crop bounds"))?;
+            let _gpu_lock = self.domain.lock_context();
             unsafe {
                 self.domain.context.CopySubresourceRegion(
                     backbuffer,

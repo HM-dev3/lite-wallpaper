@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.0.0" date="2026-12-26">
+      <description>
+        <p>Major 4.0.0 release introducing Dynamic Island and Top Control Bar, 54 native desktop widgets with wallpaper-linked presets (#24), 8 animated cursor packs, Lock Screen sync and Live Standby, Web and YouTube wallpapers via dynamic Edge WebView2, up to 85% lower hibernated RAM, playlist rotation modes (#25), and fixes for #32, #34, #35, and #37.</p>
+      </description>
+    </release>
     <release version="3.0.4" date="2026-12-25">
       <description>
         <p>Bug-fix release adding GPU driver crash guard with Safe GPU Mode (#31), fixing the Windows 11 taskbar white rectangle (#20), fixing Start Menu shrinking after closing Phone Link (#28), hardening update links and seamless in-place upgrades (#27), including #21 and #25 fixes, improving hybrid-GPU monitor reconnection, and adding a creator YouTube welcome screen after install/update.</p>

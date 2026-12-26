@@ -157,6 +157,7 @@ impl CoverageClassifier {
             || eq_ascii("Shell_TrayWnd")
             || eq_ascii("Shell_SecondaryTrayWnd")
             || eq_ascii("tooltips_class32")
+            || eq_ascii("LiteWallpaperControl")
             || eq_ascii("#32768");
         (is_shell, false)
     }

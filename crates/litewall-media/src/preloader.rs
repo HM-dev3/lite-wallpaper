@@ -1,6 +1,6 @@
 //! Bounded low-priority background preloader for upcoming/previous wallpapers.
-//! Keeps cached assets strictly under a 32 MB RAM ceiling and clears on pause,
-//! resource pressure, battery conservation, or hibernation.
+//! Prefers Windows OS file-cache prewarming (0 process RAM) and caps decoded RAM
+//! strictly at 8 MB, exiting the idle worker thread when no work remains.
 
 use litewall_win::fileio;
 use std::collections::HashMap;
@@ -10,14 +10,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 
 pub const MAX_PRELOAD_ITEMS: usize = 2;
-pub const MAX_PRELOAD_RAM_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PRELOAD_RAM_BYTES: usize = 8 * 1024 * 1024;
 const VIDEO_PREWARM_HEAD_BYTES: usize = 4 * 1024 * 1024;
 const VIDEO_PREWARM_TAIL_BYTES: usize = 512 * 1024;
+const FILE_PREWARM_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PRELOAD_IDLE_EXIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub enum PreloadedAsset {
@@ -33,6 +36,7 @@ pub enum PreloadedAsset {
         height: u32,
     },
     VideoWarmed,
+    FileWarmed,
 }
 
 #[derive(Clone)]
@@ -54,6 +58,7 @@ struct PreloaderShared {
     queue: Mutex<WorkerQueue>,
     wake: Condvar,
     generation: AtomicU64,
+    worker_alive: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -76,6 +81,7 @@ impl WallpaperPreloader {
                 queue: Mutex::new(WorkerQueue::default()),
                 wake: Condvar::new(),
                 generation: AtomicU64::new(0),
+                worker_alive: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
             }),
             worker: None,
@@ -83,14 +89,22 @@ impl WallpaperPreloader {
     }
 
     fn ensure_worker(&mut self) {
-        if self.worker.is_some() {
+        if self.worker.is_some() && self.shared.worker_alive.load(Ordering::Acquire) {
             return;
         }
+        if let Some(prev) = self.worker.take() {
+            let _ = prev.join();
+        }
+        self.shared.worker_alive.store(true, Ordering::Release);
         let shared = self.shared.clone();
-        self.worker = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("litewall-preload".into())
             .spawn(move || preloader_worker(shared))
             .ok();
+        if spawned.is_none() {
+            self.shared.worker_alive.store(false, Ordering::Release);
+        }
+        self.worker = spawned;
     }
 
     pub fn request(&mut self, targets: Vec<(String, String)>) {
@@ -188,15 +202,39 @@ fn preloader_worker(shared: Arc<PreloaderShared>) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
+    let mut idle_since: Option<Instant> = None;
     loop {
         let (targets, gen) = {
             let mut queue = shared.queue.lock().unwrap();
             while !queue.pending && !shared.stop.load(Ordering::Acquire) {
-                queue = shared.wake.wait(queue).unwrap();
+                let cache_empty = shared.cache.lock().unwrap().is_empty();
+                if cache_empty {
+                    let started = *idle_since.get_or_insert_with(Instant::now);
+                    let rem = PRELOAD_IDLE_EXIT.saturating_sub(started.elapsed());
+                    if rem.is_zero() {
+                        shared.worker_alive.store(false, Ordering::Release);
+                        return;
+                    }
+                    let (guard, timed_out) = shared.wake.wait_timeout(queue, rem).unwrap();
+                    queue = guard;
+                    if !queue.pending
+                        && !shared.stop.load(Ordering::Acquire)
+                        && timed_out.timed_out()
+                        && shared.cache.lock().unwrap().is_empty()
+                    {
+                        shared.worker_alive.store(false, Ordering::Release);
+                        return;
+                    }
+                } else {
+                    idle_since = None;
+                    queue = shared.wake.wait(queue).unwrap();
+                }
             }
             if shared.stop.load(Ordering::Acquire) {
+                shared.worker_alive.store(false, Ordering::Release);
                 return;
             }
+            idle_since = None;
             queue.pending = false;
             (queue.targets.clone(), shared.generation.load(Ordering::Acquire))
         };
@@ -278,10 +316,10 @@ fn preloader_worker(shared: Arc<PreloaderShared>) {
 }
 
 fn preload_image(path: &Path, remaining_budget: usize) -> Option<(PreloadedAsset, usize)> {
-    let still = litewall_win::imaging::read_still(path, 7680, 4320).ok()?;
+    let still = litewall_win::imaging::read_still(path, 3840, 2160).ok()?;
     let ram_bytes = still.pixels.len();
     if ram_bytes > remaining_budget {
-        return None;
+        return warm_file_os_cache(path);
     }
     Some((
         PreloadedAsset::Image {
@@ -294,10 +332,16 @@ fn preload_image(path: &Path, remaining_budget: usize) -> Option<(PreloadedAsset
 }
 
 fn preload_gif(path: &Path, remaining_budget: usize) -> Option<(PreloadedAsset, usize)> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        // Avoid decoding oversized GIFs into RAM only to discard them.
+        if meta.len() > 2 * 1024 * 1024 || remaining_budget < 2 * 1024 * 1024 {
+            return warm_file_os_cache(path);
+        }
+    }
     let anim = litewall_win::imaging::decode_gif(path).ok()?;
     let ram_bytes: usize = anim.frames.iter().map(|f| f.pixels.len()).sum();
     if ram_bytes > remaining_budget {
-        return None;
+        return warm_file_os_cache(path);
     }
     let delays_100ns = anim
         .frames
@@ -314,6 +358,22 @@ fn preload_gif(path: &Path, remaining_budget: usize) -> Option<(PreloadedAsset, 
         },
         ram_bytes,
     ))
+}
+
+fn warm_file_os_cache(path: &Path) -> Option<(PreloadedAsset, usize)> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut left = len.min(FILE_PREWARM_MAX_BYTES);
+    while left > 0 {
+        let want = left.min(buf.len());
+        let read = file.read(&mut buf[..want]).ok()?;
+        if read == 0 {
+            break;
+        }
+        left = left.saturating_sub(read);
+    }
+    Some((PreloadedAsset::FileWarmed, 0))
 }
 
 fn preload_video(path: &Path) -> Option<(PreloadedAsset, usize)> {
@@ -414,6 +474,25 @@ mod tests {
         assert!(preloader.take(&v1.to_string_lossy()).is_none());
 
         drop(preloader);
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn preloader_caps_ram_at_8mb_and_warms_oversized_assets_in_os_cache() {
+        assert_eq!(MAX_PRELOAD_RAM_BYTES, 8 * 1024 * 1024);
+        let temp = std::env::temp_dir().join(format!(
+            "litewall_preload_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let big_gif = temp.join("huge.gif");
+        std::fs::write(&big_gif, vec![0u8; 3 * 1024 * 1024]).unwrap();
+
+        let (asset, ram_bytes) = preload_gif(&big_gif, MAX_PRELOAD_RAM_BYTES).expect("warm fallback");
+        assert!(matches!(asset, PreloadedAsset::FileWarmed));
+        assert_eq!(ram_bytes, 0);
+
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

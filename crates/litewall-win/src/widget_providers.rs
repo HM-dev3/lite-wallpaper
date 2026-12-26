@@ -29,20 +29,23 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::{GUID, PCSTR, PCWSTR};
+use windows::core::{implement, GUID, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetDC, MonitorFromPoint, ReleaseDC, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC,
     HMONITOR, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
+};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -67,14 +70,16 @@ use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformation, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
+    GetLogicalProcessorInformation, GetSystemInfo, GetSystemTimeAsFileTime, GetTickCount64,
+    GlobalMemoryStatusEx,
     RelationProcessorCore, MEMORYSTATUSEX, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SNAPSHOT,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    VK_SNAPSHOT,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -747,27 +752,43 @@ pub struct AudioState {
     pub desktop_icons_visible: bool,
 }
 
-fn default_endpoint_volume(flow: windows::Win32::Media::Audio::EDataFlow) -> Option<(IAudioEndpointVolume, String)> {
+fn default_endpoint_volume(flow: windows::Win32::Media::Audio::EDataFlow, read_name: bool) -> Option<(IAudioEndpointVolume, String)> {
     let enum_obj: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
     let device = unsafe { enum_obj.GetDefaultAudioEndpoint(flow, eConsole) }.ok()?;
     let mut friendly = String::new();
-    if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-        let store: IPropertyStore = store;
-        if let Ok(mut prop) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) } {
-            unsafe {
-                let inner = &prop.Anonymous.Anonymous;
-                if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
-                    if let Ok(s) = inner.Anonymous.pwszVal.to_string() {
-                        friendly = s;
+    if read_name {
+        if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
+            let store: IPropertyStore = store;
+            if let Ok(mut prop) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) } {
+                unsafe {
+                    let inner = &prop.Anonymous.Anonymous;
+                    if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                        if let Ok(s) = inner.Anonymous.pwszVal.to_string() {
+                            friendly = s;
+                        }
                     }
+                    let _ = PropVariantClear(&mut prop);
                 }
-                let _ = PropVariantClear(&mut prop);
             }
         }
     }
     let vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
     Some((vol, friendly))
+}
+
+pub fn read_master_volume_only() -> (u8, bool) {
+    let mut pct = 50u8;
+    let mut muted = false;
+    if let Some((vol, _)) = default_endpoint_volume(eRender, false) {
+        if let Ok(scalar) = unsafe { vol.GetMasterVolumeLevelScalar() } {
+            pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
+        }
+        if let Ok(m) = unsafe { vol.GetMute() } {
+            muted = m.as_bool();
+        }
+    }
+    (pct, muted)
 }
 
 pub fn read_audio_and_quick_state(brightness_tracker: &BrightnessController) -> AudioState {
@@ -779,7 +800,7 @@ pub fn read_audio_and_quick_state(brightness_tracker: &BrightnessController) -> 
         brightness_pct: brightness_tracker.current_pct(),
         desktop_icons_visible: are_desktop_icons_visible(),
     };
-    if let Some((vol, name)) = default_endpoint_volume(eRender) {
+    if let Some((vol, name)) = default_endpoint_volume(eRender, true) {
         if let Ok(scalar) = unsafe { vol.GetMasterVolumeLevelScalar() } {
             out.volume_pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
         }
@@ -790,7 +811,7 @@ pub fn read_audio_and_quick_state(brightness_tracker: &BrightnessController) -> 
             out.output_name = compact_audio_name(&name);
         }
     }
-    if let Some((mic, _)) = default_endpoint_volume(eCapture) {
+    if let Some((mic, _)) = default_endpoint_volume(eCapture, false) {
         if let Ok(m) = unsafe { mic.GetMute() } {
             out.mic_muted = m.as_bool();
         }
@@ -808,7 +829,7 @@ fn compact_audio_name(raw: &str) -> String {
 }
 
 pub fn set_master_volume_pct(pct: u8) -> bool {
-    if let Some((vol, _)) = default_endpoint_volume(eRender) {
+    if let Some((vol, _)) = default_endpoint_volume(eRender, false) {
         let level = f32::from(pct.min(100)) / 100.0;
         if unsafe { vol.SetMasterVolumeLevelScalar(level, std::ptr::null()) }.is_ok() {
             if pct > 0 {
@@ -821,7 +842,7 @@ pub fn set_master_volume_pct(pct: u8) -> bool {
 }
 
 pub fn toggle_master_mute() -> Option<bool> {
-    let (vol, _) = default_endpoint_volume(eRender)?;
+    let (vol, _) = default_endpoint_volume(eRender, false)?;
     let cur = unsafe { vol.GetMute() }.ok()?.as_bool();
     let next = !cur;
     unsafe { vol.SetMute(next, std::ptr::null()) }.ok()?;
@@ -829,7 +850,7 @@ pub fn toggle_master_mute() -> Option<bool> {
 }
 
 pub fn toggle_mic_mute() -> Option<bool> {
-    let (mic, _) = default_endpoint_volume(eCapture)?;
+    let (mic, _) = default_endpoint_volume(eCapture, false)?;
     let cur = unsafe { mic.GetMute() }.ok()?.as_bool();
     let next = !cur;
     unsafe { mic.SetMute(next, std::ptr::null()) }.ok()?;
@@ -922,12 +943,22 @@ pub fn trigger_sleep_display() {
 }
 
 pub fn send_vk_tap(vk: VIRTUAL_KEY) {
+    let ext = matches!(
+        vk,
+        VK_MEDIA_NEXT_TRACK | VK_MEDIA_PREV_TRACK | VK_MEDIA_PLAY_PAUSE
+    );
+    let base_flags = if ext {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        Default::default()
+    };
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
+                    dwFlags: base_flags,
                     ..Default::default()
                 },
             },
@@ -937,7 +968,7 @@ pub fn send_vk_tap(vk: VIRTUAL_KEY) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    dwFlags: base_flags | KEYEVENTF_KEYUP,
                     ..Default::default()
                 },
             },
@@ -963,10 +994,18 @@ struct PhysicalMonitor {
     sz_desc: [u16; 128],
 }
 
-pub struct BrightnessController {
-    cached_pct: u8,
-    last_probe: Option<Instant>,
+struct BrightnessWorkerState {
+    pending_pct: Option<u8>,
+    refresh_requested: bool,
+    stop: bool,
     gamma_applied: bool,
+}
+
+pub struct BrightnessController {
+    cached_pct: Arc<AtomicU8>,
+    last_probe: Option<Instant>,
+    worker_state: Arc<(Mutex<BrightnessWorkerState>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Default for BrightnessController {
@@ -977,49 +1016,138 @@ impl Default for BrightnessController {
 
 impl BrightnessController {
     pub fn new() -> Self {
-        let mut s = Self {
-            cached_pct: 80,
+        Self {
+            cached_pct: Arc::new(AtomicU8::new(80)),
             last_probe: None,
-            gamma_applied: false,
-        };
-        s.refresh();
-        s
+            worker_state: Arc::new((
+                Mutex::new(BrightnessWorkerState {
+                    pending_pct: None,
+                    refresh_requested: false,
+                    stop: false,
+                    gamma_applied: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: None,
+        }
     }
 
     pub fn current_pct(&self) -> u8 {
-        self.cached_pct
+        self.cached_pct.load(Ordering::Relaxed)
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.worker_state);
+        let cached = Arc::clone(&self.cached_pct);
+        self.worker = std::thread::Builder::new()
+            .name("litewall-brightness".into())
+            .spawn(move || {
+                let mut dxva2_failed = false;
+                loop {
+                    let (next_pct, do_refresh) = {
+                        let (lock, cvar) = &*shared;
+                        let mut st = lock.lock().unwrap();
+                        while st.pending_pct.is_none() && !st.refresh_requested && !st.stop {
+                            st = cvar.wait(st).unwrap();
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        let p = st.pending_pct.take();
+                        let r = std::mem::take(&mut st.refresh_requested);
+                        (p, r)
+                    };
+                    if let Some(target) = next_pct {
+                        let set_ok = set_lcd_brightness(target)
+                            || (!dxva2_failed && {
+                                let ok = set_dxva2_brightness(target);
+                                if !ok {
+                                    dxva2_failed = true;
+                                }
+                                ok
+                            });
+                        if set_ok {
+                            shared.0.lock().unwrap().gamma_applied = false;
+                        } else if set_display_gamma_pct(target) {
+                            shared.0.lock().unwrap().gamma_applied = target < 100;
+                        }
+                    } else if do_refresh {
+                        let got = query_lcd_brightness().or_else(|| {
+                            if dxva2_failed {
+                                None
+                            } else {
+                                let v = query_dxva2_brightness();
+                                if v.is_none() {
+                                    dxva2_failed = true;
+                                }
+                                v
+                            }
+                        });
+                        if let Some(pct) = got {
+                            cached.store(pct, Ordering::Relaxed);
+                        }
+                    }
+                }
+            })
+            .ok();
     }
 
     pub fn refresh(&mut self) {
         if self
             .last_probe
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
         {
             return;
         }
         self.last_probe = Some(Instant::now());
-        if let Some(pct) = query_lcd_brightness().or_else(query_dxva2_brightness) {
-            self.cached_pct = pct;
+        self.ensure_worker();
+        if self.worker.is_some() {
+            let (lock, cvar) = &*self.worker_state;
+            let mut st = lock.lock().unwrap();
+            st.refresh_requested = true;
+            cvar.notify_one();
         }
     }
 
     pub fn set_pct(&mut self, pct: u8) {
         let clamped = pct.clamp(10, 100);
-        self.cached_pct = clamped;
-        if set_lcd_brightness(clamped) || set_dxva2_brightness(clamped) {
-            self.gamma_applied = false;
-            return;
-        }
-        // Safe desktop panel brightness scale fallback via display gamma ramp
-        if set_display_gamma_pct(clamped) {
-            self.gamma_applied = clamped < 100;
+        self.cached_pct.store(clamped, Ordering::Relaxed);
+        self.ensure_worker();
+        if self.worker.is_some() {
+            let (lock, cvar) = &*self.worker_state;
+            let mut st = lock.lock().unwrap();
+            st.pending_pct = Some(clamped);
+            cvar.notify_one();
+        } else {
+            if set_lcd_brightness(clamped) || set_dxva2_brightness(clamped) {
+                self.worker_state.0.lock().unwrap().gamma_applied = false;
+                return;
+            }
+            if set_display_gamma_pct(clamped) {
+                self.worker_state.0.lock().unwrap().gamma_applied = clamped < 100;
+            }
         }
     }
 }
 
 impl Drop for BrightnessController {
     fn drop(&mut self) {
-        if self.gamma_applied {
+        let restore_gamma = {
+            let (lock, cvar) = &*self.worker_state;
+            let mut st = lock.lock().unwrap();
+            st.stop = true;
+            let g = st.gamma_applied;
+            st.gamma_applied = false;
+            cvar.notify_all();
+            g
+        };
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if restore_gamma {
             let _ = set_display_gamma_pct(100);
         }
     }
@@ -1260,24 +1388,108 @@ pub struct TickerQuote {
     pub ok: bool,
 }
 
+// ---------------- Shared Worker Consumer Slots ----------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkerConsumer {
+    TopBar = 0,
+    Widgets = 1,
+    LockScreen = 2,
+}
+
+impl WorkerConsumer {
+    const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    const fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct NetConsumerReq {
+    need_weather: bool,
+    weather_city: String,
+    need_ticker: bool,
+    ticker_syms: String,
+}
+
 #[derive(Default)]
 struct NetFeedShared {
-    weather_query: String,
-    weather_needed: bool,
+    consumers: [NetConsumerReq; 3],
     weather: HashMap<String, WeatherData>,
-    ticker_query: String,
-    ticker_needed: bool,
     tickers: HashMap<String, (u64, Vec<TickerQuote>)>,
     force_weather: bool,
     force_ticker: bool,
+    thread_running: bool,
     stop: bool,
     generation: u64,
 }
 
-pub struct NetFeedWorker {
+impl NetFeedShared {
+    fn weather_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for c in &self.consumers {
+            if c.need_weather {
+                let q = if c.weather_city.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    c.weather_city.trim().to_string()
+                };
+                if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&q)) {
+                    out.push(q);
+                }
+            }
+        }
+        out
+    }
+
+    fn ticker_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for c in &self.consumers {
+            if c.need_ticker {
+                let q = if c.ticker_syms.trim().is_empty() {
+                    "BTC,NVDA".to_string()
+                } else {
+                    c.ticker_syms.trim().to_string()
+                };
+                let norm = normalize_ticker_key(&q);
+                if !out.iter().any(|existing: &String| normalize_ticker_key(existing) == norm) {
+                    out.push(q);
+                }
+            }
+        }
+        out
+    }
+
+    fn any_needed(&self) -> bool {
+        self.consumers.iter().any(|c| c.need_weather || c.need_ticker)
+    }
+}
+
+struct NetFeedCore {
     shared: Arc<(Mutex<NetFeedShared>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     gen: Arc<AtomicU64>,
+}
+
+impl Drop for NetFeedCore {
+    fn drop(&mut self) {
+        {
+            let mut s = self.shared.0.lock().unwrap();
+            s.stop = true;
+            self.shared.1.notify_all();
+        }
+        if let Some(h) = self.thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct NetFeedWorker {
+    core: Arc<NetFeedCore>,
 }
 
 impl Default for NetFeedWorker {
@@ -1294,50 +1506,82 @@ impl NetFeedWorker {
             load_net_cache(&mut guard);
         }
         Self {
-            shared,
-            thread: None,
-            gen: Arc::new(AtomicU64::new(1)),
+            core: Arc::new(NetFeedCore {
+                shared,
+                thread: Mutex::new(None),
+                gen: Arc::new(AtomicU64::new(1)),
+            }),
         }
     }
 
     pub fn generation(&self) -> u64 {
-        self.gen.load(Ordering::Acquire)
+        self.core.gen.load(Ordering::Acquire)
     }
 
-    pub fn configure(&mut self, need_weather: bool, weather_city: &str, need_ticker: bool, ticker_syms: &str) {
-        let any_needed = need_weather || need_ticker;
-        {
-            let mut s = self.shared.0.lock().unwrap();
-            let q_city = if weather_city.trim().is_empty() {
-                "auto".to_string()
-            } else {
-                weather_city.trim().to_string()
-            };
-            let q_tick = if ticker_syms.trim().is_empty() {
-                "BTC,NVDA".to_string()
-            } else {
-                ticker_syms.trim().to_string()
-            };
-            let changed = s.weather_needed != need_weather
-                || s.ticker_needed != need_ticker
-                || (need_weather && s.weather_query != q_city)
-                || (need_ticker && s.ticker_query != q_tick);
-            s.weather_needed = need_weather;
-            s.ticker_needed = need_ticker;
-            if need_weather {
-                s.weather_query = q_city;
-            }
-            if need_ticker {
-                s.ticker_query = q_tick;
-            }
+    pub fn configure(
+        &mut self,
+        need_weather: bool,
+        weather_city: &str,
+        need_ticker: bool,
+        ticker_syms: &str,
+    ) {
+        self.configure_for(
+            WorkerConsumer::Widgets,
+            need_weather,
+            weather_city,
+            need_ticker,
+            ticker_syms,
+        );
+    }
+
+    pub fn configure_for(
+        &self,
+        consumer: WorkerConsumer,
+        need_weather: bool,
+        weather_city: &str,
+        need_ticker: bool,
+        ticker_syms: &str,
+    ) {
+        let q_city = if weather_city.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            weather_city.trim().to_string()
+        };
+        let q_tick = if ticker_syms.trim().is_empty() {
+            "BTC,NVDA".to_string()
+        } else {
+            ticker_syms.trim().to_string()
+        };
+        let should_spawn = {
+            let mut s = self.core.shared.0.lock().unwrap();
+            let slot = &mut s.consumers[consumer.idx()];
+            let changed = slot.need_weather != need_weather
+                || slot.need_ticker != need_ticker
+                || (need_weather && slot.weather_city != q_city)
+                || (need_ticker && slot.ticker_syms != q_tick);
+            slot.need_weather = need_weather;
+            slot.need_ticker = need_ticker;
+            slot.weather_city = if need_weather { q_city } else { String::new() };
+            slot.ticker_syms = if need_ticker { q_tick } else { String::new() };
             if changed {
-                self.shared.1.notify_one();
+                self.core.shared.1.notify_one();
             }
-        }
-        if any_needed && self.thread.is_none() {
-            let shared_bg = self.shared.clone();
-            let gen_bg = self.gen.clone();
-            self.thread = Some(
+            let any = s.any_needed();
+            if any && !s.thread_running && !s.stop {
+                s.thread_running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let mut handle_slot = self.core.thread.lock().unwrap();
+            if let Some(prev) = handle_slot.take() {
+                let _ = prev.join();
+            }
+            let shared_bg = self.core.shared.clone();
+            let gen_bg = self.core.gen.clone();
+            *handle_slot = Some(
                 std::thread::Builder::new()
                     .name("litewall-wgt-net".into())
                     .spawn(move || net_feed_loop(shared_bg, gen_bg))
@@ -1347,15 +1591,15 @@ impl NetFeedWorker {
     }
 
     pub fn refresh_weather(&self) {
-        let mut s = self.shared.0.lock().unwrap();
+        let mut s = self.core.shared.0.lock().unwrap();
         s.force_weather = true;
-        self.shared.1.notify_one();
+        self.core.shared.1.notify_one();
     }
 
     pub fn refresh_ticker(&self) {
-        let mut s = self.shared.0.lock().unwrap();
+        let mut s = self.core.shared.0.lock().unwrap();
         s.force_ticker = true;
-        self.shared.1.notify_one();
+        self.core.shared.1.notify_one();
     }
 
     pub fn weather(&self, city: &str) -> Option<WeatherData> {
@@ -1364,30 +1608,24 @@ impl NetFeedWorker {
         } else {
             city.trim().to_ascii_lowercase()
         };
-        let s = self.shared.0.lock().unwrap();
+        let s = self.core.shared.0.lock().unwrap();
         s.weather.get(&key).cloned()
     }
 
     pub fn tickers(&self, param: &str) -> Vec<TickerQuote> {
         let key = normalize_ticker_key(param);
-        let s = self.shared.0.lock().unwrap();
+        let s = self.core.shared.0.lock().unwrap();
         s.tickers
             .get(&key)
             .map(|(_, q)| q.clone())
             .unwrap_or_default()
     }
-}
 
-impl Drop for NetFeedWorker {
-    fn drop(&mut self) {
-        {
-            let mut s = self.shared.0.lock().unwrap();
-            s.stop = true;
-            self.shared.1.notify_all();
-        }
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
+    #[cfg(test)]
+    fn is_consumer_active(&self, consumer: WorkerConsumer) -> bool {
+        let s = self.core.shared.0.lock().unwrap();
+        let slot = &s.consumers[consumer.idx()];
+        slot.need_weather || slot.need_ticker
     }
 }
 
@@ -1402,17 +1640,41 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_net_cache(state: &mut NetFeedShared) {
-    let Ok(dir) = paths::data_directory() else {
-        return;
-    };
-    let p = dir.join("widget-cache.json");
-    if !p.is_file() {
-        return;
+fn net_cache_to_json(state: &NetFeedShared) -> Json {
+    let mut root = Json::object();
+    let mut w_map = Json::object();
+    for (k, w) in &state.weather {
+        let mut o = Json::object();
+        o.set("city", w.city.clone())
+            .set("temp_c", f64::from(w.temp_c))
+            .set("condition", w.condition.clone())
+            .set("uv", f64::from(w.uv_index))
+            .set("wind", f64::from(w.wind_kmh))
+            .set("epoch", w.fetched_epoch_s as f64);
+        w_map.set(k.clone(), o);
     }
-    let Ok(doc) = crate::fileio::read_json(&p, crate::fileio::MESSAGE_LIMIT) else {
-        return;
-    };
+    root.set("weather", w_map);
+
+    let mut t_map = Json::object();
+    for (k, (epoch, quotes)) in &state.tickers {
+        let mut arr = Vec::with_capacity(quotes.len());
+        for q in quotes {
+            let mut qo = Json::object();
+            qo.set("symbol", q.symbol.clone())
+                .set("price", q.price)
+                .set("change_pct", q.change_pct)
+                .set("ok", q.ok);
+            arr.push(qo);
+        }
+        let mut entry = Json::object();
+        entry.set("epoch", *epoch as f64).set("quotes", arr);
+        t_map.set(k.clone(), entry);
+    }
+    root.set("tickers", t_map);
+    root
+}
+
+fn net_cache_from_json(doc: &Json, state: &mut NetFeedShared) {
     if let Some(w_obj) = doc.get("weather").and_then(Json::as_object) {
         for (k, v) in w_obj {
             let cond = v.str_field("condition").unwrap_or("CLEAR").to_string();
@@ -1437,76 +1699,114 @@ fn load_net_cache(state: &mut NetFeedShared) {
             state.weather.insert(k.clone(), data);
         }
     }
+    if let Some(t_obj) = doc.get("tickers").and_then(Json::as_object) {
+        for (k, v) in t_obj {
+            let epoch = v.num_field("epoch").unwrap_or(0.0) as u64;
+            let mut quotes = Vec::new();
+            if let Some(arr) = v.get("quotes").and_then(Json::as_array) {
+                for qv in arr {
+                    let sym = qv.str_field("symbol").unwrap_or("").to_string();
+                    if !sym.is_empty() {
+                        quotes.push(TickerQuote {
+                            symbol: sym,
+                            price: qv.num_field("price").unwrap_or(0.0),
+                            change_pct: qv.num_field("change_pct").unwrap_or(0.0),
+                            ok: qv.bool_field("ok").unwrap_or(false),
+                        });
+                    }
+                }
+            }
+            if !quotes.is_empty() {
+                state.tickers.insert(k.clone(), (epoch, quotes));
+            }
+        }
+    }
+}
+
+fn load_net_cache(state: &mut NetFeedShared) {
+    let Ok(dir) = paths::data_directory() else {
+        return;
+    };
+    let p = dir.join("widget-cache.json");
+    if !p.is_file() {
+        return;
+    }
+    let Ok(doc) = crate::fileio::read_json(&p, crate::fileio::MESSAGE_LIMIT) else {
+        return;
+    };
+    net_cache_from_json(&doc, state);
 }
 
 fn save_net_cache(state: &NetFeedShared) {
     let Ok(dir) = paths::data_directory() else {
         return;
     };
-    let mut root = Json::object();
-    let mut w_map = Json::object();
-    for (k, w) in &state.weather {
-        let mut o = Json::object();
-        o.set("city", w.city.clone())
-            .set("temp_c", f64::from(w.temp_c))
-            .set("condition", w.condition.clone())
-            .set("uv", f64::from(w.uv_index))
-            .set("wind", f64::from(w.wind_kmh))
-            .set("epoch", w.fetched_epoch_s as f64);
-        w_map.set(k.clone(), o);
-    }
-    root.set("weather", w_map);
+    let root = net_cache_to_json(state);
     let _ = crate::fileio::write_json(&dir.join("widget-cache.json"), &root);
 }
 
 fn net_feed_loop(shared: Arc<(Mutex<NetFeedShared>, Condvar)>, gen: Arc<AtomicU64>) {
+    let mut idle_since: Option<Instant> = None;
     loop {
-        let (need_w, city, force_w, need_t, syms, force_t) = {
+        let (weather_cities, force_w, ticker_lists, force_t) = {
             let mut s = shared.0.lock().unwrap();
             if s.stop {
+                s.thread_running = false;
                 return;
             }
-            let w_stale = s.weather_needed && {
-                let k = s.weather_query.to_ascii_lowercase();
-                s.force_weather
-                    || s.weather
-                        .get(&k)
-                        .is_none_or(|w| unix_now_secs().saturating_sub(w.fetched_epoch_s) >= 1800)
-            };
-            let t_stale = s.ticker_needed && {
-                let k = normalize_ticker_key(&s.ticker_query);
-                s.force_ticker
-                    || s.tickers
-                        .get(&k)
-                        .is_none_or(|(ep, _)| unix_now_secs().saturating_sub(*ep) >= 300)
-            };
-            if !w_stale && !t_stale {
-                let wait = if s.weather_needed || s.ticker_needed {
-                    Duration::from_secs(60)
-                } else {
-                    Duration::from_secs(300)
-                };
-                let (guard, _) = shared.1.wait_timeout(s, wait).unwrap();
-                s = guard;
-                if s.stop {
+            let weather_cities = s.weather_targets();
+            let ticker_lists = s.ticker_targets();
+            if weather_cities.is_empty() && ticker_lists.is_empty() {
+                let wait = Duration::from_secs(30);
+                let started = *idle_since.get_or_insert_with(Instant::now);
+                let remaining = wait.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    s.thread_running = false;
                     return;
                 }
+                let (guard, timed_out) = shared.1.wait_timeout(s, remaining).unwrap();
+                if guard.stop || (!guard.any_needed() && timed_out.timed_out()) {
+                    let mut g = guard;
+                    g.thread_running = false;
+                    return;
+                }
+                continue;
+            }
+            idle_since = None;
+            let now_s = unix_now_secs();
+            let w_stale = !weather_cities.is_empty()
+                && (s.force_weather
+                    || weather_cities.iter().any(|city| {
+                        let k = city.to_ascii_lowercase();
+                        s.weather
+                            .get(&k)
+                            .is_none_or(|w| now_s.saturating_sub(w.fetched_epoch_s) >= 1800)
+                    }));
+            let t_stale = !ticker_lists.is_empty()
+                && (s.force_ticker
+                    || ticker_lists.iter().any(|syms| {
+                        let k = normalize_ticker_key(syms);
+                        s.tickers
+                            .get(&k)
+                            .is_none_or(|(ep, _)| now_s.saturating_sub(*ep) >= 300)
+                    }));
+            if !w_stale && !t_stale {
+                let (guard, _) = shared.1.wait_timeout(s, Duration::from_secs(60)).unwrap();
+                if guard.stop {
+                    let mut g = guard;
+                    g.thread_running = false;
+                    return;
+                }
+                continue;
             }
             let fw = std::mem::take(&mut s.force_weather);
             let ft = std::mem::take(&mut s.force_ticker);
-            (
-                s.weather_needed,
-                s.weather_query.clone(),
-                fw,
-                s.ticker_needed,
-                s.ticker_query.clone(),
-                ft,
-            )
+            (weather_cities, fw, ticker_lists, ft)
         };
 
         let mut updated = false;
         let now_s = unix_now_secs();
-        if need_w {
+        for city in &weather_cities {
             let key = city.to_ascii_lowercase();
             let should_fetch = force_w
                 || shared
@@ -1517,7 +1817,7 @@ fn net_feed_loop(shared: Arc<(Mutex<NetFeedShared>, Condvar)>, gen: Arc<AtomicU6
                     .get(&key)
                     .is_none_or(|w| now_s.saturating_sub(w.fetched_epoch_s) >= 1800);
             if should_fetch {
-                if let Ok(data) = fetch_open_meteo_weather(&city) {
+                if let Ok(data) = fetch_open_meteo_weather(city) {
                     let mut s = shared.0.lock().unwrap();
                     s.weather.insert(key, data);
                     save_net_cache(&s);
@@ -1525,8 +1825,8 @@ fn net_feed_loop(shared: Arc<(Mutex<NetFeedShared>, Condvar)>, gen: Arc<AtomicU6
                 }
             }
         }
-        if need_t {
-            let key = normalize_ticker_key(&syms);
+        for syms in &ticker_lists {
+            let key = normalize_ticker_key(syms);
             let should_fetch = force_t
                 || shared
                     .0
@@ -1536,10 +1836,11 @@ fn net_feed_loop(shared: Arc<(Mutex<NetFeedShared>, Condvar)>, gen: Arc<AtomicU6
                     .get(&key)
                     .is_none_or(|(ep, _)| now_s.saturating_sub(*ep) >= 300);
             if should_fetch {
-                let quotes = fetch_ticker_quotes(&syms);
+                let quotes = fetch_ticker_quotes(syms);
                 if quotes.iter().any(|q| q.ok) {
                     let mut s = shared.0.lock().unwrap();
                     s.tickers.insert(key, (now_s, quotes));
+                    save_net_cache(&s);
                     updated = true;
                 }
             }
@@ -1549,12 +1850,13 @@ fn net_feed_loop(shared: Arc<(Mutex<NetFeedShared>, Condvar)>, gen: Arc<AtomicU6
             s.generation = s.generation.wrapping_add(1);
             gen.fetch_add(1, Ordering::Release);
         } else {
-            // Brief backoff before rechecking stale schedule
             let (guard, _) = shared
                 .1
                 .wait_timeout(shared.0.lock().unwrap(), Duration::from_secs(30))
                 .unwrap();
             if guard.stop {
+                let mut g = guard;
+                g.thread_running = false;
                 return;
             }
         }
@@ -2003,6 +2305,595 @@ fn send_icmp_echo_once(host: &str) -> Option<u32> {
     None
 }
 
+// ---------------- Event-Driven CoreAudio Master Volume Watcher ----------------
+
+#[inline]
+fn pack_vol(pct: u8, muted: bool) -> u32 {
+    ((muted as u32) << 8) | u32::from(pct.min(100))
+}
+
+#[inline]
+fn unpack_vol(v: u32) -> (u8, bool) {
+    ((v & 0xFF).min(100) as u8, (v & 0x100) != 0)
+}
+
+struct VolumeCallbackState {
+    vol_packed: AtomicU32,
+    seq: AtomicU64,
+    wake_hwnd: AtomicIsize,
+    wake_msg: AtomicU32,
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct EndpointVolCallback {
+    shared: Arc<VolumeCallbackState>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for EndpointVolCallback_Impl {
+    fn OnNotify(
+        &self,
+        pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA,
+    ) -> windows::core::Result<()> {
+        if !pnotify.is_null() {
+            let data = unsafe { &*pnotify };
+            let pct = (data.fMasterVolume * 100.0).round().clamp(0.0, 100.0) as u8;
+            let muted = data.bMuted.as_bool();
+            self.shared
+                .vol_packed
+                .store(pack_vol(pct, muted), Ordering::Release);
+            self.shared.seq.fetch_add(1, Ordering::Release);
+            let hwnd_raw = self.shared.wake_hwnd.load(Ordering::Acquire);
+            let msg = self.shared.wake_msg.load(Ordering::Acquire);
+            if hwnd_raw != 0 && msg != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct MasterVolumeWatcher {
+    enumerator: Option<IMMDeviceEnumerator>,
+    vol: Option<IAudioEndpointVolume>,
+    callback: Option<IAudioEndpointVolumeCallback>,
+    endpoint_id: Option<String>,
+    registered: bool,
+    shared: Arc<VolumeCallbackState>,
+    last_seq: u64,
+    last_bind_attempt: Option<Instant>,
+    last_endpoint_check: Option<Instant>,
+}
+
+impl Default for MasterVolumeWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MasterVolumeWatcher {
+    pub fn new() -> Self {
+        Self {
+            enumerator: None,
+            vol: None,
+            callback: None,
+            endpoint_id: None,
+            registered: false,
+            shared: Arc::new(VolumeCallbackState {
+                vol_packed: AtomicU32::new(pack_vol(50, false)),
+                seq: AtomicU64::new(0),
+                wake_hwnd: AtomicIsize::new(0),
+                wake_msg: AtomicU32::new(0),
+            }),
+            last_seq: 0,
+            last_bind_attempt: None,
+            last_endpoint_check: None,
+        }
+    }
+
+    pub fn set_wake_target(&self, hwnd: HWND, msg: u32) {
+        self.shared.wake_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        self.shared.wake_msg.store(msg, Ordering::Release);
+    }
+
+    fn unbind(&mut self) {
+        if self.registered {
+            if let (Some(vol), Some(cb)) = (&self.vol, &self.callback) {
+                let _ = unsafe { vol.UnregisterControlChangeNotify(cb) };
+            }
+        }
+        self.vol = None;
+        self.callback = None;
+        self.endpoint_id = None;
+        self.registered = false;
+    }
+
+    fn bind_default_endpoint(&mut self, now: Instant) -> Option<(u8, bool)> {
+        self.unbind();
+        self.last_bind_attempt = Some(now);
+        if self.enumerator.is_none() {
+            self.enumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+        }
+        let enum_obj = self.enumerator.as_ref()?;
+        let device = unsafe { enum_obj.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+        let id = read_endpoint_id(&device);
+        let vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+        let cb: IAudioEndpointVolumeCallback = EndpointVolCallback {
+            shared: Arc::clone(&self.shared),
+        }
+        .into();
+        let registered = unsafe { vol.RegisterControlChangeNotify(&cb) }.is_ok();
+        let mut pct = 50u8;
+        let mut muted = false;
+        if let Ok(scalar) = unsafe { vol.GetMasterVolumeLevelScalar() } {
+            pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
+        }
+        if let Ok(m) = unsafe { vol.GetMute() } {
+            muted = m.as_bool();
+        }
+        self.shared
+            .vol_packed
+            .store(pack_vol(pct, muted), Ordering::Release);
+        self.last_seq = self.shared.seq.load(Ordering::Acquire);
+        self.vol = Some(vol);
+        self.callback = Some(cb);
+        self.endpoint_id = id;
+        self.registered = registered;
+        self.last_endpoint_check = Some(now);
+        Some((pct, muted))
+    }
+
+    pub fn poll_change(&mut self, now: Instant, allow_slow_check: bool) -> Option<(u8, bool)> {
+        let seq = self.shared.seq.load(Ordering::Acquire);
+        if seq != self.last_seq {
+            self.last_seq = seq;
+            return Some(unpack_vol(self.shared.vol_packed.load(Ordering::Acquire)));
+        }
+        if self.vol.is_none() {
+            if self
+                .last_bind_attempt
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500))
+            {
+                return None;
+            }
+            return self.bind_default_endpoint(now);
+        }
+        if allow_slow_check
+            && self
+                .last_endpoint_check
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(3500))
+        {
+            self.last_endpoint_check = Some(now);
+            let changed = self
+                .enumerator
+                .as_ref()
+                .and_then(|e| unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole) }.ok())
+                .is_some_and(|dev| read_endpoint_id(&dev) != self.endpoint_id);
+            if changed {
+                return self.bind_default_endpoint(now);
+            }
+            if !self.registered {
+                if let Some(ref vol) = self.vol {
+                    let cur = unpack_vol(self.shared.vol_packed.load(Ordering::Acquire));
+                    let mut pct = cur.0;
+                    let mut muted = cur.1;
+                    if let Ok(scalar) = unsafe { vol.GetMasterVolumeLevelScalar() } {
+                        pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
+                    }
+                    if let Ok(m) = unsafe { vol.GetMute() } {
+                        muted = m.as_bool();
+                    }
+                    if (pct, muted) != cur {
+                        self.shared
+                            .vol_packed
+                            .store(pack_vol(pct, muted), Ordering::Release);
+                        return Some((pct, muted));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn set_pct(&mut self, now: Instant, pct: u8) -> bool {
+        let clamped = pct.min(100);
+        if self.vol.is_none() && self.bind_default_endpoint(now).is_none() {
+            return false;
+        }
+        let apply = |vol: &IAudioEndpointVolume| -> bool {
+            let level = f32::from(clamped) / 100.0;
+            if unsafe { vol.SetMasterVolumeLevelScalar(level, std::ptr::null()) }.is_ok() {
+                if clamped > 0 {
+                    let _ = unsafe { vol.SetMute(false, std::ptr::null()) };
+                }
+                true
+            } else {
+                false
+            }
+        };
+        let ok = self.vol.as_ref().is_some_and(apply)
+            || (self.bind_default_endpoint(now).is_some()
+                && self.vol.as_ref().is_some_and(apply));
+        if ok {
+            let muted = if clamped > 0 {
+                false
+            } else {
+                unpack_vol(self.shared.vol_packed.load(Ordering::Acquire)).1
+            };
+            self.shared
+                .vol_packed
+                .store(pack_vol(clamped, muted), Ordering::Release);
+        }
+        ok
+    }
+
+    pub fn toggle_mute(&mut self, now: Instant) -> Option<bool> {
+        if self.vol.is_none() {
+            self.bind_default_endpoint(now)?;
+        }
+        let toggle = |vol: &IAudioEndpointVolume| -> Option<bool> {
+            let cur = unsafe { vol.GetMute() }.ok()?.as_bool();
+            let next = !cur;
+            unsafe { vol.SetMute(next, std::ptr::null()) }.ok()?;
+            Some(next)
+        };
+        let res = self.vol.as_ref().and_then(toggle).or_else(|| {
+            self.bind_default_endpoint(now)?;
+            self.vol.as_ref().and_then(toggle)
+        });
+        if let Some(next_muted) = res {
+            let pct = unpack_vol(self.shared.vol_packed.load(Ordering::Acquire)).0;
+            self.shared
+                .vol_packed
+                .store(pack_vol(pct, next_muted), Ordering::Release);
+        }
+        res
+    }
+}
+
+impl Drop for MasterVolumeWatcher {
+    fn drop(&mut self) {
+        self.unbind();
+    }
+}
+
+// ---------------- Zero-Thread CoreAudio Peak Meter & Beat Envelope ----------------
+
+#[inline]
+pub fn phase_sin(t_sec: f64, speed_rad_s: f64, offset_rad: f64) -> f32 {
+    ((t_sec * speed_rad_s + offset_rad).rem_euclid(std::f64::consts::TAU) as f32).sin()
+}
+
+#[inline]
+pub fn phase_cos(t_sec: f64, speed_rad_s: f64, offset_rad: f64) -> f32 {
+    ((t_sec * speed_rad_s + offset_rad).rem_euclid(std::f64::consts::TAU) as f32).cos()
+}
+
+pub struct MasterPeakMeter {
+    enumerator: Option<IMMDeviceEnumerator>,
+    meter: Option<IAudioMeterInformation>,
+    endpoint_id: Option<String>,
+    channel_count: u32,
+    last_bind_attempt: Option<Instant>,
+    last_endpoint_check: Option<Instant>,
+}
+
+impl Default for MasterPeakMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MasterPeakMeter {
+    pub fn new() -> Self {
+        Self {
+            enumerator: None,
+            meter: None,
+            endpoint_id: None,
+            channel_count: 1,
+            last_bind_attempt: None,
+            last_endpoint_check: None,
+        }
+    }
+
+    pub fn release(&mut self) {
+        self.meter = None;
+        self.enumerator = None;
+        self.endpoint_id = None;
+        self.channel_count = 1;
+        self.last_endpoint_check = None;
+    }
+
+    fn bind_default_endpoint(&mut self, now: Instant) {
+        self.last_bind_attempt = Some(now);
+        self.meter = None;
+        self.endpoint_id = None;
+        self.channel_count = 1;
+        if self.enumerator.is_none() {
+            self.enumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
+        }
+        let Some(ref enum_obj) = self.enumerator else {
+            return;
+        };
+        let Ok(device) = (unsafe { enum_obj.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+            return;
+        };
+        let id = read_endpoint_id(&device);
+        let Ok(meter): std::result::Result<IAudioMeterInformation, _> =
+            (unsafe { device.Activate(CLSCTX_ALL, None) })
+        else {
+            return;
+        };
+        let ch = unsafe { meter.GetMeteringChannelCount() }.unwrap_or(1);
+        self.endpoint_id = id;
+        self.channel_count = ch;
+        self.meter = Some(meter);
+        self.last_endpoint_check = Some(now);
+    }
+
+    pub fn sample(&mut self, now: Instant) -> Option<(f32, f32, f32)> {
+        if self.meter.is_none() {
+            if self
+                .last_bind_attempt
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500))
+            {
+                return None;
+            }
+            self.bind_default_endpoint(now);
+        } else if self
+            .last_endpoint_check
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
+        {
+            self.last_endpoint_check = Some(now);
+            let changed = self
+                .enumerator
+                .as_ref()
+                .and_then(|e| unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole) }.ok())
+                .is_some_and(|dev| read_endpoint_id(&dev) != self.endpoint_id);
+            if changed {
+                self.bind_default_endpoint(now);
+            }
+        }
+
+        let meter = self.meter.as_ref()?;
+        let Ok(raw_peak) = (unsafe { meter.GetPeakValue() }) else {
+            self.meter = None;
+            self.endpoint_id = None;
+            self.channel_count = 1;
+            self.last_bind_attempt = Some(now);
+            return None;
+        };
+        let master = if raw_peak.is_finite() {
+            raw_peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (left, right) = if (2..=8).contains(&self.channel_count) {
+            let mut ch = [0.0f32; 8];
+            let n = self.channel_count as usize;
+            if unsafe { meter.GetChannelsPeakValues(&mut ch[..n]) }.is_ok() {
+                let mut l = 0.0f32;
+                let mut r = 0.0f32;
+                for (idx, &v) in ch[..n].iter().enumerate() {
+                    let cv = if v.is_finite() {
+                        v.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if idx % 2 == 0 {
+                        l = l.max(cv);
+                    } else {
+                        r = r.max(cv);
+                    }
+                }
+                (l, r)
+            } else {
+                (master, master)
+            }
+        } else {
+            (master, master)
+        };
+        Some((master, left, right))
+    }
+}
+
+pub struct AudioBeatEnvelope {
+    agc_ceiling: f32,
+    avg_energy: f32,
+    level_smooth: f32,
+    beat_punch: f32,
+    silence_secs: f32,
+    live_blend: f32,
+    bars: [f32; 5],
+    squiggle_scale: f32,
+    seen_live_signal: bool,
+}
+
+impl Default for AudioBeatEnvelope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioBeatEnvelope {
+    const SPEEDS: [f64; 5] = [3.1, 4.3, 5.1, 4.7, 3.5];
+    const OFFSETS: [f64; 5] = [0.0, 1.3, 2.6, 3.9, 5.2];
+    const RELEASE_TAU: [f32; 5] = [0.18, 0.15, 0.13, 0.15, 0.18];
+
+    pub fn new() -> Self {
+        Self {
+            agc_ceiling: 0.25,
+            avg_energy: 0.0,
+            level_smooth: 0.0,
+            beat_punch: 0.0,
+            silence_secs: 0.0,
+            live_blend: 0.0,
+            bars: [0.12; 5],
+            squiggle_scale: 1.0,
+            seen_live_signal: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.agc_ceiling = 0.25;
+        self.avg_energy = 0.0;
+        self.level_smooth = 0.0;
+        self.beat_punch = 0.0;
+        self.silence_secs = 0.0;
+        self.live_blend = 0.0;
+        self.bars = [0.06; 5];
+        self.squiggle_scale = 1.0;
+        self.seen_live_signal = false;
+    }
+
+    pub fn bars(&self) -> [f32; 5] {
+        self.bars
+    }
+
+    pub fn dot_bars(&self) -> [f32; 3] {
+        [self.bars[0], self.bars[2], self.bars[4]]
+    }
+
+    pub fn beat_energy(&self) -> f32 {
+        (self.level_smooth * 0.45 + self.beat_punch * 0.75).clamp(0.0, 1.0)
+    }
+
+    pub fn squiggle_scale(&self) -> f32 {
+        self.squiggle_scale
+    }
+
+    pub fn using_live_audio(&self) -> bool {
+        self.live_blend > 0.5 && self.seen_live_signal
+    }
+
+    #[inline]
+    fn ema(cur: f32, target: f32, tau: f32, dt: f32) -> f32 {
+        cur + (target - cur) * (1.0 - (-dt / tau).exp())
+    }
+
+    pub fn step(
+        &mut self,
+        dt_sec: f32,
+        t_sec: f64,
+        sample: Option<(f32, f32, f32)>,
+        muted: bool,
+    ) {
+        let dt = dt_sec.clamp(0.005, 0.25);
+        let mut fb = [0.0f32; 5];
+        for i in 0..5 {
+            let s = 0.5 + 0.5 * phase_sin(t_sec, Self::SPEEDS[i], Self::OFFSETS[i]);
+            fb[i] = 0.18 + 0.64 * s;
+        }
+
+        if muted {
+            self.live_blend = 1.0;
+            let dec = (-dt / 0.12).exp();
+            self.beat_punch *= dec;
+            self.level_smooth *= dec;
+            for bar in &mut self.bars {
+                *bar = Self::ema(*bar, 0.05, 0.14, dt);
+            }
+            self.squiggle_scale = Self::ema(self.squiggle_scale, 0.35, 0.12, dt);
+            return;
+        }
+
+        if let Some((raw_peak, raw_left, raw_right)) = sample {
+            let peak = if raw_peak.is_finite() {
+                raw_peak.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let left = if raw_left.is_finite() {
+                raw_left.clamp(0.0, 1.0)
+            } else {
+                peak
+            };
+            let right = if raw_right.is_finite() {
+                raw_right.clamp(0.0, 1.0)
+            } else {
+                peak
+            };
+
+            if peak >= 0.0015 {
+                self.seen_live_signal = true;
+                self.silence_secs = 0.0;
+                self.live_blend = Self::ema(self.live_blend, 1.0, 0.10, dt);
+            } else {
+                self.silence_secs = (self.silence_secs + dt).min(10.0);
+                if !self.seen_live_signal || self.silence_secs > 2.5 {
+                    self.live_blend = Self::ema(self.live_blend, 0.0, 0.55, dt);
+                }
+            }
+
+            if peak > self.agc_ceiling {
+                self.agc_ceiling =
+                    Self::ema(self.agc_ceiling, peak.max(0.14), 0.18, dt).clamp(0.12, 1.0);
+            } else {
+                self.agc_ceiling = Self::ema(self.agc_ceiling, 0.16, 3.2, dt).clamp(0.12, 1.0);
+            }
+
+            let norm = (peak / self.agc_ceiling).clamp(0.0, 1.0);
+            let nl = (left / self.agc_ceiling).clamp(0.0, 1.0);
+            let nr = (right / self.agc_ceiling).clamp(0.0, 1.0);
+
+            self.avg_energy = Self::ema(self.avg_energy, norm, 0.45, dt);
+            let onset = ((norm - self.avg_energy) * 2.7).clamp(0.0, 1.0);
+            self.beat_punch = (self.beat_punch * (-dt / 0.15).exp()).max(onset);
+            let lvl_tau = if norm > self.level_smooth { 0.045 } else { 0.16 };
+            self.level_smooth = Self::ema(self.level_smooth, norm, lvl_tau, dt);
+
+            let ripple = |i: usize| -> f32 {
+                0.80 + 0.20 * (0.5 + 0.5 * phase_sin(t_sec, Self::SPEEDS[i], Self::OFFSETS[i]))
+            };
+            let live_t = [
+                (nl * 0.65 + self.level_smooth * 0.30 + self.beat_punch * 0.22) * ripple(0),
+                (nl * 0.42 + norm * 0.34 + self.level_smooth * 0.22 + self.beat_punch * 0.38)
+                    * ripple(1),
+                (norm * 0.40 + self.level_smooth * 0.20 + self.beat_punch * 0.62) * ripple(2),
+                (nr * 0.42 + norm * 0.34 + self.level_smooth * 0.22 + self.beat_punch * 0.38)
+                    * ripple(3),
+                (nr * 0.65 + self.level_smooth * 0.30 + self.beat_punch * 0.22) * ripple(4),
+            ];
+            for i in 0..5 {
+                let lt = live_t[i].clamp(0.04, 1.0);
+                let tgt = lt * self.live_blend + fb[i] * (1.0 - self.live_blend);
+                let tau = if tgt > self.bars[i] {
+                    0.045
+                } else {
+                    Self::RELEASE_TAU[i]
+                };
+                self.bars[i] = Self::ema(self.bars[i], tgt, tau, dt).clamp(0.04, 1.0);
+            }
+            let live_sq = (0.50 + 0.55 * self.level_smooth + 0.35 * self.beat_punch)
+                .clamp(0.45, 1.28);
+            let sq_tgt = live_sq * self.live_blend + (1.0 - self.live_blend);
+            self.squiggle_scale = Self::ema(self.squiggle_scale, sq_tgt, 0.12, dt);
+        } else {
+            self.seen_live_signal = false;
+            self.live_blend = Self::ema(self.live_blend, 0.0, 0.35, dt);
+            self.beat_punch = Self::ema(self.beat_punch, 0.0, 0.20, dt);
+            self.level_smooth = Self::ema(self.level_smooth, 0.45, 0.35, dt);
+            for i in 0..5 {
+                let tau = if fb[i] > self.bars[i] {
+                    0.08
+                } else {
+                    Self::RELEASE_TAU[i]
+                };
+                self.bars[i] = Self::ema(self.bars[i], fb[i], tau, dt).clamp(0.04, 1.0);
+            }
+            self.squiggle_scale = Self::ema(self.squiggle_scale, 1.0, 0.20, dt);
+        }
+    }
+}
+
 // ---------------- WASAPI Loopback Audio Spectrum (`#25`, `#26`) ----------------
 
 pub const SPECTRUM_BANDS: usize = 32;
@@ -2388,13 +3279,369 @@ fn compute_32_bands(ring: &[f32; 512], pos: usize, smoothed: &mut [f32; SPECTRUM
 
 // ---------------- Windows GSMTC Media Session Worker (`#27`) ----------------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
+pub struct AlbumArtThumb {
+    pub width: u32,
+    pub height: u32,
+    pub pbgra: Vec<u8>,
+    pub dominant_rgb: u32,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct MediaSessionInfo {
     pub active: bool,
     pub playing: bool,
     pub title: String,
     pub artist: String,
     pub progress: f32,
+    pub elapsed_sec: u32,
+    pub duration_sec: u32,
+    pub anchor_pos_sec: f64,
+    pub duration_exact_sec: f64,
+    pub playback_rate: f32,
+    pub anchor_at: Option<Instant>,
+    pub album_art: Option<Arc<AlbumArtThumb>>,
+}
+
+impl MediaSessionInfo {
+    pub fn resolved_timeline(&self, now: Instant) -> (f32, u32, u32) {
+        if self.duration_exact_sec > 0.0 {
+            let pos = if self.playing {
+                if let Some(at) = self.anchor_at {
+                    self.anchor_pos_sec
+                        + now.saturating_duration_since(at).as_secs_f64()
+                            * f64::from(self.playback_rate.max(0.0))
+                } else {
+                    self.anchor_pos_sec
+                }
+            } else {
+                self.anchor_pos_sec
+            }
+            .clamp(0.0, self.duration_exact_sec);
+            let progress = (pos / self.duration_exact_sec).clamp(0.0, 1.0) as f32;
+            let duration_sec = self.duration_exact_sec.round().max(0.0) as u32;
+            let elapsed_sec = (pos.floor().max(0.0) as u32).min(duration_sec);
+            (progress, elapsed_sec, duration_sec)
+        } else {
+            (
+                self.progress.clamp(0.0, 1.0),
+                self.elapsed_sec,
+                self.duration_sec,
+            )
+        }
+    }
+
+    pub fn with_live_timeline(&self, now: Instant) -> Self {
+        let mut copy = self.clone();
+        let (progress, elapsed_sec, duration_sec) = self.resolved_timeline(now);
+        copy.progress = progress;
+        copy.elapsed_sec = elapsed_sec;
+        copy.duration_sec = duration_sec;
+        copy
+    }
+
+    pub fn set_seek_ratio(&mut self, ratio: f32, resume_at: Option<Instant>) {
+        let r = ratio.clamp(0.0, 1.0);
+        let dur = if self.duration_exact_sec > 0.0 {
+            self.duration_exact_sec
+        } else {
+            f64::from(self.duration_sec)
+        };
+        self.progress = r;
+        self.anchor_pos_sec = dur * f64::from(r);
+        self.elapsed_sec = if dur > 0.0 {
+            let max_sec = self.duration_sec.max(dur.round().max(0.0) as u32);
+            (self.anchor_pos_sec.round().max(0.0) as u32).min(max_sec)
+        } else {
+            0
+        };
+        self.anchor_at = resume_at;
+    }
+}
+
+impl PartialEq for MediaSessionInfo {
+    fn eq(&self, other: &Self) -> bool {
+        let art_eq = match (&self.album_art, &other.album_art) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.width == b.width
+                        && a.height == b.height
+                        && a.dominant_rgb == b.dominant_rgb)
+            }
+            _ => false,
+        };
+        self.active == other.active
+            && self.playing == other.playing
+            && self.title == other.title
+            && self.artist == other.artist
+            && (self.progress - other.progress).abs() < 0.0005
+            && self.elapsed_sec == other.elapsed_sec
+            && self.duration_sec == other.duration_sec
+            && (self.duration_exact_sec - other.duration_exact_sec).abs() < 0.05
+            && (self.playback_rate - other.playback_rate).abs() < 0.005
+            && art_eq
+    }
+}
+
+const TICKS_PER_SEC: i64 = 10_000_000;
+const MIN_VALID_FILETIME_TICKS: i64 = 125_911_584_000_000_000; // 2000-01-01 UTC
+const MAX_FUTURE_SKEW_TICKS: i64 = 5 * TICKS_PER_SEC;
+const MAX_PAST_AGE_TICKS: i64 = 86_400 * TICKS_PER_SEC; // 24 hours
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TimelineTrackKey {
+    app_id: String,
+    title: String,
+    artist: String,
+    start_ticks: i64,
+    end_ticks: i64,
+}
+
+#[derive(Clone, Debug)]
+struct TimelinePrev {
+    key: TimelineTrackKey,
+    raw_pos_ticks: i64,
+    raw_lu_ticks: i64,
+    playing: bool,
+    rate: f64,
+    anchor_rel_ticks: i64,
+    anchor_instant: Instant,
+    last_effective_rel_ticks: i64,
+    lu_stale: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TimelineInput {
+    app_id: String,
+    title: String,
+    artist: String,
+    playing: bool,
+    playback_rate: Option<f64>,
+    start_ticks: i64,
+    end_ticks: i64,
+    pos_ticks: i64,
+    last_updated_ft_ticks: i64,
+    now_ft_ticks: i64,
+    now_instant: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TimelineResolved {
+    progress: f32,
+    elapsed_sec: u32,
+    duration_sec: u32,
+    anchor_pos_sec: f64,
+    duration_exact_sec: f64,
+    playback_rate: f32,
+    anchor_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct TimelineTracker {
+    prev: Option<TimelinePrev>,
+}
+
+impl TimelineTracker {
+    fn reset(&mut self) {
+        self.prev = None;
+    }
+
+    fn resolve(&mut self, inp: &TimelineInput) -> TimelineResolved {
+        if inp.end_ticks <= inp.start_ticks {
+            self.reset();
+            return TimelineResolved {
+                progress: 0.0,
+                elapsed_sec: 0,
+                duration_sec: 0,
+                anchor_pos_sec: 0.0,
+                duration_exact_sec: 0.0,
+                playback_rate: if inp.playing { 1.0 } else { 0.0 },
+                anchor_at: None,
+            };
+        }
+
+        let dur_ticks = inp.end_ticks - inp.start_ticks;
+        let dur_sec = dur_ticks as f64 / TICKS_PER_SEC as f64;
+        let raw_rel_ticks = (inp.pos_ticks - inp.start_ticks).clamp(0, dur_ticks);
+        let eff_rate = if !inp.playing {
+            0.0
+        } else if let Some(r) = inp.playback_rate.filter(|r| r.is_finite() && *r > 0.01) {
+            r.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+
+        let key = TimelineTrackKey {
+            app_id: inp.app_id.clone(),
+            title: inp.title.clone(),
+            artist: inp.artist.clone(),
+            start_ticks: inp.start_ticks,
+            end_ticks: inp.end_ticks,
+        };
+
+        let prev_same = self.prev.as_ref().filter(|p| p.key == key);
+        let lu_stale = if let Some(p) = prev_same {
+            if inp.last_updated_ft_ticks != p.raw_lu_ticks {
+                false
+            } else if inp.pos_ticks != p.raw_pos_ticks
+                && inp.last_updated_ft_ticks >= MIN_VALID_FILETIME_TICKS
+            {
+                true
+            } else {
+                p.lu_stale
+            }
+        } else {
+            false
+        };
+
+        let ft_delta = inp.now_ft_ticks.saturating_sub(inp.last_updated_ft_ticks);
+        let lu_valid = !lu_stale
+            && inp.last_updated_ft_ticks >= MIN_VALID_FILETIME_TICKS
+            && (-MAX_FUTURE_SKEW_TICKS..=MAX_PAST_AGE_TICKS).contains(&ft_delta);
+
+        let effective_rel_ticks = if inp.playing {
+            if lu_valid {
+                let delta_ticks = ft_delta.max(0);
+                let extrap = (delta_ticks as f64 * eff_rate).round() as i64;
+                raw_rel_ticks.saturating_add(extrap).clamp(0, dur_ticks)
+            } else if let Some(p) = prev_same.filter(|p| p.playing && inp.pos_ticks == p.raw_pos_ticks)
+            {
+                let dt_ticks = (inp
+                    .now_instant
+                    .saturating_duration_since(p.anchor_instant)
+                    .as_secs_f64()
+                    * eff_rate
+                    * TICKS_PER_SEC as f64)
+                    .round() as i64;
+                p.anchor_rel_ticks.saturating_add(dt_ticks).clamp(0, dur_ticks)
+            } else {
+                raw_rel_ticks
+            }
+        } else if let Some(p) =
+            prev_same.filter(|p| !lu_valid && p.playing && inp.pos_ticks == p.raw_pos_ticks)
+        {
+            p.last_effective_rel_ticks.clamp(0, dur_ticks)
+        } else {
+            raw_rel_ticks
+        };
+
+        let keep_monotonic_anchor = !lu_valid
+            && inp.playing
+            && prev_same.is_some_and(|p| {
+                p.playing
+                    && inp.pos_ticks == p.raw_pos_ticks
+                    && (eff_rate - p.rate).abs() <= 0.005
+            });
+        let (anchor_rel_ticks, anchor_instant) = if keep_monotonic_anchor {
+            let p = prev_same.expect("checked Some");
+            (p.anchor_rel_ticks, p.anchor_instant)
+        } else {
+            (effective_rel_ticks, inp.now_instant)
+        };
+
+        self.prev = Some(TimelinePrev {
+            key,
+            raw_pos_ticks: inp.pos_ticks,
+            raw_lu_ticks: inp.last_updated_ft_ticks,
+            playing: inp.playing,
+            rate: eff_rate,
+            anchor_rel_ticks,
+            anchor_instant,
+            last_effective_rel_ticks: effective_rel_ticks,
+            lu_stale,
+        });
+
+        let anchor_pos_sec = effective_rel_ticks as f64 / TICKS_PER_SEC as f64;
+        let progress = (anchor_pos_sec / dur_sec).clamp(0.0, 1.0) as f32;
+        let duration_sec = dur_sec.round().max(0.0) as u32;
+        let elapsed_sec = (anchor_pos_sec.floor().max(0.0) as u32).min(duration_sec);
+        TimelineResolved {
+            progress,
+            elapsed_sec,
+            duration_sec,
+            anchor_pos_sec,
+            duration_exact_sec: dur_sec,
+            playback_rate: eff_rate as f32,
+            anchor_at: inp.playing.then_some(inp.now_instant),
+        }
+    }
+}
+
+fn current_utc_filetime_ticks() -> i64 {
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
+}
+
+fn session_is_playing(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+) -> bool {
+    session
+        .GetPlaybackInfo()
+        .and_then(|pb| pb.PlaybackStatus())
+        .is_ok_and(|st| {
+            st == windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+        })
+}
+
+fn session_has_valid_timeline(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+) -> bool {
+    session.GetTimelineProperties().is_ok_and(|tl| {
+        let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
+        let end = tl.EndTime().map(|d| d.Duration).unwrap_or(0);
+        end > start
+    })
+}
+
+fn pick_active_session(
+    mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+    let current = mgr.GetCurrentSession().ok();
+    if let Some(ref cur) = current {
+        if session_is_playing(cur) && session_has_valid_timeline(cur) {
+            return Some(cur.clone());
+        }
+    }
+
+    let mut playing_valid = None;
+    let mut playing_any = None;
+    let mut first_valid = None;
+    let mut first_any = None;
+
+    if let Ok(sessions) = mgr.GetSessions() {
+        let count = sessions.Size().unwrap_or(0);
+        for idx in 0..count {
+            let Ok(s) = sessions.GetAt(idx) else {
+                continue;
+            };
+            let is_playing = session_is_playing(&s);
+            let has_tl = session_has_valid_timeline(&s);
+            if is_playing && has_tl {
+                playing_valid = Some(s);
+                break;
+            }
+            if is_playing && playing_any.is_none() {
+                playing_any = Some(s.clone());
+            }
+            if has_tl && first_valid.is_none() {
+                first_valid = Some(s.clone());
+            }
+            if first_any.is_none() {
+                first_any = Some(s);
+            }
+        }
+    }
+
+    if let Some(s) = playing_valid {
+        return Some(s);
+    }
+    if let Some(ref cur) = current {
+        if session_is_playing(cur) {
+            return Some(cur.clone());
+        }
+    }
+    playing_any.or(current).or(first_valid).or(first_any)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2402,20 +3649,42 @@ pub enum MediaAction {
     PlayPause,
     Next,
     Prev,
+    Seek(f32),
 }
 
 #[derive(Default)]
 struct MediaShared {
     enabled: bool,
+    consumer_mask: u8,
+    thread_running: bool,
+    refresh_requested: bool,
     info: MediaSessionInfo,
     pending: VecDeque<MediaAction>,
     stop: bool,
 }
 
-pub struct MediaSessionWorker {
+struct MediaWorkerCore {
     shared: Arc<(Mutex<MediaShared>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     gen: Arc<AtomicU64>,
+}
+
+impl Drop for MediaWorkerCore {
+    fn drop(&mut self) {
+        {
+            let mut s = self.shared.0.lock().unwrap();
+            s.stop = true;
+            self.shared.1.notify_all();
+        }
+        if let Some(h) = self.thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MediaSessionWorker {
+    core: Arc<MediaWorkerCore>,
 }
 
 impl Default for MediaSessionWorker {
@@ -2427,78 +3696,224 @@ impl Default for MediaSessionWorker {
 impl MediaSessionWorker {
     pub fn new() -> Self {
         Self {
-            shared: Arc::new((Mutex::new(MediaShared::default()), Condvar::new())),
-            thread: None,
-            gen: Arc::new(AtomicU64::new(1)),
+            core: Arc::new(MediaWorkerCore {
+                shared: Arc::new((Mutex::new(MediaShared::default()), Condvar::new())),
+                thread: Mutex::new(None),
+                gen: Arc::new(AtomicU64::new(1)),
+            }),
         }
     }
 
     pub fn generation(&self) -> u64 {
-        self.gen.load(Ordering::Acquire)
+        self.core.gen.load(Ordering::Acquire)
     }
 
     pub fn set_enabled(&mut self, enable: bool) {
-        {
-            let mut s = self.shared.0.lock().unwrap();
-            let changed = s.enabled != enable;
-            s.enabled = enable;
-            if changed {
-                self.shared.1.notify_one();
+        self.set_enabled_for(WorkerConsumer::Widgets, enable);
+    }
+
+    fn spawn_if_needed(&self) {
+        let mut handle_slot = self.core.thread.lock().unwrap();
+        if let Some(prev) = handle_slot.take() {
+            let _ = prev.join();
+        }
+        let sb = self.core.shared.clone();
+        let gb = self.core.gen.clone();
+        *handle_slot = Some(
+            std::thread::Builder::new()
+                .name("litewall-gsmtc".into())
+                .spawn(move || media_session_loop(sb, gb))
+                .expect("spawn gsmtc worker"),
+        );
+    }
+
+    pub fn set_enabled_for(&self, consumer: WorkerConsumer, enable: bool) {
+        let should_spawn = {
+            let mut s = self.core.shared.0.lock().unwrap();
+            let bit = consumer.bit();
+            let old_mask = s.consumer_mask;
+            if enable {
+                s.consumer_mask |= bit;
+            } else {
+                s.consumer_mask &= !bit;
             }
+            let now_enabled = s.consumer_mask != 0;
+            let changed = s.enabled != now_enabled || old_mask != s.consumer_mask;
+            s.enabled = now_enabled;
+            if changed {
+                self.core.shared.1.notify_one();
+            }
+            if now_enabled && !s.thread_running && !s.stop {
+                s.thread_running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            self.spawn_if_needed();
         }
-        if enable && self.thread.is_none() {
-            let sb = self.shared.clone();
-            let gb = self.gen.clone();
-            self.thread = Some(
-                std::thread::Builder::new()
-                    .name("litewall-gsmtc".into())
-                    .spawn(move || media_session_loop(sb, gb))
-                    .expect("spawn gsmtc worker"),
-            );
-        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.core.shared.0.lock().unwrap().enabled
     }
 
     pub fn send_action(&self, action: MediaAction) {
-        let mut s = self.shared.0.lock().unwrap();
-        s.pending.push_back(action);
-        self.shared.1.notify_one();
+        let (enabled, should_spawn) = {
+            let mut s = self.core.shared.0.lock().unwrap();
+            if !s.enabled {
+                (false, false)
+            } else {
+                s.pending.push_back(action);
+                let spawn = !s.thread_running && !s.stop;
+                if spawn {
+                    s.thread_running = true;
+                }
+                self.core.shared.1.notify_one();
+                (true, spawn)
+            }
+        };
+        if !enabled {
+            match action {
+                MediaAction::PlayPause => send_vk_tap(VK_MEDIA_PLAY_PAUSE),
+                MediaAction::Next => send_vk_tap(VK_MEDIA_NEXT_TRACK),
+                MediaAction::Prev => send_vk_tap(VK_MEDIA_PREV_TRACK),
+                MediaAction::Seek(_) => {}
+            }
+            return;
+        }
+        if should_spawn {
+            self.spawn_if_needed();
+        }
+    }
+
+    pub fn request_refresh(&self) {
+        let mut s = self.core.shared.0.lock().unwrap();
+        if s.enabled {
+            s.refresh_requested = true;
+            self.core.shared.1.notify_one();
+        }
     }
 
     pub fn info(&self) -> MediaSessionInfo {
-        self.shared.0.lock().unwrap().info.clone()
+        self.core
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .info
+            .with_live_timeline(Instant::now())
     }
 }
 
-impl Drop for MediaSessionWorker {
-    fn drop(&mut self) {
-        {
-            let mut s = self.shared.0.lock().unwrap();
-            s.stop = true;
-            self.shared.1.notify_all();
-        }
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
+fn fetch_session_album_art(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<Arc<AlbumArtThumb>> {
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = thumb_ref.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return None;
     }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = windows::Storage::Streams::DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    let still = imaging::read_still_from_bytes(&buf, 96, 96).ok()?;
+    let dominant_rgb = imaging::extract_dominant_rgb(&still);
+    Some(Arc::new(AlbumArtThumb {
+        width: still.width,
+        height: still.height,
+        pbgra: still.pixels,
+        dominant_rgb,
+    }))
+}
+
+fn smtc_action_succeeded(res: windows::core::Result<bool>) -> bool {
+    matches!(res, Ok(true))
+}
+
+fn try_dispatch_smtc_action(
+    session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
+    act: MediaAction,
+) -> bool {
+    let res = match act {
+        MediaAction::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.join()),
+        MediaAction::Next => session.TrySkipNextAsync().and_then(|o| o.join()),
+        MediaAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.join()),
+        MediaAction::Seek(ratio) => {
+            let target = session.GetTimelineProperties().ok().and_then(|tl| {
+                let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
+                let end = tl.EndTime().map(|d| d.Duration).unwrap_or(0);
+                let min_seek = tl.MinSeekTime().map(|d| d.Duration).unwrap_or(start);
+                let max_seek = tl.MaxSeekTime().map(|d| d.Duration).unwrap_or(end);
+                let (lo, hi) = if max_seek > min_seek {
+                    (min_seek, max_seek)
+                } else {
+                    (start, end)
+                };
+                (hi > lo).then(|| {
+                    lo + ((hi - lo) as f64 * f64::from(ratio.clamp(0.0, 1.0))) as i64
+                })
+            });
+            if let Some(pos_ticks) = target {
+                session.TryChangePlaybackPositionAsync(pos_ticks).and_then(|o| o.join())
+            } else {
+                Ok(false)
+            }
+        }
+    };
+    smtc_action_succeeded(res)
 }
 
 fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<AtomicU64>) {
     let _com = MtaComGuard::enter();
     let mut manager: Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager> = None;
+    let mut last_art_key: (String, String) = (String::new(), String::new());
+    let mut last_art: Option<Arc<AlbumArtThumb>> = None;
+    let mut tracker = TimelineTracker::default();
+    let mut idle_since: Option<Instant> = None;
 
     loop {
         let (enabled, action) = {
             let mut s = shared.0.lock().unwrap();
             if s.stop {
+                s.thread_running = false;
                 return;
             }
             if !s.enabled {
-                let (guard, _) = shared.1.wait_timeout(s, Duration::from_secs(60)).unwrap();
-                s = guard;
-                if s.stop {
+                // Immediately release WinRT SMTC session & album art RAM when idle.
+                manager = None;
+                last_art = None;
+                last_art_key.0.clear();
+                last_art_key.1.clear();
+                tracker.reset();
+                if s.info.active || s.info.album_art.is_some() {
+                    s.info = MediaSessionInfo::default();
+                    gen.fetch_add(1, Ordering::Release);
+                }
+                let wait = Duration::from_secs(30);
+                let started = *idle_since.get_or_insert_with(Instant::now);
+                let remaining = wait.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    s.thread_running = false;
                     return;
                 }
+                let (guard, timed_out) = shared.1.wait_timeout(s, remaining).unwrap();
+                s = guard;
+                if s.stop || (!s.enabled && timed_out.timed_out()) {
+                    s.thread_running = false;
+                    return;
+                }
+                continue;
             }
+            idle_since = None;
+            s.refresh_requested = false;
             let act = s.pending.pop_front();
             (s.enabled, act)
         };
@@ -2515,14 +3930,34 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
 
         if let Some(act) = action {
             let mut handled = false;
+            let reset_tracker = matches!(
+                act,
+                MediaAction::Seek(_) | MediaAction::Next | MediaAction::Prev
+            );
             if let Some(mgr) = &manager {
-                if let Ok(session) = mgr.GetCurrentSession() {
-                    let res = match act {
-                        MediaAction::PlayPause => session.TryTogglePlayPauseAsync().and_then(|o| o.join()),
-                        MediaAction::Next => session.TrySkipNextAsync().and_then(|o| o.join()),
-                        MediaAction::Prev => session.TrySkipPreviousAsync().and_then(|o| o.join()),
-                    };
-                    handled = res.is_ok();
+                let primary_id = if let Some(session) = pick_active_session(mgr) {
+                    handled = try_dispatch_smtc_action(&session, act);
+                    session.SourceAppUserModelId().map(|h| h.to_string_lossy()).ok()
+                } else {
+                    None
+                };
+                if !handled && !matches!(act, MediaAction::Seek(_)) {
+                    if let Ok(sessions) = mgr.GetSessions() {
+                        let count = sessions.Size().unwrap_or(0);
+                        for idx in 0..count {
+                            let Ok(s) = sessions.GetAt(idx) else {
+                                continue;
+                            };
+                            let sid = s.SourceAppUserModelId().map(|h| h.to_string_lossy()).ok();
+                            if primary_id.is_some() && sid == primary_id {
+                                continue;
+                            }
+                            if try_dispatch_smtc_action(&s, act) {
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if !handled {
@@ -2530,35 +3965,84 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                     MediaAction::PlayPause => send_vk_tap(VK_MEDIA_PLAY_PAUSE),
                     MediaAction::Next => send_vk_tap(VK_MEDIA_NEXT_TRACK),
                     MediaAction::Prev => send_vk_tap(VK_MEDIA_PREV_TRACK),
+                    MediaAction::Seek(_) => {}
                 }
+            }
+            if reset_tracker {
+                tracker.reset();
+            }
+            if handled {
+                std::thread::sleep(Duration::from_millis(140));
             }
         }
 
         let mut next_info = MediaSessionInfo::default();
         if let Some(mgr) = &manager {
-            if let Ok(session) = mgr.GetCurrentSession() {
+            if let Some(session) = pick_active_session(mgr) {
                 next_info.active = true;
+                let app_id = session
+                    .SourceAppUserModelId()
+                    .map(|h| h.to_string_lossy())
+                    .unwrap_or_default();
+                let mut playback_rate = None;
                 if let Ok(pb) = session.GetPlaybackInfo() {
                     if let Ok(st) = pb.PlaybackStatus() {
                         next_info.playing =
                             st == windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                     }
+                    playback_rate = pb.PlaybackRate().and_then(|r| r.Value()).ok();
                 }
                 if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
                     if let Ok(props) = props_op.join() {
                         next_info.title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
                         next_info.artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+                        let art_key = (next_info.title.clone(), next_info.artist.clone());
+                        if !art_key.0.is_empty() || !art_key.1.is_empty() {
+                            if art_key != last_art_key {
+                                last_art_key = art_key;
+                                last_art = fetch_session_album_art(&props);
+                            }
+                            next_info.album_art = last_art.clone();
+                        } else {
+                            last_art_key.0.clear();
+                            last_art_key.1.clear();
+                            last_art = None;
+                        }
                     }
                 }
                 if let Ok(tl) = session.GetTimelineProperties() {
                     let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
                     let end = tl.EndTime().map(|d| d.Duration).unwrap_or(0);
                     let pos = tl.Position().map(|d| d.Duration).unwrap_or(0);
-                    if end > start {
-                        next_info.progress = ((pos - start) as f32 / (end - start) as f32).clamp(0.0, 1.0);
-                    }
+                    let lu_ticks = tl.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
+                    let resolved = tracker.resolve(&TimelineInput {
+                        app_id,
+                        title: next_info.title.clone(),
+                        artist: next_info.artist.clone(),
+                        playing: next_info.playing,
+                        playback_rate,
+                        start_ticks: start,
+                        end_ticks: end,
+                        pos_ticks: pos,
+                        last_updated_ft_ticks: lu_ticks,
+                        now_ft_ticks: current_utc_filetime_ticks(),
+                        now_instant: Instant::now(),
+                    });
+                    next_info.progress = resolved.progress;
+                    next_info.elapsed_sec = resolved.elapsed_sec;
+                    next_info.duration_sec = resolved.duration_sec;
+                    next_info.anchor_pos_sec = resolved.anchor_pos_sec;
+                    next_info.duration_exact_sec = resolved.duration_exact_sec;
+                    next_info.playback_rate = resolved.playback_rate;
+                    next_info.anchor_at = resolved.anchor_at;
+                } else {
+                    tracker.reset();
                 }
+            } else {
+                tracker.reset();
             }
+        } else {
+            tracker.reset();
         }
 
         {
@@ -2567,11 +4051,18 @@ fn media_session_loop(shared: Arc<(Mutex<MediaShared>, Condvar)>, gen: Arc<Atomi
                 s.info = next_info;
                 gen.fetch_add(1, Ordering::Release);
             }
-            if !s.pending.is_empty() {
+            if !s.pending.is_empty() || s.refresh_requested {
                 continue;
             }
-            let (guard, _) = shared.1.wait_timeout(s, Duration::from_millis(900)).unwrap();
+            let wait = if s.info.playing {
+                Duration::from_millis(1000)
+            } else {
+                Duration::from_millis(2500)
+            };
+            let (guard, _) = shared.1.wait_timeout(s, wait).unwrap();
             if guard.stop {
+                let mut g = guard;
+                g.thread_running = false;
                 return;
             }
         }
@@ -2765,6 +4256,12 @@ pub struct PhotoFrameCache {
 }
 
 impl PhotoFrameCache {
+    pub fn release_stills(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.still = None;
+        }
+    }
+
     pub fn get_photo(&mut self, param: &str, fallback_poster: &str, advance_step: bool) -> (String, Option<Arc<Still>>) {
         let source = if !param.trim().is_empty() {
             param.trim().to_string()
@@ -2774,6 +4271,11 @@ impl PhotoFrameCache {
             return ("Add Photo Path".into(), None);
         };
 
+        if !self.entries.contains_key(&source) && self.entries.len() >= 2 {
+            if let Some(evict) = self.entries.keys().next().cloned() {
+                self.entries.remove(&evict);
+            }
+        }
         let entry = self.entries.entry(source.clone()).or_insert_with(|| PhotoEntry {
             paths: collect_photo_paths(Path::new(&source)),
             idx: 0,
@@ -2959,5 +4461,434 @@ mod tests {
         compute_32_bands(&ring, 0, &mut smoothed);
         assert!(smoothed.iter().all(|v| (0.0..=1.0).contains(v)));
         assert!(smoothed.iter().any(|&v| v > 0.25));
+    }
+
+    #[test]
+    fn smtc_timeline_extrapolates_stale_position_using_last_updated_time() {
+        let mut tracker = TimelineTracker::default();
+        let now_ft = 134_427_084_740_000_000i64;
+        let now_inst = Instant::now();
+        let r = tracker.resolve(&TimelineInput {
+            app_id: "Brave".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 120 * TICKS_PER_SEC,
+            pos_ticks: 10 * TICKS_PER_SEC,
+            last_updated_ft_ticks: now_ft - 50 * TICKS_PER_SEC,
+            now_ft_ticks: now_ft,
+            now_instant: now_inst,
+        });
+        assert_eq!(r.elapsed_sec, 60);
+        assert_eq!(r.duration_sec, 120);
+        assert!((r.progress - 0.5).abs() < 0.01);
+        let info = MediaSessionInfo {
+            active: true,
+            playing: true,
+            progress: r.progress,
+            elapsed_sec: r.elapsed_sec,
+            duration_sec: r.duration_sec,
+            anchor_pos_sec: r.anchor_pos_sec,
+            duration_exact_sec: r.duration_exact_sec,
+            playback_rate: r.playback_rate,
+            anchor_at: r.anchor_at,
+            ..MediaSessionInfo::default()
+        };
+        let (p5, e5, d5) = info.resolved_timeline(now_inst + Duration::from_secs(5));
+        assert_eq!(e5, 65);
+        assert_eq!(d5, 120);
+        assert!((p5 - (65.0 / 120.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn smtc_timeline_respects_playback_rate_and_clamps_to_duration() {
+        let mut tracker = TimelineTracker::default();
+        let now_ft = 134_427_084_740_000_000i64;
+        let now_inst = Instant::now();
+        let r = tracker.resolve(&TimelineInput {
+            app_id: "Chrome".into(),
+            title: "Podcast".into(),
+            artist: "Host".into(),
+            playing: true,
+            playback_rate: Some(1.5),
+            start_ticks: 0,
+            end_ticks: 120 * TICKS_PER_SEC,
+            pos_ticks: 10 * TICKS_PER_SEC,
+            last_updated_ft_ticks: now_ft - 20 * TICKS_PER_SEC,
+            now_ft_ticks: now_ft,
+            now_instant: now_inst,
+        });
+        assert_eq!(r.elapsed_sec, 40);
+        assert!((r.playback_rate - 1.5).abs() < 0.001);
+
+        let r_clamp = tracker.resolve(&TimelineInput {
+            app_id: "Chrome".into(),
+            title: "Podcast".into(),
+            artist: "Host".into(),
+            playing: true,
+            playback_rate: Some(2.0),
+            start_ticks: 0,
+            end_ticks: 120 * TICKS_PER_SEC,
+            pos_ticks: 100 * TICKS_PER_SEC,
+            last_updated_ft_ticks: now_ft - 40 * TICKS_PER_SEC,
+            now_ft_ticks: now_ft,
+            now_instant: now_inst,
+        });
+        assert_eq!(r_clamp.elapsed_sec, 120);
+        assert!((r_clamp.progress - 1.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn smtc_timeline_freezes_when_paused() {
+        let mut tracker = TimelineTracker::default();
+        let now_ft = 134_427_084_740_000_000i64;
+        let now_inst = Instant::now();
+        let r = tracker.resolve(&TimelineInput {
+            app_id: "Brave".into(),
+            title: "Snap".into(),
+            artist: "Rosa Linn".into(),
+            playing: false,
+            playback_rate: Some(0.0),
+            start_ticks: 0,
+            end_ticks: 195 * TICKS_PER_SEC,
+            pos_ticks: 80 * TICKS_PER_SEC,
+            last_updated_ft_ticks: now_ft - 146 * TICKS_PER_SEC,
+            now_ft_ticks: now_ft,
+            now_instant: now_inst,
+        });
+        assert_eq!(r.elapsed_sec, 80);
+        assert!(r.anchor_at.is_none());
+        let info = MediaSessionInfo {
+            active: true,
+            playing: false,
+            progress: r.progress,
+            elapsed_sec: r.elapsed_sec,
+            duration_sec: r.duration_sec,
+            anchor_pos_sec: r.anchor_pos_sec,
+            duration_exact_sec: r.duration_exact_sec,
+            playback_rate: r.playback_rate,
+            anchor_at: r.anchor_at,
+            ..MediaSessionInfo::default()
+        };
+        let (_, e30, _) = info.resolved_timeline(now_inst + Duration::from_secs(30));
+        assert_eq!(e30, 80);
+    }
+
+    #[test]
+    fn smtc_timeline_monotonic_fallback_when_last_updated_missing() {
+        let mut tracker = TimelineTracker::default();
+        let now_ft = 134_427_084_740_000_000i64;
+        let t0 = Instant::now();
+        let r0 = tracker.resolve(&TimelineInput {
+            app_id: "Player".into(),
+            title: "Track A".into(),
+            artist: "Band".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 180 * TICKS_PER_SEC,
+            pos_ticks: 10 * TICKS_PER_SEC,
+            last_updated_ft_ticks: 0,
+            now_ft_ticks: now_ft,
+            now_instant: t0,
+        });
+        assert_eq!(r0.elapsed_sec, 10);
+
+        let r1 = tracker.resolve(&TimelineInput {
+            app_id: "Player".into(),
+            title: "Track A".into(),
+            artist: "Band".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 180 * TICKS_PER_SEC,
+            pos_ticks: 10 * TICKS_PER_SEC,
+            last_updated_ft_ticks: 0,
+            now_ft_ticks: now_ft + 12 * TICKS_PER_SEC,
+            now_instant: t0 + Duration::from_secs(12),
+        });
+        assert_eq!(r1.elapsed_sec, 22);
+
+        let r_pause = tracker.resolve(&TimelineInput {
+            app_id: "Player".into(),
+            title: "Track A".into(),
+            artist: "Band".into(),
+            playing: false,
+            playback_rate: Some(0.0),
+            start_ticks: 0,
+            end_ticks: 180 * TICKS_PER_SEC,
+            pos_ticks: 10 * TICKS_PER_SEC,
+            last_updated_ft_ticks: 0,
+            now_ft_ticks: now_ft + 13 * TICKS_PER_SEC,
+            now_instant: t0 + Duration::from_secs(13),
+        });
+        assert_eq!(r_pause.elapsed_sec, 22);
+
+        let r_seek = tracker.resolve(&TimelineInput {
+            app_id: "Player".into(),
+            title: "Track A".into(),
+            artist: "Band".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 180 * TICKS_PER_SEC,
+            pos_ticks: 95 * TICKS_PER_SEC,
+            last_updated_ft_ticks: 0,
+            now_ft_ticks: now_ft + 14 * TICKS_PER_SEC,
+            now_instant: t0 + Duration::from_secs(14),
+        });
+        assert_eq!(r_seek.elapsed_sec, 95);
+
+        let r_new_track = tracker.resolve(&TimelineInput {
+            app_id: "Player".into(),
+            title: "Track B".into(),
+            artist: "Band".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 180 * TICKS_PER_SEC,
+            pos_ticks: 3 * TICKS_PER_SEC,
+            last_updated_ft_ticks: 0,
+            now_ft_ticks: now_ft + 15 * TICKS_PER_SEC,
+            now_instant: t0 + Duration::from_secs(15),
+        });
+        assert_eq!(r_new_track.elapsed_sec, 3);
+    }
+
+    #[test]
+    fn smtc_timeline_prevents_double_counting_when_pos_moves_with_static_last_updated() {
+        let mut tracker = TimelineTracker::default();
+        let t0_ft = 134_427_084_740_000_000i64;
+        let t0 = Instant::now();
+        let r0 = tracker.resolve(&TimelineInput {
+            app_id: "WinApp".into(),
+            title: "LivePos".into(),
+            artist: "Dev".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 200 * TICKS_PER_SEC,
+            pos_ticks: 0,
+            last_updated_ft_ticks: t0_ft,
+            now_ft_ticks: t0_ft,
+            now_instant: t0,
+        });
+        assert_eq!(r0.elapsed_sec, 0);
+
+        let r1 = tracker.resolve(&TimelineInput {
+            app_id: "WinApp".into(),
+            title: "LivePos".into(),
+            artist: "Dev".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 200 * TICKS_PER_SEC,
+            pos_ticks: 10 * TICKS_PER_SEC,
+            last_updated_ft_ticks: t0_ft,
+            now_ft_ticks: t0_ft + 10 * TICKS_PER_SEC,
+            now_instant: t0 + Duration::from_secs(10),
+        });
+        assert_eq!(r1.elapsed_sec, 10);
+    }
+
+    #[test]
+    fn smtc_timeline_handles_live_stream_zero_duration() {
+        let mut tracker = TimelineTracker::default();
+        let now_ft = 134_427_084_740_000_000i64;
+        let r = tracker.resolve(&TimelineInput {
+            app_id: "Browser".into(),
+            title: "Live Radio".into(),
+            artist: "Stream".into(),
+            playing: true,
+            playback_rate: Some(1.0),
+            start_ticks: 0,
+            end_ticks: 0,
+            pos_ticks: 45 * TICKS_PER_SEC,
+            last_updated_ft_ticks: now_ft,
+            now_ft_ticks: now_ft,
+            now_instant: Instant::now(),
+        });
+        assert_eq!(r.elapsed_sec, 0);
+        assert_eq!(r.duration_sec, 0);
+        assert_eq!(r.progress, 0.0);
+        assert!(r.anchor_at.is_none());
+    }
+
+    #[test]
+    fn phase_sin_and_cos_are_continuous_across_tau_boundaries() {
+        let dt = 0.02f64;
+        for &speed in &[1.3f64, 2.2, 2.4, 5.1, 8.4] {
+            let max_step = (speed * dt) as f32 + 0.002;
+            let mut prev_s = phase_sin(0.0, speed, 0.7);
+            let mut prev_c = phase_cos(0.0, speed, 0.7);
+            for step in 1..=600 {
+                let t = step as f64 * dt;
+                let s = phase_sin(t, speed, 0.7);
+                let c = phase_cos(t, speed, 0.7);
+                assert!(
+                    (s - prev_s).abs() <= max_step,
+                    "sin discontinuity at speed={speed} t={t}: {} -> {}",
+                    prev_s,
+                    s
+                );
+                assert!(
+                    (c - prev_c).abs() <= max_step,
+                    "cos discontinuity at speed={speed} t={t}: {} -> {}",
+                    prev_c,
+                    c
+                );
+                prev_s = s;
+                prev_c = c;
+            }
+        }
+    }
+
+    #[test]
+    fn beat_envelope_reacts_to_transients_and_normalizes_quiet_tracks() {
+        let mut env = AudioBeatEnvelope::new();
+        let dt = 0.085f32;
+        let mut t = 0.0f64;
+
+        // Quiet steady track (~0.12 peak): AGC adapts and settles.
+        for _ in 0..35 {
+            env.step(dt, t, Some((0.12, 0.12, 0.12)), false);
+            t += f64::from(dt);
+        }
+        assert!(env.using_live_audio());
+        let pre_energy = env.beat_energy();
+        let pre_center = env.bars()[2];
+
+        // Kick transient at 2x quiet level spikes beat_energy and center bar.
+        env.step(dt, t, Some((0.24, 0.24, 0.24)), false);
+        t += f64::from(dt);
+        let hit_energy = env.beat_energy();
+        let hit_center = env.bars()[2];
+        assert!(
+            hit_energy > pre_energy + 0.12,
+            "expected transient boost: pre={pre_energy} hit={hit_energy}"
+        );
+        assert!(
+            hit_center > pre_center + 0.10,
+            "expected center bar punch: pre={pre_center} hit={hit_center}"
+        );
+
+        // Decays smoothly back down afterward.
+        for _ in 0..10 {
+            env.step(dt, t, Some((0.12, 0.12, 0.12)), false);
+            t += f64::from(dt);
+        }
+        assert!(env.beat_energy() < hit_energy);
+
+        // Stereo bias: left loud, right quiet.
+        for _ in 0..8 {
+            env.step(dt, t, Some((0.9, 0.9, 0.1)), false);
+            t += f64::from(dt);
+        }
+        assert!(env.bars()[0] > env.bars()[4] + 0.12);
+
+        // Mute settles bars low and drops beat energy.
+        for _ in 0..16 {
+            env.step(dt, t, Some((0.0, 0.0, 0.0)), true);
+            t += f64::from(dt);
+        }
+        assert!(env.bars().iter().all(|&b| b < 0.10));
+        assert!(env.beat_energy() < 0.08);
+
+        // Unavailable audio device transitions to seamless bounded fallback.
+        let mut fb_env = AudioBeatEnvelope::new();
+        let mut prev_fb = [0.0f32; 5];
+        for step in 0..120 {
+            let tt = step as f64 * f64::from(dt);
+            fb_env.step(dt, tt, None, false);
+            assert!(!fb_env.using_live_audio());
+            let bars = fb_env.bars();
+            for i in 0..5 {
+                assert!((0.04..=0.90).contains(&bars[i]));
+                if step > 10 {
+                    assert!(
+                        (bars[i] - prev_fb[i]).abs() < 0.35,
+                        "fallback jump on bar {i} step {step}: {} -> {}",
+                        prev_fb[i],
+                        bars[i]
+                    );
+                }
+            }
+            prev_fb = bars;
+        }
+    }
+
+    #[test]
+    fn shared_media_and_net_workers_refcount_consumers_and_roundtrip_cache() {
+        let media = MediaSessionWorker::new();
+        let media_clone = media.clone();
+        media.set_enabled_for(WorkerConsumer::TopBar, true);
+        assert!(media_clone.is_enabled());
+        media_clone.set_enabled_for(WorkerConsumer::Widgets, true);
+        media.set_enabled_for(WorkerConsumer::TopBar, false);
+        assert!(
+            media_clone.is_enabled(),
+            "disabling TopBar must keep media worker enabled for Widgets"
+        );
+        media_clone.set_enabled_for(WorkerConsumer::Widgets, false);
+        assert!(!media.is_enabled());
+
+        let net = NetFeedWorker::new();
+        let net_clone = net.clone();
+        net.configure_for(WorkerConsumer::Widgets, true, "Tokyo", false, "");
+        net_clone.configure_for(WorkerConsumer::LockScreen, true, "London", true, "BTC");
+        assert!(net.is_consumer_active(WorkerConsumer::Widgets));
+        assert!(net.is_consumer_active(WorkerConsumer::LockScreen));
+        net.configure_for(WorkerConsumer::Widgets, false, "", false, "");
+        assert!(!net.is_consumer_active(WorkerConsumer::Widgets));
+        assert!(net_clone.is_consumer_active(WorkerConsumer::LockScreen));
+        net_clone.configure_for(WorkerConsumer::LockScreen, false, "", false, "");
+        assert!(!net.is_consumer_active(WorkerConsumer::LockScreen));
+
+        // Verify disk cache JSON round-trips both weather and tickers.
+        let mut s = NetFeedShared::default();
+        s.weather.insert(
+            "tokyo".into(),
+            WeatherData {
+                city: "Tokyo".into(),
+                temp_c: 18.5,
+                condition: "CLEAR".into(),
+                glyph: WeatherGlyphKind::Sun,
+                uv_index: 3.0,
+                wind_kmh: 9.0,
+                fetched_epoch_s: 123456,
+            },
+        );
+        s.tickers.insert(
+            "BTC,NVDA".into(),
+            (
+                123456,
+                vec![TickerQuote {
+                    symbol: "BTC".into(),
+                    price: 95000.0,
+                    change_pct: 2.5,
+                    ok: true,
+                }],
+            ),
+        );
+        let doc = net_cache_to_json(&s);
+        let mut restored = NetFeedShared::default();
+        net_cache_from_json(&doc, &mut restored);
+        assert_eq!(restored.weather.get("tokyo").unwrap().city, "Tokyo");
+        let (ep, quotes) = restored.tickers.get("BTC,NVDA").unwrap();
+        assert_eq!(*ep, 123456);
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].symbol, "BTC");
+        assert!(quotes[0].ok);
+    }
+
+    #[test]
+    fn smtc_action_succeeded_rejects_ok_false_so_vk_fallback_fires() {
+        assert!(smtc_action_succeeded(Ok(true)));
+        assert!(!smtc_action_succeeded(Ok(false)));
+        assert!(!smtc_action_succeeded(Err(windows::core::Error::from_hresult(
+            windows::core::HRESULT(0x8000_4005u32 as i32),
+        ))));
     }
 }

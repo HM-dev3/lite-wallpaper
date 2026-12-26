@@ -1,4 +1,4 @@
-# Known Limitations — Lite Wallpaper 3.0.4
+# Known Limitations — Lite Wallpaper 4.0.0
 
 ## Verification scope
 
@@ -25,6 +25,8 @@
 ## Behavior & Offline Optimizer
 
 - Low system memory holds static wallpaper temporarily and re-checks at bounded intervals before resuming automatically.
+- **Browser / URL Wallpapers:** Dynamically reuse the system Microsoft Edge WebView2 Runtime (zero `WebView2Loader.dll` bundled). Interactive webpages use more RAM/CPU than native hardware-decoded video wallpapers; occlusion/fullscreen suspend and mute apply automatically.
+- **Lock Screen Security Boundary:** Windows isolates the `Win+L` `Winlogon` secure desktop from user-mode apps. Lite Wallpaper pairs native WinRT `LockScreen::SetImageFileAsync` wallpaper syncing with an optional pre-lock **Live Standby** overlay (`Ctrl+Alt+L`, idle timer, or `/s` screensaver mode).
 - Default Power policy **Reduce** halves playback speed while running on Battery Saver / Energy Saver; **Pause** pauses playback altogether.
 - **Offline Optimizer** requires playback to be stopped, uses Windows Media Foundation H.264 encoding sized strictly for the chosen display/refresh/fit mode (never upscaled), and leaves original media untouched.
 - Builds without a trusted Authenticode signature remain unsigned; always verify SHA-256 checksums and commit provenance from the official release page.

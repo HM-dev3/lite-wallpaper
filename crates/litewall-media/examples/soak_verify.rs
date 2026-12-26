@@ -194,6 +194,7 @@ fn make_config(kind: &str, path: &Path, fit: &str, settings: PlaybackSettings) -
         poster: String::new(),
         output: "\\\\.\\DISPLAY1".into(),
         fit: fit.into(),
+        rotation: 0,
         monitor_mode: "per-monitor".into(),
         settings,
         active: true,
@@ -271,6 +272,7 @@ fn start_single(
         expected_adapter: 0,
         assignment: config.clone(),
         effective_rate: settings.effective_rate(false),
+        initial_transition_poster: None,
     };
     let session = VideoSession::new(control, config, vec![binding])?;
     session.set_ignore_dxgi_occlusion_for_harness(true);
@@ -717,6 +719,7 @@ fn main() -> Result<()> {
         expected_adapter: 0,
         assignment: cfg.clone(),
         effective_rate: 1000,
+        initial_transition_poster: None,
     };
     let b2 = Binding {
         window: host2.0,
@@ -725,6 +728,7 @@ fn main() -> Result<()> {
         expected_adapter: 0,
         assignment: cfg.clone(),
         effective_rate: 1000,
+        initial_transition_poster: None,
     };
     let mut dual = vec![out1, out2];
     let mut fan_sess = VideoSession::new(control.0, cfg, vec![b1, b2])?;
@@ -811,6 +815,7 @@ fn main() -> Result<()> {
             expected_adapter: 0,
             assignment: rot_cfg.clone(),
             effective_rate: 1000,
+        initial_transition_poster: None,
         };
         let mut rot_vec = vec![rot_out];
         let mut rot_sess = VideoSession::new(control.0, rot_cfg, vec![rot_b])?;
@@ -846,6 +851,7 @@ fn main() -> Result<()> {
             expected_adapter: 0,
             assignment: st_cfg.clone(),
             effective_rate: 1000,
+        initial_transition_poster: None,
         };
         let mut st_vec = vec![st_out];
         let mut st_sess = VideoSession::new(control.0, st_cfg, vec![st_b])?;
@@ -896,6 +902,7 @@ fn main() -> Result<()> {
             expected_adapter: 0,
             assignment: cap_cfg.clone(),
             effective_rate: 1000,
+        initial_transition_poster: None,
         };
         let mut cap_vec = vec![cap_out];
         let mut cap_sess = VideoSession::new(control.0, cap_cfg, vec![cap_b])?;
@@ -929,6 +936,7 @@ fn main() -> Result<()> {
             expected_adapter: 0,
             assignment: bad_cfg.clone(),
             effective_rate: 1000,
+        initial_transition_poster: None,
         };
         let mut bad_vec = vec![bad_out];
         let mut bad_sess = VideoSession::new(control.0, bad_cfg, vec![bad_b])?;
@@ -952,6 +960,7 @@ fn main() -> Result<()> {
             expected_adapter: 0,
             assignment: uni_cfg.clone(),
             effective_rate: 1000,
+        initial_transition_poster: None,
         };
         let mut uni_vec = vec![uni_out];
         let mut uni_sess = VideoSession::new(control.0, uni_cfg, vec![uni_b])?;
@@ -981,6 +990,7 @@ fn main() -> Result<()> {
             expected_adapter: 0,
             assignment: sw_cfg.clone(),
             effective_rate: 1000,
+        initial_transition_poster: None,
         };
         let mut sw_vec = vec![sw_out];
         let mut sw_sess = VideoSession::new(control.0, sw_cfg, vec![sw_b])?;

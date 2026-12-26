@@ -1,24 +1,32 @@
 use crate::canvas::Canvas;
 use crate::layout::{
-    self, Pane, Rect, Scene, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR,
-    INSPECTOR_TAB_PLAYBACK, LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PLAYLIST_ROW_HEIGHT,
-    SOCIAL_BUTTON_BASE, SUPPORT_BUTTON, UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON,
-    WGT_ACTIVE_ROW_HEIGHT, WGT_CATALOG_ROW_HEIGHT,
+    self, Pane, Rect, Scene, BTN_DESKTOP_TAB_WHEEL, BTN_FOOTER_AUTO_OPT, BTN_GUIDE,
+    BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
+    BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
+    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_PREVIEW_MODE,
+    DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS,
+    DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_PLAYBACK,
+    LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PAGE_PREFERENCES, PLAYLIST_ROW_HEIGHT, PREFS_TAB_ABOUT,
+    PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL, SNOW_BUTTON, SOCIAL_BUTTON_BASE, SUPPORT_BUTTON,
+    UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON, WGT_ACTIVE_ROW_HEIGHT,
+    WGT_CATALOG_ROW_HEIGHT,
 };
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
 use crate::render::{self, Component, View};
+use crate::snow::SnowField;
 use crate::social_links::{SocialLinks, WallpaperSources, SUPPORT_LINK, YOUTUBE_CHANNEL_LINK};
 use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
 use litewall_core::optimizer::{
-    auto_optimizes_on_apply, optimizer_actions as compute_optimizer_actions,
+    auto_optimizes_on_apply_with_pref, optimizer_actions as compute_optimizer_actions,
     original_of_automatic_copy, unlink_prepared_copy, OptimizerActions, KEEP_ORIGINAL,
 };
+use litewall_core::setup::{should_show_setup_recommendations, SetupRecommendations};
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
-use litewall_core::playlist::Playlist;
+use litewall_core::playlist::{Playlist, PLAYLIST_ROTATION_MODES};
 use litewall_core::radial::{
     self, parse_trigger_binding, MouseTriggerButton, RadialItem, RadialSettings, TriggerBinding,
     MAX_RADIAL_ITEMS,
@@ -29,13 +37,24 @@ use litewall_core::settings::{
 };
 use litewall_core::start_menu::{StartMenuSettings, START_MENU_SIZES, START_MENU_THEMES};
 use litewall_core::status::{format_control_error, output_status};
+use litewall_core::lock_screen::{
+    LockScreenSettings, LOCK_CLOCK_STYLES, LOCK_IDLE_OPTIONS, LOCK_WIDGET_SURFACES,
+};
+use litewall_core::cursor::{CursorSettings, CURSOR_COLOR_PRESETS, CURSOR_PACKS};
 use litewall_core::taskbar::{TaskbarSettings, UI_TASKBAR_STYLES};
+use litewall_core::top_bar::{
+    TopBarSettings, TOP_BAR_GLOW_THEMES, TOP_BAR_MASCOTS, TOP_BAR_MODES, TOP_BAR_SCALES,
+    TOP_BAR_SURFACES,
+};
+use litewall_core::web_wallpaper::parse_web_source;
 use litewall_core::taskbar_hud::{
-    TaskbarHudSettings, CPU_UNITS, GPU_UNITS, NET_UNITS, RAM_UNITS, REFRESH_RATES, SSD_UNITS,
+    TaskbarHudSettings, CPU_UNITS, GPU_UNITS, HUD_ACCENT_THEMES, HUD_STYLE_PRESETS, NET_UNITS,
+    RAM_UNITS, REFRESH_RATES, SSD_UNITS,
 };
 use litewall_core::widgets::{
-    find_catalog, snap_position, WidgetInstance, WidgetsSettings, MAX_WIDGETS,
+    find_catalog, snap_position, WidgetInstance, WidgetPresetStore, WidgetsSettings, MAX_WIDGETS,
     WIDGET_ACCENT_PRESETS, WIDGET_CATALOG, WIDGET_SNAP_PRESETS, WIDGET_TEXT_MODES,
+    WIDGET_VISIBILITY_RULES,
 };
 use litewall_core::updates::UpdateInfo;
 use litewall_core::{Error, Result};
@@ -98,9 +117,13 @@ const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LAYOUT_MESSAGE: u32 = WM_APP + 44;
 const UPDATE_MESSAGE: u32 = WM_APP + 45;
+const WEB_MODAL_PREVIEW_MSG: u32 = WM_APP + 46;
+
+type WebModalPreviewResult = (u64, String, String, String, Option<Arc<Still>>);
 const TIMER_UPDATE_GLOW: usize = 4;
 const TIMER_DESKTOP_DEBOUNCE: usize = 5;
 const TIMER_WELCOME_COUNTDOWN: usize = 6;
+const TIMER_SNOW: usize = 7;
 const WELCOME_LOCK_MS: u64 = 2000;
 
 const BROWSE: i32 = 100;
@@ -162,6 +185,7 @@ const TAB_TOOLS: i32 = 182;
 const TAB_DESKTOP: i32 = 183;
 const TAB_WIDGETS: i32 = 184;
 const OPTIMIZER_PRESET: i32 = 190;
+const AUTO_OPTIMIZE_TOGGLE: i32 = 191;
 const FILTER_ALL: i32 = 196;
 const FILTER_FAVORITES: i32 = 197;
 const FILTER_PINNED: i32 = 198;
@@ -171,6 +195,10 @@ const FIT_STRETCH: i32 = 247;
 const SPEED_SLIDER: i32 = 248;
 const SPEED_VALUE: i32 = 249;
 const FIT_CENTER: i32 = 254;
+const ROT_0: i32 = 600;
+const ROT_90: i32 = 601;
+const ROT_180: i32 = 602;
+const ROT_270: i32 = 603;
 const MONITOR_MODE_COMBO: i32 = 255;
 const FPS_CAP_NATIVE: i32 = 256;
 const FPS_CAP_30: i32 = 257;
@@ -200,6 +228,139 @@ const PAUSE_APPS_SAVE: i32 = 288;
 const AUTO_SWITCH_NIGHT_HOUR: i32 = 289;
 const CLEAR_DAY_WALLPAPER: i32 = 290;
 const CLEAR_NIGHT_WALLPAPER: i32 = 291;
+
+const BTN_TB_STYLE_ISLANDS: i32 = 620;
+const BTN_TB_STYLE_SHELF: i32 = 621;
+const BTN_TB_STYLE_NOTCH: i32 = 622;
+const LBL_TB_RIM: i32 = 624;
+const SLD_TB_RIM: i32 = 625;
+const CHK_TB_ADAPTIVE_FROST: i32 = 626;
+const CHK_TB_COMPACT: i32 = 627;
+const BTN_SM_STYLE_FLOATING: i32 = 628;
+const BTN_SM_STYLE_FRAME: i32 = 629;
+const BTN_SM_STYLE_OBSIDIAN: i32 = 630;
+const LBL_SM_FLOAT_GAP: i32 = 631;
+const SLD_SM_FLOAT_GAP: i32 = 632;
+const BTN_SM_MINIMAL_PRESET: i32 = 633;
+
+const BTN_DESKTOP_TAB_TOP_BAR: i32 = 640;
+const CHK_TOPBAR_ENABLED: i32 = 641;
+const BTN_TOPBAR_RESTORE: i32 = 642;
+const LBL_TOPBAR_STATUS: i32 = 643;
+const BTN_TOPBAR_MODE_BASE: i32 = 644;
+const BTN_TOPBAR_SURFACE_BASE: i32 = 647;
+const LBL_TOPBAR_OPACITY: i32 = 651;
+const SLD_TOPBAR_OPACITY: i32 = 652;
+const CHK_TOPBAR_MEDIA: i32 = 653;
+const CHK_TOPBAR_MEDIA_PLAYING: i32 = 654;
+const CHK_TOPBAR_BRIGHTNESS: i32 = 655;
+const CHK_TOPBAR_VOLUME: i32 = 656;
+const CHK_TOPBAR_CLOCK: i32 = 657;
+const CHK_TOPBAR_BATTERY: i32 = 658;
+const CHK_TOPBAR_NOTIFS: i32 = 659;
+const CHK_TOPBAR_QUICK: i32 = 660;
+const CHK_TOPBAR_ALL_MONS: i32 = 661;
+const LBL_TOPBAR_HEIGHT: i32 = 662;
+const SLD_TOPBAR_HEIGHT: i32 = 663;
+const CHK_TOPBAR_HIDE_FS: i32 = 664;
+
+const BTN_ADD_WEB_URL: i32 = 671;
+const BTN_DESKTOP_TAB_LOCK_SCREEN: i32 = 672;
+const CHK_LS_SYNC_OS: i32 = 673;
+const BTN_LS_SYNC_NOW: i32 = 674;
+const LBL_LS_STATUS: i32 = 675;
+const CHK_LS_LIVE_STANDBY: i32 = 676;
+const BTN_LS_PREVIEW_NOW: i32 = 677;
+const CHK_LS_LOCK_ON_WAKE: i32 = 678;
+const CHK_LS_ALL_MONITORS: i32 = 679;
+const CHK_LS_CLOCK: i32 = 680;
+const CHK_LS_DATE: i32 = 681;
+const CMB_LS_IDLE: i32 = 682;
+const CHK_LS_WEATHER: i32 = 683;
+const CHK_LS_MEDIA: i32 = 684;
+const CHK_LS_BATTERY: i32 = 685;
+const CHK_LS_CLOCK_24H: i32 = 686;
+const CHK_LS_SCREENSAVER: i32 = 687;
+const BTN_LS_RESET: i32 = 688;
+const CMB_LS_CLOCK_STYLE: i32 = 689;
+const CMB_LS_SURFACE: i32 = 690;
+
+const BTN_DESKTOP_TAB_CURSORS: i32 = 700;
+const CHK_CURSOR_ENABLED: i32 = 701;
+const BTN_CURSOR_RESTORE: i32 = 702;
+const LBL_CURSOR_STATUS: i32 = 703;
+const BTN_CURSOR_PACK_BASE: i32 = 704;
+const LBL_CURSOR_SIZE: i32 = 714;
+const SLD_CURSOR_SIZE: i32 = 715;
+const BTN_CURSOR_COLOR_BASE: i32 = 718;
+const CHK_CURSOR_RIPPLE: i32 = 731;
+const CHK_CURSOR_TRAIL: i32 = 732;
+
+const BTN_TOPBAR_MODE_FULL: i32 = 733;
+const BTN_TOPBAR_SURFACE_FRAME: i32 = 734;
+const BTN_TOPBAR_MASCOT_BASE: i32 = 735;
+const BTN_TOPBAR_SCALE_BASE: i32 = 739;
+const BTN_TOPBAR_GLOW_BASE: i32 = 743;
+const CHK_TOPBAR_SHELF: i32 = 751;
+const CHK_TOPBAR_MINIMAL: i32 = 752;
+const BTN_TOPBAR_MODE_SPLIT: i32 = 780;
+const BTN_TOPBAR_MODE_ORB: i32 = 781;
+const TOPBAR_MODE_IDS: [i32; 6] = [
+    BTN_TOPBAR_MODE_BASE,
+    BTN_TOPBAR_MODE_BASE + 1,
+    BTN_TOPBAR_MODE_SPLIT,
+    BTN_TOPBAR_MODE_ORB,
+    BTN_TOPBAR_MODE_BASE + 2,
+    BTN_TOPBAR_MODE_FULL,
+];
+const TOPBAR_SURFACE_IDS: [i32; 5] = [
+    BTN_TOPBAR_SURFACE_BASE,
+    BTN_TOPBAR_SURFACE_BASE + 1,
+    BTN_TOPBAR_SURFACE_BASE + 2,
+    BTN_TOPBAR_SURFACE_BASE + 3,
+    BTN_TOPBAR_SURFACE_FRAME,
+];
+
+const BTN_HUD_STYLE_BASE: i32 = 753;
+const BTN_HUD_THEME_BASE: i32 = 756;
+const CHK_HUD_CLOCK: i32 = 759;
+const CHK_HUD_BATTERY: i32 = 760;
+
+fn tb_style_btn_id(idx: usize) -> i32 {
+    if idx < 3 {
+        BTN_TB_STYLE_BASE + idx as i32
+    } else {
+        BTN_TB_STYLE_ISLANDS + (idx - 3) as i32
+    }
+}
+
+fn tb_style_index(id: i32) -> Option<usize> {
+    if (BTN_TB_STYLE_BASE..BTN_TB_STYLE_BASE + 3).contains(&id) {
+        Some((id - BTN_TB_STYLE_BASE) as usize)
+    } else if (BTN_TB_STYLE_ISLANDS..=BTN_TB_STYLE_NOTCH).contains(&id) {
+        Some(3 + (id - BTN_TB_STYLE_ISLANDS) as usize)
+    } else {
+        None
+    }
+}
+
+fn sm_style_btn_id(idx: usize) -> i32 {
+    if idx < 3 {
+        BTN_SM_STYLE_BASE + idx as i32
+    } else {
+        BTN_SM_STYLE_FLOATING + (idx - 3) as i32
+    }
+}
+
+fn sm_style_index(id: i32) -> Option<usize> {
+    if (BTN_SM_STYLE_BASE..BTN_SM_STYLE_BASE + 3).contains(&id) {
+        Some((id - BTN_SM_STYLE_BASE) as usize)
+    } else if (BTN_SM_STYLE_FLOATING..=BTN_SM_STYLE_OBSIDIAN).contains(&id) {
+        Some(3 + (id - BTN_SM_STYLE_FLOATING) as usize)
+    } else {
+        None
+    }
+}
 
 const CHK_TB_ENABLED: i32 = 400;
 const BTN_TB_RESTORE: i32 = 401;
@@ -272,7 +433,26 @@ const CHK_HUD_AVOID_WIDGETS: i32 = 498;
 const CHK_WGT_ENABLED: i32 = 500;
 const BTN_WGT_LOCK_ALL: i32 = 501;
 const LBL_WGT_STATUS: i32 = 502;
-const BTN_WGT_CAT_BASE: i32 = 503; // 503..=507
+const BTN_WGT_CAT_BASE: i32 = 503; // 503..=507 + 691
+const BTN_WGT_CAT_FOCUS: i32 = 691;
+
+fn wgt_cat_btn_id(idx: usize) -> i32 {
+    if idx < 5 {
+        BTN_WGT_CAT_BASE + idx as i32
+    } else {
+        BTN_WGT_CAT_FOCUS
+    }
+}
+
+fn wgt_cat_index(id: i32) -> Option<i32> {
+    if (BTN_WGT_CAT_BASE..BTN_WGT_CAT_BASE + 5).contains(&id) {
+        Some(id - BTN_WGT_CAT_BASE)
+    } else if id == BTN_WGT_CAT_FOCUS {
+        Some(5)
+    } else {
+        None
+    }
+}
 const LST_WGT_CATALOG: i32 = 508;
 const BTN_WGT_ADD: i32 = 509;
 const BTN_WGT_STARTER: i32 = 510;
@@ -297,6 +477,15 @@ const BTN_WGT_PARAM_SAVE: i32 = 536;
 const BTN_WGT_PARAM_BROWSE: i32 = 537;
 const BTN_WGT_PARAM_RESET: i32 = 538;
 const BTN_WGT_CAT_ALL: i32 = 539;
+const CMB_WGT_VISIBILITY: i32 = 540;
+const BTN_WGT_SAVE_PRESET: i32 = 541;
+const BTN_WGT_LINK_PRESET: i32 = 542;
+const BTN_PL_QUICK_MANUAL: i32 = 610;
+const BTN_PL_QUICK_30M: i32 = 611;
+const BTN_PL_QUICK_1H: i32 = 612;
+const BTN_PL_QUICK_6H: i32 = 613;
+const BTN_PL_QUICK_12H: i32 = 614;
+const CMB_PLAYLIST_MODE: i32 = 615;
 
 /// Returns the fixed pixel row height for each list control.
 fn list_row_height(id: i32) -> f32 {
@@ -314,6 +503,7 @@ const WGT_CATEGORIES: &[(&str, &str)] = &[
     ("glass", "Glass"),
     ("audio", "Audio"),
     ("system", "System"),
+    ("productivity", "Focus"),
 ];
 
 const WGT_UI_SURFACES: &[(&str, &str)] = &[
@@ -401,6 +591,7 @@ struct JobContext {
     output: String,
     identity: String,
     fit: String,
+    rotation: u16,
     monitor_mode: String,
     settings: PlaybackSettings,
     metadata: Json,
@@ -417,6 +608,9 @@ struct JobContext {
     stills: Vec<(String, bool)>,
     taskbar: TaskbarSettings,
     taskbar_hud: TaskbarHudSettings,
+    top_bar: TopBarSettings,
+    cursor: CursorSettings,
+    lock_screen: LockScreenSettings,
     start_menu: StartMenuSettings,
     radial: RadialSettings,
     widgets: WidgetsSettings,
@@ -481,6 +675,7 @@ struct App {
     relink_selection: String,
     selected_output: String,
     fit: String,
+    rotation: u16,
     monitor_mode: String,
     startup_enabled: bool,
     selection_error: String,
@@ -506,10 +701,15 @@ struct App {
     still_dirty: bool,
     live_pending: bool,
     tb_pending: bool,
+    top_bar_pending: bool,
+    cursor_pending: bool,
     sm_pending: bool,
     radial_pending: bool,
     widgets_pending: bool,
     queued_taskbar_action: Option<&'static str>,
+    queued_top_bar_action: Option<&'static str>,
+    queued_cursor_action: Option<&'static str>,
+    queued_lock_screen_action: Option<&'static str>,
     queued_hud_action: Option<&'static str>,
     queued_start_menu_action: Option<&'static str>,
     queued_radial_action: Option<&'static str>,
@@ -529,10 +729,16 @@ struct App {
     right_scroll: [i32; 5],
     taskbar: TaskbarSettings,
     taskbar_hud: TaskbarHudSettings,
+    top_bar: TopBarSettings,
+    cursor: CursorSettings,
+    lock_screen: LockScreenSettings,
     start_menu: StartMenuSettings,
     radial: RadialSettings,
     widgets: WidgetsSettings,
     taskbar_status_text: String,
+    top_bar_status_text: String,
+    cursor_status_text: String,
+    lock_screen_status_text: String,
     taskbar_hud_status_text: String,
     start_menu_status_text: String,
     radial_status_text: String,
@@ -549,6 +755,12 @@ struct App {
     page: i32,
     inspector_tab: i32,
     desktop_tab: i32,
+    prefs_tab: i32,
+    top_bar_preview_expanded: bool,
+    ls_custom_preview: Option<Arc<Still>>,
+    radial_icon_cache: std::collections::HashMap<String, Option<Arc<Still>>>,
+    shell_preview_icons: Vec<(String, Option<Arc<Still>>)>,
+    shell_preview_loaded: bool,
     library_filter: i32,
     focused: i32,
     hovered: i32,
@@ -582,15 +794,43 @@ struct App {
     update_modal_open: bool,
     update_modal_hover: i32,
     update_modal_pressed: i32,
+    guide_modal_open: bool,
+    guide_modal_tab: i32,
+    guide_modal_hover: i32,
+    guide_modal_pressed: i32,
     welcome_modal_open: bool,
     welcome_is_update: bool,
     welcome_subscribed_at: Option<Instant>,
     welcome_modal_hover: i32,
     welcome_modal_pressed: i32,
+    auto_optimize_wallpapers: bool,
+    setup_modal_open: bool,
+    setup_draft: SetupRecommendations,
+    setup_modal_hover: i32,
+    setup_modal_pressed: i32,
+    web_url_modal_open: bool,
+    web_url_input: String,
+    web_url_hover: i32,
+    web_url_pressed: i32,
+    web_modal_preview_key: String,
+    web_modal_preview_gen: u64,
+    web_modal_preview_loading: bool,
+    web_modal_preview_still: Option<Arc<Still>>,
+    web_modal_preview_title: String,
+    web_modal_preview_poster: String,
+    web_modal_preview_rx: Arc<Mutex<Option<WebModalPreviewResult>>>,
     capture_mode: bool,
     static_capture_glow: bool,
     minimized: bool,
     paint_retries: u8,
+    snow: SnowField,
+    snow_enabled: bool,
+    snow_epoch: Instant,
+    snow_last_tick: Instant,
+    cursor_pos: (f32, f32),
+    cursor_vel: (f32, f32),
+    cursor_last_move: Instant,
+    cursor_inside: bool,
     _com: UiCom,
 }
 
@@ -606,6 +846,25 @@ thread_local! {
 
 pub(super) fn ui_active() -> bool {
     UI_ACTIVE.with(|active| active.get())
+}
+
+fn original_source_candidate(
+    entries: &[Json],
+    path: &str,
+    preview: &Json,
+) -> Option<(Option<usize>, String)> {
+    if let Some(orig_idx) = original_of_automatic_copy(entries, path) {
+        let orig = text(&entries[orig_idx], "path", "");
+        if !orig.is_empty() {
+            return Some((Some(orig_idx), orig));
+        }
+    }
+    let orig = text(preview, "original_path", "");
+    if !orig.is_empty() {
+        let idx = entries.iter().position(|entry| text(entry, "path", "") == orig);
+        return Some((idx, orig));
+    }
+    None
 }
 
 fn clamp_list_scroll(top: i32, selected: i32, item_count: usize, visible_rows: i32) -> i32 {
@@ -831,6 +1090,7 @@ impl App {
             relink_selection: String::new(),
             selected_output: String::new(),
             fit: "fill".into(),
+            rotation: 0,
             monitor_mode: "per-monitor".into(),
             startup_enabled: false,
             selection_error: String::new(),
@@ -856,10 +1116,15 @@ impl App {
             still_dirty: true,
             live_pending: false,
             tb_pending: false,
+            top_bar_pending: false,
+            cursor_pending: false,
             sm_pending: false,
             radial_pending: false,
             widgets_pending: false,
             queued_taskbar_action: None,
+            queued_top_bar_action: None,
+            queued_cursor_action: None,
+            queued_lock_screen_action: None,
             queued_hud_action: None,
             queued_start_menu_action: None,
             queued_radial_action: None,
@@ -879,10 +1144,16 @@ impl App {
             right_scroll: [0; 5],
             taskbar: TaskbarSettings::default(),
             taskbar_hud: TaskbarHudSettings::default(),
+            top_bar: TopBarSettings::default(),
+            cursor: CursorSettings::default(),
+            lock_screen: LockScreenSettings::default(),
             start_menu: StartMenuSettings::default(),
             radial: RadialSettings::default(),
             widgets: WidgetsSettings::default(),
             taskbar_status_text: "Default Windows taskbar".into(),
+            top_bar_status_text: "Dynamic Island off".into(),
+            cursor_status_text: "Default Windows cursor".into(),
+            lock_screen_status_text: "Win+L shows synced poster · Live Standby runs live video + widgets".into(),
             taskbar_hud_status_text: "Taskbar Live Stats active".into(),
             start_menu_status_text: default_start_menu_status(),
             radial_status_text: "8 shortcuts · Ctrl+Alt+Space".into(),
@@ -899,6 +1170,12 @@ impl App {
             page: 0,
             inspector_tab: INSPECTOR_TAB_PLAYBACK,
             desktop_tab: DESKTOP_TAB_TASKBAR,
+            prefs_tab: PREFS_TAB_GENERAL,
+            top_bar_preview_expanded: true,
+            ls_custom_preview: None,
+            radial_icon_cache: std::collections::HashMap::new(),
+            shell_preview_icons: Vec::new(),
+            shell_preview_loaded: false,
             library_filter: 0,
             focused: 0,
             hovered: 0,
@@ -932,15 +1209,45 @@ impl App {
             update_modal_open: false,
             update_modal_hover: 0,
             update_modal_pressed: 0,
+            guide_modal_open: false,
+            guide_modal_tab: 0,
+            guide_modal_hover: 0,
+            guide_modal_pressed: 0,
             welcome_modal_open: false,
             welcome_is_update: false,
             welcome_subscribed_at: None,
             welcome_modal_hover: 0,
             welcome_modal_pressed: 0,
+            auto_optimize_wallpapers: true,
+            setup_modal_open: false,
+            setup_draft: SetupRecommendations::defaults_for_platform(
+                litewall_win::session::windows_build(),
+            ),
+            setup_modal_hover: 0,
+            setup_modal_pressed: 0,
+            web_url_modal_open: false,
+            web_url_input: String::new(),
+            web_url_hover: 0,
+            web_url_pressed: 0,
+            web_modal_preview_key: String::new(),
+            web_modal_preview_gen: 0,
+            web_modal_preview_loading: false,
+            web_modal_preview_still: None,
+            web_modal_preview_title: String::new(),
+            web_modal_preview_poster: String::new(),
+            web_modal_preview_rx: Arc::new(Mutex::new(None)),
             capture_mode,
             static_capture_glow: false,
             minimized: false,
             paint_retries: 0,
+            snow: SnowField::new(),
+            snow_enabled: !capture_mode,
+            snow_epoch: Instant::now(),
+            snow_last_tick: Instant::now(),
+            cursor_pos: (0.0, 0.0),
+            cursor_vel: (0.0, 0.0),
+            cursor_last_move: Instant::now(),
+            cursor_inside: false,
             _com: com,
         });
         app.read_selection()?;
@@ -1032,9 +1339,13 @@ impl App {
         self.sync_update_badge();
         self.spawn_update_check();
         self.check_welcome_state();
+        if !self.welcome_modal_open {
+            self.maybe_open_setup_modal();
+        }
         unsafe {
             let _ = ShowWindow(self.window, SW_SHOW);
         }
+        self.sync_anim_timer();
         self.repaint();
         LAYOUT_PENDING.store(false, Ordering::Release);
         self.job("status", true);
@@ -1158,12 +1469,19 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Down", PLAYLIST_DOWN),
         (Kind::Edit, "0", PLAYLIST_INTERVAL),
         (Kind::Button, "Save interval", PLAYLIST_SAVE),
+        (Kind::Button, "Man", BTN_PL_QUICK_MANUAL),
+        (Kind::Button, "30m", BTN_PL_QUICK_30M),
+        (Kind::Button, "1h", BTN_PL_QUICK_1H),
+        (Kind::Button, "6h", BTN_PL_QUICK_6H),
+        (Kind::Button, "12h", BTN_PL_QUICK_12H),
+        (Kind::Combo, "", CMB_PLAYLIST_MODE),
         (Kind::Button, "Shuffle", PLAYLIST_SHUFFLE),
         (Kind::Button, "Loop", PLAYLIST_LOOP),
         (Kind::Button, "Play playlist", PLAYLIST_START),
         (Kind::Button, "Previous", PLAYLIST_PREVIOUS),
         (Kind::Button, "Next", PLAYLIST_NEXT),
         (Kind::Combo, "", OPTIMIZER_PRESET),
+        (Kind::Button, "[x] Auto-optimize", AUTO_OPTIMIZE_TOGGLE),
         (Kind::Button, "Cancel", CANCEL_CONVERSION),
         (Kind::Button, "Use original", PLAY_ORIGINAL),
         (Kind::Button, "Use copy", PLAY_PREPARED),
@@ -1180,6 +1498,10 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Fit", FIT_FIT),
         (Kind::Button, "Stretch", FIT_STRETCH),
         (Kind::Button, "Center", FIT_CENTER),
+        (Kind::Button, "0°", ROT_0),
+        (Kind::Button, "90°", ROT_90),
+        (Kind::Button, "180°", ROT_180),
+        (Kind::Button, "270°", ROT_270),
         (Kind::Combo, "", MONITOR_MODE_COMBO),
         (Kind::Button, "Native", FPS_CAP_NATIVE),
         (Kind::Button, "30", FPS_CAP_30),
@@ -1209,9 +1531,9 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "All", FILTER_ALL),
         (Kind::Button, "Favorites", FILTER_FAVORITES),
         (Kind::Button, "Pinned", FILTER_PINNED),
-        (Kind::Button, "Wallpaper", TAB_WALLPAPER),
-        (Kind::Button, "Playlists", TAB_PLAYLISTS),
-        (Kind::Button, "Preferences", TAB_TOOLS),
+        (Kind::Button, "Stage", TAB_WALLPAPER),
+        (Kind::Button, "Lists", TAB_PLAYLISTS),
+        (Kind::Button, "Prefs", TAB_TOOLS),
         (Kind::Button, "Desktop", TAB_DESKTOP),
         (Kind::Button, "Widgets", TAB_WIDGETS),
         (Kind::Edit, "1.00", SPEED_VALUE),
@@ -1233,19 +1555,27 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "", UPDATE_BUTTON),
         (Kind::Button, SUPPORT_LINK.label, SUPPORT_BUTTON),
         (Kind::Button, "Wheel", WHEEL_BUTTON),
+        (Kind::Button, "Snowfall", SNOW_BUTTON),
+        (Kind::Button, "Guide", BTN_GUIDE),
+        (Kind::Button, "Auto-Optimize", BTN_FOOTER_AUTO_OPT),
         (Kind::Button, "[x] Enable taskbar", CHK_TB_ENABLED),
         (Kind::Button, "Reset", BTN_TB_RESTORE),
         (Kind::Button, "Clear", BTN_TB_STYLE_BASE),
-        (Kind::Button, "Pill", BTN_TB_STYLE_BASE + 1),
-        (Kind::Button, "Islands", BTN_TB_STYLE_BASE + 2),
-        (Kind::Button, "Shelf", BTN_TB_STYLE_BASE + 3),
-        (Kind::Button, "Prism", BTN_TB_STYLE_BASE + 4),
+        (Kind::Button, "Unified", BTN_TB_STYLE_BASE + 1),
+        (Kind::Button, "Tiles", BTN_TB_STYLE_BASE + 2),
+        (Kind::Button, "Islands", BTN_TB_STYLE_ISLANDS),
+        (Kind::Button, "Shelf", BTN_TB_STYLE_SHELF),
+        (Kind::Button, "Notch", BTN_TB_STYLE_NOTCH),
         (Kind::Label, "Tint / Opacity · 0% (Crystal)", LBL_TB_OPACITY),
         (Kind::Slider, "", SLD_TB_OPACITY),
+        (Kind::Label, "Rim Glow · 50%", LBL_TB_RIM),
+        (Kind::Slider, "", SLD_TB_RIM),
         (Kind::Button, "[ ] Floating bar", CHK_TB_FLOATING),
         (Kind::Button, "[x] Hide top line", CHK_TB_HIDE_BORDER),
         (Kind::Label, "Default Windows taskbar", LBL_TB_STATUS),
         (Kind::Button, "[ ] Solid when maximized", CHK_TB_MAXIMIZED),
+        (Kind::Button, "[x] Adaptive frost", CHK_TB_ADAPTIVE_FROST),
+        (Kind::Button, "[ ] Compact height", CHK_TB_COMPACT),
         (Kind::Label, "Corner roundness · Auto", LBL_TB_RADIUS),
         (Kind::Slider, "", SLD_TB_RADIUS),
         (Kind::Button, "[x] Enable App Launcher", CHK_RADIAL_ENABLED),
@@ -1273,8 +1603,109 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Reset Defaults", BTN_RADIAL_RESET),
         (Kind::Label, "Move mouse onto icon to launch", LBL_RADIAL_TIP),
         (Kind::Button, "Taskbar", BTN_DESKTOP_TAB_TB),
+        (Kind::Button, "Island", BTN_DESKTOP_TAB_TOP_BAR),
+        (Kind::Button, "Cursors", BTN_DESKTOP_TAB_CURSORS),
+        (Kind::Button, "[ ] Enable custom cursor", CHK_CURSOR_ENABLED),
+        (Kind::Button, "Restore", BTN_CURSOR_RESTORE),
+        (Kind::Label, "Default Windows cursor", LBL_CURSOR_STATUS),
+        (Kind::Button, "Azure Chrome", BTN_CURSOR_PACK_BASE),
+        (Kind::Button, "Sakura Aurora", BTN_CURSOR_PACK_BASE + 1),
+        (Kind::Button, "My Melody", BTN_CURSOR_PACK_BASE + 2),
+        (Kind::Button, "Matrix", BTN_CURSOR_PACK_BASE + 3),
+        (Kind::Button, "Kagamine Rin", BTN_CURSOR_PACK_BASE + 4),
+        (Kind::Button, "Black Cat", BTN_CURSOR_PACK_BASE + 5),
+        (Kind::Button, "Floating Pixel", BTN_CURSOR_PACK_BASE + 6),
+        (Kind::Button, "Old School", BTN_CURSOR_PACK_BASE + 7),
+        (Kind::Label, "Size · 44 px", LBL_CURSOR_SIZE),
+        (Kind::Slider, "", SLD_CURSOR_SIZE),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 1),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 2),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 3),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 4),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 5),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 6),
+        (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 7),
+        (Kind::Button, "[x] Click ripple FX", CHK_CURSOR_RIPPLE),
+        (Kind::Button, "[ ] Motion trail", CHK_CURSOR_TRAIL),
+        (Kind::Button, "Lock", BTN_DESKTOP_TAB_LOCK_SCREEN),
+        (Kind::Button, "URL", BTN_ADD_WEB_URL),
+        (Kind::Button, "General", BTN_PREFS_TAB_GENERAL),
+        (Kind::Button, "Automation", BTN_PREFS_TAB_AUTOMATION),
+        (Kind::Button, "Discover & Links", BTN_PREFS_TAB_ABOUT),
+        (Kind::Button, "Adaptive", BTN_PREF_PROF_ADAPTIVE),
+        (Kind::Button, "Eco", BTN_PREF_PROF_ECO),
+        (Kind::Button, "Cinema", BTN_PREF_PROF_CINEMA),
+        (Kind::Button, "Match Desktop", BTN_LS_SOURCE_CURRENT),
+        (Kind::Button, "Choose Wallpaper…", BTN_LS_CHOOSE_WALLPAPER),
+        (Kind::Button, "Preview: Expanded", BTN_TOPBAR_PREVIEW_MODE),
+        (Kind::Button, "[x] Sync static poster to Win+L", CHK_LS_SYNC_OS),
+        (Kind::Button, "Sync Now", BTN_LS_SYNC_NOW),
+        (Kind::Label, "Win+L shows synced poster · Live Lock runs animated overlay + widgets", LBL_LS_STATUS),
+        (Kind::Button, "[ ] Live Lock Screen", CHK_LS_LIVE_STANDBY),
+        (Kind::Button, "Test Live Lock", BTN_LS_PREVIEW_NOW),
+        (Kind::Button, "[ ] Lock Win on wake", CHK_LS_LOCK_ON_WAKE),
+        (Kind::Button, "[x] All monitors", CHK_LS_ALL_MONITORS),
+        (Kind::Button, "[x] Clock", CHK_LS_CLOCK),
+        (Kind::Button, "[x] Date", CHK_LS_DATE),
+        (Kind::Combo, "", CMB_LS_IDLE),
+        (Kind::Button, "[x] Weather", CHK_LS_WEATHER),
+        (Kind::Button, "[x] Media controls", CHK_LS_MEDIA),
+        (Kind::Button, "[x] Battery", CHK_LS_BATTERY),
+        (Kind::Button, "[ ] 24-hour clock", CHK_LS_CLOCK_24H),
+        (Kind::Button, "[ ] Screensaver mode", CHK_LS_SCREENSAVER),
+        (Kind::Button, "Reset", BTN_LS_RESET),
+        (Kind::Combo, "", CMB_LS_CLOCK_STYLE),
+        (Kind::Combo, "", CMB_LS_SURFACE),
         (Kind::Button, "Live Stats", BTN_DESKTOP_TAB_STATS),
         (Kind::Button, "Start Menu", BTN_DESKTOP_TAB_SM),
+        (Kind::Button, "App Wheel", BTN_DESKTOP_TAB_WHEEL),
+        (Kind::Button, "[ ] Enable Dynamic Island", CHK_TOPBAR_ENABLED),
+        (Kind::Button, "Reset", BTN_TOPBAR_RESTORE),
+        (Kind::Label, "Dynamic Island off", LBL_TOPBAR_STATUS),
+        (Kind::Button, "Notch", BTN_TOPBAR_MODE_BASE),
+        (Kind::Button, "Dynamic", BTN_TOPBAR_MODE_BASE + 1),
+        (Kind::Button, "Twin", BTN_TOPBAR_MODE_SPLIT),
+        (Kind::Button, "Orb", BTN_TOPBAR_MODE_ORB),
+        (Kind::Button, "Edge", BTN_TOPBAR_MODE_BASE + 2),
+        (Kind::Button, "Menu Bar", BTN_TOPBAR_MODE_FULL),
+        (Kind::Button, "Glass", BTN_TOPBAR_SURFACE_BASE),
+        (Kind::Button, "Adaptive", BTN_TOPBAR_SURFACE_BASE + 1),
+        (Kind::Button, "Obsidian", BTN_TOPBAR_SURFACE_BASE + 2),
+        (Kind::Button, "Clear", BTN_TOPBAR_SURFACE_BASE + 3),
+        (Kind::Button, "Frame", BTN_TOPBAR_SURFACE_FRAME),
+        (Kind::Button, "Eyes", BTN_TOPBAR_MASCOT_BASE),
+        (Kind::Button, "Cat", BTN_TOPBAR_MASCOT_BASE + 1),
+        (Kind::Button, "Pulse", BTN_TOPBAR_MASCOT_BASE + 2),
+        (Kind::Button, "Off", BTN_TOPBAR_MASCOT_BASE + 3),
+        (Kind::Button, "85%", BTN_TOPBAR_SCALE_BASE),
+        (Kind::Button, "100%", BTN_TOPBAR_SCALE_BASE + 1),
+        (Kind::Button, "115%", BTN_TOPBAR_SCALE_BASE + 2),
+        (Kind::Button, "130%", BTN_TOPBAR_SCALE_BASE + 3),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 1),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 2),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 3),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 4),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 5),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 6),
+        (Kind::Button, "", BTN_TOPBAR_GLOW_BASE + 7),
+        (Kind::Button, "[x] File Drop Shelf", CHK_TOPBAR_SHELF),
+        (Kind::Button, "[ ] Minimal idle", CHK_TOPBAR_MINIMAL),
+        (Kind::Label, "Opacity · 78%", LBL_TOPBAR_OPACITY),
+        (Kind::Slider, "", SLD_TOPBAR_OPACITY),
+        (Kind::Button, "[x] Media controls", CHK_TOPBAR_MEDIA),
+        (Kind::Button, "[x] Only while playing", CHK_TOPBAR_MEDIA_PLAYING),
+        (Kind::Button, "[x] Brightness slider", CHK_TOPBAR_BRIGHTNESS),
+        (Kind::Button, "[x] Volume slider", CHK_TOPBAR_VOLUME),
+        (Kind::Button, "[x] Clock", CHK_TOPBAR_CLOCK),
+        (Kind::Button, "[x] Battery", CHK_TOPBAR_BATTERY),
+        (Kind::Button, "[x] Notifications", CHK_TOPBAR_NOTIFS),
+        (Kind::Button, "[x] Quick actions", CHK_TOPBAR_QUICK),
+        (Kind::Button, "[ ] All monitors", CHK_TOPBAR_ALL_MONS),
+        (Kind::Button, "[x] Hide in fullscreen", CHK_TOPBAR_HIDE_FS),
+        (Kind::Label, "Bar height · 32 px", LBL_TOPBAR_HEIGHT),
+        (Kind::Slider, "", SLD_TOPBAR_HEIGHT),
         (Kind::Button, "[x] Enable Taskbar Stats", CHK_HUD_ENABLED),
         (Kind::Button, "Reset", BTN_HUD_RESET),
         (Kind::Label, "Taskbar Live Stats active", LBL_HUD_STATUS),
@@ -1288,6 +1719,14 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Combo, "", CMB_HUD_GPU_UNIT),
         (Kind::Combo, "", CMB_HUD_NET_UNIT),
         (Kind::Combo, "", CMB_HUD_SSD_UNIT),
+        (Kind::Button, "Minimal", BTN_HUD_STYLE_BASE),
+        (Kind::Button, "Bento Glass", BTN_HUD_STYLE_BASE + 1),
+        (Kind::Button, "Dot Matrix", BTN_HUD_STYLE_BASE + 2),
+        (Kind::Button, "Monochrome", BTN_HUD_THEME_BASE),
+        (Kind::Button, "Status LED", BTN_HUD_THEME_BASE + 1),
+        (Kind::Button, "Wallpaper", BTN_HUD_THEME_BASE + 2),
+        (Kind::Button, "[ ] Dot-Matrix Clock", CHK_HUD_CLOCK),
+        (Kind::Button, "[ ] Battery Ring", CHK_HUD_BATTERY),
         (Kind::Button, "0.5s Fast", BTN_HUD_RATE_BASE),
         (Kind::Button, "1s Normal", BTN_HUD_RATE_BASE + 1),
         (Kind::Button, "2s Eco", BTN_HUD_RATE_BASE + 2),
@@ -1296,20 +1735,26 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Enable Start Menu", CHK_SM_ENABLED),
         (Kind::Button, "Reset", BTN_SM_RESTORE),
         (Kind::Label, "Default Windows Start Menu", LBL_SM_STATUS),
-        (Kind::Button, "Clear", BTN_SM_STYLE_BASE),
-        (Kind::Button, "Glass", BTN_SM_STYLE_BASE + 1),
-        (Kind::Button, "Prism", BTN_SM_STYLE_BASE + 2),
+        (Kind::Button, "Bento", BTN_SM_STYLE_BASE),
+        (Kind::Button, "Frosted", BTN_SM_STYLE_BASE + 1),
+        (Kind::Button, "Crystal", BTN_SM_STYLE_BASE + 2),
+        (Kind::Button, "Docked", BTN_SM_STYLE_FLOATING),
+        (Kind::Button, "Wireframe", BTN_SM_STYLE_FRAME),
+        (Kind::Button, "Obsidian", BTN_SM_STYLE_OBSIDIAN),
         (Kind::Label, "Surface tint · 0% (Crystal)", LBL_SM_OPACITY),
         (Kind::Slider, "", SLD_SM_OPACITY),
         (Kind::Button, "Compact", BTN_SM_SIZE_BASE),
         (Kind::Button, "Standard", BTN_SM_SIZE_BASE + 1),
         (Kind::Button, "Wide", BTN_SM_SIZE_BASE + 2),
+        (Kind::Button, "Minimal", BTN_SM_MINIMAL_PRESET),
         (Kind::Button, "[x] Pinned only", CHK_SM_HIDE_REC),
         (Kind::Button, "[x] Hide All Apps", CHK_SM_HIDE_ALL),
         (Kind::Button, "[ ] Hide search bar", CHK_SM_HIDE_SEARCH),
         (Kind::Button, "[ ] Hide footer", CHK_SM_HIDE_FOOTER),
         (Kind::Label, "Corner roundness · 28 px", LBL_SM_RADIUS),
         (Kind::Slider, "", SLD_SM_RADIUS),
+        (Kind::Label, "Float gap · 0 px", LBL_SM_FLOAT_GAP),
+        (Kind::Slider, "", SLD_SM_FLOAT_GAP),
         (Kind::Button, "[ ] Enable Desktop Widgets", CHK_WGT_ENABLED),
         (Kind::Button, "Lock All", BTN_WGT_LOCK_ALL),
         (Kind::Label, "Desktop Widgets off · Pick a widget below", LBL_WGT_STATUS),
@@ -1319,13 +1764,17 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, WGT_CATEGORIES[2].1, BTN_WGT_CAT_BASE + 2),
         (Kind::Button, WGT_CATEGORIES[3].1, BTN_WGT_CAT_BASE + 3),
         (Kind::Button, WGT_CATEGORIES[4].1, BTN_WGT_CAT_BASE + 4),
+        (Kind::Button, WGT_CATEGORIES[5].1, BTN_WGT_CAT_FOCUS),
         (Kind::List, "", LST_WGT_CATALOG),
-        (Kind::Button, "+ Add Widget", BTN_WGT_ADD),
+        (Kind::Button, "+ Add to Desktop", BTN_WGT_ADD),
         (Kind::Button, "Starter Pack", BTN_WGT_STARTER),
         (Kind::List, "", LST_WGT_ACTIVE),
         (Kind::Button, "Hide", BTN_WGT_TOGGLE_VIS),
         (Kind::Button, "Remove", BTN_WGT_REMOVE),
         (Kind::Button, "Clear All", BTN_WGT_CLEAR_ALL),
+        (Kind::Button, "Save Set", BTN_WGT_SAVE_PRESET),
+        (Kind::Button, "Link Set", BTN_WGT_LINK_PRESET),
+        (Kind::Combo, "", CMB_WGT_VISIBILITY),
         (Kind::Label, "Select an active widget", LBL_WGT_SELECTED),
         (Kind::Button, "[ ] Lock widget", CHK_WGT_LOCK_ONE),
         (Kind::Button, "Center", BTN_WGT_SNAP_CENTER),
@@ -1501,9 +1950,11 @@ impl App {
             widget.selected = 18;
         }
         let tb_opacity = i32::from(self.taskbar.opacity);
+        let tb_rim = i32::from(self.taskbar.rim_intensity);
         let tb_radius = i32::from(self.taskbar.corner_radius);
         let sm_opacity = i32::from(self.start_menu.opacity);
         let sm_radius = i32::from(self.start_menu.corner_radius);
+        let sm_float_gap = i32::from(self.start_menu.float_gap);
         let rw_radius = i32::from(self.radial.radius_dip);
         let rw_dwell = i32::from(self.radial.dwell_ms);
         if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
@@ -1511,10 +1962,33 @@ impl App {
             widget.high = 100;
             widget.value = tb_opacity;
         }
+        if let Some(widget) = self.control_mut(SLD_TB_RIM) {
+            widget.low = 0;
+            widget.high = 100;
+            widget.value = tb_rim;
+        }
         if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
             widget.low = 0;
             widget.high = 24;
             widget.value = tb_radius;
+        }
+        let bar_opacity = i32::from(self.top_bar.opacity);
+        let bar_height = i32::from(self.top_bar.height_px);
+        if let Some(widget) = self.control_mut(SLD_TOPBAR_OPACITY) {
+            widget.low = 0;
+            widget.high = 100;
+            widget.value = bar_opacity;
+        }
+        if let Some(widget) = self.control_mut(SLD_TOPBAR_HEIGHT) {
+            widget.low = 28;
+            widget.high = 44;
+            widget.value = bar_height;
+        }
+        let cursor_size = i32::from(self.cursor.size_px);
+        if let Some(widget) = self.control_mut(SLD_CURSOR_SIZE) {
+            widget.low = 24;
+            widget.high = 64;
+            widget.value = cursor_size;
         }
         if let Some(widget) = self.control_mut(SLD_SM_OPACITY) {
             widget.low = 0;
@@ -1525,6 +1999,11 @@ impl App {
             widget.low = 0;
             widget.high = 28;
             widget.value = sm_radius;
+        }
+        if let Some(widget) = self.control_mut(SLD_SM_FLOAT_GAP) {
+            widget.low = 0;
+            widget.high = 24;
+            widget.value = sm_float_gap;
         }
         if let Some(widget) = self.control_mut(SLD_RADIAL_RADIUS) {
             widget.low = 105;
@@ -1573,6 +2052,41 @@ impl App {
             widget.items = WIDGET_SNAP_PRESETS.iter().map(|&(_, l)| l.into()).collect();
             widget.selected = 0;
         }
+        if let Some(widget) = self.control_mut(CMB_WGT_VISIBILITY) {
+            widget.items = WIDGET_VISIBILITY_RULES
+                .iter()
+                .map(|&(_, l)| l.into())
+                .collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_LS_IDLE) {
+            widget.items = LOCK_IDLE_OPTIONS
+                .iter()
+                .map(|&(_, l)| l.into())
+                .collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_LS_CLOCK_STYLE) {
+            widget.items = LOCK_CLOCK_STYLES
+                .iter()
+                .map(|&(_, l)| l.into())
+                .collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_LS_SURFACE) {
+            widget.items = LOCK_WIDGET_SURFACES
+                .iter()
+                .map(|&(_, l)| l.into())
+                .collect();
+            widget.selected = 0;
+        }
+        if let Some(widget) = self.control_mut(CMB_PLAYLIST_MODE) {
+            widget.items = PLAYLIST_ROTATION_MODES
+                .iter()
+                .map(|&(_, l)| l.into())
+                .collect();
+            widget.selected = 1;
+        }
         if let Some(widget) = self.control_mut(SLD_WGT_SCALE) {
             widget.low = 70;
             widget.high = 180;
@@ -1591,6 +2105,10 @@ impl App {
             (OUTPUT_COMBO, "Display"),
             (MONITOR_MODE_COMBO, "Multi-monitor mode"),
             (FIT_CENTER, "Center"),
+            (ROT_0, "Rotate 0 degrees"),
+            (ROT_90, "Rotate 90 degrees"),
+            (ROT_180, "Rotate 180 degrees"),
+            (ROT_270, "Rotate 270 degrees"),
             (FPS_CAP_NATIVE, "Native FPS"),
             (FPS_CAP_30, "30 FPS cap"),
             (FPS_CAP_60, "60 FPS cap"),
@@ -1615,6 +2133,7 @@ impl App {
             (PLAYLIST_INTERVAL, "Rotation seconds"),
             (SEARCH_BOX, "Search wallpapers"),
             (OPTIMIZER_PRESET, "Optimizer preset"),
+            (AUTO_OPTIMIZE_TOGGLE, "Automatic wallpaper optimization on Apply"),
             (REFRESH_STATUS, "Refresh status"),
             (INSPECTOR_PLAYBACK, "Playback controls"),
             (INSPECTOR_ADJUST, "Visual and audio adjustments"),
@@ -1640,15 +2159,19 @@ impl App {
             (WHEEL_BUTTON, "Open Radial App Launcher"),
             (CHK_TB_ENABLED, "Enable custom taskbar"),
             (BTN_TB_RESTORE, "Reset taskbar to default"),
-            (BTN_TB_STYLE_BASE, "Clear taskbar style"),
-            (BTN_TB_STYLE_BASE + 1, "Floating full-width pill taskbar style"),
-            (BTN_TB_STYLE_BASE + 2, "Split floating taskbar and system tray islands"),
-            (BTN_TB_STYLE_BASE + 3, "Bottom-anchored curved glass shelf taskbar style"),
-            (BTN_TB_STYLE_BASE + 4, "Futuristic edge-to-edge prismatic crystal HUD taskbar style"),
+            (BTN_TB_STYLE_BASE, "Clear transparent taskbar over your wallpaper"),
+            (BTN_TB_STYLE_BASE + 1, "Unified center dock merging apps and system tray into one frosted pill"),
+            (BTN_TB_STYLE_BASE + 2, "Individual floating frosted glass tiles for apps and system tray modules"),
+            (BTN_TB_STYLE_ISLANDS, "Split floating frosted app capsule and system tray capsule"),
+            (BTN_TB_STYLE_SHELF, "Bottom-anchored curved frosted glass shelf"),
+            (BTN_TB_STYLE_NOTCH, "Bottom-anchored matte black OLED center notch"),
             (SLD_TB_OPACITY, "Taskbar tint strength"),
+            (SLD_TB_RIM, "Taskbar border and hairline glow intensity"),
             (CHK_TB_FLOATING, "Floating rounded taskbar shape"),
             (CHK_TB_HIDE_BORDER, "Hide top taskbar hairline"),
             (CHK_TB_MAXIMIZED, "Make taskbar solid when a window is maximized"),
+            (CHK_TB_ADAPTIVE_FROST, "Enable adaptive backdrop blur frost on glass taskbar styles"),
+            (CHK_TB_COMPACT, "Tighten vertical padding on floating taskbar styles"),
             (SLD_TB_RADIUS, "Floating taskbar corner roundness"),
             (CHK_RADIAL_ENABLED, "Enable Radial App Launcher"),
             (BTN_RADIAL_OPEN, "Open Radial App Launcher now"),
@@ -1668,8 +2191,57 @@ impl App {
             (BTN_RADIAL_ITEM_REMOVE, "Remove selected shortcut"),
             (BTN_RADIAL_RESET, "Reset launcher shortcuts to default"),
             (BTN_DESKTOP_TAB_TB, "Taskbar customization settings"),
+            (BTN_DESKTOP_TAB_TOP_BAR, "Dynamic Island and top control bar"),
+            (BTN_DESKTOP_TAB_CURSORS, "8 animated custom mouse cursor packs"),
+            (CHK_CURSOR_ENABLED, "Enable animated custom mouse cursor pack"),
+            (BTN_CURSOR_RESTORE, "Restore default Windows cursors"),
+            (SLD_CURSOR_SIZE, "Custom cursor size in pixels (24–64)"),
+            (CHK_CURSOR_RIPPLE, "Show lightweight click ripple FX overlay"),
+            (CHK_CURSOR_TRAIL, "Show lightweight motion trail behind cursor"),
+            (BTN_ADD_WEB_URL, "Add YouTube/web URL from clipboard (or pick local .html file)"),
+            (BTN_PREFS_TAB_GENERAL, "Smart performance profiles, startup, hotkeys, and GPU optimizer"),
+            (BTN_PREFS_TAB_AUTOMATION, "Per-app pause rules and Day/Night wallpaper scheduling"),
+            (BTN_PREFS_TAB_ABOUT, "Curated live wallpaper sources and creator community links"),
+            (BTN_PREF_PROF_ADAPTIVE, "Recommended balanced adaptive performance profile"),
+            (BTN_PREF_PROF_ECO, "Ultra-light efficiency profile for low GPU and battery use"),
+            (BTN_PREF_PROF_CINEMA, "Maximum quality playback profile"),
+            (BTN_LS_SOURCE_CURRENT, "Use your active desktop wallpaper for the Lock Screen"),
+            (BTN_LS_CHOOSE_WALLPAPER, "Pick any image or video file as your dedicated Lock Screen wallpaper"),
+            (BTN_TOPBAR_PREVIEW_MODE, "Toggle Dynamic Island preview between idle notch and expanded hub"),
+            (BTN_DESKTOP_TAB_LOCK_SCREEN, "Lock Screen wallpaper picker, Win+L sync, and Live Lock overlay"),
+            (CHK_LS_SYNC_OS, "Sync active wallpaper poster to the real Windows Win+L lock screen"),
+            (BTN_LS_SYNC_NOW, "Push active poster to Windows Lock Screen now"),
+            (CHK_LS_LIVE_STANDBY, "Enable live animated Lock Screen standby overlay (Ctrl+Alt+L)"),
+            (BTN_LS_PREVIEW_NOW, "Launch Live Standby Lock Screen overlay now"),
+            (CMB_LS_IDLE, "Auto-activate Live Standby after idle duration"),
+            (CHK_LS_LOCK_ON_WAKE, "Invoke LockWorkStation when waking from Live Standby"),
+            (CHK_LS_ALL_MONITORS, "Cover all connected monitors in Live Standby"),
+            (BTN_LS_RESET, "Reset Lock Screen settings to defaults"),
+            (CMB_LS_CLOCK_STYLE, "Lock Screen clock typography"),
+            (CMB_LS_SURFACE, "Lock Screen widget surface style"),
             (BTN_DESKTOP_TAB_STATS, "Left-side taskbar live hardware telemetry settings"),
             (BTN_DESKTOP_TAB_SM, "Start Menu transparency and layout settings"),
+            (BTN_DESKTOP_TAB_WHEEL, "Radial app and shortcut launcher wheel"),
+            (SNOW_BUTTON, "Toggle ambient winter snowfall effect"),
+            (BTN_GUIDE, "Open animated section guide & performance tips"),
+            (BTN_FOOTER_AUTO_OPT, "Auto-Optimize on Apply (ON = tune heavy videos to 1080p 30 FPS for lower GPU & RAM; OFF = apply untouched original)"),
+            (CHK_TOPBAR_ENABLED, "Enable Dynamic Island / Top Control Bar"),
+            (BTN_TOPBAR_RESTORE, "Disable and reset Dynamic Island settings"),
+            (BTN_TOPBAR_MODE_BASE, "Concave living notch flush at top edge with ears and aura glow"),
+            (BTN_TOPBAR_MODE_BASE + 1, "Floating Apple-style morphing Dynamic Island"),
+            (BTN_TOPBAR_MODE_SPLIT, "Dual floating twin pills that merge smoothly on hover"),
+            (BTN_TOPBAR_MODE_ORB, "Minimal floating companion jewel with reactive mascot"),
+            (BTN_TOPBAR_MODE_BASE + 2, "Whisper top-edge hairline revealed on top center hover"),
+            (BTN_TOPBAR_MODE_FULL, "Always-visible sleek frameless full-width menu bar"),
+            (BTN_TOPBAR_SURFACE_BASE, "Tinted frosted liquid glass surface"),
+            (BTN_TOPBAR_SURFACE_BASE + 1, "Auto light/dark glass adapting to your wallpaper"),
+            (BTN_TOPBAR_SURFACE_BASE + 2, "Deep matte obsidian surface"),
+            (BTN_TOPBAR_SURFACE_BASE + 3, "Floating typography with minimal tint"),
+            (BTN_TOPBAR_SURFACE_FRAME, "Sharp transparent frame with crisp hairline"),
+            (CHK_TOPBAR_SHELF, "Enable drag-and-drop File Shelf page inside Notch"),
+            (CHK_TOPBAR_MINIMAL, "Shrink idle Notch to a compact pill when nothing is playing"),
+            (SLD_TOPBAR_OPACITY, "Top Bar background opacity"),
+            (SLD_TOPBAR_HEIGHT, "Top Bar height in pixels (28–44)"),
             (CHK_HUD_ENABLED, "Enable style-matched left-side taskbar Live Stats"),
             (BTN_HUD_RESET, "Reset Live Stats to default"),
             (CHK_HUD_CPU, "Show CPU monitor on taskbar"),
@@ -1689,34 +2261,49 @@ impl App {
             (CHK_HUD_AVOID_WIDGETS, "Shift HUD right to leave space for Windows Widgets"),
             (CHK_SM_ENABLED, "Enable custom Windows 11 Start Menu"),
             (BTN_SM_RESTORE, "Reset Start Menu to default"),
-            (BTN_SM_STYLE_BASE, "Clear Start Menu surface"),
-            (BTN_SM_STYLE_BASE + 1, "Liquid glass Start Menu surface"),
-            (BTN_SM_STYLE_BASE + 2, "Futuristic panoramic Prism HUD Start Menu style"),
+            (BTN_SM_STYLE_BASE, "Liquid Bento Start Menu with frosted card sections, pill headers, and matching Search"),
+            (BTN_SM_STYLE_BASE + 1, "Seamless creamy bokeh frosted glass Start Menu and matching Search"),
+            (BTN_SM_STYLE_BASE + 2, "Crystal ultra-translucent glass Start Menu and matching Search"),
+            (BTN_SM_STYLE_FLOATING, "Bottom-docked flat-base Start Menu with bright top crown edge"),
+            (BTN_SM_STYLE_FRAME, "Sharp wireframe Start Menu with crisp white border and matching Search"),
+            (BTN_SM_STYLE_OBSIDIAN, "Matte pitch-black OLED monolith Start Menu and matching Search"),
             (SLD_SM_OPACITY, "Start Menu surface tint or opacity strength"),
             (BTN_SM_SIZE_BASE, "Compact Start Menu panel width"),
             (BTN_SM_SIZE_BASE + 1, "Standard Start Menu panel width"),
             (BTN_SM_SIZE_BASE + 2, "Wide Start Menu panel width"),
+            (BTN_SM_MINIMAL_PRESET, "Apply clean minimal layout preset (Compact, Pinned only, no footer)"),
             (CHK_SM_HIDE_REC, "Hide Recommended / Recent files section in Start Menu"),
             (CHK_SM_HIDE_ALL, "Hide All Apps navigation button"),
             (CHK_SM_HIDE_SEARCH, "Hide Start Menu top search box"),
             (CHK_SM_HIDE_FOOTER, "Hide Start Menu bottom account and power footer"),
             (SLD_SM_RADIUS, "Start Menu frame corner roundness in pixels"),
+            (SLD_SM_FLOAT_GAP, "Vertical lift gap above taskbar in pixels"),
             (TAB_WIDGETS, "Desktop Widgets catalog and live widget customization"),
             (CHK_WGT_ENABLED, "Enable native interactive Desktop Widgets"),
             (BTN_WGT_LOCK_ALL, "Toggle global lock across all widgets"),
-            (BTN_WGT_CAT_ALL, "Show all 31 Desktop Widgets"),
+            (BTN_WGT_CAT_ALL, "Show all 54 Desktop Widgets"),
             (BTN_WGT_CAT_BASE, "Filter catalog to Clocks widgets"),
             (BTN_WGT_CAT_BASE + 1, "Filter catalog to Nothing OS widgets"),
             (BTN_WGT_CAT_BASE + 2, "Filter catalog to Liquid Glass widgets"),
             (BTN_WGT_CAT_BASE + 3, "Filter catalog to Audio widgets"),
             (BTN_WGT_CAT_BASE + 4, "Filter catalog to System widgets"),
-            (LST_WGT_CATALOG, "31 available Desktop Widgets"),
+            (BTN_WGT_CAT_FOCUS, "Filter catalog to Focus, Productivity & Utility widgets"),
+            (LST_WGT_CATALOG, "54 available Desktop Widgets"),
             (BTN_WGT_ADD, "Add selected widget to desktop"),
             (BTN_WGT_STARTER, "Load curated 5-widget Starter Pack"),
             (LST_WGT_ACTIVE, "Active desktop widgets"),
             (BTN_WGT_TOGGLE_VIS, "Show or hide selected active widget"),
             (BTN_WGT_REMOVE, "Remove selected active widget"),
             (BTN_WGT_CLEAR_ALL, "Remove all active widgets"),
+            (BTN_WGT_SAVE_PRESET, "Save current widget layout preset for this wallpaper"),
+            (BTN_WGT_LINK_PRESET, "Link saved widget preset to current wallpaper"),
+            (CMB_WGT_VISIBILITY, "Conditional widget visibility rule"),
+            (BTN_PL_QUICK_MANUAL, "Manual playlist switching"),
+            (BTN_PL_QUICK_30M, "Rotate every 30 minutes"),
+            (BTN_PL_QUICK_1H, "Rotate every 1 hour"),
+            (BTN_PL_QUICK_6H, "Rotate every 6 hours"),
+            (BTN_PL_QUICK_12H, "Rotate every 12 hours"),
+            (CMB_PLAYLIST_MODE, "Automatic playlist rotation trigger"),
             (CHK_WGT_LOCK_ONE, "Lock selected widget position on desktop"),
             (BTN_WGT_SNAP_CENTER, "Snap selected widget to monitor center"),
             (BTN_WGT_SURF_BASE, "Use widget default surface style"),
@@ -1771,6 +2358,8 @@ impl App {
             self.page,
             if self.page == PAGE_DESKTOP {
                 self.desktop_tab
+            } else if self.page == PAGE_PREFERENCES {
+                self.prefs_tab
             } else {
                 self.inspector_tab
             },
@@ -1805,6 +2394,13 @@ impl App {
             self.ensure_wgt_previews();
         } else if !self.wgt_thumbs.is_empty() || self.wgt_preview_still.is_some() {
             self.clear_widget_previews();
+        }
+        if self.page == PAGE_DESKTOP && self.desktop_tab == DESKTOP_TAB_WHEEL {
+            self.ensure_radial_icons();
+        } else if self.page == PAGE_DESKTOP
+            && matches!(self.desktop_tab, DESKTOP_TAB_TASKBAR | DESKTOP_TAB_START_MENU)
+        {
+            self.ensure_shell_preview_icons();
         }
         self.popup = 0;
         self.sync_update_badge();
@@ -1859,15 +2455,19 @@ impl App {
         } else {
             header_right - sw
         };
-        let support_rect = Rect::new(sx, 17.0, sw, 26.0);
+        let support_rect = Rect::new(sx, 15.0, sw, 28.0);
         let ww = render::WHEEL_PILL_W;
-        let wheel_rect = Rect::new(support_rect.x - 8.0 - ww, 17.0, ww, 26.0);
+        let wheel_rect = Rect::new(support_rect.x - 8.0 - ww, 15.0, ww, 28.0);
+        let snw = render::SNOW_PILL_W;
+        let snow_rect = Rect::new(wheel_rect.x - 8.0 - snw, 15.0, snw, 28.0);
+        let gw = render::GUIDE_PILL_W;
+        let guide_rect = Rect::new(snow_rect.x - 8.0 - gw, 15.0, gw, 28.0);
 
         for placement in &mut self.scene.controls {
             if placement.id == UPDATE_BUTTON {
                 placement.visible = visible;
                 if visible {
-                    placement.rect = rect;
+                    placement.rect = Rect::new(rect.x, 15.0, rect.w, 28.0);
                 }
             } else if placement.id == SUPPORT_BUTTON {
                 placement.visible = true;
@@ -1875,12 +2475,18 @@ impl App {
             } else if placement.id == WHEEL_BUTTON {
                 placement.visible = true;
                 placement.rect = wheel_rect;
+            } else if placement.id == SNOW_BUTTON {
+                placement.visible = true;
+                placement.rect = snow_rect;
+            } else if placement.id == BTN_GUIDE {
+                placement.visible = true;
+                placement.rect = guide_rect;
             }
         }
         if let Some(widget) = self.controls.get_mut(&UPDATE_BUTTON) {
             widget.visible = visible;
             if visible {
-                widget.rect = rect;
+                widget.rect = Rect::new(rect.x, 15.0, rect.w, 28.0);
                 widget.text = short;
                 widget.name = name;
             }
@@ -1892,6 +2498,14 @@ impl App {
         if let Some(widget) = self.controls.get_mut(&WHEEL_BUTTON) {
             widget.visible = true;
             widget.rect = wheel_rect;
+        }
+        if let Some(widget) = self.controls.get_mut(&SNOW_BUTTON) {
+            widget.visible = true;
+            widget.rect = snow_rect;
+        }
+        if let Some(widget) = self.controls.get_mut(&BTN_GUIDE) {
+            widget.visible = true;
+            widget.rect = guide_rect;
         }
         if !self.window.0.is_null() {
             unsafe {
@@ -1978,6 +2592,160 @@ impl App {
         self.welcome_subscribed_at = None;
         self.welcome_modal_hover = 0;
         self.welcome_modal_pressed = 0;
+        self.maybe_open_setup_modal();
+        self.repaint();
+    }
+
+    fn maybe_open_setup_modal(&mut self) {
+        if self.capture_mode {
+            return;
+        }
+        let setup_path = self.directory.join("setup-recommendations.json");
+        let parsed = fileio::read_json(&setup_path, fileio::MESSAGE_LIMIT)
+            .ok()
+            .and_then(|v| SetupRecommendations::parse(&v).ok());
+        let completed = parsed.as_ref().is_some_and(|s| s.completed);
+        let is_fresh = !self.directory.join("config.json").is_file()
+            && self.library.entries.is_empty();
+        if should_show_setup_recommendations(completed, is_fresh && !completed) {
+            let is_win11 = litewall_win::session::windows_build() >= 22000;
+            let mut draft = parsed.unwrap_or_else(|| {
+                let mut d = SetupRecommendations::defaults_for_platform(
+                    litewall_win::session::windows_build(),
+                );
+                if !is_fresh {
+                    d.apply_taskbar = self.taskbar.enabled;
+                    d.apply_start_menu = is_win11 && self.start_menu.enabled;
+                    d.auto_optimize_wallpapers = self.auto_optimize_wallpapers;
+                }
+                d
+            });
+            if !is_win11 {
+                draft.apply_start_menu = false;
+            }
+            self.setup_draft = draft;
+            self.setup_modal_open = true;
+            self.setup_modal_hover = 0;
+            self.setup_modal_pressed = 0;
+        }
+    }
+
+    fn sync_anim_timer(&self) {
+        unsafe {
+            if (self.snow_enabled || self.guide_modal_open) && !self.capture_mode && !self.minimized
+            {
+                let _ = SetTimer(Some(self.window), TIMER_SNOW, 33, None);
+            } else {
+                let _ = KillTimer(Some(self.window), TIMER_SNOW);
+            }
+        }
+    }
+
+    fn resolve_original_if_prepared(&mut self) -> bool {
+        let Some((orig_idx_opt, orig_path)) =
+            original_source_candidate(&self.library.entries, &self.path, &self.preview)
+        else {
+            return false;
+        };
+        if !Path::new(&orig_path).is_file() {
+            return false;
+        }
+        self.path = orig_path.clone();
+        if let Some(orig_idx) = orig_idx_opt {
+            let entry = self.library.entries[orig_idx].clone();
+            let poster = text(&entry, "poster", "");
+            self.preview = entry;
+            if let Some(view_index) = self
+                .library_view
+                .iter()
+                .position(|&entry_idx| entry_idx == orig_idx)
+            {
+                let row_h = list_row_height(LIBRARY_LIST);
+                if let Some(widget) = self.controls.get_mut(&LIBRARY_LIST) {
+                    widget.selected = view_index as i32;
+                    if widget.rect.h > 0.0 && row_h > 0.0 {
+                        let rows = ((widget.rect.h / row_h) as i32).max(1);
+                        widget.top = clamp_list_scroll(
+                            widget.top,
+                            widget.selected,
+                            widget.items.len(),
+                            rows,
+                        );
+                    }
+                }
+            }
+            if !poster.is_empty() {
+                if let Some(still) = self.library_bitmaps.get(&poster) {
+                    self.preview_bitmap = Some(still.clone());
+                    self.thumbnail = Some(still.clone());
+                    self.preview_path = poster;
+                } else {
+                    self.still_dirty = true;
+                }
+            }
+        } else {
+            self.preview.set("path", orig_path.clone());
+            self.preview.set("original_path", "");
+            if let Ok(facts) = fileio::file_facts(Path::new(&orig_path)) {
+                self.preview.set("bytes", facts.size as f64);
+                self.preview.set("revision", facts.modified.to_string());
+            } else {
+                self.preview = Json::Null;
+            }
+            self.still_dirty = true;
+        }
+        true
+    }
+
+    fn toggle_auto_optimize(&mut self) {
+        self.auto_optimize_wallpapers = !self.auto_optimize_wallpapers;
+        self.setup_draft.auto_optimize_wallpapers = self.auto_optimize_wallpapers;
+        if !self.auto_optimize_wallpapers {
+            self.resolve_original_if_prepared();
+        } else if let Some(idx) = self.selected_library() {
+            if flag(&self.library.entries[idx], KEEP_ORIGINAL) {
+                self.library.entries[idx].set(KEEP_ORIGINAL, false);
+                let _ = self.library.save();
+            }
+        }
+        self.set_controls();
+        self.enabled();
+        self.save();
+        self.repaint();
+    }
+
+    fn apply_setup_recommendations(&mut self) {
+        let is_win11 = litewall_win::session::windows_build() >= 22000;
+        self.setup_draft.completed = true;
+        if !is_win11 {
+            self.setup_draft.apply_start_menu = false;
+        }
+        let _ = fileio::write_json(
+            &self.directory.join("setup-recommendations.json"),
+            &self.setup_draft.json(),
+        );
+        self.taskbar.enabled = self.setup_draft.apply_taskbar;
+        self.save_taskbar();
+        self.start_menu.enabled = is_win11 && self.setup_draft.apply_start_menu;
+        self.save_start_menu();
+        self.auto_optimize_wallpapers = self.setup_draft.auto_optimize_wallpapers;
+        self.save();
+        self.set_controls();
+        self.setup_modal_open = false;
+        self.setup_modal_hover = 0;
+        self.setup_modal_pressed = 0;
+        if self.taskbar.enabled {
+            self.job("taskbar-config", false);
+        } else {
+            self.job("taskbar-restore", false);
+        }
+        if is_win11 {
+            if self.start_menu.enabled {
+                self.job("start-menu-config", false);
+            } else {
+                self.job("start-menu-restore", false);
+            }
+        }
         self.repaint();
     }
 
@@ -2126,6 +2894,21 @@ impl App {
         let _ = fileio::write_json(&self.directory.join("taskbar.json"), &self.taskbar.json());
     }
 
+    fn save_top_bar(&self) {
+        let _ = fileio::write_json(&self.directory.join("top-bar.json"), &self.top_bar.json());
+    }
+
+    fn save_cursor(&self) {
+        let _ = fileio::write_json(&self.directory.join("cursor.json"), &self.cursor.json());
+    }
+
+    fn save_lock_screen(&self) {
+        let _ = fileio::write_json(
+            &self.directory.join("lock-screen.json"),
+            &self.lock_screen.json(),
+        );
+    }
+
     fn save_taskbar_hud(&self) {
         let _ = fileio::write_json(
             &self.directory.join("taskbar-hud.json"),
@@ -2224,6 +3007,30 @@ impl App {
                 }
             }
         }
+        // Keep widget thumbnail cache bounded to 12 entries so RAM stays tiny.
+        if self.wgt_thumbs.len() > 12 {
+            let selected_slug = self.inspected_catalog_entry().map(|e| e.slug);
+            let active_slug = self
+                .selected_widget_index()
+                .and_then(|i| self.widgets.widgets.get(i))
+                .map(|w| w.kind.as_str());
+            let mut drop_keys = Vec::new();
+            for &slug in self.wgt_thumbs.keys() {
+                if self.wgt_thumbs.len() - drop_keys.len() <= 12 {
+                    break;
+                }
+                if Some(slug) != selected_slug && Some(slug) != active_slug {
+                    drop_keys.push(slug);
+                }
+            }
+            for k in drop_keys {
+                if let Some(still) = self.wgt_thumbs.remove(k) {
+                    if self.wgt_preview_still.as_ref().is_none_or(|p| p.id != still.id) {
+                        self.canvas.remove_image(still.id);
+                    }
+                }
+            }
+        }
 
         let active_target = if !self.wgt_inspect_catalog {
             self.selected_widget_index()
@@ -2303,15 +3110,37 @@ impl App {
         litewall_win::widgets::release_widget_preview_canvas();
     }
 
+    fn clear_desktop_preview_caches(&mut self) {
+        let icons = std::mem::take(&mut self.shell_preview_icons);
+        for (_, opt) in icons {
+            if let Some(still) = opt {
+                self.canvas.remove_image(still.id);
+            }
+        }
+        self.shell_preview_loaded = false;
+        let radial_icons = std::mem::take(&mut self.radial_icon_cache);
+        for still in radial_icons.into_values().flatten() {
+            self.canvas.remove_image(still.id);
+        }
+        if let Some(still) = self.ls_custom_preview.take() {
+            self.canvas.remove_image(still.id);
+        }
+    }
+
     fn on_minimized(&mut self) {
         self.minimized = true;
+        unsafe {
+            let _ = KillTimer(Some(self.window), TIMER_SNOW);
+        }
         self.library_bitmaps.clear();
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.preview_path.clear();
         self.clear_widget_previews();
+        self.clear_desktop_preview_caches();
         self.still_dirty = true;
         self.canvas.release_render_target();
+        litewall_win::d2d_shared::release_target();
         litewall_win::process::trim_working_set();
     }
 
@@ -2385,9 +3214,11 @@ impl App {
             .set("schema", 1)
             .set("defaults_version", 1)
             .set("optimizer_preset", self.optimizer_choice.clone())
+            .set("auto_optimize_wallpapers", self.auto_optimize_wallpapers)
             .set("path", self.path.clone())
             .set("output", self.selected_output.clone())
             .set("fit", self.fit.clone())
+            .set("rotation", f64::from(self.rotation))
             .set("monitor_mode", self.monitor_mode.clone())
             .set("settings", self.settings.json());
         for other in self.drafts.values_mut() {
@@ -2400,6 +3231,7 @@ impl App {
             draft.path = self.path.clone();
             draft.poster = text(&self.preview, "poster", "");
             draft.fit = self.fit.clone();
+            draft.rotation = self.rotation;
             draft.settings = self.settings.clone();
             if key != "*" {
                 if let Some(mapping) = resolve_target(&key, "", &self.outputs, key == PRIMARY_TARGET)
@@ -2442,9 +3274,15 @@ impl App {
             } else {
                 "efficient".into()
             };
+            self.auto_optimize_wallpapers = selection
+                .get("auto_optimize_wallpapers")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
             self.path = text(selection, "path", "");
             self.selected_output = text(selection, "output", "");
             self.fit = text(selection, "fit", "fill");
+            let rot = number(selection, "rotation") as u16;
+            self.rotation = if matches!(rot, 0 | 90 | 180 | 270) { rot } else { 0 };
             let mode = text(selection, "monitor_mode", "per-monitor");
             self.monitor_mode = if matches!(mode.as_str(), "per-monitor" | "duplicate" | "span") {
                 mode
@@ -2485,6 +3323,7 @@ impl App {
                     self.path = config.path.clone();
                     self.selected_output = config.output.clone();
                     self.fit = config.fit.clone();
+                    self.rotation = config.rotation;
                     self.monitor_mode = if matches!(
                         config.monitor_mode.as_str(),
                         "per-monitor" | "duplicate" | "span"
@@ -2558,6 +3397,36 @@ impl App {
                 .and_then(|v| TaskbarSettings::parse(&v))
             {
                 self.taskbar = parsed;
+            }
+        }
+        let top_bar_path = self.directory.join("top-bar.json");
+        if top_bar_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&top_bar_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TopBarSettings::parse(&v))
+            {
+                self.top_bar = parsed;
+            }
+        }
+        let cursor_path = self.directory.join("cursor.json");
+        if cursor_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&cursor_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| CursorSettings::parse(&v))
+            {
+                self.cursor = parsed;
+            }
+        }
+        let ls_path = self.directory.join("lock-screen.json");
+        if ls_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&ls_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| LockScreenSettings::parse(&v))
+            {
+                self.lock_screen = parsed;
+            }
+        }
+        if self.lock_screen.sync_source == "custom" && !self.lock_screen.custom_poster.is_empty() {
+            let p = Path::new(&self.lock_screen.custom_poster);
+            if p.is_file() {
+                self.ls_custom_preview = imaging::read_still(p, 640, 360).ok().map(Arc::new);
             }
         }
         let hud_path = self.directory.join("taskbar-hud.json");
@@ -2670,6 +3539,13 @@ impl App {
                     | "live"
                     | "taskbar-config"
                     | "taskbar-restore"
+                    | "top-bar-config"
+                    | "top-bar-restore"
+                    | "cursor-config"
+                    | "cursor-restore"
+                    | "lock-screen-config"
+                    | "lock-screen-activate"
+                    | "lock-screen-sync-now"
                     | "taskbar-hud-config"
                     | "taskbar-hud-restore"
                     | "start-menu-config"
@@ -2705,6 +3581,13 @@ impl App {
                     | "live"
                     | "taskbar-config"
                     | "taskbar-restore"
+                    | "top-bar-config"
+                    | "top-bar-restore"
+                    | "cursor-config"
+                    | "cursor-restore"
+                    | "lock-screen-config"
+                    | "lock-screen-activate"
+                    | "lock-screen-sync-now"
                     | "taskbar-hud-config"
                     | "taskbar-hud-restore"
                     | "start-menu-config"
@@ -2740,6 +3623,12 @@ impl App {
         let running = self.running;
         if let Some(widget) = self.control_mut(APPLY) {
             widget.enabled = available && has_preview && outputs_ready;
+        }
+        if let Some(widget) = self.control_mut(BTN_FOOTER_AUTO_OPT) {
+            widget.enabled = available;
+        }
+        if let Some(widget) = self.control_mut(BTN_GUIDE) {
+            widget.enabled = true;
         }
         if let Some(widget) = self.control_mut(PAUSE_BUTTON) {
             widget.enabled = available && running;
@@ -2856,21 +3745,28 @@ impl App {
         let tb_on = self.taskbar.enabled;
         let tb_clear = self.taskbar.style == "clear";
         let tb_float = self.taskbar.floating;
-        for i in 0..UI_TASKBAR_STYLES.len() as i32 {
-            if let Some(widget) = self.control_mut(BTN_TB_STYLE_BASE + i) {
+        for i in 0..UI_TASKBAR_STYLES.len() {
+            if let Some(widget) = self.control_mut(tb_style_btn_id(i)) {
                 widget.enabled = available && tb_on;
             }
         }
         if let Some(widget) = self.control_mut(CHK_TB_FLOATING) {
             widget.enabled = available && tb_on && tb_clear;
         }
-        for id in [CHK_TB_HIDE_BORDER, CHK_TB_MAXIMIZED] {
+        for id in [
+            CHK_TB_HIDE_BORDER,
+            CHK_TB_MAXIMIZED,
+            CHK_TB_ADAPTIVE_FROST,
+            CHK_TB_COMPACT,
+        ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && tb_on;
             }
         }
-        if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
-            widget.enabled = available && tb_on;
+        for id in [SLD_TB_OPACITY, SLD_TB_RIM] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && tb_on;
+            }
         }
         if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
             widget.enabled = available && tb_on && (tb_float || !tb_clear);
@@ -2880,13 +3776,85 @@ impl App {
         let hud_on = self.taskbar_hud.enabled;
         for id in [
             BTN_DESKTOP_TAB_TB,
+            BTN_DESKTOP_TAB_TOP_BAR,
+            BTN_DESKTOP_TAB_CURSORS,
+            BTN_DESKTOP_TAB_LOCK_SCREEN,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
+            BTN_DESKTOP_TAB_WHEEL,
+            BTN_PREFS_TAB_GENERAL,
+            BTN_PREFS_TAB_AUTOMATION,
+            BTN_PREFS_TAB_ABOUT,
+            BTN_PREF_PROF_ADAPTIVE,
+            BTN_PREF_PROF_ECO,
+            BTN_PREF_PROF_CINEMA,
+            BTN_LS_SOURCE_CURRENT,
+            BTN_LS_CHOOSE_WALLPAPER,
+            BTN_TOPBAR_PREVIEW_MODE,
+            BTN_ADD_WEB_URL,
+            CHK_TOPBAR_ENABLED,
+            BTN_TOPBAR_RESTORE,
+            CHK_CURSOR_ENABLED,
+            BTN_CURSOR_RESTORE,
+            CHK_LS_SYNC_OS,
+            BTN_LS_SYNC_NOW,
+            CHK_LS_LIVE_STANDBY,
+            BTN_LS_PREVIEW_NOW,
+            CHK_LS_LOCK_ON_WAKE,
+            CHK_LS_ALL_MONITORS,
+            CHK_LS_CLOCK,
+            CHK_LS_DATE,
+            CMB_LS_IDLE,
+            CHK_LS_WEATHER,
+            CHK_LS_MEDIA,
+            CHK_LS_BATTERY,
+            CHK_LS_CLOCK_24H,
+            CHK_LS_SCREENSAVER,
+            BTN_LS_RESET,
+            CMB_LS_CLOCK_STYLE,
+            CMB_LS_SURFACE,
             CHK_HUD_ENABLED,
             BTN_HUD_RESET,
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available;
+            }
+        }
+        let bar_on = self.top_bar.enabled;
+        for id in TOPBAR_MODE_IDS
+            .into_iter()
+            .chain(TOPBAR_SURFACE_IDS)
+            .chain(BTN_TOPBAR_MASCOT_BASE..BTN_TOPBAR_MASCOT_BASE + TOP_BAR_MASCOTS.len() as i32)
+            .chain(BTN_TOPBAR_SCALE_BASE..BTN_TOPBAR_SCALE_BASE + TOP_BAR_SCALES.len() as i32)
+            .chain(BTN_TOPBAR_GLOW_BASE..BTN_TOPBAR_GLOW_BASE + TOP_BAR_GLOW_THEMES.len() as i32)
+            .chain([
+                SLD_TOPBAR_OPACITY,
+                SLD_TOPBAR_HEIGHT,
+                CHK_TOPBAR_MEDIA,
+                CHK_TOPBAR_MEDIA_PLAYING,
+                CHK_TOPBAR_BRIGHTNESS,
+                CHK_TOPBAR_VOLUME,
+                CHK_TOPBAR_CLOCK,
+                CHK_TOPBAR_BATTERY,
+                CHK_TOPBAR_NOTIFS,
+                CHK_TOPBAR_QUICK,
+                CHK_TOPBAR_SHELF,
+                CHK_TOPBAR_MINIMAL,
+                CHK_TOPBAR_ALL_MONS,
+                CHK_TOPBAR_HIDE_FS,
+            ])
+        {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && bar_on;
+            }
+        }
+        let cur_on = self.cursor.enabled;
+        for id in (BTN_CURSOR_PACK_BASE..BTN_CURSOR_PACK_BASE + CURSOR_PACKS.len() as i32)
+            .chain(BTN_CURSOR_COLOR_BASE..BTN_CURSOR_COLOR_BASE + CURSOR_COLOR_PRESETS.len() as i32)
+            .chain([SLD_CURSOR_SIZE, CHK_CURSOR_RIPPLE, CHK_CURSOR_TRAIL])
+        {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && cur_on;
             }
         }
         for id in [CHK_SM_ENABLED, BTN_SM_RESTORE] {
@@ -2914,13 +3882,21 @@ impl App {
                 widget.enabled = available && hud_on;
             }
         }
-        for id in [CHK_HUD_COMPACT, CHK_HUD_AVOID_WIDGETS] {
+        for id in (BTN_HUD_STYLE_BASE..BTN_HUD_STYLE_BASE + HUD_STYLE_PRESETS.len() as i32)
+            .chain(BTN_HUD_THEME_BASE..BTN_HUD_THEME_BASE + HUD_ACCENT_THEMES.len() as i32)
+            .chain([
+                CHK_HUD_COMPACT,
+                CHK_HUD_AVOID_WIDGETS,
+                CHK_HUD_CLOCK,
+                CHK_HUD_BATTERY,
+            ])
+        {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && hud_on;
             }
         }
-        for i in 0..START_MENU_THEMES.len() as i32 {
-            if let Some(widget) = self.control_mut(BTN_SM_STYLE_BASE + i) {
+        for i in 0..START_MENU_THEMES.len() {
+            if let Some(widget) = self.control_mut(sm_style_btn_id(i)) {
                 widget.enabled = available && sm_on;
             }
         }
@@ -2930,12 +3906,14 @@ impl App {
             }
         }
         for id in [
+            BTN_SM_MINIMAL_PRESET,
             CHK_SM_HIDE_REC,
             CHK_SM_HIDE_ALL,
             CHK_SM_HIDE_SEARCH,
             CHK_SM_HIDE_FOOTER,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
+            SLD_SM_FLOAT_GAP,
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && sm_on;
@@ -2972,6 +3950,13 @@ impl App {
         if let Some(widget) = self.control_mut(BTN_WGT_CLEAR_ALL) {
             widget.enabled = available && wgt_len > 0;
         }
+        if let Some(widget) = self.control_mut(BTN_WGT_SAVE_PRESET) {
+            widget.enabled = available && wgt_len > 0;
+        }
+        let has_path = !self.path.is_empty();
+        if let Some(widget) = self.control_mut(BTN_WGT_LINK_PRESET) {
+            widget.enabled = available && has_path;
+        }
         let wgt_sel = self.selected_widget_index();
         let has_wgt_sel = wgt_sel.is_some();
         let can_browse = wgt_sel
@@ -2984,6 +3969,7 @@ impl App {
             BTN_WGT_SNAP_CENTER,
             CMB_WGT_TEXT_MODE,
             CMB_WGT_SNAP,
+            CMB_WGT_VISIBILITY,
             SLD_WGT_SCALE,
             SLD_WGT_OPACITY,
             EDT_WGT_PARAM,
@@ -3066,14 +4052,21 @@ impl App {
         let mut selected = -1;
         for (view_index, library_index) in self.library_view.iter().enumerate() {
             let entry = &self.library.entries[*library_index];
-            let name = Path::new(&text(entry, "path", ""))
-                .file_name()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let entry_path = text(entry, "path", "");
+            let name = if entry.str_field("kind") == Some("web")
+                || litewall_core::web_wallpaper::is_web_source_path(&entry_path)
+            {
+                text(entry, "name", &entry_path)
+            } else {
+                Path::new(&entry_path)
+                    .file_name()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
             let prefix = if flag(entry, "pinned") { "↑ " } else { "" };
             let star = if flag(entry, "favorite") { "★ " } else { "" };
             items.push(format!("{prefix}{star}{name}"));
-            if text(entry, "path", "") == self.path {
+            if entry_path == self.path {
                 selected = view_index as i32;
             }
         }
@@ -3103,9 +4096,17 @@ impl App {
     fn queue_library_repairs(&mut self) {
         for entry in &self.library.entries {
             let p = text(entry, "path", "");
+            let is_web = entry.str_field("kind") == Some("web")
+                || litewall_core::web_wallpaper::is_web_source_path(&p);
+            let source_ok = if is_web {
+                let low = p.to_ascii_lowercase();
+                low.starts_with("https://") || low.starts_with("http://") || Path::new(&p).is_file()
+            } else {
+                Path::new(&p).is_file()
+            };
             if !p.is_empty()
                 && p != self.path
-                && Path::new(&p).is_file()
+                && source_ok
                 && !self.library.fresh(entry)
                 && !self.repair_queue.contains(&p)
             {
@@ -3147,6 +4148,63 @@ impl App {
         }
         self.selection_error.clear();
         self.save();
+        let is_web = item.str_field("kind") == Some("web")
+            || litewall_core::web_wallpaper::is_web_source_path(&self.path);
+        if is_web {
+            let local_missing = {
+                let low = self.path.to_ascii_lowercase();
+                !low.starts_with("https://")
+                    && !low.starts_with("http://")
+                    && !Path::new(&self.path).is_file()
+            };
+            if local_missing {
+                self.preview = Json::Null;
+                self.preview_bitmap = None;
+                self.thumbnail = None;
+                self.selection_error = "Local HTML file is missing or moved.".into();
+                self.set(STATUS_TITLE, "Source file is missing");
+                let missing = self.selection_error.clone();
+                self.set(STATUS_DETAIL, &missing);
+                self.enabled();
+                return;
+            }
+            self.optimization = Json::Null;
+            self.preview = item.clone();
+            let poster = text(&item, "poster", "");
+            let has_poster = !poster.is_empty() && Path::new(&poster).is_file();
+            let title = text(&item, "name", "Web Wallpaper");
+            let detail = self.path.clone();
+            self.set(STATUS_TITLE, &title);
+            self.set(STATUS_DETAIL, &detail);
+            self.enabled();
+            if has_poster {
+                if let Some(still) = self.library_bitmaps.get(&poster) {
+                    self.preview_bitmap = Some(still.clone());
+                    self.thumbnail = Some(still.clone());
+                    self.preview_path = poster;
+                } else {
+                    self.preview_bitmap = None;
+                    self.thumbnail = None;
+                    self.preview_path.clear();
+                    self.still_dirty = true;
+                    self.job("preview-still", false);
+                }
+                self.job("status", false);
+                if apply_now {
+                    self.job("apply", false);
+                }
+            } else {
+                self.preview_bitmap = None;
+                self.thumbnail = None;
+                self.preview_path.clear();
+                self.set(STATUS_TITLE, "Fetching web preview...");
+                if apply_now {
+                    self.pending_action = "apply".into();
+                }
+                self.job("preview", false);
+            }
+            return;
+        }
         if !Path::new(&self.path).is_file() {
             self.preview = Json::Null;
             self.preview_bitmap = None;
@@ -3244,6 +4302,16 @@ impl App {
             PLAYLIST_NAME,
             playlist.as_ref().map(|p| p.name.as_str()).unwrap_or(""),
         );
+        if let Some(widget) = self.control_mut(CMB_PLAYLIST_MODE) {
+            let eff = playlist
+                .as_ref()
+                .map(|p| p.effective_rotation_mode())
+                .unwrap_or("manual");
+            widget.selected = PLAYLIST_ROTATION_MODES
+                .iter()
+                .position(|&(k, _)| k == eff)
+                .unwrap_or(0) as i32;
+        }
         self.set(
             PLAYLIST_INTERVAL,
             &playlist
@@ -3366,6 +4434,14 @@ impl App {
                 "[ ] Global hotkeys".into()
             };
         }
+        let auto_opt_on = self.auto_optimize_wallpapers;
+        if let Some(widget) = self.control_mut(AUTO_OPTIMIZE_TOGGLE) {
+            widget.text = if auto_opt_on {
+                "[x] Auto-optimize".into()
+            } else {
+                "[ ] Auto-optimize".into()
+            };
+        }
         let scheme_idx = self.detected_hotkey_scheme();
         if let Some(widget) = self.control_mut(HOTKEY_SCHEME_COMBO) {
             let mut items = vec![
@@ -3445,6 +4521,12 @@ impl App {
         if let Some(widget) = self.control_mut(CHK_TB_MAXIMIZED) {
             widget.text = check_text(tb.maximized_style != "same", "Solid when maximized");
         }
+        if let Some(widget) = self.control_mut(CHK_TB_ADAPTIVE_FROST) {
+            widget.text = check_text(tb.adaptive_frost, "Adaptive frost");
+        }
+        if let Some(widget) = self.control_mut(CHK_TB_COMPACT) {
+            widget.text = check_text(tb.compact_height, "Compact height");
+        }
         if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
             widget.value = i32::from(tb.opacity);
         }
@@ -3460,6 +4542,10 @@ impl App {
                 format!("Tint / Opacity · {}%", tb.opacity)
             },
         );
+        if let Some(widget) = self.control_mut(SLD_TB_RIM) {
+            widget.value = i32::from(tb.rim_intensity);
+        }
+        self.set(LBL_TB_RIM, &format!("Rim Glow · {}%", tb.rim_intensity));
         if let Some(widget) = self.control_mut(SLD_TB_RADIUS) {
             widget.value = i32::from(tb.corner_radius);
         }
@@ -3473,6 +4559,101 @@ impl App {
         );
         let tb_status = self.taskbar_status_text.clone();
         self.set(LBL_TB_STATUS, &tb_status);
+
+        let bar = self.top_bar.clone();
+        for (id, checked, label) in [
+            (CHK_TOPBAR_ENABLED, bar.enabled, "Enable Dynamic Island"),
+            (CHK_TOPBAR_MEDIA, bar.show_media, "Media controls"),
+            (CHK_TOPBAR_MEDIA_PLAYING, bar.media_only_when_playing, "Only while playing"),
+            (CHK_TOPBAR_BRIGHTNESS, bar.show_brightness, "Brightness slider"),
+            (CHK_TOPBAR_VOLUME, bar.show_volume, "Volume slider"),
+            (CHK_TOPBAR_CLOCK, bar.show_clock, "Clock"),
+            (CHK_TOPBAR_BATTERY, bar.show_battery, "Battery"),
+            (CHK_TOPBAR_NOTIFS, bar.show_notifications, "Notifications"),
+            (CHK_TOPBAR_QUICK, bar.show_quick_actions, "Quick actions"),
+            (CHK_TOPBAR_SHELF, bar.show_shelf, "File Drop Shelf"),
+            (CHK_TOPBAR_MINIMAL, bar.minimal_notch, "Minimal idle"),
+            (CHK_TOPBAR_ALL_MONS, bar.all_monitors, "All monitors"),
+            (CHK_TOPBAR_HIDE_FS, bar.hide_in_fullscreen, "Hide in fullscreen"),
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.text = check_text(checked, label);
+            }
+        }
+        if let Some(widget) = self.control_mut(SLD_TOPBAR_OPACITY) {
+            widget.value = i32::from(bar.opacity);
+        }
+        self.set(LBL_TOPBAR_OPACITY, &format!("Opacity · {}%", bar.opacity));
+        if let Some(widget) = self.control_mut(SLD_TOPBAR_HEIGHT) {
+            widget.value = i32::from(bar.height_px);
+        }
+        self.set(LBL_TOPBAR_HEIGHT, &format!("Bar height · {} px", bar.height_px));
+        let top_bar_status = self.top_bar_status_text.clone();
+        self.set(LBL_TOPBAR_STATUS, &top_bar_status);
+
+        let cur = self.cursor.clone();
+        for (id, checked, label) in [
+            (CHK_CURSOR_ENABLED, cur.enabled, "Enable custom cursor"),
+            (CHK_CURSOR_RIPPLE, cur.click_ripple, "Click ripple FX"),
+            (CHK_CURSOR_TRAIL, cur.cursor_trail, "Motion trail"),
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.text = check_text(checked, label);
+            }
+        }
+        if let Some(widget) = self.control_mut(SLD_CURSOR_SIZE) {
+            widget.value = i32::from(cur.size_px);
+        }
+        self.set(LBL_CURSOR_SIZE, &format!("Size · {} px", cur.size_px));
+        let cur_status = self.cursor_status_text.clone();
+        self.set(LBL_CURSOR_STATUS, &cur_status);
+
+        let ls = self.lock_screen.clone();
+        for (id, checked, label) in [
+            (CHK_LS_SYNC_OS, ls.sync_os_lock_wallpaper, "Sync static poster to Win+L"),
+            (CHK_LS_LIVE_STANDBY, ls.live_standby_enabled, "Live Lock Screen"),
+            (CHK_LS_LOCK_ON_WAKE, ls.lock_windows_on_wake, "Lock Win on wake"),
+            (CHK_LS_ALL_MONITORS, ls.all_monitors, "All monitors"),
+            (CHK_LS_CLOCK, ls.show_clock, "Clock"),
+            (CHK_LS_DATE, ls.show_date, "Date"),
+            (CHK_LS_WEATHER, ls.show_weather, "Weather"),
+            (CHK_LS_MEDIA, ls.show_media, "Media controls"),
+            (CHK_LS_BATTERY, ls.show_battery, "Battery"),
+            (CHK_LS_CLOCK_24H, ls.clock_24h, "24-hour clock"),
+            (CHK_LS_SCREENSAVER, ls.screensaver_mode, "Screensaver mode"),
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.text = check_text(checked, label);
+            }
+        }
+        if let Some(widget) = self.control_mut(CMB_LS_IDLE) {
+            widget.selected = LOCK_IDLE_OPTIONS
+                .iter()
+                .position(|&(m, _)| m == ls.idle_minutes)
+                .unwrap_or(0) as i32;
+        }
+        if let Some(widget) = self.control_mut(CMB_LS_CLOCK_STYLE) {
+            widget.selected = LOCK_CLOCK_STYLES
+                .iter()
+                .position(|&(id, _)| id == ls.clock_style)
+                .unwrap_or(0) as i32;
+        }
+        if let Some(widget) = self.control_mut(CMB_LS_SURFACE) {
+            widget.selected = LOCK_WIDGET_SURFACES
+                .iter()
+                .position(|&(id, _)| id == ls.widget_surface)
+                .unwrap_or(0) as i32;
+        }
+        let ls_status = self.lock_screen_status_text.clone();
+        self.set(LBL_LS_STATUS, &ls_status);
+        let tb_expanded = self.top_bar_preview_expanded;
+        if let Some(widget) = self.control_mut(BTN_TOPBAR_PREVIEW_MODE) {
+            widget.text = if tb_expanded {
+                "Preview: Expanded".into()
+            } else {
+                "Preview: Idle".into()
+            };
+        }
 
         let sm = self.start_menu.clone();
         if let Some(widget) = self.control_mut(CHK_SM_ENABLED) {
@@ -3512,6 +4693,13 @@ impl App {
             LBL_SM_RADIUS,
             &format!("Corner roundness · {} px", sm.corner_radius),
         );
+        if let Some(widget) = self.control_mut(SLD_SM_FLOAT_GAP) {
+            widget.value = i32::from(sm.float_gap);
+        }
+        self.set(
+            LBL_SM_FLOAT_GAP,
+            &format!("Float gap · {} px", sm.float_gap),
+        );
         let sm_status = self.start_menu_status_text.clone();
         self.set(LBL_SM_STATUS, &sm_status);
 
@@ -3527,6 +4715,8 @@ impl App {
             (CHK_HUD_SSD, hud.show_ssd, "SSD / Disk"),
             (CHK_HUD_COMPACT, hud.compact, "Compact layout"),
             (CHK_HUD_AVOID_WIDGETS, hud.avoid_widgets, "Offset for Widgets"),
+            (CHK_HUD_CLOCK, hud.show_clock, "Dot-Matrix Clock"),
+            (CHK_HUD_BATTERY, hud.show_battery, "Battery Ring"),
         ] {
             if let Some(widget) = self.control_mut(id) {
                 widget.text = check_text(checked, label);
@@ -3721,6 +4911,12 @@ impl App {
             if let Some(widget) = self.control_mut(CMB_WGT_SNAP) {
                 widget.selected = 0;
             }
+            if let Some(widget) = self.control_mut(CMB_WGT_VISIBILITY) {
+                widget.selected = WIDGET_VISIBILITY_RULES
+                    .iter()
+                    .position(|&(k, _)| k == w.visibility)
+                    .unwrap_or(0) as i32;
+            }
             if let Some(widget) = self.control_mut(SLD_WGT_SCALE) {
                 widget.value = i32::from(w.scale_pct);
             }
@@ -3756,6 +4952,9 @@ impl App {
                 widget.selected = 0;
             }
             if let Some(widget) = self.control_mut(CMB_WGT_SNAP) {
+                widget.selected = 0;
+            }
+            if let Some(widget) = self.control_mut(CMB_WGT_VISIBILITY) {
                 widget.selected = 0;
             }
             if let Some(widget) = self.control_mut(SLD_WGT_SCALE) {
@@ -3860,6 +5059,7 @@ impl App {
         {
             self.path = draft.path;
             self.fit = draft.fit;
+            self.rotation = draft.rotation;
             self.settings = draft.settings;
             self.set_controls();
             if let Some(index) = self.library.find(&self.path) {
@@ -3937,12 +5137,16 @@ impl App {
             }
         }
         for (index, mapping) in self.outputs.iter().enumerate() {
+            let mw = mapping.bounds.right - mapping.bounds.left;
+            let mh = mapping.bounds.bottom - mapping.bounds.top;
+            let orient = if mh > mw { "Portrait" } else { "Landscape" };
             items.push(format!(
-                "Display {}{}   ·   {} × {}",
+                "Display {}{} · {}×{} {}",
                 index + 1,
                 if mapping.primary { " (Primary)" } else { "" },
-                mapping.bounds.right - mapping.bounds.left,
-                mapping.bounds.bottom - mapping.bounds.top
+                mw,
+                mh,
+                orient
             ));
             if self.selected_output != PRIMARY_TARGET
                 && chosen
@@ -3974,6 +5178,7 @@ impl App {
             } else {
                 self.inspector_tab
             },
+            prefs_tab: self.prefs_tab,
             library_count: self.library_view.len() as i32,
             library_total: self.library.entries.len() as i32,
             running: self.running,
@@ -3990,6 +5195,15 @@ impl App {
             fit: self.fit.clone(),
             filename: if self.path.is_empty() {
                 "No wallpaper selected".into()
+            } else if self.preview.str_field("kind") == Some("web")
+                || litewall_core::web_wallpaper::is_web_source_path(&self.path)
+            {
+                let name = text(&self.preview, "name", "");
+                if !name.is_empty() {
+                    name
+                } else {
+                    self.path.clone()
+                }
             } else {
                 paths::file_name(&self.path)
             },
@@ -4075,10 +5289,153 @@ impl App {
             }
         );
         view.taskbar_style = self.taskbar.style.clone();
-        view.taskbar_status = self.taskbar_status_text.clone();
-        view.radial_status = self.radial_status_text.clone();
         view.widget_preview = self.wgt_preview_still.clone();
         view.widget_preview_summary = self.wgt_preview_summary.clone();
+        view.widget_enabled = self.widgets.enabled;
+        if let Some(w) = self
+            .selected_widget_index()
+            .and_then(|idx| self.widgets.widgets.get(idx))
+        {
+            view.widget_scale_pct = w.scale_pct;
+            view.widget_active_surface = WGT_UI_SURFACES
+                .iter()
+                .find(|&&(k, _)| k == w.surface)
+                .map(|&(_, l)| l)
+                .unwrap_or("Clear")
+                .to_string();
+            view.widget_preview_name = find_catalog(&w.kind)
+                .map(|e| e.name)
+                .unwrap_or(w.kind.as_str())
+                .to_string();
+        } else if let Some(entry) = self
+            .control(LST_WGT_CATALOG)
+            .map(|c| c.selected)
+            .and_then(|sel| self.wgt_catalog_view.get(sel as usize))
+            .and_then(|&ei| WIDGET_CATALOG.get(ei))
+        {
+            view.widget_scale_pct = 100;
+            view.widget_active_surface = entry.default_surface.to_string();
+            view.widget_preview_name = entry.name.to_string();
+        }
+        let kind = text(&self.preview, "kind", "");
+        let is_video = if kind.is_empty() {
+            media_jobs::media_kind_for_path(Path::new(&self.path)) == "video"
+        } else {
+            kind == "video"
+        };
+        view.auto_optimize_wallpapers = self.auto_optimize_wallpapers;
+        view.adaptive_mode = self.settings.behavior.adaptive_mode.clone();
+        view.is_high_load_source = has_meta
+            && is_video
+            && (number(&self.preview, "width") > 1920.0
+                || number(&self.preview, "height") > 1080.0
+                || number(&self.preview, "fps") > 35.0);
+        view.snow_enabled = self.snow_enabled;
+        view.snow_time = self.snow_epoch.elapsed().as_secs_f32();
+        view.cursor_x = self.cursor_pos.0;
+        view.cursor_y = self.cursor_pos.1;
+        view.cursor_active = self.cursor_inside;
+        view.tb_enabled = self.taskbar.enabled;
+        view.tb_opacity = self.taskbar.opacity;
+        view.tb_radius = self.taskbar.corner_radius.min(255) as u8;
+        view.tb_floating = self.taskbar.floating;
+        view.tb_compact = self.taskbar.compact_height;
+        view.tb_rim = self.taskbar.rim_intensity;
+        view.tb_hide_border = self.taskbar.hide_border;
+        view.tb_adaptive_frost = self.taskbar.adaptive_frost;
+        view.tb_solid_maximized = self.taskbar.maximized_style != "same";
+        view.sm_enabled = self.start_menu.enabled;
+        view.sm_style = self.start_menu.style.clone();
+        view.sm_opacity = self.start_menu.opacity;
+        view.sm_radius = self.start_menu.corner_radius.min(255) as u8;
+        view.sm_float_gap = self.start_menu.float_gap.min(255) as u8;
+        view.sm_size = self.start_menu.size.clone();
+        view.sm_hide_rec = self.start_menu.hide_recommended;
+        view.sm_hide_all_apps = self.start_menu.hide_all_apps;
+        view.sm_hide_search = self.start_menu.hide_search;
+        view.sm_hide_footer = self.start_menu.hide_footer;
+        view.sm_username = std::env::var("USERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "User".into());
+        view.shell_preview_icons = self.shell_preview_icons.clone();
+        view.top_bar_enabled = self.top_bar.enabled;
+        view.top_bar_mode = self.top_bar.mode.clone();
+        view.top_bar_surface = self.top_bar.surface.clone();
+        view.top_bar_mascot = self.top_bar.mascot.clone();
+        view.top_bar_opacity = self.top_bar.opacity;
+        view.top_bar_scale = self.top_bar.scale_pct.min(255) as u8;
+        view.top_bar_glow_rgb = litewall_core::top_bar::TOP_BAR_GLOW_THEMES
+            .iter()
+            .find(|&&(id, _, _)| id == self.top_bar.glow_theme)
+            .map(|&(_, _, rgb)| rgb)
+            .unwrap_or(0xFFFFFF);
+        view.top_bar_preview_expanded = self.top_bar_preview_expanded;
+        view.top_bar_show_media = self.top_bar.show_media;
+        view.top_bar_show_brightness = self.top_bar.show_brightness;
+        view.top_bar_show_volume = self.top_bar.show_volume;
+        view.top_bar_show_shelf = self.top_bar.show_shelf;
+        view.top_bar_show_notifs = self.top_bar.show_notifications;
+        view.top_bar_show_quick = self.top_bar.show_quick_actions;
+        view.top_bar_show_battery = self.top_bar.show_battery;
+        view.cursor_enabled = self.cursor.enabled;
+        if let Some((idx, &(_, label, _))) = CURSOR_PACKS
+            .iter()
+            .enumerate()
+            .find(|(_, &(pk, _, _))| pk == self.cursor.pack)
+        {
+            view.cursor_pack_idx = idx as i32;
+            view.cursor_pack_label = label.to_string();
+        }
+        view.cursor_size_px = self.cursor.size_px;
+        view.cursor_ripple = self.cursor.click_ripple;
+        view.cursor_trail = self.cursor.cursor_trail;
+        view.ls_standby = self.lock_screen.live_standby_enabled;
+        view.ls_clock = self.lock_screen.show_clock;
+        view.ls_date = self.lock_screen.show_date;
+        view.ls_weather = self.lock_screen.show_weather;
+        view.ls_media = self.lock_screen.show_media;
+        view.ls_battery = self.lock_screen.show_battery;
+        view.ls_clock_style = self.lock_screen.clock_style.clone();
+        view.ls_24h = self.lock_screen.clock_24h;
+        view.ls_surface = self.lock_screen.widget_surface.clone();
+        if self.lock_screen.sync_source == "custom" && !self.lock_screen.custom_path.is_empty() {
+            view.ls_preview = self.ls_custom_preview.clone();
+            view.ls_source_label = format!("Custom · {}", paths::file_name(&self.lock_screen.custom_path));
+        } else {
+            view.ls_preview = None;
+            view.ls_source_label = if self.path.is_empty() {
+                "Desktop Wallpaper".into()
+            } else {
+                format!("Desktop · {}", paths::file_name(&self.path))
+            };
+        }
+        view.hud_enabled = self.taskbar_hud.enabled;
+        view.hud_style = self.taskbar_hud.style_preset.clone();
+        view.hud_theme = self.taskbar_hud.accent_theme.clone();
+        view.hud_cpu = self.taskbar_hud.show_cpu;
+        view.hud_ram = self.taskbar_hud.show_ram;
+        view.hud_gpu = self.taskbar_hud.show_gpu;
+        view.hud_net = self.taskbar_hud.show_net;
+        view.hud_ssd = self.taskbar_hud.show_ssd;
+        view.hud_clock = self.taskbar_hud.show_clock;
+        view.hud_battery = self.taskbar_hud.show_battery;
+        view.radial_enabled = self.radial.enabled;
+        view.radial_radius = self.radial.radius_dip;
+        view.radial_selected_idx = self
+            .control(RADIAL_ITEMS_LIST)
+            .map(|c| c.selected)
+            .unwrap_or(-1);
+        view.radial_preview_items = self
+            .radial
+            .items
+            .iter()
+            .map(|it| {
+                let key = format!("{}|{}", it.kind, it.target);
+                let icon = self.radial_icon_cache.get(&key).cloned().flatten();
+                (it.label.clone(), it.kind.clone(), icon)
+            })
+            .collect();
         view
     }
 
@@ -4159,6 +5516,25 @@ impl App {
             render::wheel_pill(&mut self.canvas, rect, &component);
             return;
         }
+        if widget.id == SNOW_BUTTON {
+            render::snow_pill(&mut self.canvas, rect, &component, self.snow_enabled);
+            return;
+        }
+        if widget.id == BTN_GUIDE {
+            render::guide_pill(&mut self.canvas, rect, &component, self.guide_modal_open);
+            return;
+        }
+        if widget.id == BTN_FOOTER_AUTO_OPT {
+            let cinema_override = self.settings.behavior.adaptive_mode == "quality";
+            render::auto_opt_footer_pill(
+                &mut self.canvas,
+                rect,
+                &component,
+                self.auto_optimize_wallpapers,
+                cinema_override,
+            );
+            return;
+        }
         match widget.kind {
             Kind::Slider => render::slider(&mut self.canvas, rect, &component),
             Kind::Combo => {
@@ -4174,21 +5550,29 @@ impl App {
                 render::dropdown(&mut self.canvas, rect, &component);
             }
             Kind::Edit => {
-                self.canvas.fill(rect, render::WELL, 7.0);
-                self.canvas.border(
+                self.canvas.fill_rgba(
                     rect,
+                    render::WHITE,
                     if !component.enabled {
-                        render::LINE_SOFT
-                    } else if component.focus {
-                        render::WHITE
-                    } else if component.hover {
-                        render::LINE_LIT
+                        0.020
+                    } else if component.hover || component.focus {
+                        0.068
                     } else {
-                        render::LINE
+                        0.045
                     },
-                    if component.focus { 1.5 } else { 1.0 },
-                    7.0,
+                    8.0,
                 );
+                if component.focus {
+                    self.canvas.line_rgba(
+                        rect.x + 8.0,
+                        rect.bottom() - 1.0,
+                        rect.right() - 8.0,
+                        rect.bottom() - 1.0,
+                        render::WHITE,
+                        0.72,
+                        1.5,
+                    );
+                }
                 if component.focus && widget.select_all {
                     self.canvas.fill(
                         Rect::new(rect.x + 8.0, rect.y + 6.0, rect.w - 16.0, rect.h - 12.0),
@@ -4323,39 +5707,20 @@ impl App {
                             );
                         }
                     } else if widget.id == LST_WGT_CATALOG || widget.id == LST_WGT_ACTIVE {
-                        self.canvas.fill(
-                            item,
-                            if component.selected {
-                                render::SURFACE_ACTIVE
-                            } else if component.hover {
-                                render::SURFACE_HI
-                            } else {
-                                render::SURFACE
-                            },
-                            9.0,
-                        );
                         if component.selected {
-                            self.canvas.border(item, render::LINE_LIT, 1.1, 9.0);
+                            self.canvas.fill_rgba(item, render::WHITE, 0.088, 10.0);
                             self.canvas.fill(
-                                Rect::new(item.x + 1.0, item.y + 8.0, 2.5, item.h - 16.0),
+                                Rect::new(item.x + 2.0, item.y + 9.0, 2.5, item.h - 18.0),
                                 render::WHITE,
                                 1.2,
                             );
+                        } else if component.hover {
+                            self.canvas.fill_rgba(item, render::WHITE, 0.042, 10.0);
                         }
                         let is_cat = widget.id == LST_WGT_CATALOG;
                         let thumb_w = if is_cat { 74.0 } else { 60.0 };
-                        let thumb_box = Rect::new(item.x + 8.0, item.y + 5.0, thumb_w, item.h - 10.0);
-                        self.canvas.fill(thumb_box, render::WELL, 6.0);
-                        self.canvas.border(
-                            thumb_box,
-                            if component.selected {
-                                render::LINE_LIT
-                            } else {
-                                render::LINE_SOFT
-                            },
-                            1.0,
-                            6.0,
-                        );
+                        let thumb_box = Rect::new(item.x + 10.0, item.y + 5.0, thumb_w, item.h - 10.0);
+                        self.canvas.fill_rgba(thumb_box, render::PURE_BLACK, 0.45, 7.0);
                         let (title, subtitle, badge, slug_opt): (String, String, &'static str, Option<&'static str>) = if is_cat {
                             if let Some(entry) = self
                                 .wgt_catalog_view
@@ -4451,19 +5816,15 @@ impl App {
                             );
                         }
                     } else {
-                        self.canvas.fill(
-                            item,
-                            if component.selected {
-                                render::SURFACE_ACTIVE
-                            } else if component.hover {
-                                render::SURFACE_HI
-                            } else {
-                                render::SURFACE
-                            },
-                            6.0,
-                        );
                         if component.selected {
-                            self.canvas.border(item, render::LINE_LIT, 1.0, 6.0);
+                            self.canvas.fill_rgba(item, render::WHITE, 0.088, 8.0);
+                            self.canvas.fill(
+                                Rect::new(item.x + 2.0, item.y + 7.0, 2.5, item.h - 14.0),
+                                render::WHITE,
+                                1.2,
+                            );
+                        } else if component.hover {
+                            self.canvas.fill_rgba(item, render::WHITE, 0.042, 8.0);
                         }
                         let (badge, title_text) =
                             if (widget.id == LST_WGT_CATALOG || widget.id == LST_WGT_ACTIVE)
@@ -4541,6 +5902,10 @@ impl App {
                     || (widget.id == FIT_FIT && self.fit == "fit")
                     || (widget.id == FIT_STRETCH && self.fit == "stretch")
                     || (widget.id == FIT_CENTER && self.fit == "center")
+                    || (widget.id == ROT_0 && self.rotation == 0)
+                    || (widget.id == ROT_90 && self.rotation == 90)
+                    || (widget.id == ROT_180 && self.rotation == 180)
+                    || (widget.id == ROT_270 && self.rotation == 270)
                     || (widget.id == FPS_CAP_NATIVE && self.settings.fps_cap == 0)
                     || (widget.id == FPS_CAP_30 && self.settings.fps_cap == 30)
                     || (widget.id == FPS_CAP_60 && self.settings.fps_cap == 60)
@@ -4559,8 +5924,56 @@ impl App {
                         && self.radial.launch_mode == "hover-dwell")
                     || (widget.id == BTN_RADIAL_MODE_BASE + 2 && self.radial.launch_mode == "click")
                     || (widget.id == BTN_DESKTOP_TAB_TB && self.desktop_tab == DESKTOP_TAB_TASKBAR)
+                    || (widget.id == BTN_DESKTOP_TAB_TOP_BAR && self.desktop_tab == DESKTOP_TAB_TOP_BAR)
+                    || (widget.id == BTN_DESKTOP_TAB_CURSORS && self.desktop_tab == DESKTOP_TAB_CURSORS)
+                    || (widget.id == BTN_DESKTOP_TAB_LOCK_SCREEN && self.desktop_tab == DESKTOP_TAB_LOCK_SCREEN)
                     || (widget.id == BTN_DESKTOP_TAB_STATS && self.desktop_tab == DESKTOP_TAB_STATS)
                     || (widget.id == BTN_DESKTOP_TAB_SM && self.desktop_tab == DESKTOP_TAB_START_MENU)
+                    || (widget.id == BTN_DESKTOP_TAB_WHEEL && self.desktop_tab == DESKTOP_TAB_WHEEL)
+                    || (widget.id == BTN_PREFS_TAB_GENERAL && self.prefs_tab == PREFS_TAB_GENERAL)
+                    || (widget.id == BTN_PREFS_TAB_AUTOMATION && self.prefs_tab == PREFS_TAB_AUTOMATION)
+                    || (widget.id == BTN_PREFS_TAB_ABOUT && self.prefs_tab == PREFS_TAB_ABOUT)
+                    || (widget.id == BTN_PREF_PROF_ADAPTIVE
+                        && self.control(PRESET_COMBO).map(|c| c.selected) == Some(0))
+                    || (widget.id == BTN_PREF_PROF_ECO
+                        && self.control(PRESET_COMBO).map(|c| c.selected) == Some(1))
+                    || (widget.id == BTN_PREF_PROF_CINEMA
+                        && self.control(PRESET_COMBO).map(|c| c.selected) == Some(2))
+                    || (widget.id == BTN_LS_SOURCE_CURRENT && self.lock_screen.sync_source != "custom")
+                    || (widget.id == BTN_LS_CHOOSE_WALLPAPER && self.lock_screen.sync_source == "custom")
+                    || (widget.id == BTN_TOPBAR_PREVIEW_MODE && self.top_bar_preview_expanded)
+                    || CURSOR_PACKS.iter().enumerate().any(|(i, &(pk, _, _))| {
+                        widget.id == BTN_CURSOR_PACK_BASE + i as i32 && self.cursor.pack == pk
+                    })
+                    || CURSOR_COLOR_PRESETS.iter().enumerate().any(|(i, &(_, pri, acc))| {
+                        widget.id == BTN_CURSOR_COLOR_BASE + i as i32
+                            && self.cursor.primary_rgb == pri
+                            && self.cursor.accent_rgb == acc
+                    })
+                    || TOP_BAR_MODES.iter().enumerate().any(|(i, &(m, _))| {
+                        TOPBAR_MODE_IDS.get(i).copied() == Some(widget.id) && self.top_bar.mode == m
+                    })
+                    || TOP_BAR_SURFACES.iter().enumerate().any(|(i, &(s, _))| {
+                        TOPBAR_SURFACE_IDS.get(i).copied() == Some(widget.id)
+                            && self.top_bar.surface == s
+                    })
+                    || TOP_BAR_MASCOTS.iter().enumerate().any(|(i, &(m, _))| {
+                        widget.id == BTN_TOPBAR_MASCOT_BASE + i as i32 && self.top_bar.mascot == m
+                    })
+                    || TOP_BAR_SCALES.iter().enumerate().any(|(i, &sc)| {
+                        widget.id == BTN_TOPBAR_SCALE_BASE + i as i32 && self.top_bar.scale_pct == sc
+                    })
+                    || TOP_BAR_GLOW_THEMES.iter().enumerate().any(|(i, &(g, _, _))| {
+                        widget.id == BTN_TOPBAR_GLOW_BASE + i as i32 && self.top_bar.glow_theme == g
+                    })
+                    || HUD_STYLE_PRESETS.iter().enumerate().any(|(i, &(p, _))| {
+                        widget.id == BTN_HUD_STYLE_BASE + i as i32
+                            && self.taskbar_hud.style_preset == p
+                    })
+                    || HUD_ACCENT_THEMES.iter().enumerate().any(|(i, &(th, _))| {
+                        widget.id == BTN_HUD_THEME_BASE + i as i32
+                            && self.taskbar_hud.accent_theme == th
+                    })
                     || REFRESH_RATES
                         .iter()
                         .enumerate()
@@ -4572,16 +5985,20 @@ impl App {
                         .iter()
                         .enumerate()
                         .any(|(i, &(style_id, _))| {
-                            widget.id == BTN_TB_STYLE_BASE + i as i32
-                                && self.taskbar.style == style_id
+                            widget.id == tb_style_btn_id(i) && self.taskbar.style == style_id
                         })
                     || START_MENU_THEMES
                         .iter()
                         .enumerate()
                         .any(|(i, &(style_id, _))| {
-                            widget.id == BTN_SM_STYLE_BASE + i as i32
-                                && self.start_menu.style == style_id
+                            widget.id == sm_style_btn_id(i) && self.start_menu.style == style_id
                         })
+                    || (widget.id == BTN_SM_MINIMAL_PRESET
+                        && self.start_menu.size == "compact"
+                        && self.start_menu.hide_recommended
+                        && self.start_menu.hide_all_apps
+                        && !self.start_menu.hide_search
+                        && self.start_menu.hide_footer)
                     || START_MENU_SIZES
                         .iter()
                         .enumerate()
@@ -4591,8 +6008,8 @@ impl App {
                         })
                     || (widget.id == BTN_WGT_LOCK_ALL && self.widgets.global_locked)
                     || (widget.id == BTN_WGT_CAT_ALL && self.wgt_category_filter == -1)
-                    || (0..WGT_CATEGORIES.len() as i32)
-                        .any(|i| widget.id == BTN_WGT_CAT_BASE + i && self.wgt_category_filter == i)
+                    || (0..WGT_CATEGORIES.len())
+                        .any(|i| widget.id == wgt_cat_btn_id(i) && self.wgt_category_filter == i as i32)
                     || self
                         .selected_widget_index()
                         .and_then(|idx| self.widgets.widgets.get(idx))
@@ -4620,6 +6037,9 @@ impl App {
                 component.primary =
                     widget.id == APPLY
                         || widget.id == PLAYLIST_START
+                        || widget.id == BTN_WGT_ADD
+                        || widget.id == BTN_LS_PREVIEW_NOW
+                        || widget.id == PAUSE_APPS_SAVE
                         || (widget.id == BTN_RADIAL_TRIGGER && self.recording_radial_trigger);
                 render::button(&mut self.canvas, rect, &component);
             }
@@ -4636,11 +6056,16 @@ impl App {
         unsafe {
             let _ = GetClientRect(self.window, &mut bounds);
         }
-        let began = self.canvas.begin(dc, bounds, self.dpi);
+        let began = if supplied.is_none() {
+            self.canvas.begin_window(self.window, bounds, self.dpi)
+                || self.canvas.begin(dc, bounds, self.dpi)
+        } else {
+            self.canvas.begin(dc, bounds, self.dpi)
+        };
         let paint_ok = if began {
             let scene = self.scene.clone();
             let view = self.view();
-            render::shell(&mut self.canvas, &scene, &view);
+            render::shell(&mut self.canvas, &scene, &view, &self.snow);
             for placement in &scene.controls {
                 if placement.visible && placement.pane == Pane::Shell {
                     if let Some(widget) = self.control(placement.id).cloned() {
@@ -4683,6 +6108,16 @@ impl App {
                         2.0,
                     );
                 }
+            }
+            if self.snow_enabled {
+                self.snow.paint_foreground_glints(
+                    &mut self.canvas,
+                    scene.rail.w,
+                    58.0,
+                    scene.width,
+                    scene.height,
+                    view.snow_time,
+                );
             }
             if self.popup != 0 {
                 if let Some(widget) = self.control(self.popup).cloned() {
@@ -4758,6 +6193,93 @@ impl App {
                     self.scene.height,
                     &state,
                 );
+            } else if self.setup_modal_open {
+                let state = render::SetupModalState {
+                    apply_taskbar: self.setup_draft.apply_taskbar,
+                    apply_start_menu: self.setup_draft.apply_start_menu,
+                    auto_optimize_wallpapers: self.setup_draft.auto_optimize_wallpapers,
+                    is_win11: litewall_win::session::windows_build() >= 22000,
+                    hover_hit: self.setup_modal_hover,
+                    pressed_hit: self.setup_modal_pressed,
+                };
+                render::setup_modal(
+                    &mut self.canvas,
+                    self.scene.width,
+                    self.scene.height,
+                    &state,
+                );
+            } else if self.web_url_modal_open {
+                let parsed = parse_web_source(&self.web_url_input);
+                let (hint, badge, preview_title, is_valid) = match parsed {
+                    Ok(src) => {
+                        let same_key = self.web_modal_preview_key == src.raw_url;
+                        let title_show = if same_key && !self.web_modal_preview_title.is_empty() {
+                            self.web_modal_preview_title.clone()
+                        } else {
+                            src.title.clone()
+                        };
+                        let badge_label = if src.is_youtube {
+                            "YOUTUBE · HD"
+                        } else if src.resolved_url.starts_with("file://") {
+                            "LOCAL HTML"
+                        } else {
+                            "WEB PAGE"
+                        };
+                        let label = if same_key && self.web_modal_preview_loading {
+                            format!("Loading live preview for {}…", src.title)
+                        } else if src.is_youtube {
+                            format!("YouTube · ID {} · zero-chrome live wallpaper", src.youtube_id.as_deref().unwrap_or(""))
+                        } else if src.resolved_url.starts_with("file://") {
+                            format!("Local HTML · {}", src.title)
+                        } else {
+                            format!("HTTPS Wallpaper · {}", src.title)
+                        };
+                        (label, badge_label, title_show, true)
+                    }
+                    Err(err) => {
+                        let msg = if self.web_url_input.trim().is_empty() {
+                            "Paste a URL from YouTube, any HTTPS webpage, or choose a local .html file.".to_string()
+                        } else {
+                            err.to_string()
+                        };
+                        (msg, "", String::new(), false)
+                    }
+                };
+                let state = render::WebUrlModalState {
+                    text: &self.web_url_input,
+                    status_hint: &hint,
+                    is_valid,
+                    hover_hit: self.web_url_hover,
+                    pressed_hit: self.web_url_pressed,
+                    preview_loading: is_valid && self.web_modal_preview_loading,
+                    preview_title: &preview_title,
+                    preview_badge: badge,
+                    preview_still: if is_valid {
+                        self.web_modal_preview_still.as_deref()
+                    } else {
+                        None
+                    },
+                };
+                render::web_url_modal(
+                    &mut self.canvas,
+                    self.scene.width,
+                    self.scene.height,
+                    &state,
+                );
+            } else if self.guide_modal_open {
+                let state = render::GuideModalState {
+                    active_tab: self.guide_modal_tab,
+                    time_sec: self.snow_epoch.elapsed().as_secs_f32(),
+                    auto_optimize: self.auto_optimize_wallpapers,
+                    hover_hit: self.guide_modal_hover,
+                    pressed_hit: self.guide_modal_pressed,
+                };
+                render::guide_modal(
+                    &mut self.canvas,
+                    self.scene.width,
+                    self.scene.height,
+                    &state,
+                );
             }
             let ended = self.canvas.end();
             if ended {
@@ -4801,7 +6323,8 @@ impl Drop for App {
         self.preview_bitmap = None;
         self.thumbnail = None;
         self.brand = None;
-        self.canvas.clear_images();
+        self.canvas.release_all();
+        litewall_win::d2d_shared::release_all();
     }
 }
 
@@ -4936,7 +6459,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             .and_then(|position| args.get(position + 1))
             .and_then(|value| value.parse::<i32>().ok())
             .unwrap_or(0)
-            .clamp(0, 2);
+            .clamp(0, 5);
         let size = args
             .iter()
             .position(|value| value == "--size")
@@ -4945,7 +6468,18 @@ pub fn run(args: &[String]) -> Result<i32> {
                 let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
                 Some((w.parse::<i32>().ok()?.max(1100), h.parse::<i32>().ok()?.max(660)))
             });
+        let guide = args
+            .iter()
+            .position(|value| value == "--guide")
+            .and_then(|position| args.get(position + 1))
+            .and_then(|value| value.parse::<i32>().ok())
+            .map(|value| value.clamp(0, 4));
         app.prepare_capture(page, tab, size);
+        if let Some(guide_tab) = guide {
+            app.guide_modal_open = true;
+            app.guide_modal_tab = guide_tab;
+            app.snow_epoch = Instant::now() - Duration::from_secs(2);
+        }
         let started = Instant::now();
         let mut message = MSG::default();
         while started.elapsed() < Duration::from_millis(3500) {
@@ -4961,6 +6495,8 @@ pub fn run(args: &[String]) -> Result<i32> {
             std::thread::sleep(Duration::from_millis(16));
         }
         app.capture_window(Path::new(path))?;
+        app.canvas.release_render_target();
+        litewall_win::d2d_shared::release_all();
         unsafe {
             let _ = DestroyWindow(app.window);
         }
@@ -5022,6 +6558,7 @@ impl App {
                 } else {
                     self.minimized = false;
                     self.place();
+                    self.sync_anim_timer();
                     if self.initialized && self.still_dirty && !self.busy {
                         self.job("preview-still", false);
                     }
@@ -5082,6 +6619,21 @@ impl App {
             WM_MOUSEMOVE => {
                 let x = lo_word(l) as f32 * 96.0 / self.dpi as f32;
                 let y = hi_word(l) as f32 * 96.0 / self.dpi as f32;
+                let now = Instant::now();
+                let dt = now
+                    .saturating_duration_since(self.cursor_last_move)
+                    .as_secs_f32()
+                    .clamp(0.004, 0.25);
+                if self.cursor_inside {
+                    let vx = ((x - self.cursor_pos.0) / dt).clamp(-900.0, 900.0);
+                    let vy = ((y - self.cursor_pos.1) / dt).clamp(-900.0, 900.0);
+                    self.cursor_vel = (vx, vy);
+                } else {
+                    self.cursor_vel = (0.0, 0.0);
+                }
+                self.cursor_last_move = now;
+                self.cursor_pos = (x, y);
+                self.cursor_inside = true;
                 self.pointer(message, x, y);
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -5095,6 +6647,7 @@ impl App {
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
+                self.cursor_inside = false;
                 self.hovered = 0;
                 self.hovered_item = -1;
                 self.update_modal_hover = 0;
@@ -5118,6 +6671,8 @@ impl App {
                 self.pointer(message, x, y);
                 if message == WM_LBUTTONUP
                     && (self.tb_pending
+                        || self.top_bar_pending
+                        || self.cursor_pending
                         || self.sm_pending
                         || self.radial_pending
                         || self.widgets_pending)
@@ -5162,6 +6717,8 @@ impl App {
                 self.drag_pane = 0;
                 self.welcome_modal_pressed = 0;
                 if self.tb_pending
+                    || self.top_bar_pending
+                    || self.cursor_pending
                     || self.sm_pending
                     || self.radial_pending
                     || self.widgets_pending
@@ -5188,8 +6745,20 @@ impl App {
                 }
             }
             WM_CHAR => {
-                if !self.recording_radial_trigger
+                if self.web_url_modal_open {
+                    let unit = w.0 as u16;
+                    if unit >= 0x20 && unit != 0x7F {
+                        if let Some(ch) = char::from_u32(u32::from(unit)) {
+                            if !ch.is_control() && self.web_url_input.len() < 1024 {
+                                self.web_url_input.push(ch);
+                                self.trigger_web_modal_preview();
+                                self.repaint();
+                            }
+                        }
+                    }
+                } else if !self.recording_radial_trigger
                     && !self.welcome_modal_open
+                    && !self.setup_modal_open
                     && !self.update_modal_open
                 {
                     self.character(w.0 as u16);
@@ -5252,11 +6821,53 @@ impl App {
                     } else {
                         self.repaint();
                     }
+                } else if w.0 == TIMER_SNOW {
+                    if (self.snow_enabled || self.guide_modal_open) && !self.minimized {
+                        let visible = unsafe {
+                            !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
+                        };
+                        if visible {
+                            if self.snow_enabled {
+                                let now = Instant::now();
+                                let dt = now
+                                    .saturating_duration_since(self.snow_last_tick)
+                                    .as_secs_f32()
+                                    .min(0.06);
+                                self.snow_last_tick = now;
+                                let wind = if self.cursor_inside && self.scene.width > 1.0 {
+                                    ((self.cursor_pos.0 / self.scene.width) - 0.5) * 1.1
+                                } else {
+                                    0.0
+                                };
+                                let wake = if self.cursor_inside
+                                    && self.cursor_last_move.elapsed() < Duration::from_millis(180)
+                                {
+                                    let c = Some((
+                                        self.cursor_pos.0,
+                                        self.cursor_pos.1,
+                                        self.cursor_vel.0,
+                                        self.cursor_vel.1,
+                                    ));
+                                    self.cursor_vel.0 *= 0.72;
+                                    self.cursor_vel.1 *= 0.72;
+                                    c
+                                } else {
+                                    None
+                                };
+                                self.snow.step(dt, self.scene.width, self.scene.height, wind, wake);
+                            }
+                            self.repaint();
+                        }
+                    }
                 } else if w.0 == TIMER_UPDATE_GLOW {
                     let window_visible = unsafe {
                         !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
                     };
-                    if window_visible && !self.update_modal_open && !self.welcome_modal_open {
+                    if window_visible
+                        && !self.update_modal_open
+                        && !self.welcome_modal_open
+                        && !self.setup_modal_open
+                    {
                         if let Some(widget) = self.controls.get(&UPDATE_BUTTON) {
                             if widget.visible {
                                 let s = self.dpi as f32 / 96.0;
@@ -5296,6 +6907,25 @@ impl App {
             STILL_MESSAGE => {
                 self.still_dirty = true;
                 self.job("status", false);
+                LRESULT(0)
+            }
+            WEB_MODAL_PREVIEW_MSG => {
+                if let Ok(mut guard) = self.web_modal_preview_rx.lock() {
+                    if let Some((gen, key, title, poster, still)) = guard.take() {
+                        if gen == self.web_modal_preview_gen && key == self.web_modal_preview_key {
+                            self.web_modal_preview_loading = false;
+                            self.web_modal_preview_title = title;
+                            self.web_modal_preview_poster = poster.clone();
+                            if let Some(ref s) = still {
+                                if !poster.is_empty() {
+                                    self.library_bitmaps.insert(poster, s.clone());
+                                }
+                            }
+                            self.web_modal_preview_still = still;
+                            self.repaint();
+                        }
+                    }
+                }
                 LRESULT(0)
             }
             UI_REFRESH_MESSAGE => {
@@ -5343,6 +6973,7 @@ impl App {
                     let _ = KillTimer(Some(hwnd), TIMER_UPDATE_GLOW);
                     let _ = KillTimer(Some(hwnd), TIMER_DESKTOP_DEBOUNCE);
                     let _ = KillTimer(Some(hwnd), TIMER_WELCOME_COUNTDOWN);
+                    let _ = KillTimer(Some(hwnd), TIMER_SNOW);
                 }
                 if self.live_pending {
                     self.live_pending = false;
@@ -5355,10 +6986,14 @@ impl App {
                 }
                 self.closing = true;
                 self.cancel.store(true, Ordering::Relaxed);
+                self.clear_widget_previews();
+                self.clear_desktop_preview_caches();
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 self.finish_worker(Duration::from_millis(800));
+                self.canvas.release_render_target();
+                litewall_win::d2d_shared::release_all();
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                     PostQuitMessage(0);
@@ -5637,12 +7272,15 @@ impl App {
             self.live_settings();
             return;
         }
-        if id == SLD_TB_OPACITY || id == SLD_TB_RADIUS {
+        if id == SLD_TB_OPACITY || id == SLD_TB_RADIUS || id == SLD_TB_RIM {
             self.taskbar.tint_rgb = 0;
             self.taskbar.use_accent_color = false;
             self.taskbar.start_menu_style = "same".into();
             if let Some(widget) = self.control(SLD_TB_OPACITY) {
                 self.taskbar.opacity = widget.value.clamp(0, 100) as u8;
+            }
+            if let Some(widget) = self.control(SLD_TB_RIM) {
+                self.taskbar.rim_intensity = widget.value.clamp(0, 100) as u8;
             }
             if let Some(widget) = self.control(SLD_TB_RADIUS) {
                 self.taskbar.corner_radius = widget.value.clamp(0, 24) as u16;
@@ -5650,21 +7288,49 @@ impl App {
             self.set_controls();
             self.tb_pending = true;
             unsafe {
-                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 60, None);
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 90, None);
             }
             return;
         }
-        if id == SLD_SM_OPACITY || id == SLD_SM_RADIUS {
+        if id == SLD_CURSOR_SIZE {
+            if let Some(widget) = self.control(SLD_CURSOR_SIZE) {
+                self.cursor.size_px = widget.value.clamp(24, 64) as u16;
+            }
+            self.set_controls();
+            self.cursor_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 140, None);
+            }
+            return;
+        }
+        if id == SLD_TOPBAR_OPACITY || id == SLD_TOPBAR_HEIGHT {
+            if let Some(widget) = self.control(SLD_TOPBAR_OPACITY) {
+                self.top_bar.opacity = widget.value.clamp(0, 100) as u8;
+            }
+            if let Some(widget) = self.control(SLD_TOPBAR_HEIGHT) {
+                self.top_bar.height_px = widget.value.clamp(28, 44) as u16;
+            }
+            self.set_controls();
+            self.top_bar_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 90, None);
+            }
+            return;
+        }
+        if id == SLD_SM_OPACITY || id == SLD_SM_RADIUS || id == SLD_SM_FLOAT_GAP {
             if let Some(widget) = self.control(SLD_SM_OPACITY) {
                 self.start_menu.opacity = widget.value.clamp(0, 100) as u8;
             }
             if let Some(widget) = self.control(SLD_SM_RADIUS) {
                 self.start_menu.corner_radius = widget.value.clamp(0, 28) as u16;
             }
+            if let Some(widget) = self.control(SLD_SM_FLOAT_GAP) {
+                self.start_menu.float_gap = widget.value.clamp(0, 24) as u16;
+            }
             self.set_controls();
             self.sm_pending = true;
             unsafe {
-                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 60, None);
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 90, None);
             }
             return;
         }
@@ -5920,6 +7586,59 @@ impl App {
                         }
                     }
                 }
+                CMB_WGT_VISIBILITY => {
+                    if let Some(&(vis, _)) = WIDGET_VISIBILITY_RULES.get(index as usize) {
+                        if let Some(idx) = self.selected_widget_index() {
+                            self.wgt_inspect_catalog = false;
+                            self.widgets.widgets[idx].visibility = vis.into();
+                            self.save_widgets();
+                            self.set_controls();
+                            if self.widgets.any_active() {
+                                self.job("widgets-config", false);
+                            }
+                        }
+                    }
+                }
+                CMB_LS_IDLE => {
+                    if let Some(&(mins, _)) = LOCK_IDLE_OPTIONS.get(index as usize) {
+                        self.lock_screen.idle_minutes = mins;
+                        self.save_lock_screen();
+                        self.set_controls();
+                        self.job("lock-screen-config", false);
+                    }
+                }
+                CMB_LS_CLOCK_STYLE => {
+                    if let Some(&(st, _)) = LOCK_CLOCK_STYLES.get(index as usize) {
+                        self.lock_screen.clock_style = st.into();
+                        self.save_lock_screen();
+                        self.set_controls();
+                        self.job("lock-screen-config", false);
+                    }
+                }
+                CMB_LS_SURFACE => {
+                    if let Some(&(sf, _)) = LOCK_WIDGET_SURFACES.get(index as usize) {
+                        self.lock_screen.widget_surface = sf.into();
+                        self.save_lock_screen();
+                        self.set_controls();
+                        self.job("lock-screen-config", false);
+                    }
+                }
+                CMB_PLAYLIST_MODE => {
+                    if let Some(&(mode, _)) = PLAYLIST_ROTATION_MODES.get(index as usize) {
+                        let chosen_id = self
+                            .selected_playlist()
+                            .map(|p| p.id.clone())
+                            .unwrap_or_default();
+                        if let Some(pl) = self.selected_playlist_mut() {
+                            pl.rotation_mode = mode.into();
+                            if matches!(mode, "interval" | "both") && pl.seconds == 0 {
+                                pl.seconds = 3600;
+                            }
+                        }
+                        self.save_playlists();
+                        self.refresh_playlists(&chosen_id);
+                    }
+                }
                 CMB_WGT_SNAP if index > 0 => {
                     if let Some(&(preset, _)) = WIDGET_SNAP_PRESETS.get(index as usize) {
                         if let Some(idx) = self.selected_widget_index() {
@@ -5967,15 +7686,89 @@ impl App {
                 self.place();
                 return;
             }
-            if id == BTN_DESKTOP_TAB_TB || id == BTN_DESKTOP_TAB_STATS || id == BTN_DESKTOP_TAB_SM {
+            if id == BTN_PREFS_TAB_GENERAL
+                || id == BTN_PREFS_TAB_AUTOMATION
+                || id == BTN_PREFS_TAB_ABOUT
+            {
+                self.prefs_tab = if id == BTN_PREFS_TAB_AUTOMATION {
+                    PREFS_TAB_AUTOMATION
+                } else if id == BTN_PREFS_TAB_ABOUT {
+                    PREFS_TAB_ABOUT
+                } else {
+                    PREFS_TAB_GENERAL
+                };
+                self.place();
+                self.repaint();
+                return;
+            }
+            if id == BTN_PREF_PROF_ADAPTIVE
+                || id == BTN_PREF_PROF_ECO
+                || id == BTN_PREF_PROF_CINEMA
+            {
+                let idx = if id == BTN_PREF_PROF_ECO {
+                    1
+                } else if id == BTN_PREF_PROF_CINEMA {
+                    2
+                } else {
+                    0
+                };
+                if let Some(combo) = self.control_mut(PRESET_COMBO) {
+                    combo.selected = idx;
+                }
+                self.sync_preset_values();
+                self.set_controls();
+                self.save();
+                if self.running {
+                    self.job("settings", false);
+                }
+                self.repaint();
+                return;
+            }
+            if id == BTN_TOPBAR_PREVIEW_MODE {
+                self.top_bar_preview_expanded = !self.top_bar_preview_expanded;
+                self.set_controls();
+                self.repaint();
+                return;
+            }
+            if id == BTN_LS_SOURCE_CURRENT {
+                self.lock_screen.sync_source = "current".into();
+                self.ls_custom_preview = None;
+                self.save_lock_screen();
+                self.set_controls();
+                self.job("lock-screen-config", false);
+                self.job("lock-screen-sync-now", false);
+                self.repaint();
+                return;
+            }
+            if id == BTN_LS_CHOOSE_WALLPAPER {
+                self.choose_lock_screen_wallpaper();
+                return;
+            }
+            if id == BTN_DESKTOP_TAB_TB
+                || id == BTN_DESKTOP_TAB_TOP_BAR
+                || id == BTN_DESKTOP_TAB_CURSORS
+                || id == BTN_DESKTOP_TAB_LOCK_SCREEN
+                || id == BTN_DESKTOP_TAB_STATS
+                || id == BTN_DESKTOP_TAB_SM
+                || id == BTN_DESKTOP_TAB_WHEEL
+            {
                 self.desktop_tab = if id == BTN_DESKTOP_TAB_SM {
                     DESKTOP_TAB_START_MENU
+                } else if id == BTN_DESKTOP_TAB_TOP_BAR {
+                    DESKTOP_TAB_TOP_BAR
+                } else if id == BTN_DESKTOP_TAB_CURSORS {
+                    DESKTOP_TAB_CURSORS
+                } else if id == BTN_DESKTOP_TAB_LOCK_SCREEN {
+                    DESKTOP_TAB_LOCK_SCREEN
                 } else if id == BTN_DESKTOP_TAB_STATS {
                     DESKTOP_TAB_STATS
+                } else if id == BTN_DESKTOP_TAB_WHEEL {
+                    DESKTOP_TAB_WHEEL
                 } else {
                     DESKTOP_TAB_TASKBAR
                 };
                 self.place();
+                self.repaint();
                 return;
             }
             if id == SPEED_RESET {
@@ -6074,6 +7867,90 @@ impl App {
             }
             return;
         }
+        if self.web_url_modal_open {
+            let hit = render::web_url_modal_hit(x, y, self.scene.width, self.scene.height);
+            if message == WM_MOUSEMOVE {
+                let hover = hit.max(0);
+                if self.web_url_hover != hover {
+                    self.web_url_hover = hover;
+                    self.repaint();
+                }
+            } else if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+                self.web_url_pressed = hit.max(0);
+                if (1..=5).contains(&hit) {
+                    unsafe { SetCapture(self.window); }
+                }
+                self.repaint();
+            } else if message == WM_LBUTTONUP {
+                unsafe { let _ = ReleaseCapture(); }
+                let pressed = std::mem::take(&mut self.web_url_pressed);
+                if pressed == hit {
+                    match hit {
+                        1 => self.submit_web_url_modal(true),
+                        2 => self.submit_web_url_modal(false),
+                        3 => {
+                            if let Some(clip) = clipboard_text(self.window) {
+                                self.web_url_input = clean_pasted_text(&clip, 1024).trim().to_string();
+                                self.trigger_web_modal_preview();
+                                self.repaint();
+                            }
+                        }
+                        4 => self.choose_local_html_for_modal(),
+                        5 | -1 => {
+                            self.web_url_modal_open = false;
+                            self.repaint();
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.repaint();
+                }
+            }
+            return;
+        }
+        if self.setup_modal_open {
+            let hit = render::setup_modal_hit(x, y, self.scene.width, self.scene.height);
+            let is_win11 = litewall_win::session::windows_build() >= 22000;
+            if message == WM_MOUSEMOVE {
+                let hover = hit.max(0);
+                if self.setup_modal_hover != hover {
+                    self.setup_modal_hover = hover;
+                    self.repaint();
+                }
+            } else if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+                self.setup_modal_pressed = hit.max(0);
+                if (1..=4).contains(&hit) {
+                    unsafe {
+                        SetCapture(self.window);
+                    }
+                }
+                self.repaint();
+            } else if message == WM_LBUTTONUP {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let pressed = std::mem::take(&mut self.setup_modal_pressed);
+                if pressed == hit {
+                    match hit {
+                        1 => self.setup_draft.apply_taskbar = !self.setup_draft.apply_taskbar,
+                        2 if is_win11 => {
+                            self.setup_draft.apply_start_menu = !self.setup_draft.apply_start_menu
+                        }
+                        3 => {
+                            self.setup_draft.auto_optimize_wallpapers =
+                                !self.setup_draft.auto_optimize_wallpapers
+                        }
+                        4 => {
+                            self.apply_setup_recommendations();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                self.repaint();
+            }
+            return;
+        }
         if self.update_modal_open {
             let hit = render::update_modal_hit(x, y, self.scene.width, self.scene.height);
             if message == WM_MOUSEMOVE {
@@ -6104,6 +7981,43 @@ impl App {
                     }
                     self.update_modal_open = false;
                     self.update_modal_hover = 0;
+                }
+                self.repaint();
+            }
+            return;
+        }
+        if self.guide_modal_open {
+            let hit = render::guide_modal_hit(x, y, self.scene.width, self.scene.height);
+            if message == WM_MOUSEMOVE {
+                let hover = hit.max(0);
+                if self.guide_modal_hover != hover {
+                    self.guide_modal_hover = hover;
+                    self.repaint();
+                }
+            } else if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+                if hit == -1 {
+                    self.guide_modal_open = false;
+                    self.guide_modal_hover = 0;
+                    self.guide_modal_pressed = 0;
+                    self.sync_anim_timer();
+                } else {
+                    self.guide_modal_pressed = hit;
+                }
+                self.repaint();
+            } else if message == WM_LBUTTONUP {
+                let pressed = std::mem::take(&mut self.guide_modal_pressed);
+                if pressed != 0 && pressed == hit {
+                    match pressed {
+                        1..=5 => self.guide_modal_tab = pressed - 1,
+                        11 => self.guide_modal_tab = (self.guide_modal_tab + 4) % 5,
+                        12 => self.guide_modal_tab = (self.guide_modal_tab + 1) % 5,
+                        10 | 13 => {
+                            self.guide_modal_open = false;
+                            self.guide_modal_hover = 0;
+                            self.sync_anim_timer();
+                        }
+                        _ => {}
+                    }
                 }
                 self.repaint();
             }
@@ -6328,6 +8242,36 @@ impl App {
             }
             return;
         }
+        if self.web_url_modal_open {
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            if key == VK_ESCAPE.0 as u32 {
+                self.web_url_modal_open = false;
+                self.repaint();
+            } else if key == VK_RETURN.0 as u32 {
+                self.submit_web_url_modal(true);
+            } else if key == 0x08u32 {
+                self.web_url_input.pop();
+                self.trigger_web_modal_preview();
+                self.repaint();
+            } else if ctrl && (key == b'V' as u32 || key == b'v' as u32) {
+                if let Some(clip) = clipboard_text(self.window) {
+                    self.web_url_input = clean_pasted_text(&clip, 1024).trim().to_string();
+                    self.trigger_web_modal_preview();
+                    self.repaint();
+                }
+            } else if ctrl && (key == b'A' as u32 || key == b'a' as u32) {
+                self.web_url_input.clear();
+                self.trigger_web_modal_preview();
+                self.repaint();
+            }
+            return;
+        }
+        if self.setup_modal_open {
+            if key == VK_RETURN.0 as u32 {
+                self.apply_setup_recommendations();
+            }
+            return;
+        }
         if self.update_modal_open {
             if key == VK_ESCAPE.0 as u32 {
                 self.update_modal_open = false;
@@ -6344,6 +8288,22 @@ impl App {
                 self.update_modal_open = false;
                 self.update_modal_hover = 0;
                 self.update_modal_pressed = 0;
+                self.repaint();
+            }
+            return;
+        }
+        if self.guide_modal_open {
+            if key == VK_ESCAPE.0 as u32 || key == VK_RETURN.0 as u32 {
+                self.guide_modal_open = false;
+                self.guide_modal_hover = 0;
+                self.guide_modal_pressed = 0;
+                self.sync_anim_timer();
+                self.repaint();
+            } else if key == VK_LEFT.0 as u32 {
+                self.guide_modal_tab = (self.guide_modal_tab + 4) % 5;
+                self.repaint();
+            } else if key == VK_RIGHT.0 as u32 {
+                self.guide_modal_tab = (self.guide_modal_tab + 1) % 5;
                 self.repaint();
             }
             return;
@@ -6589,7 +8549,7 @@ impl App {
     }
 
     fn wheel(&mut self, w: WPARAM, l: LPARAM) {
-        if self.welcome_modal_open || self.update_modal_open {
+        if self.welcome_modal_open || self.setup_modal_open || self.update_modal_open {
             return;
         }
         let mut point = POINT {
@@ -6815,6 +8775,20 @@ impl App {
             self.repaint();
             return true;
         }
+        if (ROT_0..=ROT_270).contains(&id) {
+            self.rotation = match id {
+                ROT_90 => 90,
+                ROT_180 => 180,
+                ROT_270 => 270,
+                _ => 0,
+            };
+            self.save();
+            if self.running {
+                self.job("rotation", false);
+            }
+            self.repaint();
+            return true;
+        }
         if (FPS_CAP_NATIVE..=FPS_CAP_120).contains(&id) {
             self.settings.fps_cap = match id {
                 FPS_CAP_30 => 30,
@@ -6904,6 +8878,33 @@ impl App {
             self.job("radial-toggle", false);
             return true;
         }
+        if id == SNOW_BUTTON {
+            self.snow_enabled = !self.snow_enabled;
+            self.snow_last_tick = Instant::now();
+            self.sync_anim_timer();
+            self.repaint();
+            return true;
+        }
+        if id == BTN_GUIDE {
+            self.popup = 0;
+            self.guide_modal_open = true;
+            self.guide_modal_tab = match self.page {
+                layout::PAGE_WALLPAPER => 0,
+                layout::PAGE_PLAYLISTS => 1,
+                layout::PAGE_DESKTOP => 2,
+                layout::PAGE_WIDGETS => 3,
+                _ => 4,
+            };
+            self.guide_modal_hover = 0;
+            self.guide_modal_pressed = 0;
+            self.sync_anim_timer();
+            self.repaint();
+            return true;
+        }
+        if id == BTN_FOOTER_AUTO_OPT {
+            self.toggle_auto_optimize();
+            return true;
+        }
         if id == CHK_TB_ENABLED {
             self.taskbar.enabled = !self.taskbar.enabled;
             self.taskbar.tint_rgb = 0;
@@ -6933,8 +8934,7 @@ impl App {
             self.job("taskbar-restore", false);
             return true;
         }
-        if (BTN_TB_STYLE_BASE..BTN_TB_STYLE_BASE + UI_TASKBAR_STYLES.len() as i32).contains(&id) {
-            let idx = (id - BTN_TB_STYLE_BASE) as usize;
+        if let Some(idx) = tb_style_index(id) {
             if let Some(&(style_id, _)) = UI_TASKBAR_STYLES.get(idx) {
                 self.taskbar.style = style_id.into();
                 self.taskbar.opacity = 0;
@@ -6949,7 +8949,14 @@ impl App {
             }
             return true;
         }
-        if matches!(id, CHK_TB_FLOATING | CHK_TB_HIDE_BORDER | CHK_TB_MAXIMIZED) {
+        if matches!(
+            id,
+            CHK_TB_FLOATING
+                | CHK_TB_HIDE_BORDER
+                | CHK_TB_MAXIMIZED
+                | CHK_TB_ADAPTIVE_FROST
+                | CHK_TB_COMPACT
+        ) {
             self.taskbar.tint_rgb = 0;
             self.taskbar.use_accent_color = false;
             self.taskbar.start_menu_style = "same".into();
@@ -6963,12 +8970,276 @@ impl App {
                         "same".into()
                     };
                 }
+                CHK_TB_ADAPTIVE_FROST => {
+                    self.taskbar.adaptive_frost = !self.taskbar.adaptive_frost;
+                }
+                CHK_TB_COMPACT => {
+                    self.taskbar.compact_height = !self.taskbar.compact_height;
+                }
                 _ => {}
             }
             self.save_taskbar();
             self.set_controls();
             self.enabled();
             self.job("taskbar-config", false);
+            return true;
+        }
+        if id == BTN_ADD_WEB_URL {
+            self.web_url_input.clear();
+            if let Some(clip) = clipboard_text(self.window) {
+                let cleaned = clean_pasted_text(&clip, 1024).trim().to_string();
+                if parse_web_source(&cleaned).is_ok() {
+                    self.web_url_input = cleaned;
+                }
+            }
+            self.web_url_hover = 0;
+            self.web_url_pressed = 0;
+            self.web_url_modal_open = true;
+            self.trigger_web_modal_preview();
+            self.repaint();
+            return true;
+        }
+        if id == CHK_LS_SYNC_OS
+            || id == CHK_LS_LIVE_STANDBY
+            || id == CHK_LS_LOCK_ON_WAKE
+            || id == CHK_LS_ALL_MONITORS
+            || id == CHK_LS_CLOCK
+            || id == CHK_LS_DATE
+            || id == CHK_LS_WEATHER
+            || id == CHK_LS_MEDIA
+            || id == CHK_LS_BATTERY
+            || id == CHK_LS_CLOCK_24H
+            || id == CHK_LS_SCREENSAVER
+        {
+            match id {
+                CHK_LS_SYNC_OS => {
+                    self.lock_screen.sync_os_lock_wallpaper =
+                        !self.lock_screen.sync_os_lock_wallpaper;
+                }
+                CHK_LS_LIVE_STANDBY => {
+                    self.lock_screen.live_standby_enabled = !self.lock_screen.live_standby_enabled;
+                }
+                CHK_LS_LOCK_ON_WAKE => {
+                    self.lock_screen.lock_windows_on_wake = !self.lock_screen.lock_windows_on_wake;
+                }
+                CHK_LS_ALL_MONITORS => self.lock_screen.all_monitors = !self.lock_screen.all_monitors,
+                CHK_LS_CLOCK => self.lock_screen.show_clock = !self.lock_screen.show_clock,
+                CHK_LS_DATE => self.lock_screen.show_date = !self.lock_screen.show_date,
+                CHK_LS_WEATHER => self.lock_screen.show_weather = !self.lock_screen.show_weather,
+                CHK_LS_MEDIA => self.lock_screen.show_media = !self.lock_screen.show_media,
+                CHK_LS_BATTERY => self.lock_screen.show_battery = !self.lock_screen.show_battery,
+                CHK_LS_CLOCK_24H => self.lock_screen.clock_24h = !self.lock_screen.clock_24h,
+                CHK_LS_SCREENSAVER => {
+                    self.lock_screen.screensaver_mode = !self.lock_screen.screensaver_mode;
+                }
+                _ => {}
+            }
+            self.save_lock_screen();
+            self.set_controls();
+            self.enabled();
+            self.job("lock-screen-config", false);
+            return true;
+        }
+        if id == BTN_LS_RESET {
+            self.lock_screen = LockScreenSettings::default();
+            self.save_lock_screen();
+            self.set_controls();
+            self.enabled();
+            self.job("lock-screen-config", false);
+            return true;
+        }
+        if id == BTN_LS_SYNC_NOW {
+            self.job("lock-screen-sync-now", false);
+            return true;
+        }
+        if id == BTN_LS_PREVIEW_NOW {
+            self.job("lock-screen-activate", false);
+            return true;
+        }
+        if id == CHK_CURSOR_ENABLED {
+            self.cursor.enabled = !self.cursor.enabled;
+            self.save_cursor();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.cursor.enabled {
+                    "cursor-config"
+                } else {
+                    "cursor-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_CURSOR_RESTORE {
+            self.cursor = CursorSettings::default();
+            self.save_cursor();
+            self.set_controls();
+            self.enabled();
+            self.job("cursor-restore", false);
+            return true;
+        }
+        if (BTN_CURSOR_PACK_BASE..BTN_CURSOR_PACK_BASE + CURSOR_PACKS.len() as i32).contains(&id) {
+            let idx = (id - BTN_CURSOR_PACK_BASE) as usize;
+            if let Some(&(pk, _, _)) = CURSOR_PACKS.get(idx) {
+                self.cursor.pack = pk.into();
+                self.save_cursor();
+                self.set_controls();
+                self.enabled();
+                self.job("cursor-config", false);
+            }
+            return true;
+        }
+        if (BTN_CURSOR_COLOR_BASE..BTN_CURSOR_COLOR_BASE + CURSOR_COLOR_PRESETS.len() as i32)
+            .contains(&id)
+        {
+            let idx = (id - BTN_CURSOR_COLOR_BASE) as usize;
+            if let Some(&(_, pri, acc)) = CURSOR_COLOR_PRESETS.get(idx) {
+                self.cursor.primary_rgb = pri;
+                self.cursor.accent_rgb = acc;
+                self.save_cursor();
+                self.set_controls();
+                self.enabled();
+                self.job("cursor-config", false);
+            }
+            return true;
+        }
+        if matches!(id, CHK_CURSOR_RIPPLE | CHK_CURSOR_TRAIL) {
+            match id {
+                CHK_CURSOR_RIPPLE => self.cursor.click_ripple = !self.cursor.click_ripple,
+                CHK_CURSOR_TRAIL => self.cursor.cursor_trail = !self.cursor.cursor_trail,
+                _ => {}
+            }
+            self.save_cursor();
+            self.set_controls();
+            self.enabled();
+            self.job("cursor-config", false);
+            return true;
+        }
+        if id == CHK_TOPBAR_ENABLED {
+            self.top_bar.enabled = !self.top_bar.enabled;
+            self.save_top_bar();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.top_bar.enabled {
+                    "top-bar-config"
+                } else {
+                    "top-bar-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_TOPBAR_RESTORE {
+            self.top_bar = TopBarSettings::default();
+            self.save_top_bar();
+            self.set_controls();
+            self.enabled();
+            self.job("top-bar-restore", false);
+            return true;
+        }
+        if let Some(idx) = TOPBAR_MODE_IDS.iter().position(|&mid| mid == id) {
+            if let Some(&(m, _)) = TOP_BAR_MODES.get(idx) {
+                self.top_bar.mode = m.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if let Some(idx) = TOPBAR_SURFACE_IDS.iter().position(|&sid| sid == id) {
+            if let Some(&(s, _)) = TOP_BAR_SURFACES.get(idx) {
+                self.top_bar.surface = s.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if (BTN_TOPBAR_MASCOT_BASE..BTN_TOPBAR_MASCOT_BASE + TOP_BAR_MASCOTS.len() as i32)
+            .contains(&id)
+        {
+            if let Some(&(m, _)) = TOP_BAR_MASCOTS.get((id - BTN_TOPBAR_MASCOT_BASE) as usize) {
+                self.top_bar.mascot = m.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if (BTN_TOPBAR_SCALE_BASE..BTN_TOPBAR_SCALE_BASE + TOP_BAR_SCALES.len() as i32)
+            .contains(&id)
+        {
+            if let Some(&sc) = TOP_BAR_SCALES.get((id - BTN_TOPBAR_SCALE_BASE) as usize) {
+                self.top_bar.scale_pct = sc;
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if (BTN_TOPBAR_GLOW_BASE..BTN_TOPBAR_GLOW_BASE + TOP_BAR_GLOW_THEMES.len() as i32)
+            .contains(&id)
+        {
+            if let Some(&(g, _, _)) = TOP_BAR_GLOW_THEMES.get((id - BTN_TOPBAR_GLOW_BASE) as usize)
+            {
+                self.top_bar.glow_theme = g.into();
+                self.save_top_bar();
+                self.set_controls();
+                self.enabled();
+                self.job("top-bar-config", false);
+            }
+            return true;
+        }
+        if matches!(
+            id,
+            CHK_TOPBAR_MEDIA
+                | CHK_TOPBAR_MEDIA_PLAYING
+                | CHK_TOPBAR_BRIGHTNESS
+                | CHK_TOPBAR_VOLUME
+                | CHK_TOPBAR_CLOCK
+                | CHK_TOPBAR_BATTERY
+                | CHK_TOPBAR_NOTIFS
+                | CHK_TOPBAR_QUICK
+                | CHK_TOPBAR_SHELF
+                | CHK_TOPBAR_MINIMAL
+                | CHK_TOPBAR_ALL_MONS
+                | CHK_TOPBAR_HIDE_FS
+        ) {
+            match id {
+                CHK_TOPBAR_MEDIA => self.top_bar.show_media = !self.top_bar.show_media,
+                CHK_TOPBAR_MEDIA_PLAYING => {
+                    self.top_bar.media_only_when_playing = !self.top_bar.media_only_when_playing;
+                }
+                CHK_TOPBAR_BRIGHTNESS => {
+                    self.top_bar.show_brightness = !self.top_bar.show_brightness;
+                }
+                CHK_TOPBAR_VOLUME => self.top_bar.show_volume = !self.top_bar.show_volume,
+                CHK_TOPBAR_CLOCK => self.top_bar.show_clock = !self.top_bar.show_clock,
+                CHK_TOPBAR_BATTERY => self.top_bar.show_battery = !self.top_bar.show_battery,
+                CHK_TOPBAR_NOTIFS => {
+                    self.top_bar.show_notifications = !self.top_bar.show_notifications;
+                }
+                CHK_TOPBAR_QUICK => {
+                    self.top_bar.show_quick_actions = !self.top_bar.show_quick_actions;
+                }
+                CHK_TOPBAR_SHELF => self.top_bar.show_shelf = !self.top_bar.show_shelf,
+                CHK_TOPBAR_MINIMAL => self.top_bar.minimal_notch = !self.top_bar.minimal_notch,
+                CHK_TOPBAR_ALL_MONS => self.top_bar.all_monitors = !self.top_bar.all_monitors,
+                CHK_TOPBAR_HIDE_FS => {
+                    self.top_bar.hide_in_fullscreen = !self.top_bar.hide_in_fullscreen;
+                }
+                _ => {}
+            }
+            self.save_top_bar();
+            self.set_controls();
+            self.enabled();
+            self.job("top-bar-config", false);
             return true;
         }
         if id == CHK_SM_ENABLED {
@@ -6997,8 +9268,7 @@ impl App {
             self.job("start-menu-restore", false);
             return true;
         }
-        if (BTN_SM_STYLE_BASE..BTN_SM_STYLE_BASE + START_MENU_THEMES.len() as i32).contains(&id) {
-            let idx = (id - BTN_SM_STYLE_BASE) as usize;
+        if let Some(idx) = sm_style_index(id) {
             if let Some(&(style_id, _)) = START_MENU_THEMES.get(idx) {
                 self.start_menu.style = style_id.into();
                 self.start_menu.opacity = 0;
@@ -7007,6 +9277,18 @@ impl App {
                 self.enabled();
                 self.job("start-menu-config", false);
             }
+            return true;
+        }
+        if id == BTN_SM_MINIMAL_PRESET {
+            self.start_menu.size = "compact".into();
+            self.start_menu.hide_recommended = true;
+            self.start_menu.hide_all_apps = true;
+            self.start_menu.hide_search = false;
+            self.start_menu.hide_footer = true;
+            self.save_start_menu();
+            self.set_controls();
+            self.enabled();
+            self.job("start-menu-config", false);
             return true;
         }
         if (BTN_SM_SIZE_BASE..BTN_SM_SIZE_BASE + START_MENU_SIZES.len() as i32).contains(&id) {
@@ -7068,6 +9350,28 @@ impl App {
             self.job("taskbar-hud-config", false);
             return true;
         }
+        if (BTN_HUD_STYLE_BASE..BTN_HUD_STYLE_BASE + HUD_STYLE_PRESETS.len() as i32).contains(&id)
+        {
+            if let Some(&(p, _)) = HUD_STYLE_PRESETS.get((id - BTN_HUD_STYLE_BASE) as usize) {
+                self.taskbar_hud.style_preset = p.into();
+                self.save_taskbar_hud();
+                self.set_controls();
+                self.enabled();
+                self.job("taskbar-hud-config", false);
+            }
+            return true;
+        }
+        if (BTN_HUD_THEME_BASE..BTN_HUD_THEME_BASE + HUD_ACCENT_THEMES.len() as i32).contains(&id)
+        {
+            if let Some(&(th, _)) = HUD_ACCENT_THEMES.get((id - BTN_HUD_THEME_BASE) as usize) {
+                self.taskbar_hud.accent_theme = th.into();
+                self.save_taskbar_hud();
+                self.set_controls();
+                self.enabled();
+                self.job("taskbar-hud-config", false);
+            }
+            return true;
+        }
         if matches!(
             id,
             CHK_HUD_CPU
@@ -7077,6 +9381,8 @@ impl App {
                 | CHK_HUD_SSD
                 | CHK_HUD_COMPACT
                 | CHK_HUD_AVOID_WIDGETS
+                | CHK_HUD_CLOCK
+                | CHK_HUD_BATTERY
         ) {
             match id {
                 CHK_HUD_CPU => self.taskbar_hud.show_cpu = !self.taskbar_hud.show_cpu,
@@ -7088,6 +9394,8 @@ impl App {
                 CHK_HUD_AVOID_WIDGETS => {
                     self.taskbar_hud.avoid_widgets = !self.taskbar_hud.avoid_widgets;
                 }
+                CHK_HUD_CLOCK => self.taskbar_hud.show_clock = !self.taskbar_hud.show_clock,
+                CHK_HUD_BATTERY => self.taskbar_hud.show_battery = !self.taskbar_hud.show_battery,
                 _ => {}
             }
             self.save_taskbar_hud();
@@ -7178,6 +9486,7 @@ impl App {
                         if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
                             w.selected = next_sel;
                         }
+                        self.shell_preview_loaded = false;
                         self.save_radial();
                         self.set_controls();
                         self.enabled();
@@ -7278,6 +9587,7 @@ impl App {
                 if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
                     w.selected = next_sel;
                 }
+                self.shell_preview_loaded = false;
                 self.save_radial();
                 self.set_controls();
                 self.enabled();
@@ -7291,6 +9601,7 @@ impl App {
             if let Some(w) = self.control_mut(RADIAL_ITEMS_LIST) {
                 w.selected = next_sel;
             }
+            self.shell_preview_loaded = false;
             self.save_radial();
             self.set_controls();
             self.enabled();
@@ -7333,8 +9644,7 @@ impl App {
             self.enabled();
             return true;
         }
-        if (BTN_WGT_CAT_BASE..BTN_WGT_CAT_BASE + WGT_CATEGORIES.len() as i32).contains(&id) {
-            let idx = id - BTN_WGT_CAT_BASE;
+        if let Some(idx) = wgt_cat_index(id) {
             self.wgt_category_filter = if self.wgt_category_filter == idx { -1 } else { idx };
             self.wgt_inspect_catalog = true;
             if let Some(w) = self.control_mut(LST_WGT_CATALOG) {
@@ -7556,6 +9866,76 @@ impl App {
                     self.job("widgets-config", false);
                 }
             }
+            return true;
+        }
+        if (BTN_PL_QUICK_MANUAL..=BTN_PL_QUICK_12H).contains(&id) {
+            let secs = match id {
+                BTN_PL_QUICK_30M => 1800,
+                BTN_PL_QUICK_1H => 3600,
+                BTN_PL_QUICK_6H => 21600,
+                BTN_PL_QUICK_12H => 43200,
+                _ => 0,
+            };
+            let chosen_id = self
+                .selected_playlist()
+                .map(|p| p.id.clone())
+                .unwrap_or_default();
+            if let Some(pl) = self.selected_playlist_mut() {
+                pl.seconds = secs;
+                if secs == 0 {
+                    if matches!(pl.rotation_mode.as_str(), "interval" | "") {
+                        pl.rotation_mode = "manual".into();
+                    }
+                } else if matches!(pl.rotation_mode.as_str(), "manual" | "") {
+                    pl.rotation_mode = "interval".into();
+                }
+            }
+            self.save_playlists();
+            self.refresh_playlists(&chosen_id);
+            return true;
+        }
+        if id == BTN_WGT_SAVE_PRESET || id == BTN_WGT_LINK_PRESET {
+            let preset_name = if !self.path.is_empty() {
+                paths::file_name(&self.path)
+            } else {
+                "Default".into()
+            };
+            let store_path = self.directory.join("widget-presets.json");
+            let mut store = fileio::read_json(&store_path, fileio::MESSAGE_LIMIT)
+                .ok()
+                .and_then(|v| WidgetPresetStore::parse(&v).ok())
+                .unwrap_or_default();
+            if id == BTN_WGT_SAVE_PRESET {
+                store.save_preset(&preset_name, self.widgets.widgets.clone());
+                let _ = fileio::write_json(&store_path, &store.json());
+                if let Some(idx) = self.library.find(&self.path) {
+                    self.library.entries[idx].set("widget_preset", preset_name.clone());
+                    let _ = self.library.save();
+                }
+                self.set(
+                    LBL_WGT_STATUS,
+                    &format!("Saved & linked preset '{preset_name}'"),
+                );
+            } else if let Some(idx) = self.library.find(&self.path) {
+                let current_link = text(&self.library.entries[idx], "widget_preset", "");
+                if current_link.is_empty() {
+                    if store.find(&preset_name).is_none() && !self.widgets.widgets.is_empty() {
+                        store.save_preset(&preset_name, self.widgets.widgets.clone());
+                        let _ = fileio::write_json(&store_path, &store.json());
+                    }
+                    self.library.entries[idx].set("widget_preset", preset_name.clone());
+                    self.set(LBL_WGT_STATUS, &format!("Linked preset '{preset_name}'"));
+                } else {
+                    self.library.entries[idx].set("widget_preset", "");
+                    self.set(LBL_WGT_STATUS, "Unlinked wallpaper widget preset");
+                }
+                let _ = self.library.save();
+            }
+            self.repaint();
+            return true;
+        }
+        if id == AUTO_OPTIMIZE_TOGGLE {
+            self.toggle_auto_optimize();
             return true;
         }
         if id == HOTKEYS_TOGGLE {
@@ -7942,6 +10322,150 @@ impl App {
         self.job("widgets-config", false);
     }
 
+    fn ensure_radial_icons(&mut self) {
+        for item in &self.radial.items {
+            let key = format!("{}|{}", item.kind, item.target);
+            if self.radial_icon_cache.contains_key(&key) {
+                continue;
+            }
+            let icon = litewall_win::shell_icons::resolve_icon_source(item)
+                .and_then(|src| litewall_win::shell_icons::extract_shell_icon(&src))
+                .map(Arc::new);
+            self.radial_icon_cache.insert(key, icon);
+        }
+    }
+
+    fn ensure_shell_preview_icons(&mut self) {
+        if self.shell_preview_loaded {
+            return;
+        }
+        self.shell_preview_loaded = true;
+        let old = std::mem::take(&mut self.shell_preview_icons);
+        for (_, opt) in old {
+            if let Some(still) = opt {
+                if !self
+                    .radial_icon_cache
+                    .values()
+                    .any(|r| r.as_ref().is_some_and(|s| s.id == still.id))
+                {
+                    self.canvas.remove_image(still.id);
+                }
+            }
+        }
+        const CORE_SHELL: [(&str, &str); 8] = [
+            ("Files", "action:explorer"),
+            ("Browser", "action:browser"),
+            ("Terminal", "action:terminal"),
+            ("Settings", "action:settings"),
+            ("Notepad", "action:notepad"),
+            ("LiteWall", "action:litewall"),
+            ("TaskMgr", "action:taskmgr"),
+            ("Calc", "action:calc"),
+        ];
+        let mut out: Vec<(String, Option<Arc<Still>>)> = Vec::with_capacity(12);
+        let mut seen_targets = std::collections::HashSet::new();
+        for (label, target) in CORE_SHELL {
+            let item = RadialItem::new(label, label, target, "", "action");
+            let icon = litewall_win::shell_icons::resolve_icon_source(&item)
+                .and_then(|src| {
+                    seen_targets.insert(src.to_ascii_lowercase());
+                    litewall_win::shell_icons::extract_shell_icon(&src)
+                })
+                .map(Arc::new);
+            out.push((label.to_string(), icon));
+        }
+        for item in &self.radial.items {
+            if out.len() >= 12 {
+                break;
+            }
+            if item.kind != "app" {
+                continue;
+            }
+            if seen_targets.contains(&item.target.to_ascii_lowercase()) {
+                continue;
+            }
+            let key = format!("{}|{}", item.kind, item.target);
+            let icon = if let Some(cached) = self.radial_icon_cache.get(&key) {
+                cached.clone()
+            } else {
+                let extracted = litewall_win::shell_icons::resolve_icon_source(item)
+                    .and_then(|src| litewall_win::shell_icons::extract_shell_icon(&src))
+                    .map(Arc::new);
+                self.radial_icon_cache.insert(key, extracted.clone());
+                extracted
+            };
+            seen_targets.insert(item.target.to_ascii_lowercase());
+            out.push((item.label.clone(), icon));
+        }
+        self.shell_preview_icons = out;
+    }
+
+    fn choose_lock_screen_wallpaper(&mut self) {
+        let mut buffer = vec![0u16; 1024];
+        let filter: Vec<u16> =
+            "Wallpapers (Images & Videos)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.wmv\0Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0Videos\0*.mp4;*.mkv;*.webm;*.mov;*.avi;*.wmv\0All files\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let title = to_wide("Choose a Lock Screen wallpaper (image or video)");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.window,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+            ..Default::default()
+        };
+        if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+            return;
+        }
+        let end = buffer.iter().position(|u| *u == 0).unwrap_or(0);
+        let picked = String::from_utf16_lossy(&buffer[..end]);
+        if picked.is_empty() {
+            return;
+        }
+        let src = Path::new(&picked);
+        let ext = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_direct_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp");
+        let custom_poster = if is_direct_img {
+            picked.clone()
+        } else {
+            let dir = paths::poster_directory().unwrap_or_else(|_| self.directory.join("posters"));
+            let _ = std::fs::create_dir_all(&dir);
+            let out = dir.join("lock-custom.png");
+            match media_jobs::make_preview(src, &out) {
+                Ok(_) => out.to_string_lossy().to_string(),
+                Err(err) => {
+                    self.lock_screen_status_text = format!("Could not read Lock wallpaper: {err}");
+                    self.set_controls();
+                    self.repaint();
+                    return;
+                }
+            }
+        };
+        self.lock_screen.sync_source = "custom".into();
+        self.lock_screen.custom_path = picked.clone();
+        self.lock_screen.custom_poster = custom_poster.clone();
+        self.ls_custom_preview = imaging::read_still(Path::new(&custom_poster), 640, 360)
+            .ok()
+            .map(Arc::new);
+        self.lock_screen_status_text = format!(
+            "Lock wallpaper set to {} · Click Sync Now or Test Live Lock",
+            paths::file_name(&picked)
+        );
+        self.save_lock_screen();
+        self.set_controls();
+        self.enabled();
+        self.job("lock-screen-config", false);
+        self.job("lock-screen-sync-now", false);
+        self.repaint();
+    }
+
     fn choose_radial_app(&self) -> Option<String> {
         let mut buffer = vec![0u16; 1024];
         let filter: Vec<u16> =
@@ -7965,6 +10489,140 @@ impl App {
         let end = buffer.iter().position(|u| *u == 0).unwrap_or(0);
         let path = String::from_utf16_lossy(&buffer[..end]);
         (!path.is_empty()).then_some(path)
+    }
+
+    fn trigger_web_modal_preview(&mut self) {
+        let Ok(src) = parse_web_source(&self.web_url_input) else {
+            self.web_modal_preview_gen = self.web_modal_preview_gen.wrapping_add(1);
+            self.web_modal_preview_key.clear();
+            self.web_modal_preview_loading = false;
+            self.web_modal_preview_still = None;
+            self.web_modal_preview_title.clear();
+            self.web_modal_preview_poster.clear();
+            return;
+        };
+        if self.web_modal_preview_key == src.raw_url
+            && (self.web_modal_preview_loading || self.web_modal_preview_still.is_some())
+        {
+            return;
+        }
+        self.web_modal_preview_gen = self.web_modal_preview_gen.wrapping_add(1);
+        let gen = self.web_modal_preview_gen;
+        let key = src.raw_url.clone();
+        self.web_modal_preview_key = key.clone();
+        self.web_modal_preview_loading = true;
+        self.web_modal_preview_still = None;
+        self.web_modal_preview_title = src.title.clone();
+        self.web_modal_preview_poster.clear();
+        let rx = self.web_modal_preview_rx.clone();
+        let hwnd_raw = self.window.0 as isize;
+        let lib_dir = self.library.directory.clone();
+        std::thread::spawn(move || {
+            let _com = JobApartment::new();
+            let cache_png = lib_dir.join(format!("{}.png", guid_string()));
+            let (title, poster, still) = match media_jobs::make_web_preview(&key, &cache_png) {
+                Ok(meta) => {
+                    let t = text(&meta, "name", "");
+                    let p = text(&meta, "poster", "");
+                    let s = if !p.is_empty() {
+                        imaging::read_still(Path::new(&p), 640, 360).ok().map(Arc::new)
+                    } else {
+                        None
+                    };
+                    (t, p, s)
+                }
+                Err(_) => (String::new(), String::new(), None),
+            };
+            if let Ok(mut guard) = rx.lock() {
+                *guard = Some((gen, key, title, poster, still));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WEB_MODAL_PREVIEW_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn submit_web_url_modal(&mut self, apply_now: bool) {
+        let Ok(src) = parse_web_source(&self.web_url_input) else {
+            return;
+        };
+        let mut entry = Json::object();
+        let reused_preview = self.web_modal_preview_key == src.raw_url
+            && !self.web_modal_preview_poster.is_empty()
+            && Path::new(&self.web_modal_preview_poster).is_file();
+        let title = if reused_preview && !self.web_modal_preview_title.is_empty() {
+            self.web_modal_preview_title.clone()
+        } else {
+            src.title.clone()
+        };
+        entry
+            .set("path", src.raw_url.clone())
+            .set("name", title)
+            .set("kind", "web");
+        if reused_preview {
+            entry
+                .set("poster", self.web_modal_preview_poster.clone())
+                .set("width", 1920.0)
+                .set("height", 1080.0)
+                .set("fps", 60.0)
+                .set("codec", if src.is_youtube { "YouTube" } else { "Web" })
+                .set("compatibility", "WebView2")
+                .set("preview_available", true)
+                .set("revision", "web-v1")
+                .set("compatibility_version", 7);
+        }
+        if let Err(err) = self.library.upsert(entry) {
+            self.selection_error = err.to_string();
+            self.web_url_modal_open = false;
+            self.repaint();
+            return;
+        }
+        let _ = self.library.save();
+        self.web_url_modal_open = false;
+        self.web_url_hover = 0;
+        self.web_url_pressed = 0;
+        self.selection_error.clear();
+        self.refresh_library();
+        if let Some(idx) = self.library.find(&src.raw_url) {
+            self.select_library(idx, apply_now);
+        }
+        self.set_controls();
+        self.enabled();
+        self.repaint();
+    }
+
+    fn choose_local_html_for_modal(&mut self) {
+        let mut buffer = vec![0u16; 32768];
+        let filter: Vec<u16> = "HTML wallpapers (*.html;*.htm)\0*.html;*.htm\0All files\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title = to_wide("Choose a local HTML wallpaper");
+        let default_ext = to_wide("html");
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.window,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+            nMaxFile: buffer.len() as u32,
+            lpstrTitle: PCWSTR(title.as_ptr()),
+            lpstrDefExt: PCWSTR(default_ext.as_ptr()),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+            let end = buffer.iter().position(|u| *u == 0).unwrap_or(0);
+            let path = String::from_utf16_lossy(&buffer[..end]);
+            if !path.is_empty() {
+                self.web_url_input = path;
+                self.trigger_web_modal_preview();
+                self.repaint();
+            }
+        }
     }
 
     fn choose_radial_folder(&self) -> Option<String> {
@@ -8082,7 +10740,7 @@ impl App {
     }
 
     fn handle_drop_files(&mut self, hdrop: HDROP) {
-        if self.welcome_modal_open {
+        if self.welcome_modal_open || self.setup_modal_open {
             unsafe {
                 DragFinish(hdrop);
             }
@@ -8193,6 +10851,14 @@ impl App {
             self.save_taskbar();
             self.job("taskbar-config", false);
         }
+        if std::mem::take(&mut self.top_bar_pending) {
+            self.save_top_bar();
+            self.job("top-bar-config", false);
+        }
+        if std::mem::take(&mut self.cursor_pending) {
+            self.save_cursor();
+            self.job("cursor-config", false);
+        }
         if std::mem::take(&mut self.sm_pending) {
             self.save_start_menu();
             self.job("start-menu-config", false);
@@ -8246,6 +10912,27 @@ impl App {
                 }
                 "taskbar-restore" => {
                     self.queued_taskbar_action = Some("taskbar-restore");
+                }
+                "top-bar-config" => {
+                    self.queued_top_bar_action = Some("top-bar-config");
+                }
+                "top-bar-restore" => {
+                    self.queued_top_bar_action = Some("top-bar-restore");
+                }
+                "cursor-config" => {
+                    self.queued_cursor_action = Some("cursor-config");
+                }
+                "cursor-restore" => {
+                    self.queued_cursor_action = Some("cursor-restore");
+                }
+                "lock-screen-config" => {
+                    self.queued_lock_screen_action = Some("lock-screen-config");
+                }
+                "lock-screen-activate" => {
+                    self.queued_lock_screen_action = Some("lock-screen-activate");
+                }
+                "lock-screen-sync-now" => {
+                    self.queued_lock_screen_action = Some("lock-screen-sync-now");
                 }
                 "taskbar-hud-config" => {
                     self.queued_hud_action = Some("taskbar-hud-config");
@@ -8335,12 +11022,16 @@ impl App {
         if map {
             self.mapping_dirty = false;
         }
+        if action == "apply" && !self.auto_optimize_wallpapers {
+            self.resolve_original_if_prepared();
+        }
         let is_already_prepared = !text(&self.preview, "original_path", "").is_empty();
         let auto_optimize = matches!(action, "apply" | "apply-playlist")
-            && auto_optimizes_on_apply(
+            && auto_optimizes_on_apply_with_pref(
                 &self.library.entries,
                 &self.path,
                 &self.settings.behavior.adaptive_mode,
+                self.auto_optimize_wallpapers,
             )
             && !is_already_prepared;
         let (existing_prepared_path, existing_prepared_poster) = if auto_optimize {
@@ -8376,6 +11067,13 @@ impl App {
                 "live"
                     | "taskbar-config"
                     | "taskbar-restore"
+                    | "top-bar-config"
+                    | "top-bar-restore"
+                    | "cursor-config"
+                    | "cursor-restore"
+                    | "lock-screen-config"
+                    | "lock-screen-activate"
+                    | "lock-screen-sync-now"
                     | "taskbar-hud-config"
                     | "taskbar-hud-restore"
                     | "start-menu-config"
@@ -8428,6 +11126,7 @@ impl App {
             output: self.apply_output(),
             identity: self.apply_identity(),
             fit: self.fit.clone(),
+            rotation: self.rotation,
             monitor_mode: self.monitor_mode.clone(),
             settings: self.settings.clone(),
             metadata: self.preview.clone(),
@@ -8447,6 +11146,9 @@ impl App {
             stills,
             taskbar: self.taskbar.clone(),
             taskbar_hud: self.taskbar_hud.clone(),
+            top_bar: self.top_bar.clone(),
+            cursor: self.cursor.clone(),
+            lock_screen: self.lock_screen.clone(),
             start_menu: self.start_menu.clone(),
             radial: self.radial.clone(),
             widgets: self.widgets.clone(),
@@ -8586,11 +11288,49 @@ impl App {
         if !result.stills.is_empty() {
             let main = text(&self.preview, "poster", "");
             for (path, still) in &result.stills {
-                self.library_bitmaps.insert(path.clone(), still.clone());
-                if *path == main {
+                if *path == main && still.width > 320 {
+                    // Never pin 1280x720 hero previews inside the compact library_bitmaps cache.
                     self.preview_bitmap = Some(still.clone());
                     self.thumbnail = Some(still.clone());
                     self.preview_path = path.clone();
+                } else {
+                    self.library_bitmaps.insert(path.clone(), still.clone());
+                    if *path == main {
+                        self.preview_bitmap = Some(still.clone());
+                        self.thumbnail = Some(still.clone());
+                        self.preview_path = path.clone();
+                    }
+                }
+            }
+            // Bound in-memory 160x90 library thumbnails to 24 entries nearest the scroll window.
+            if self.library_bitmaps.len() > 24 {
+                let first = self
+                    .control(LIBRARY_LIST)
+                    .map(|widget| widget.top.max(0) as usize)
+                    .unwrap_or(0);
+                let mut keep = std::collections::HashSet::new();
+                for idx in first.saturating_sub(4)..(first + 20).min(self.library_view.len()) {
+                    let poster = text(
+                        &self.library.entries[self.library_view[idx]],
+                        "poster",
+                        "",
+                    );
+                    if !poster.is_empty() {
+                        keep.insert(poster);
+                    }
+                }
+                while self.library_bitmaps.len() > 24 {
+                    let victim = self
+                        .library_bitmaps
+                        .keys()
+                        .find(|k| !keep.contains(*k))
+                        .cloned()
+                        .or_else(|| self.library_bitmaps.keys().next().cloned());
+                    if let Some(k) = victim {
+                        self.library_bitmaps.remove(&k);
+                    } else {
+                        break;
+                    }
                 }
             }
             self.canvas.prune_images(|id| {
@@ -8647,11 +11387,18 @@ impl App {
                 self.preview = Json::Null;
                 self.save();
                 self.job("preview", false);
-            } else if let Some(target) = self.queued_startup_target.take() {
-                self.pending_startup_target = Some(target);
-                self.job("startup-toggle", false);
+            } else if !self.dispatch_next_queued_desktop_job() {
+                if let Some(target) = self.queued_startup_target.take() {
+                    self.pending_startup_target = Some(target);
+                    self.job("startup-toggle", false);
+                } else if std::mem::take(&mut self.queued_status) {
+                    self.job("status", false);
+                }
             }
             return;
+        }
+        if is_desktop_tool_action(&result.action) {
+            self.selection_error.clear();
         }
         if matches!(
             result.action.as_str(),
@@ -8788,24 +11535,7 @@ impl App {
             self.job(&next, false);
             return;
         }
-        if let Some(next_tb) = self.queued_taskbar_action.take() {
-            self.job(next_tb, false);
-            return;
-        }
-        if let Some(next_hud) = self.queued_hud_action.take() {
-            self.job(next_hud, false);
-            return;
-        }
-        if let Some(next_sm) = self.queued_start_menu_action.take() {
-            self.job(next_sm, false);
-            return;
-        }
-        if let Some(next_rad) = self.queued_radial_action.take() {
-            self.job(next_rad, false);
-            return;
-        }
-        if let Some(next_wgt) = self.queued_widgets_action.take() {
-            self.job(next_wgt, false);
+        if self.dispatch_next_queued_desktop_job() {
             return;
         }
         if let Some(target) = self.queued_startup_target.take() {
@@ -9029,6 +11759,44 @@ impl App {
                 "Default Windows taskbar".into()
             };
         }
+        if let Some(bar_st) = status.get("top_bar") {
+            let note = text(bar_st, "status_note", "");
+            self.top_bar_status_text = if !self.top_bar.enabled {
+                "Dynamic Island off".into()
+            } else if !note.is_empty() {
+                note
+            } else {
+                "Dynamic Island active".into()
+            };
+        } else {
+            self.top_bar_status_text = if self.top_bar.enabled {
+                "Dynamic Island active".into()
+            } else {
+                "Dynamic Island off".into()
+            };
+        }
+        if let Some(cur_st) = status.get("cursor") {
+            let note = text(cur_st, "status_note", "");
+            self.cursor_status_text = if !self.cursor.enabled {
+                "Default Windows cursor".into()
+            } else if !note.is_empty() {
+                note
+            } else {
+                format!("Active · {}", CursorSettings::pack_display_name(&self.cursor.pack))
+            };
+        } else {
+            self.cursor_status_text = if self.cursor.enabled {
+                format!("Active · {}", CursorSettings::pack_display_name(&self.cursor.pack))
+            } else {
+                "Default Windows cursor".into()
+            };
+        }
+        if let Some(ls_st) = status.get("lock_screen") {
+            let note = text(ls_st, "status_note", "");
+            if !note.is_empty() {
+                self.lock_screen_status_text = note;
+            }
+        }
         if !start_menu_supported() {
             self.start_menu_status_text = WIN10_START_MENU_NOTE.into();
         } else if let Some(sm) = status.get("start_menu") {
@@ -9138,11 +11906,17 @@ impl App {
             }
         }
         let tb_status = self.taskbar_status_text.clone();
+        let top_bar_status = self.top_bar_status_text.clone();
+        let cur_status = self.cursor_status_text.clone();
+        let ls_status = self.lock_screen_status_text.clone();
         let hud_status = self.taskbar_hud_status_text.clone();
         let sm_status = self.start_menu_status_text.clone();
         let rw_status = self.radial_status_text.clone();
         let wgt_status = self.widgets_status_text.clone();
         self.set(LBL_TB_STATUS, &tb_status);
+        self.set(LBL_TOPBAR_STATUS, &top_bar_status);
+        self.set(LBL_CURSOR_STATUS, &cur_status);
+        self.set(LBL_LS_STATUS, &ls_status);
         self.set(LBL_HUD_STATUS, &hud_status);
         self.set(LBL_SM_STATUS, &sm_status);
         self.set(LBL_RADIAL_STATUS, &rw_status);
@@ -9156,6 +11930,69 @@ impl App {
         self.enabled();
         self.repaint();
     }
+
+    fn dispatch_next_queued_desktop_job(&mut self) -> bool {
+        if let Some(next_tb) = self.queued_taskbar_action.take() {
+            self.job(next_tb, false);
+            return true;
+        }
+        if let Some(next_bar) = self.queued_top_bar_action.take() {
+            self.job(next_bar, false);
+            return true;
+        }
+        if let Some(next_cur) = self.queued_cursor_action.take() {
+            self.job(next_cur, false);
+            return true;
+        }
+        if let Some(next_ls) = self.queued_lock_screen_action.take() {
+            self.job(next_ls, false);
+            return true;
+        }
+        if let Some(next_hud) = self.queued_hud_action.take() {
+            self.job(next_hud, false);
+            return true;
+        }
+        if let Some(next_sm) = self.queued_start_menu_action.take() {
+            self.job(next_sm, false);
+            return true;
+        }
+        if let Some(next_rad) = self.queued_radial_action.take() {
+            self.job(next_rad, false);
+            return true;
+        }
+        if let Some(next_wgt) = self.queued_widgets_action.take() {
+            self.job(next_wgt, false);
+            return true;
+        }
+        false
+    }
+}
+
+fn is_desktop_tool_action(action: &str) -> bool {
+    matches!(
+        action,
+        "taskbar-config"
+            | "taskbar-restore"
+            | "top-bar-config"
+            | "top-bar-restore"
+            | "cursor-config"
+            | "cursor-restore"
+            | "lock-screen-config"
+            | "lock-screen-activate"
+            | "lock-screen-sync-now"
+            | "taskbar-hud-config"
+            | "taskbar-hud-restore"
+            | "start-menu-config"
+            | "start-menu-restore"
+            | "radial-config"
+            | "radial-config-commit"
+            | "radial-capture-on"
+            | "radial-capture-off"
+            | "radial-toggle"
+            | "radial-open"
+            | "widgets-config"
+            | "widgets-restore"
+    )
 }
 
 fn load_playlists() -> Result<Vec<Playlist>> {
@@ -9258,6 +12095,53 @@ where
     }
 }
 
+fn fnv1a_thumb_hash(poster_path: &str, size: u64, modified: u64) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in poster_path.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for b in size.to_le_bytes().into_iter().chain(modified.to_le_bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn load_or_cache_library_thumb(directory: &Path, poster_path: &str) -> Option<imaging::Still> {
+    let src = Path::new(poster_path);
+    if !src.is_file() {
+        return None;
+    }
+    let facts = fileio::file_facts(src).ok()?;
+    let thumbs_dir = directory.join("thumbs");
+    let thumb_path = thumbs_dir.join(format!(
+        "{:016x}.png",
+        fnv1a_thumb_hash(poster_path, facts.size, facts.modified)
+    ));
+    if thumb_path.is_file() {
+        if let Ok(still) = imaging::read_still(&thumb_path, 160, 90) {
+            return Some(still);
+        }
+    }
+    let still = imaging::read_still(src, 160, 90).ok()?;
+    if std::fs::create_dir_all(&thumbs_dir).is_ok() {
+        let tmp = thumbs_dir.join(format!(
+            "{:016x}.tmp",
+            fnv1a_thumb_hash(poster_path, facts.size, facts.modified)
+        ));
+        if imaging::save_png_from_bgra(&still.pixels, still.width, still.height, &tmp, 160, 90)
+            .is_ok()
+        {
+            let _ = std::fs::remove_file(&thumb_path);
+            let _ = std::fs::rename(&tmp, &thumb_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Some(still)
+}
+
 fn run_job(
     action: &str,
     context: &JobContext,
@@ -9302,11 +12186,12 @@ fn run_job(
         match action {
             "status" | "preview-still" => {
                 for (path, main) in &context.stills {
-                    if let Ok(still) = imaging::read_still(
-                        Path::new(path),
-                        if *main { 1280 } else { 160 },
-                        if *main { 720 } else { 90 },
-                    ) {
+                    let loaded = if *main {
+                        imaging::read_still(Path::new(path), 1280, 720).ok()
+                    } else {
+                        load_or_cache_library_thumb(directory, path)
+                    };
+                    if let Some(still) = loaded {
                         result.stills.push((path.clone(), Arc::new(still)));
                     }
                 }
@@ -9344,7 +12229,14 @@ fn run_job(
                 result.reply = status_value(identity);
             }
             "repair-preview" => {
-                if !context.repair_path.is_empty() && Path::new(&context.repair_path).is_file() {
+                let repair_is_web = !context.repair_path.is_empty()
+                    && media_jobs::media_kind_for_path(Path::new(&context.repair_path)) == "web";
+                let repair_exists = !context.repair_path.is_empty()
+                    && (repair_is_web && {
+                        let low = context.repair_path.to_ascii_lowercase();
+                        low.starts_with("https://") || low.starts_with("http://")
+                    } || Path::new(&context.repair_path).is_file());
+                if repair_exists {
                     let cache = directory.join("Library");
                     std::fs::create_dir_all(&cache)
                         .map_err(|error| Error::new(format!("preview cache: {error}")))?;
@@ -9352,15 +12244,16 @@ fn run_job(
                     let preview =
                         media_jobs::make_preview(Path::new(&context.repair_path), &image)?;
                     let still_path = text(&preview, "poster", "");
-                    if let Ok(still) = imaging::read_still(Path::new(&still_path), 160, 90) {
+                    if let Some(still) = load_or_cache_library_thumb(directory, &still_path) {
                         result.stills.push((still_path.clone(), Arc::new(still)));
                     }
                     result.repair_preview = preview;
                 }
             }
             "apply" | "apply-playlist" => {
+                let kind = media_jobs::media_kind_for_path(Path::new(&context.path));
                 let metadata = &context.metadata;
-                if metadata.is_object() {
+                if kind != "web" && metadata.is_object() {
                     let facts = fileio::file_facts(Path::new(&context.path))?;
                     if number(metadata, "bytes") != facts.size as f64
                         || text(metadata, "revision", "") != facts.modified.to_string()
@@ -9368,7 +12261,6 @@ fn run_job(
                         return Err(Error::new("Video changed; choose it again before applying"));
                     }
                 }
-                let kind = media_jobs::media_kind_for_path(Path::new(&context.path));
                 let mut target_path = context.path.clone();
                 let mut target_poster = context.poster.clone();
                 let mut new_prepared_preview: Option<Json> = None;
@@ -9456,6 +12348,7 @@ fn run_job(
                 let (cli_flag, ipc_verb) = match kind {
                     "gif" => ("--set-gif", "set-gif"),
                     "image" => ("--set-image", "set-image"),
+                    "web" => ("--set-web", "set-web"),
                     _ => ("--set-video", "set-video"),
                 };
                 let current = status_value(identity);
@@ -9473,7 +12366,7 @@ fn run_job(
                         .arg(&context.fit)
                         .arg("--monitor-mode")
                         .arg(&context.monitor_mode);
-                    if kind != "image" && !target_poster.is_empty() {
+                    if kind != "image" && !target_poster.is_empty() && Path::new(&target_poster).is_file() {
                         command.arg("--poster").arg(&target_poster);
                     }
                     if !context.output.is_empty() {
@@ -9533,6 +12426,7 @@ fn run_job(
                         command.poster = target_poster.clone();
                     }
                     command.fit = context.fit.clone();
+                    command.rotation = context.rotation;
                     command.monitor_mode = context.monitor_mode.clone();
                     command.output = context.output.clone();
                     command.identity = context.identity.clone();
@@ -9559,6 +12453,27 @@ fn run_job(
                 } else if reused_prepared {
                     result.applied_path = target_path;
                     result.applied_source_path = context.path.clone();
+                }
+            }
+            "rotation" => {
+                let current = status_value(identity);
+                if text(&current, "state", "not-running") != "not-running" {
+                    let mut command = Command::default();
+                    command.verb = "rotation".into();
+                    command.rotation = context.rotation;
+                    command.output = context.output.clone();
+                    command.identity = context.identity.clone();
+                    let reply = send_command(identity, &command)?;
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(
+                            &reply,
+                            "error",
+                            "Live rotation update rejected",
+                        )));
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    result.reply = current;
                 }
             }
             "fit" => {
@@ -9766,6 +12681,113 @@ fn run_job(
                     result.reply = reply;
                 } else {
                     litewall_win::taskbar::TaskbarController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "top-bar-config" => {
+                fileio::write_json(&directory.join("top-bar.json"), &context.top_bar.json())?;
+                let mut command = Command::default();
+                command.verb = "top-bar-config".into();
+                command.payload = context.top_bar.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(&reply, "error", "Top Bar update failed")));
+                    }
+                    result.reply = reply;
+                } else if context.top_bar.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "top-bar-restore" => {
+                let mut disabled = context.top_bar.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("top-bar.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "top-bar-restore".into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "cursor-config" => {
+                fileio::write_json(&directory.join("cursor.json"), &context.cursor.json())?;
+                let mut command = Command::default();
+                command.verb = "cursor-config".into();
+                command.payload = context.cursor.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(&reply, "error", "Cursor update failed")));
+                    }
+                    result.reply = reply;
+                } else if context.cursor.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "cursor-restore" => {
+                let mut disabled = context.cursor.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("cursor.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "cursor-restore".into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "lock-screen-config" => {
+                fileio::write_json(
+                    &directory.join("lock-screen.json"),
+                    &context.lock_screen.json(),
+                )?;
+                let mut command = Command::default();
+                command.verb = "lock-screen-config".into();
+                command.payload = context.lock_screen.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    result.reply = status_value(identity);
+                }
+            }
+            "lock-screen-activate" | "lock-screen-sync-now" => {
+                let mut command = Command::default();
+                command.verb = action.into();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
                     result.reply = status_value(identity);
                 }
             }
@@ -10019,7 +13041,7 @@ impl App {
         self.page = page.clamp(0, 4);
         self.inspector_tab = tab.clamp(0, 1);
         if self.page == PAGE_DESKTOP {
-            self.desktop_tab = tab.clamp(0, 2);
+            self.desktop_tab = tab.clamp(0, 5);
         }
         if std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some() {
             self.available_update = updates::check_for_update(true);
@@ -10210,6 +13232,10 @@ mod wiring_tests {
             FIT_FIT,
             FIT_STRETCH,
             FIT_CENTER,
+            ROT_0,
+            ROT_90,
+            ROT_180,
+            ROT_270,
             FPS_CAP_NATIVE,
             FPS_CAP_30,
             FPS_CAP_60,
@@ -10244,6 +13270,7 @@ mod wiring_tests {
             PLAYLIST_PREVIOUS,
             PLAYLIST_NEXT,
             OPTIMIZE_BUTTON,
+            AUTO_OPTIMIZE_TOGGLE,
             CONVERT_BUTTON,
             CANCEL_CONVERSION,
             PLAY_ORIGINAL,
@@ -10253,19 +13280,114 @@ mod wiring_tests {
             UPDATE_BUTTON,
             SUPPORT_BUTTON,
             WHEEL_BUTTON,
+            SNOW_BUTTON,
+            BTN_GUIDE,
+            BTN_FOOTER_AUTO_OPT,
             CHK_TB_ENABLED,
             BTN_TB_RESTORE,
             BTN_TB_STYLE_BASE,
             BTN_TB_STYLE_BASE + 1,
             BTN_TB_STYLE_BASE + 2,
-            BTN_TB_STYLE_BASE + 3,
-            BTN_TB_STYLE_BASE + 4,
+            BTN_TB_STYLE_ISLANDS,
+            BTN_TB_STYLE_SHELF,
+            BTN_TB_STYLE_NOTCH,
             CHK_TB_FLOATING,
             CHK_TB_HIDE_BORDER,
             CHK_TB_MAXIMIZED,
+            CHK_TB_ADAPTIVE_FROST,
+            CHK_TB_COMPACT,
             BTN_DESKTOP_TAB_TB,
+            BTN_DESKTOP_TAB_TOP_BAR,
+            BTN_DESKTOP_TAB_CURSORS,
+            CHK_CURSOR_ENABLED,
+            BTN_CURSOR_RESTORE,
+            BTN_CURSOR_PACK_BASE,
+            BTN_CURSOR_PACK_BASE + 1,
+            BTN_CURSOR_PACK_BASE + 2,
+            BTN_CURSOR_PACK_BASE + 3,
+            BTN_CURSOR_PACK_BASE + 4,
+            BTN_CURSOR_PACK_BASE + 5,
+            BTN_CURSOR_PACK_BASE + 6,
+            BTN_CURSOR_PACK_BASE + 7,
+            BTN_CURSOR_COLOR_BASE,
+            BTN_CURSOR_COLOR_BASE + 1,
+            BTN_CURSOR_COLOR_BASE + 2,
+            BTN_CURSOR_COLOR_BASE + 3,
+            BTN_CURSOR_COLOR_BASE + 4,
+            BTN_CURSOR_COLOR_BASE + 5,
+            BTN_CURSOR_COLOR_BASE + 6,
+            BTN_CURSOR_COLOR_BASE + 7,
+            CHK_CURSOR_RIPPLE,
+            CHK_CURSOR_TRAIL,
+            BTN_DESKTOP_TAB_LOCK_SCREEN,
+            BTN_ADD_WEB_URL,
+            CHK_LS_SYNC_OS,
+            BTN_LS_SYNC_NOW,
+            CHK_LS_LIVE_STANDBY,
+            BTN_LS_PREVIEW_NOW,
+            CHK_LS_LOCK_ON_WAKE,
+            CHK_LS_ALL_MONITORS,
+            CHK_LS_CLOCK,
+            CHK_LS_DATE,
+            CHK_LS_WEATHER,
+            CHK_LS_MEDIA,
+            CHK_LS_BATTERY,
+            CHK_LS_CLOCK_24H,
+            CHK_LS_SCREENSAVER,
+            BTN_LS_RESET,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
+            BTN_DESKTOP_TAB_WHEEL,
+            BTN_PREFS_TAB_GENERAL,
+            BTN_PREFS_TAB_AUTOMATION,
+            BTN_PREFS_TAB_ABOUT,
+            BTN_PREF_PROF_ADAPTIVE,
+            BTN_PREF_PROF_ECO,
+            BTN_PREF_PROF_CINEMA,
+            BTN_LS_SOURCE_CURRENT,
+            BTN_LS_CHOOSE_WALLPAPER,
+            BTN_TOPBAR_PREVIEW_MODE,
+            CHK_TOPBAR_ENABLED,
+            BTN_TOPBAR_RESTORE,
+            BTN_TOPBAR_MODE_BASE,
+            BTN_TOPBAR_MODE_BASE + 1,
+            BTN_TOPBAR_MODE_SPLIT,
+            BTN_TOPBAR_MODE_ORB,
+            BTN_TOPBAR_MODE_BASE + 2,
+            BTN_TOPBAR_MODE_FULL,
+            BTN_TOPBAR_SURFACE_BASE,
+            BTN_TOPBAR_SURFACE_BASE + 1,
+            BTN_TOPBAR_SURFACE_BASE + 2,
+            BTN_TOPBAR_SURFACE_BASE + 3,
+            BTN_TOPBAR_SURFACE_FRAME,
+            BTN_TOPBAR_MASCOT_BASE,
+            BTN_TOPBAR_MASCOT_BASE + 1,
+            BTN_TOPBAR_MASCOT_BASE + 2,
+            BTN_TOPBAR_MASCOT_BASE + 3,
+            BTN_TOPBAR_SCALE_BASE,
+            BTN_TOPBAR_SCALE_BASE + 1,
+            BTN_TOPBAR_SCALE_BASE + 2,
+            BTN_TOPBAR_SCALE_BASE + 3,
+            BTN_TOPBAR_GLOW_BASE,
+            BTN_TOPBAR_GLOW_BASE + 1,
+            BTN_TOPBAR_GLOW_BASE + 2,
+            BTN_TOPBAR_GLOW_BASE + 3,
+            BTN_TOPBAR_GLOW_BASE + 4,
+            BTN_TOPBAR_GLOW_BASE + 5,
+            BTN_TOPBAR_GLOW_BASE + 6,
+            BTN_TOPBAR_GLOW_BASE + 7,
+            CHK_TOPBAR_SHELF,
+            CHK_TOPBAR_MINIMAL,
+            CHK_TOPBAR_MEDIA,
+            CHK_TOPBAR_MEDIA_PLAYING,
+            CHK_TOPBAR_BRIGHTNESS,
+            CHK_TOPBAR_VOLUME,
+            CHK_TOPBAR_CLOCK,
+            CHK_TOPBAR_BATTERY,
+            CHK_TOPBAR_NOTIFS,
+            CHK_TOPBAR_QUICK,
+            CHK_TOPBAR_ALL_MONS,
+            CHK_TOPBAR_HIDE_FS,
             CHK_HUD_ENABLED,
             BTN_HUD_RESET,
             CHK_HUD_CPU,
@@ -10273,6 +13395,14 @@ mod wiring_tests {
             CHK_HUD_GPU,
             CHK_HUD_NET,
             CHK_HUD_SSD,
+            BTN_HUD_STYLE_BASE,
+            BTN_HUD_STYLE_BASE + 1,
+            BTN_HUD_STYLE_BASE + 2,
+            BTN_HUD_THEME_BASE,
+            BTN_HUD_THEME_BASE + 1,
+            BTN_HUD_THEME_BASE + 2,
+            CHK_HUD_CLOCK,
+            CHK_HUD_BATTERY,
             BTN_HUD_RATE_BASE,
             BTN_HUD_RATE_BASE + 1,
             BTN_HUD_RATE_BASE + 2,
@@ -10283,9 +13413,13 @@ mod wiring_tests {
             BTN_SM_STYLE_BASE,
             BTN_SM_STYLE_BASE + 1,
             BTN_SM_STYLE_BASE + 2,
+            BTN_SM_STYLE_FLOATING,
+            BTN_SM_STYLE_FRAME,
+            BTN_SM_STYLE_OBSIDIAN,
             BTN_SM_SIZE_BASE,
             BTN_SM_SIZE_BASE + 1,
             BTN_SM_SIZE_BASE + 2,
+            BTN_SM_MINIMAL_PRESET,
             CHK_SM_HIDE_REC,
             CHK_SM_HIDE_ALL,
             CHK_SM_HIDE_SEARCH,
@@ -10315,11 +13449,19 @@ mod wiring_tests {
             BTN_WGT_CAT_BASE + 2,
             BTN_WGT_CAT_BASE + 3,
             BTN_WGT_CAT_BASE + 4,
+            BTN_WGT_CAT_FOCUS,
             BTN_WGT_ADD,
             BTN_WGT_STARTER,
             BTN_WGT_TOGGLE_VIS,
             BTN_WGT_REMOVE,
             BTN_WGT_CLEAR_ALL,
+            BTN_WGT_SAVE_PRESET,
+            BTN_WGT_LINK_PRESET,
+            BTN_PL_QUICK_MANUAL,
+            BTN_PL_QUICK_30M,
+            BTN_PL_QUICK_1H,
+            BTN_PL_QUICK_6H,
+            BTN_PL_QUICK_12H,
             CHK_WGT_LOCK_ONE,
             BTN_WGT_SNAP_CENTER,
             BTN_WGT_SURF_BASE,
@@ -10364,6 +13506,11 @@ mod wiring_tests {
             CMB_HUD_SSD_UNIT,
             CMB_WGT_TEXT_MODE,
             CMB_WGT_SNAP,
+            CMB_WGT_VISIBILITY,
+            CMB_PLAYLIST_MODE,
+            CMB_LS_IDLE,
+            CMB_LS_CLOCK_STYLE,
+            CMB_LS_SURFACE,
         ]
         .into_iter()
         .collect();
@@ -10388,9 +13535,14 @@ mod wiring_tests {
             VISUAL_HUE,
             VISUAL_SHARPNESS,
             SLD_TB_OPACITY,
+            SLD_TB_RIM,
             SLD_TB_RADIUS,
+            SLD_TOPBAR_OPACITY,
+            SLD_TOPBAR_HEIGHT,
+            SLD_CURSOR_SIZE,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
+            SLD_SM_FLOAT_GAP,
             SLD_RADIAL_RADIUS,
             SLD_RADIAL_DWELL,
             SLD_WGT_SCALE,
@@ -10415,8 +13567,18 @@ mod wiring_tests {
             } else if page == layout::PAGE_DESKTOP {
                 &[
                     layout::DESKTOP_TAB_TASKBAR,
+                    layout::DESKTOP_TAB_TOP_BAR,
+                    layout::DESKTOP_TAB_CURSORS,
+                    layout::DESKTOP_TAB_LOCK_SCREEN,
                     layout::DESKTOP_TAB_STATS,
                     layout::DESKTOP_TAB_START_MENU,
+                    layout::DESKTOP_TAB_WHEEL,
+                ][..]
+            } else if page == layout::PAGE_PREFERENCES {
+                &[
+                    layout::PREFS_TAB_GENERAL,
+                    layout::PREFS_TAB_AUTOMATION,
+                    layout::PREFS_TAB_ABOUT,
                 ][..]
             } else {
                 &[0][..]
@@ -10468,6 +13630,42 @@ mod wiring_tests {
         assert_eq!(top_while_minimized, 3);
         let top_after_restore = clamp_list_scroll(top_while_minimized, 3, 4, 5);
         assert_eq!(top_after_restore, 0);
+    }
+
+    #[test]
+    fn original_source_candidate_resolves_prepared_copy() {
+        let mut orig = Json::object();
+        orig.set("path", r"C:\Walls\4k.mp4");
+        orig.set("kind", "video");
+
+        let mut prepared = Json::object();
+        prepared.set("path", r"C:\App\Prepared\4k-lite-123.mp4");
+        prepared.set("original_path", r"C:\Walls\4k.mp4");
+
+        let entries = vec![orig.clone(), prepared.clone()];
+        assert_eq!(
+            super::original_source_candidate(&entries, r"C:\App\Prepared\4k-lite-123.mp4", &prepared),
+            Some((Some(0), r"C:\Walls\4k.mp4".to_string()))
+        );
+
+        // Even if the user previously forced a manual copy (keep_original = false on original),
+        // explicitly turning Auto-Optimize OFF must still resolve back to original_path.
+        let mut orig_manual = orig;
+        orig_manual.set(litewall_core::optimizer::KEEP_ORIGINAL, false);
+        let entries_manual = vec![orig_manual, prepared.clone()];
+        assert_eq!(
+            super::original_source_candidate(
+                &entries_manual,
+                r"C:\App\Prepared\4k-lite-123.mp4",
+                &prepared
+            ),
+            Some((Some(0), r"C:\Walls\4k.mp4".to_string()))
+        );
+
+        assert_eq!(
+            super::original_source_candidate(&entries, r"C:\Walls\4k.mp4", &entries[0]),
+            None
+        );
     }
 
     #[test]

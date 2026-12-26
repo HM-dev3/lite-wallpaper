@@ -191,6 +191,7 @@ pub struct Binding {
     pub expected_adapter: u64,
     pub assignment: Config,
     pub effective_rate: i32,
+    pub initial_transition_poster: Option<(String, u32)>,
 }
 
 impl Clone for Binding {
@@ -202,6 +203,7 @@ impl Clone for Binding {
             expected_adapter: self.expected_adapter,
             assignment: self.assignment.clone(),
             effective_rate: self.effective_rate,
+            initial_transition_poster: self.initial_transition_poster.clone(),
         }
     }
 }
@@ -506,6 +508,7 @@ struct PresenterRecord {
     transition_last_sample: Option<SamplePayload>,
     transition_complete: Option<windows::Win32::Graphics::Direct3D11::ID3D11Query>,
     transition_next_tick: i64,
+    transition_ms: u32,
     traced_revision: u64,
     retired: bool,
     preunlock_priming: bool,
@@ -532,6 +535,18 @@ impl Default for AdaptiveDirective {
             boot_boost: false,
         }
     }
+}
+
+/// Returns true when a video loop restart should crossfade from the last frame of the
+/// previous loop into the first frame of the next one.
+fn should_fade_loop(
+    is_video: bool,
+    transition_ms: u32,
+    presents: u64,
+    frame_in_flight: bool,
+    transition_running: bool,
+) -> bool {
+    is_video && transition_ms > 0 && presents > 0 && !frame_in_flight && !transition_running
 }
 
 pub struct MediaSwapRequest {
@@ -573,6 +588,7 @@ struct MediaShared {
     last_outputs: Mutex<HashMap<u64, OutputIdentity>>,
     settings: Mutex<SettingsRequest>,
     fit_updates: Mutex<Vec<(Option<OutputIdentity>, String)>>,
+    rotation_updates: Mutex<Vec<(Option<OutputIdentity>, u16)>>,
     span_crops: Mutex<Vec<(OutputIdentity, Option<windows::Win32::Foundation::RECT>)>>,
     resizes: Mutex<Vec<(OutputIdentity, u32, u32)>>,
     swap_requests: Mutex<Vec<MediaSwapRequest>>,
@@ -757,6 +773,7 @@ impl VideoSession {
                 outputs: Vec::new(),
             }),
             fit_updates: Mutex::new(Vec::new()),
+            rotation_updates: Mutex::new(Vec::new()),
             span_crops: Mutex::new(Vec::new()),
             resizes: Mutex::new(Vec::new()),
             swap_requests: Mutex::new(Vec::new()),
@@ -1062,6 +1079,31 @@ impl VideoSession {
             .push((output, fit.to_string()));
         self.shared.live_dirty.store(true, Ordering::Release);
         self.shared.changed.set();
+    }
+
+    pub fn set_rotation(&self, output: Option<OutputIdentity>, rotation: u16) {
+        self.shared
+            .rotation_updates
+            .lock()
+            .unwrap()
+            .push((output, rotation));
+        self.shared.live_dirty.store(true, Ordering::Release);
+        self.shared.changed.set();
+    }
+
+    pub fn source_size(&self) -> (u32, u32) {
+        let info = self.shared.info.lock().unwrap();
+        let w = info
+            .get("source_width")
+            .or_else(|| info.get("width"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0) as u32;
+        let h = info
+            .get("source_height")
+            .or_else(|| info.get("height"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0) as u32;
+        (w, h)
     }
 
     pub fn set_span_crops(&self, crops: Vec<(OutputIdentity, Option<windows::Win32::Foundation::RECT>)>) {
@@ -2056,12 +2098,30 @@ impl MediaOwner {
                 return Err(error);
             }
         };
-        native.visual(&asset.settings.visual);
-        native.set_render_scale(
+        if let Some((ref poster_path, ms)) = binding.initial_transition_poster {
+            if ms > 0 && std::path::Path::new(poster_path).is_file() {
+                let mw = native.width.clamp(64, 1920);
+                let mh = native.height.clamp(64, 1080);
+                if let Ok(still) =
+                    litewall_win::imaging::read_still(std::path::Path::new(poster_path), mw, mh)
+                {
+                    let _ = native.seed_transition_snapshot_from_bgra(
+                        &still.pixels,
+                        still.width,
+                        still.height,
+                        ms,
+                    );
+                }
+            }
+        }
+        if let Err(error) = native.prepare_for_swap(
+            &self.domains[domain_index].producer.format,
+            &fit,
+            &asset.settings.visual,
+            asset.rotation,
             self.adaptive.render_scale_pct,
             self.adaptive.max_swapchain_size,
-        );
-        if let Err(error) = native.prepare(&self.domains[domain_index].producer.format, &fit) {
+        ) {
             let can_sw_fallback = !self.domains[domain_index].producer.format.is_software()
                 && !self.domains[domain_index].sw_fallback_attempted
                 && matches!(self.domains[domain_index].producer.media, DomainMedia::Video);
@@ -2126,6 +2186,7 @@ impl MediaOwner {
             transition_last_sample: None,
             transition_complete: None,
             transition_next_tick: 0,
+            transition_ms: asset.settings.behavior.transition_ms,
             traced_revision: u64::MAX,
             retired: false,
             preunlock_priming: false,
@@ -2661,7 +2722,11 @@ impl MediaOwner {
                 for request in &requests {
                     if request.output == presenter.output.identity {
                         visual = request.settings.visual;
+                        presenter.transition_ms = request.settings.behavior.transition_ms;
                     }
+                }
+                if requests.is_empty() {
+                    presenter.transition_ms = setting.behavior.transition_ms;
                 }
                 if let Some(native) = presenter.native.as_mut() {
                     native.visual(&visual);
@@ -2898,6 +2963,7 @@ impl MediaOwner {
             return;
         }
         let fit_updates = std::mem::take(&mut *self.shared.fit_updates.lock().unwrap());
+        let rotation_updates = std::mem::take(&mut *self.shared.rotation_updates.lock().unwrap());
         let span_crops = std::mem::take(&mut *self.shared.span_crops.lock().unwrap());
         let resizes = std::mem::take(&mut *self.shared.resizes.lock().unwrap());
         let mut changed_static = Vec::new();
@@ -2910,6 +2976,19 @@ impl MediaOwner {
                     presenter.fit = fit.clone();
                     if let Some(native) = presenter.native.as_mut() {
                         native.set_fit(&fit);
+                    }
+                    changed_static.push(p_idx);
+                }
+            }
+        }
+        for (target, rotation) in rotation_updates {
+            for (p_idx, presenter) in self.presenters.iter_mut().enumerate() {
+                if presenter.retired {
+                    continue;
+                }
+                if target.is_none_or(|id| id == presenter.output.identity) {
+                    if let Some(native) = presenter.native.as_mut() {
+                        native.set_user_rotation(rotation);
                     }
                     changed_static.push(p_idx);
                 }
@@ -3049,12 +3128,9 @@ impl MediaOwner {
                 }
             }
             self.presenters[p_idx].transition_complete = None;
+            self.presenters[p_idx].transition_ms = item.req.transition_ms;
 
-            let transition_ms = if self.adaptive.allow_crossfade {
-                item.req.transition_ms
-            } else {
-                0
-            };
+            let transition_ms = item.req.transition_ms;
             if transition_ms > 0 {
                 let presents = self.presenters[p_idx].presents as u32;
                 let latest_payload = self.domains[old_domain_idx]
@@ -3068,37 +3144,59 @@ impl MediaOwner {
                     DomainMedia::Image { .. }
                 );
                 let old_fmt = self.domains[old_domain_idx].producer.format.clone();
+                let old_poster = self.domains[old_domain_idx].assignment.poster.clone();
                 if let Some(native) = self.presenters[p_idx].native.as_mut() {
+                    let mut seeded = false;
                     if old_is_image {
                         let _ = native.reblit_staging(presents);
+                        seeded = native.capture_transition_snapshot(transition_ms);
                     } else if let Some(payload) = latest_payload {
-                        match payload {
-                            SamplePayload::Media(ref sample) => {
-                                let _ = native.render_sample(
+                        let ok = match payload {
+                            SamplePayload::Media(ref sample) => native
+                                .render_sample(
                                     sample,
                                     presents,
                                     old_fmt.is_bgra,
                                     old_fmt.is_sw_nv12,
                                     old_fmt.width,
                                     old_fmt.height,
-                                );
-                            }
+                                )
+                                .is_ok(),
                             SamplePayload::Bgra {
                                 ref pixels,
                                 width,
                                 height,
-                            } => {
-                                let _ = native.render_bgra(
+                            } => native
+                                .render_bgra(
                                     pixels,
                                     width,
                                     height,
                                     (width as usize) * 4,
                                     presents,
-                                );
-                            }
+                                )
+                                .is_ok(),
+                        };
+                        if ok {
+                            seeded = native.capture_transition_snapshot(transition_ms);
                         }
                     }
-                    let _ = native.capture_transition_snapshot(transition_ms);
+                    if !seeded && !old_poster.is_empty() && std::path::Path::new(&old_poster).is_file() {
+                        let mw = native.width.clamp(64, 1920);
+                        let mh = native.height.clamp(64, 1080);
+                        if let Ok(still) =
+                            litewall_win::imaging::read_still(std::path::Path::new(&old_poster), mw, mh)
+                        {
+                            seeded = native.seed_transition_snapshot_from_bgra(
+                                &still.pixels,
+                                still.width,
+                                still.height,
+                                transition_ms,
+                            );
+                        }
+                    }
+                    if !seeded {
+                        let _ = native.capture_transition_snapshot(transition_ms);
+                    }
                 }
             } else if let Some(native) = self.presenters[p_idx].native.as_mut() {
                 native.clear_transition_state();
@@ -3115,12 +3213,14 @@ impl MediaOwner {
                     outcome = Err(Error::new("presenter missing"));
                     break;
                 };
-                native.visual(&item.req.assignment.settings.visual);
-                native.set_render_scale(
+                native.prepare_for_swap(
+                    &format_after,
+                    &fit,
+                    &item.req.assignment.settings.visual,
+                    item.req.assignment.rotation,
                     self.adaptive.render_scale_pct,
                     self.adaptive.max_swapchain_size,
-                );
-                native.prepare(&format_after, &fit)
+                )
             };
             if let Err(err) = prep_res {
                 let can_sw = !format_after.is_software()
@@ -3258,6 +3358,7 @@ impl MediaOwner {
                 .admission
                 .read(false, None)
                 .effective(litewall_core::now_us())
+                & (policy::STOPPING | policy::SUSPENDING | policy::LOCKED | policy::DISPLAY_OFF)
                 != 0
             {
                 if let Some(native) = presenter.native.as_mut() {
@@ -3290,8 +3391,15 @@ impl MediaOwner {
                 .native
                 .as_ref()
                 .is_some_and(|n| n.transition_active() && n.transition_started());
+            let hard_blocked = self.presenters[p_idx]
+                .output
+                .admission
+                .read(false, None)
+                .effective(litewall_core::now_us())
+                & (policy::STOPPING | policy::SUSPENDING | policy::LOCKED | policy::DISPLAY_OFF)
+                != 0;
             if !eligible || !active_and_started {
-                if !eligible {
+                if hard_blocked {
                     if let Some(native) = self.presenters[p_idx].native.as_mut() {
                         if native.transition_active() {
                             native.clear_transition_state();
@@ -4213,6 +4321,7 @@ impl MediaOwner {
             if let Some(native) = &self.domains[domain_index].native {
                 native.trim();
             }
+            litewall_win::process::trim_working_set();
         }
         if self.presenters[index].first {
             self.presenters[index].first = false;
@@ -4795,6 +4904,8 @@ impl MediaOwner {
                     .as_ref()
                     .map(|fanout| fanout.token())
                     .unwrap_or_default();
+                let is_video = matches!(self.domains[index].producer.media, DomainMedia::Video);
+                let loop_format = self.domains[index].producer.format.clone();
                 for presenter in &mut self.presenters {
                     if presenter.domain == index && !presenter.retired {
                         let previous = presenter.identity;
@@ -4806,6 +4917,30 @@ impl MediaOwner {
                             state.pending = false;
                             state.due = None;
                             state.retry_at = None;
+                        }
+                        let transition_running = presenter
+                            .native
+                            .as_ref()
+                            .is_some_and(|native| native.transition_active());
+                        if should_fade_loop(
+                            is_video,
+                            presenter.transition_ms,
+                            presenter.presents,
+                            presenter.current.is_some(),
+                            transition_running,
+                        ) {
+                            let fit = presenter.fit.clone();
+                            if let Some(native) = presenter.native.as_mut() {
+                                if native.capture_transition_snapshot(presenter.transition_ms) {
+                                    if native.prepare(&loop_format, &fit).is_err() {
+                                        native.clear_transition_state();
+                                    } else {
+                                        presenter.transition_last_sample = None;
+                                        presenter.transition_complete = None;
+                                        presenter.transition_next_tick = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5318,4 +5453,24 @@ fn process_sample(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_fade_loop;
+
+    #[test]
+    fn loop_crossfade_runs_for_video_with_selected_transition() {
+        assert!(should_fade_loop(true, 500, 12, false, false));
+        assert!(should_fade_loop(true, 1000, 1, false, false));
+    }
+
+    #[test]
+    fn loop_crossfade_skips_when_off_busy_or_not_video() {
+        assert!(!should_fade_loop(true, 0, 12, false, false));
+        assert!(!should_fade_loop(false, 500, 12, false, false));
+        assert!(!should_fade_loop(true, 500, 0, false, false));
+        assert!(!should_fade_loop(true, 500, 12, true, false));
+        assert!(!should_fade_loop(true, 500, 12, false, true));
+    }
 }

@@ -1,4 +1,4 @@
-//! Desktop layered-window manager (`DesktopWidgetsController`) hosting all 31 native widgets:
+//! Desktop layered-window manager (`DesktopWidgetsController`) hosting all 51 native widgets:
 //! - Software Direct2D layered windows (`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
 //! - Strict `Lock in Place` (`WS_EX_TRANSPARENT` click-through on non-interactive widgets;
 //!   interactive toggles/sliders/dock/calendar/media/spotlight work without accidental dragging)
@@ -20,7 +20,14 @@ use crate::widget_providers::{
     toggle_power_saver_scheme, trigger_screenshot, trigger_sleep_display, AudioSpectrumWorker,
     AudioState, BrightnessController, DisplayInfo, DriveUsage, HardwareSpecs, MediaAction,
     MediaSessionWorker, NetFeedWorker, PhotoFrameCache, PingWorker, PowerAndBtSnapshot,
-    SparklineHistory, SpotlightProvider, SpotlightResult, SPECTRUM_BANDS,
+    SparklineHistory, SpotlightProvider, SpotlightResult, WorkerConsumer, SPECTRUM_BANDS,
+};
+use crate::widget_providers_v4::{
+    list_audio_outputs, list_audio_sessions, open_drawer_path, read_clipboard_unicode,
+    register_clipboard_listener, scan_drawer_folder, set_app_session_volume,
+    set_default_audio_output, today_day_key, AmbientSynthWorker, AppAudioEntry, AudioOutputDevice,
+    ClipboardVault, CpuCoreGridProvider, ExtendedNetWorker, FolderItem, ProcessEntry,
+    ProcessMonitor, WidgetPersistentState,
 };
 use crate::widget_render::{
     base_widget_dimensions, render_widget, HitZone, PremulWidgetCanvas, WidgetAction, WidgetDib,
@@ -29,7 +36,7 @@ use crate::widget_render::{
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::widgets::{
     eval_spotlight_math, find_catalog, format_math_result, parse_dock_entries, WidgetInstance,
-    WidgetsSettings, WIDGET_CATALOG,
+    WidgetsSettings, CURATED_MINIMAL_QUOTES, WIDGET_CATALOG,
 };
 use litewall_core::{Json, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,6 +47,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -55,7 +63,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
     LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE,
-    GW_HWNDNEXT, GW_HWNDPREV, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+    GW_HWNDNEXT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
     WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
@@ -63,6 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WIDGET_WINDOW_CLASS: &str = "LiteWallDesktopWidget";
 const BASE_EX_STYLE: u32 = WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
 
@@ -76,6 +85,7 @@ enum WidgetWinInput {
     KeyDown { uid: String, vk: u32 },
     Char { uid: String, ch: u16 },
     Deactivated { uid: String },
+    ClipboardUpdate,
 }
 
 struct SharedEventSink {
@@ -103,6 +113,7 @@ struct WidgetWindow {
     last_render_at: Option<Instant>,
     visible: bool,
     last_px_rect: (i32, i32, i32, i32),
+    last_dib_size: (i32, i32),
     last_spotlight_z: bool,
     current_dpi: u32,
     current_scale_pct: u16,
@@ -156,6 +167,7 @@ impl WidgetWindow {
             self.payload = std::ptr::null_mut();
         }
         self.dib = None;
+        self.last_dib_size = (0, 0);
         self.visible = false;
     }
 }
@@ -200,8 +212,28 @@ pub struct DesktopWidgetsController {
     visible_count: u32,
     redraw_count: u64,
     last_fg_desktop: bool,
+    last_insert_after: isize,
+    force_z_refresh: bool,
     last_sync_at: Option<Instant>,
     last_sync_hm: Option<(u16, u16)>,
+
+    v4_state: WidgetPersistentState,
+    v4_pomo_tick_at: Option<Instant>,
+    v4_ext_net: ExtendedNetWorker,
+    v4_ambient: AmbientSynthWorker,
+    v4_clipboard: ClipboardVault,
+    v4_clip_hwnds: HashSet<isize>,
+    v4_proc_mon: ProcessMonitor,
+    v4_cpu_cores: CpuCoreGridProvider,
+    v4_app_sessions: Vec<AppAudioEntry>,
+    v4_app_sessions_at: Option<Instant>,
+    v4_audio_outputs: Vec<AudioOutputDevice>,
+    v4_audio_outputs_at: Option<Instant>,
+    v4_drawer_path: std::path::PathBuf,
+    v4_drawer_title: String,
+    v4_drawer_items: Vec<FolderItem>,
+    v4_drawer_param: String,
+    v4_drawer_at: Option<Instant>,
 }
 
 impl Default for DesktopWidgetsController {
@@ -212,6 +244,13 @@ impl Default for DesktopWidgetsController {
 
 impl DesktopWidgetsController {
     pub fn new() -> Self {
+        Self::with_shared_workers(MediaSessionWorker::new(), NetFeedWorker::new())
+    }
+
+    pub fn with_shared_workers(
+        media_worker: MediaSessionWorker,
+        net_feed: NetFeedWorker,
+    ) -> Self {
         Self {
             windows: HashMap::new(),
             sink: Arc::new(Mutex::new(SharedEventSink {
@@ -221,10 +260,10 @@ impl DesktopWidgetsController {
             })),
             canvas: PremulWidgetCanvas::new(),
             sparkline: SparklineHistory::default(),
-            net_feed: NetFeedWorker::new(),
+            net_feed,
             ping_worker: PingWorker::new(),
             spectrum_worker: AudioSpectrumWorker::new(),
-            media_worker: MediaSessionWorker::new(),
+            media_worker,
             spotlight_provider: SpotlightProvider::default(),
             photo_cache: PhotoFrameCache::default(),
             dock_icons: IconCache::new(),
@@ -247,8 +286,27 @@ impl DesktopWidgetsController {
             visible_count: 0,
             redraw_count: 0,
             last_fg_desktop: false,
+            last_insert_after: 0,
+            force_z_refresh: false,
             last_sync_at: None,
             last_sync_hm: None,
+            v4_state: WidgetPersistentState::load(),
+            v4_pomo_tick_at: None,
+            v4_ext_net: ExtendedNetWorker::new(),
+            v4_ambient: AmbientSynthWorker::new(),
+            v4_clipboard: ClipboardVault::default(),
+            v4_clip_hwnds: HashSet::new(),
+            v4_proc_mon: ProcessMonitor::default(),
+            v4_cpu_cores: CpuCoreGridProvider::default(),
+            v4_app_sessions: Vec::new(),
+            v4_app_sessions_at: None,
+            v4_audio_outputs: Vec::new(),
+            v4_audio_outputs_at: None,
+            v4_drawer_path: std::path::PathBuf::new(),
+            v4_drawer_title: String::new(),
+            v4_drawer_items: Vec::new(),
+            v4_drawer_param: String::new(),
+            v4_drawer_at: None,
         }
     }
 
@@ -290,6 +348,22 @@ impl DesktopWidgetsController {
         changed
     }
 
+    pub fn release_surface_caches(&mut self) {
+        self.canvas.release_surface_caches();
+        for win in self.windows.values_mut() {
+            if win.last_render_at.is_some()
+                && !win.hovered
+                && win.drag_start.is_none_or(|d| !d.dragging)
+                && win.flip_started_at.is_none()
+            {
+                win.dib = None;
+            }
+        }
+        if self.visible_count == 0 {
+            self.photo_cache.release_stills();
+        }
+    }
+
     pub fn restore(&mut self) {
         self.windows.clear();
         self.canvas.release_surface_caches();
@@ -299,9 +373,20 @@ impl DesktopWidgetsController {
         self.drives_cache.shrink_to_fit();
         self.hw_specs = None;
         self.spectrum_worker.set_enabled(false);
-        self.media_worker.set_enabled(false);
+        self.media_worker
+            .set_enabled_for(WorkerConsumer::Widgets, false);
         self.ping_worker.configure(false, "1.1.1.1");
-        self.net_feed.configure(false, "auto", false, "BTC,NVDA");
+        self.net_feed
+            .configure_for(WorkerConsumer::Widgets, false, "auto", false, "BTC,NVDA");
+        self.v4_ambient.set_levels(false, 0, 0, 0);
+        self.v4_ext_net.configure(None, None, None);
+        self.v4_clip_hwnds.clear();
+        self.v4_app_sessions.clear();
+        self.v4_app_sessions_at = None;
+        self.v4_audio_outputs.clear();
+        self.v4_audio_outputs_at = None;
+        self.v4_drawer_items.clear();
+        self.v4_drawer_at = None;
         self.visible_count = 0;
         self.last_enabled = false;
         self.last_sync_at = None;
@@ -362,9 +447,13 @@ impl DesktopWidgetsController {
                         let _ = ShowWindow(win.hwnd, SW_HIDE);
                     }
                     win.visible = false;
+                    win.dib = None;
+                    win.last_dib_size = (0, 0);
                 }
             }
             self.visible_count = 0;
+            self.canvas.release_surface_caches();
+            self.photo_cache.release_stills();
             self.last_sync_at = Some(Instant::now());
             return;
         }
@@ -384,8 +473,13 @@ impl DesktopWidgetsController {
             .find(|w| w.enabled && w.kind == "nothing_ticker")
             .map(|w| w.param.as_str())
             .unwrap_or("BTC,NVDA");
-        self.net_feed
-            .configure(need_weather, weather_city, need_ticker, ticker_syms);
+        self.net_feed.configure_for(
+            WorkerConsumer::Widgets,
+            need_weather,
+            weather_city,
+            need_ticker,
+            ticker_syms,
+        );
 
         let need_ping = active_kinds.contains("net_speed_ping");
         let ping_host = settings
@@ -399,15 +493,143 @@ impl DesktopWidgetsController {
         let need_spectrum = active_kinds.contains("vis_bubble") || active_kinds.contains("monstercat_eq");
         self.spectrum_worker.set_enabled(need_spectrum);
 
-        let need_media = active_kinds.contains("media_pill") || active_kinds.contains("vis_bubble");
-        self.media_worker.set_enabled(need_media);
+        let need_media = active_kinds.contains("media_pill")
+            || active_kinds.contains("vis_bubble")
+            || active_kinds.contains("vinyl_player")
+            || active_kinds.contains("lyrics_card")
+            || settings
+                .widgets
+                .iter()
+                .any(|w| w.enabled && w.visibility == "music");
+        self.media_worker
+            .set_enabled_for(WorkerConsumer::Widgets, need_media);
+
+        // Phase 7 lazy providers (#50..=#69)
+        if let Some(todo_w) = settings.widgets.iter().find(|w| w.enabled && w.kind == "todo_checklist") {
+            self.v4_state.sync_todos_from_param(&todo_w.param);
+        }
+        if let Some(hab_w) = settings.widgets.iter().find(|w| w.enabled && w.kind == "habit_streak") {
+            self.v4_state.sync_habits_from_param(&hab_w.param);
+        }
+        if active_kinds.contains("pomodoro_studio") && self.v4_state.pomo_running {
+            let now = Instant::now();
+            if let Some(prev) = self.v4_pomo_tick_at {
+                let elapsed = now.saturating_duration_since(prev).as_secs() as u32;
+                if elapsed > 0 {
+                    self.v4_pomo_tick_at = Some(prev + Duration::from_secs(u64::from(elapsed)));
+                    if self.v4_state.pomo_remaining_s <= elapsed {
+                        let (work_m, brk_m) = pomo_minutes_for(settings);
+                        self.v4_state.pomo_is_break = !self.v4_state.pomo_is_break;
+                        self.v4_state.pomo_remaining_s =
+                            (if self.v4_state.pomo_is_break { brk_m } else { work_m }) * 60;
+                        self.v4_state.pomo_running = false;
+                        self.v4_pomo_tick_at = None;
+                    } else {
+                        self.v4_state.pomo_remaining_s -= elapsed;
+                    }
+                }
+            } else {
+                self.v4_pomo_tick_at = Some(now);
+            }
+        } else {
+            self.v4_pomo_tick_at = None;
+        }
+        if active_kinds.contains("ambient_mixer") {
+            self.v4_ambient.set_levels(
+                true,
+                self.v4_state.ambient_rain,
+                self.v4_state.ambient_brown,
+                self.v4_state.ambient_wind,
+            );
+        } else {
+            self.v4_ambient.set_levels(false, 0, 0, 0);
+        }
+        if active_kinds.contains("app_mixer")
+            && self
+                .v4_app_sessions_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.v4_app_sessions = list_audio_sessions(6);
+            self.v4_app_sessions_at = Some(Instant::now());
+        }
+        if active_kinds.contains("audio_switcher")
+            && self
+                .v4_audio_outputs_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+        {
+            self.v4_audio_outputs = list_audio_outputs(5);
+            self.v4_audio_outputs_at = Some(Instant::now());
+        }
+        if let Some(proc_w) = settings.widgets.iter().find(|w| w.enabled && w.kind == "process_monitor") {
+            let sort_ram = self
+                .pending_params
+                .get(&proc_w.uid)
+                .map(String::as_str)
+                .unwrap_or(&proc_w.param)
+                .trim()
+                .eq_ignore_ascii_case("ram");
+            let _ = self.v4_proc_mon.sample(sort_ram);
+        }
+        if active_kinds.contains("cpu_core_grid") {
+            let _ = self.v4_cpu_cores.sample();
+        }
+        if let Some(drw_w) = settings.widgets.iter().find(|w| w.enabled && w.kind == "folder_drawer") {
+            if self.v4_drawer_param != drw_w.param
+                || self
+                    .v4_drawer_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            {
+                let (dir, items) = scan_drawer_folder(&drw_w.param, 5);
+                self.v4_drawer_title = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Folder".into());
+                self.v4_drawer_path = dir;
+                self.v4_drawer_items = items;
+                self.v4_drawer_param = drw_w.param.clone();
+                self.v4_drawer_at = Some(Instant::now());
+            }
+        }
+        if self
+            .v4_clipboard
+            .copied_flash_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.v4_clipboard.copied_flash_until = None;
+        }
+        let media_now = self.media_worker.info();
+        let lyrics_req = if active_kinds.contains("lyrics_card")
+            && media_now.active
+            && !media_now.title.is_empty()
+        {
+            Some((media_now.title.as_str(), media_now.artist.as_str()))
+        } else {
+            None
+        };
+        let gh_user = settings
+            .widgets
+            .iter()
+            .find(|w| w.enabled && w.kind == "github_heatmap")
+            .map(|w| if w.param.trim().is_empty() { "HM-dev3" } else { w.param.trim() });
+        let fx_param = settings
+            .widgets
+            .iter()
+            .find(|w| w.enabled && w.kind == "currency_board")
+            .map(|w| {
+                if w.param.trim().is_empty() {
+                    "USD:EUR,GBP,JPY,BTC"
+                } else {
+                    w.param.trim()
+                }
+            });
+        self.v4_ext_net.configure(lyrics_req, gh_user, fx_param);
 
         // Poll only the hardware sensors needed by active widgets (shared SystemTelemetry!)
         let need_cpu = active_kinds.iter().any(|k| {
             matches!(
                 *k,
                 "glass_pill_clock" | "nothing_twin_dials" | "smart_summary" | "orbital_telemetry"
-                    | "sparkline_graph" | "thermal_power_pill"
+                    | "sparkline_graph" | "thermal_power_pill" | "cpu_core_grid"
             )
         });
         let need_ghz = active_kinds.contains("thermal_power_pill");
@@ -457,7 +679,12 @@ impl DesktopWidgetsController {
         }
 
         let need_bt = active_kinds.contains("battery_ring");
+        let need_battery_gate = settings
+            .widgets
+            .iter()
+            .any(|w| w.enabled && w.visibility == "battery");
         let need_power = need_bt
+            || need_battery_gate
             || active_kinds.contains("glass_pill_clock")
             || active_kinds.contains("thermal_power_pill")
             || active_kinds.contains("control_center");
@@ -496,9 +723,35 @@ impl DesktopWidgetsController {
             [0.0; SPECTRUM_BANDS]
         };
 
+        let lyrics_lines = if active_kinds.contains("lyrics_card") {
+            self.v4_ext_net.lyrics_lines()
+        } else {
+            Vec::new()
+        };
+        let github_cells = if active_kinds.contains("github_heatmap") {
+            self.v4_ext_net.github_cells()
+        } else {
+            Vec::new()
+        };
+        let fx_rates = if active_kinds.contains("currency_board") {
+            self.v4_ext_net.fx_rates()
+        } else {
+            Vec::new()
+        };
+        let clips_vec: Vec<String> = if active_kinds.contains("clipboard_vault") {
+            self.v4_clipboard.clips.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let clip_flash = self.v4_clipboard.copied_flash_until.is_some();
+
         let existing_hwnds: HashSet<isize> =
             self.windows.values().map(|w| w.hwnd.0 as isize).collect();
-        let insert_after = desktop_insert_after(&existing_hwnds);
+        let (insert_after, desktop_top) = desktop_insert_after(&existing_hwnds);
+        let insert_after_raw = insert_after.0 as isize;
+        let insert_after_changed = insert_after_raw != self.last_insert_after;
+        self.last_insert_after = insert_after_raw;
+        let force_z_refresh = std::mem::take(&mut self.force_z_refresh);
         let mut visible_now = 0u32;
 
         for inst in &settings.widgets {
@@ -508,6 +761,24 @@ impl DesktopWidgetsController {
             let Some(entry) = find_catalog(&inst.kind) else {
                 continue;
             };
+            let cond_visible = match inst.visibility.as_str() {
+                "music" => media_info.active && media_info.playing,
+                "battery" => self.power_cache.has_battery && !self.power_cache.ac_online,
+                _ => true,
+            };
+            if !cond_visible {
+                if let Some(win) = self.windows.get_mut(&inst.uid) {
+                    if win.visible && !win.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = ShowWindow(win.hwnd, SW_HIDE);
+                        }
+                        win.visible = false;
+                        win.dib = None;
+                        win.last_dib_size = (0, 0);
+                    }
+                }
+                continue;
+            }
             let effective_locked = settings.global_locked || inst.locked;
             let eff_inst = if let Some(ov_param) = self.pending_params.get(&inst.uid) {
                 let mut copy = inst.clone();
@@ -540,6 +811,14 @@ impl DesktopWidgetsController {
             let Some(win) = self.windows.get_mut(&eff_inst.uid) else {
                 continue;
             };
+
+            if eff_inst.kind == "clipboard_vault" {
+                let hval = win.hwnd.0 as isize;
+                if self.v4_clip_hwnds.insert(hval) {
+                    let _ = register_clipboard_listener(win.hwnd);
+                    self.v4_clipboard.capture_from_os();
+                }
+            }
 
             // Update atomic flags used inside wndproc
             if !win.payload.is_null() {
@@ -672,6 +951,29 @@ impl DesktopWidgetsController {
                 is_dragging: win.drag_start.is_some_and(|d| d.dragging),
                 effective_locked,
                 hover_pt: win.hover_pt,
+                todo_items: &self.v4_state.todo_items,
+                sticky_text: &self.v4_state.sticky_text,
+                habit_masks: &self.v4_state.habit_masks,
+                pomo_remaining_s: self.v4_state.pomo_remaining_s,
+                pomo_running: self.v4_state.pomo_running,
+                pomo_is_break: self.v4_state.pomo_is_break,
+                quote_index: self.v4_state.quote_index,
+                lyrics_lines: &lyrics_lines,
+                app_sessions: &self.v4_app_sessions,
+                audio_outputs: &self.v4_audio_outputs,
+                clips: &clips_vec,
+                clip_copied_flash: clip_flash,
+                processes: &self.v4_proc_mon.entries,
+                github_cells: &github_cells,
+                cpu_cores: &self.v4_cpu_cores.cores_pct,
+                drawer_title: &self.v4_drawer_title,
+                drawer_items: &self.v4_drawer_items,
+                ambient_levels: (
+                    self.v4_state.ambient_rain,
+                    self.v4_state.ambient_brown,
+                    self.v4_state.ambient_wind,
+                ),
+                fx_rates: &fx_rates,
             };
 
             let dpi = dpi_for_window(win.hwnd);
@@ -710,15 +1012,17 @@ impl DesktopWidgetsController {
                 self.media_worker.generation(),
             );
 
-            let size_changed = win
-                .dib
-                .as_ref()
-                .is_none_or(|d| d.width != w_px || d.height != h_px);
+            let size_changed = win.last_dib_size != (w_px, h_px);
             let need_redraw = force_redraw || size_changed || !win.visible || sig != win.last_sig;
 
             if need_redraw {
-                if size_changed {
+                if size_changed || win.dib.is_none() {
                     win.dib = WidgetDib::new(w_px, h_px);
+                    win.last_dib_size = if win.dib.is_some() {
+                        (w_px, h_px)
+                    } else {
+                        (0, 0)
+                    };
                 }
                 if let Some(dib) = &win.dib {
                     if self.canvas.begin(dib, total_scale) {
@@ -758,8 +1062,12 @@ impl DesktopWidgetsController {
             }
 
             let px_rect = (x_px, y_px, w_px, h_px);
+            let behind_desktop = desktop_top.is_some_and(|dt| is_window_behind_target(win.hwnd, dt));
             let need_z_or_pos = !win.visible
                 || z_order_refresh
+                || force_z_refresh
+                || insert_after_changed
+                || behind_desktop
                 || win.last_px_rect != px_rect
                 || win.last_spotlight_z != win.spotlight_active;
             if need_z_or_pos {
@@ -784,6 +1092,20 @@ impl DesktopWidgetsController {
                 win.last_spotlight_z = win.spotlight_active;
             }
             visible_now += 1;
+        }
+
+        // Release backing DIB RAM on settled widgets (DWM keeps the rendered layered surface).
+        for win in self.windows.values_mut() {
+            if win.visible
+                && !win.hovered
+                && win.drag_start.is_none_or(|d| !d.dragging)
+                && win.flip_started_at.is_none()
+                && win
+                    .last_render_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+            {
+                win.dib = None;
+            }
         }
 
         self.visible_count = visible_now;
@@ -828,18 +1150,35 @@ impl DesktopWidgetsController {
                     }
                 }
                 "swiss_analog" | "nothing_twin_dials" | "orbital_telemetry" | "sparkline_graph"
-                | "net_speed_ping" | "thermal_power_pill" | "display_fps_badge" | "smart_summary" => {
+                | "net_speed_ping" | "thermal_power_pill" | "display_fps_badge" | "smart_summary"
+                | "binary_clock" | "cpu_core_grid" => {
                     push_ms(1000);
                 }
-                "media_pill" => {
+                "pomodoro_studio" => {
+                    if self.v4_state.pomo_running {
+                        push_ms(1000);
+                    }
+                }
+                "media_pill" | "vinyl_player" | "lyrics_card" => {
                     if self.media_worker.info().playing {
                         push_ms(900);
                     } else {
                         push_ms(2000);
                     }
                 }
-                "control_center" | "nothing_toggles" => {
+                "control_center" | "nothing_toggles" | "app_mixer" | "process_monitor" => {
                     push_ms(2000);
+                }
+                "audio_switcher" => {
+                    push_ms(4000);
+                }
+                "clipboard_vault" => {
+                    if self.v4_clipboard.copied_flash_until.is_some() {
+                        push_ms(300);
+                    }
+                }
+                "folder_drawer" => {
+                    push_ms(10_000);
                 }
                 "battery_ring" | "hw_spec_card" => {
                     push_ms(5000);
@@ -915,6 +1254,9 @@ impl DesktopWidgetsController {
                         }
                     }
                 }
+                WidgetWinInput::ClipboardUpdate => {
+                    self.v4_clipboard.capture_from_os();
+                }
             }
         }
     }
@@ -947,11 +1289,35 @@ impl DesktopWidgetsController {
         win.hover_pt = Some((lx, ly));
 
         if let Some(ref act) = win.slider_drag.clone() {
-            if let Some((_, hz)) = win.hits.iter().enumerate().find(|(_, z)| &z.action == act) {
-                let pct = (((lx - hz.rect.left - 10.0) / (hz.rect.right - hz.rect.left - 20.0).max(12.0))
-                    * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as u8;
+            if let Some((_, hz)) = win.hits.iter().enumerate().find(|(_, z)| {
+                matches!(
+                    (&z.action, act),
+                    (WidgetAction::SetVolumePct, WidgetAction::SetVolumePct)
+                        | (WidgetAction::SetBrightnessPct, WidgetAction::SetBrightnessPct)
+                ) || matches!(
+                    (&z.action, act),
+                    (WidgetAction::AppMixerSetVol(a, _), WidgetAction::AppMixerSetVol(b, _)) if a == b
+                ) || matches!(
+                    (&z.action, act),
+                    (WidgetAction::AmbientSet(a1, a2, a3), WidgetAction::AmbientSet(b1, b2, b3))
+                        if a1 == b1 && a2 == b2 && a3 == b3
+                )
+            }) {
+                let is_v4_slider = matches!(
+                    act,
+                    WidgetAction::AppMixerSetVol(_, _) | WidgetAction::AmbientSet(_, _, _)
+                );
+                let pct = if is_v4_slider {
+                    (((lx - hz.rect.left) / (hz.rect.right - hz.rect.left).max(12.0)) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                } else {
+                    (((lx - hz.rect.left - 10.0)
+                        / (hz.rect.right - hz.rect.left - 20.0).max(12.0))
+                        * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                };
                 match act {
                     WidgetAction::SetVolumePct => {
                         set_master_volume_pct(pct);
@@ -961,6 +1327,22 @@ impl DesktopWidgetsController {
                     WidgetAction::SetBrightnessPct => {
                         self.brightness.set_pct(pct.max(10));
                         self.audio_cache.brightness_pct = self.brightness.current_pct();
+                    }
+                    WidgetAction::AppMixerSetVol(pid, _) => {
+                        set_app_session_volume(*pid, pct, false);
+                        if let Some(s) = self.v4_app_sessions.iter_mut().find(|s| s.pid == *pid) {
+                            s.volume_pct = pct;
+                            s.muted = pct == 0;
+                        }
+                    }
+                    WidgetAction::AmbientSet(mr, mb, mw) => {
+                        if *mr != 0 {
+                            self.v4_state.ambient_rain = pct;
+                        } else if *mb != 0 {
+                            self.v4_state.ambient_brown = pct;
+                        } else if *mw != 0 {
+                            self.v4_state.ambient_wind = pct;
+                        }
                     }
                     _ => {}
                 }
@@ -1010,13 +1392,27 @@ impl DesktopWidgetsController {
         if let Some((_, hz)) = Self::hit_test(win, lx, ly) {
             if matches!(
                 hz.action,
-                WidgetAction::SetVolumePct | WidgetAction::SetBrightnessPct
+                WidgetAction::SetVolumePct
+                    | WidgetAction::SetBrightnessPct
+                    | WidgetAction::AppMixerSetVol(_, _)
+                    | WidgetAction::AmbientSet(_, _, _)
             ) {
                 let act = hz.action.clone();
-                let pct = (((lx - hz.rect.left - 10.0) / (hz.rect.right - hz.rect.left - 20.0).max(12.0))
-                    * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as u8;
+                let is_v4_slider = matches!(
+                    act,
+                    WidgetAction::AppMixerSetVol(_, _) | WidgetAction::AmbientSet(_, _, _)
+                );
+                let pct = if is_v4_slider {
+                    (((lx - hz.rect.left) / (hz.rect.right - hz.rect.left).max(12.0)) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                } else {
+                    (((lx - hz.rect.left - 10.0)
+                        / (hz.rect.right - hz.rect.left - 20.0).max(12.0))
+                        * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                };
                 win.slider_drag = Some(act.clone());
                 unsafe {
                     let _ = SetCapture(win.hwnd);
@@ -1030,6 +1426,23 @@ impl DesktopWidgetsController {
                     WidgetAction::SetBrightnessPct => {
                         self.brightness.set_pct(pct.max(10));
                         self.audio_cache.brightness_pct = self.brightness.current_pct();
+                    }
+                    WidgetAction::AppMixerSetVol(pid, _) => {
+                        set_app_session_volume(pid, pct, false);
+                        if let Some(s) = self.v4_app_sessions.iter_mut().find(|s| s.pid == pid) {
+                            s.volume_pct = pct;
+                            s.muted = pct == 0;
+                        }
+                    }
+                    WidgetAction::AmbientSet(mr, mb, mw) => {
+                        if mr != 0 {
+                            self.v4_state.ambient_rain = pct;
+                        } else if mb != 0 {
+                            self.v4_state.ambient_brown = pct;
+                        } else if mw != 0 {
+                            self.v4_state.ambient_wind = pct;
+                        }
+                        self.v4_state.save();
                     }
                     _ => {}
                 }
@@ -1089,6 +1502,8 @@ impl DesktopWidgetsController {
         }
         if was_slider {
             self.audio_at = None;
+            self.v4_app_sessions_at = None;
+            self.v4_state.save();
             return;
         }
         if let Some(act) = action {
@@ -1145,6 +1560,7 @@ impl DesktopWidgetsController {
             WidgetAction::ToggleDesktopIcons => {
                 if toggle_desktop_icons() {
                     self.audio_cache.desktop_icons_visible = !self.audio_cache.desktop_icons_visible;
+                    self.force_z_refresh = true;
                 }
             }
             WidgetAction::ToggleEcoPower => {
@@ -1259,6 +1675,129 @@ impl DesktopWidgetsController {
                 }
             }
             WidgetAction::SetVolumePct | WidgetAction::SetBrightnessPct => {}
+            WidgetAction::TodoToggle(idx) => {
+                if let Some((done, _)) = self.v4_state.todo_items.get_mut(idx) {
+                    *done = !*done;
+                    self.v4_state.save();
+                }
+            }
+            WidgetAction::TodoClearDone => {
+                self.v4_state.todo_items.retain(|(d, _)| !*d);
+                self.v4_state.save();
+            }
+            WidgetAction::StickyPasteClipboard => {
+                if let Some(txt) = read_clipboard_unicode() {
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        self.v4_state.sticky_text = trimmed.chars().take(280).collect();
+                        self.v4_state.save();
+                    }
+                }
+            }
+            WidgetAction::PomoToggle => {
+                self.v4_state.pomo_running = !self.v4_state.pomo_running;
+                self.v4_pomo_tick_at = if self.v4_state.pomo_running {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+            }
+            WidgetAction::PomoReset => {
+                let (work_m, brk_m) = pomo_minutes_for(settings);
+                self.v4_state.pomo_running = false;
+                self.v4_pomo_tick_at = None;
+                self.v4_state.pomo_remaining_s =
+                    (if self.v4_state.pomo_is_break { brk_m } else { work_m }) * 60;
+            }
+            WidgetAction::PomoModeToggle => {
+                let (work_m, brk_m) = pomo_minutes_for(settings);
+                self.v4_state.pomo_is_break = !self.v4_state.pomo_is_break;
+                self.v4_state.pomo_running = false;
+                self.v4_pomo_tick_at = None;
+                self.v4_state.pomo_remaining_s =
+                    (if self.v4_state.pomo_is_break { brk_m } else { work_m }) * 60;
+            }
+            WidgetAction::HabitToggle(idx) => {
+                let lt = unsafe { GetLocalTime() };
+                self.v4_state.toggle_habit_today(
+                    idx,
+                    today_day_key(i32::from(lt.wYear), u32::from(lt.wMonth), u32::from(lt.wDay)),
+                );
+            }
+            WidgetAction::AppMixerSetVol(pid, pct) => {
+                set_app_session_volume(pid, pct, false);
+                if let Some(s) = self.v4_app_sessions.iter_mut().find(|s| s.pid == pid) {
+                    s.volume_pct = pct;
+                    s.muted = pct == 0;
+                }
+            }
+            WidgetAction::AppMixerToggleMute(pid) => {
+                set_app_session_volume(pid, 0, true);
+                if let Some(s) = self.v4_app_sessions.iter_mut().find(|s| s.pid == pid) {
+                    s.muted = !s.muted;
+                }
+                self.v4_app_sessions_at = None;
+            }
+            WidgetAction::AudioSwitchOutput(dev_id) => {
+                if set_default_audio_output(&dev_id) {
+                    for d in &mut self.v4_audio_outputs {
+                        d.is_default = d.id == dev_id;
+                    }
+                    self.v4_audio_outputs_at = None;
+                }
+            }
+            WidgetAction::QuoteCycle => {
+                self.v4_state.quote_index =
+                    (self.v4_state.quote_index + 1) % CURATED_MINIMAL_QUOTES.len();
+                self.v4_state.save();
+            }
+            WidgetAction::ClipCopy(idx) => {
+                let _ = self.v4_clipboard.copy_back(idx);
+            }
+            WidgetAction::ProcToggleSort => {
+                if let Some(inst) = settings.widgets.iter().find(|w| w.uid == uid) {
+                    let cur = self
+                        .pending_params
+                        .get(uid)
+                        .map(String::as_str)
+                        .unwrap_or(&inst.param);
+                    let next = if cur.trim().eq_ignore_ascii_case("ram") {
+                        "cpu"
+                    } else {
+                        "ram"
+                    };
+                    self.pending_params.insert(uid.to_string(), next.into());
+                }
+            }
+            WidgetAction::GithubRefresh => {
+                self.v4_ext_net.force_refresh_github();
+            }
+            WidgetAction::DrawerOpenHeader => {
+                if !self.v4_drawer_path.as_os_str().is_empty() {
+                    open_drawer_path(&self.v4_drawer_path, HWND::default());
+                }
+            }
+            WidgetAction::DrawerOpenItem(idx) => {
+                if let Some(it) = self.v4_drawer_items.get(idx) {
+                    open_drawer_path(&it.path, HWND::default());
+                }
+            }
+            WidgetAction::AmbientSet(r, b, w) => {
+                self.v4_state.ambient_rain = r.min(100);
+                self.v4_state.ambient_brown = b.min(100);
+                self.v4_state.ambient_wind = w.min(100);
+                self.v4_state.save();
+            }
+            WidgetAction::AmbientMuteAll => {
+                self.v4_state.ambient_rain = 0;
+                self.v4_state.ambient_brown = 0;
+                self.v4_state.ambient_wind = 0;
+                self.v4_state.save();
+                self.v4_ambient.set_levels(false, 0, 0, 0);
+            }
+            WidgetAction::FxRefresh => {
+                self.v4_ext_net.force_refresh_fx();
+            }
         }
     }
 
@@ -1342,8 +1881,8 @@ impl DesktopWidgetsController {
         win.spotlight_sel = 0;
     }
 
-    /// Renders all 31 catalog widgets offscreen using live hardware/system data and exports
-    /// individual PNGs + a combined `all_31_contact_sheet.png` for visual verification.
+    /// Renders all 51 catalog widgets offscreen using live hardware/system data and exports
+    /// individual PNGs + a combined `all_51_contact_sheet.png` for visual verification.
     pub fn capture_all_widgets(
         &mut self,
         dir: &Path,
@@ -1442,6 +1981,51 @@ impl DesktopWidgetsController {
                 0.55, 0.48, 0.35, 0.46, 0.30, 0.22,
             ];
             let show_spot = entry.slug == "spotlight_pill";
+            let sample_todos = [
+                (false, "Ship v4.0".to_string()),
+                (false, "Test multi-mon".to_string()),
+                (true, "Clean desk".to_string()),
+            ];
+            let sample_habits = [
+                ("Deep Work".to_string(), 0b0111011u8),
+                ("Walk".to_string(), 0b0011101u8),
+                ("Read".to_string(), 0b0101110u8),
+            ];
+            let sample_lyrics = [
+                (0.0f32, "Silent frames in obsidian light".to_string()),
+                (80.0f32, "Zero noise, only signal".to_string()),
+                (160.0f32, "Every pixel earned".to_string()),
+            ];
+            let sample_apps = [
+                AppAudioEntry { pid: 1, name: "Browser".into(), volume_pct: 72, muted: false },
+                AppAudioEntry { pid: 2, name: "Spotify".into(), volume_pct: 55, muted: false },
+                AppAudioEntry { pid: 3, name: "Discord".into(), volume_pct: 38, muted: true },
+            ];
+            let sample_outputs = [
+                AudioOutputDevice { id: "1".into(), name: "Studio Speakers".into(), is_default: true },
+                AudioOutputDevice { id: "2".into(), name: "Headphones".into(), is_default: false },
+            ];
+            let sample_clips = [
+                "cargo clippy --workspace --all-targets -- -D warnings".to_string(),
+                "https://github.com/HM-dev3/lite-wallpaper".to_string(),
+            ];
+            let sample_procs = [
+                ProcessEntry { pid: 100, name: "chrome".into(), cpu_pct: 8.2, ram_mb: 642 },
+                ProcessEntry { pid: 101, name: "rustc".into(), cpu_pct: 24.5, ram_mb: 488 },
+                ProcessEntry { pid: 102, name: "explorer".into(), cpu_pct: 0.4, ram_mb: 142 },
+            ];
+            let sample_gh: Vec<u8> = (0..182).map(|i| ((i * 7 + (i / 7) * 3) % 5) as u8).collect();
+            let sample_cores = [22.0f32, 18.0, 46.0, 12.0, 64.0, 28.0, 10.0, 35.0];
+            let sample_drawer = [
+                FolderItem { name: "Releases".into(), path: std::path::PathBuf::from("."), is_dir: true },
+                FolderItem { name: "wallpaper.mp4".into(), path: std::path::PathBuf::from("."), is_dir: false },
+            ];
+            let sample_fx = [
+                ("EUR".to_string(), 0.92),
+                ("GBP".to_string(), 0.79),
+                ("JPY".to_string(), 154.2),
+                ("BTC".to_string(), 96420.0),
+            ];
             let rdata = WidgetRenderData {
                 year: i32::from(lt.wYear),
                 month: u32::from(lt.wMonth),
@@ -1486,6 +2070,25 @@ impl DesktopWidgetsController {
                 is_dragging: false,
                 effective_locked: true,
                 hover_pt: None,
+                todo_items: &sample_todos,
+                sticky_text: "Notes · Pure monochrome workspace.",
+                habit_masks: &sample_habits,
+                pomo_remaining_s: 25 * 60,
+                pomo_running: false,
+                pomo_is_break: false,
+                quote_index: 1,
+                lyrics_lines: &sample_lyrics,
+                app_sessions: &sample_apps,
+                audio_outputs: &sample_outputs,
+                clips: &sample_clips,
+                clip_copied_flash: false,
+                processes: &sample_procs,
+                github_cells: &sample_gh,
+                cpu_cores: &sample_cores,
+                drawer_title: "Downloads",
+                drawer_items: &sample_drawer,
+                ambient_levels: (35, 20, 0),
+                fx_rates: &sample_fx,
             };
             let (bw, bh) = base_widget_dimensions(&inst, &rdata);
             let pw = (bw * scale).round() as i32;
@@ -1519,7 +2122,7 @@ impl DesktopWidgetsController {
             }
         }
 
-        let sheet_path = dir.join("all_31_contact_sheet.png");
+        let sheet_path = dir.join("all_51_contact_sheet.png");
         save_png_from_bgra(
             &sheet,
             sheet_w as u32,
@@ -1719,6 +2322,10 @@ pub fn render_widget_preview_still(
         title: "Midnight Drive".into(),
         artist: "Synthwave Collective".into(),
         progress: 0.42,
+        elapsed_sec: 88,
+        duration_sec: 210,
+        album_art: None,
+        ..MediaSessionInfo::default()
     };
     let demo_spec = [
         0.24, 0.38, 0.56, 0.72, 0.64, 0.84, 0.76, 0.52, 0.48, 0.68, 0.88, 0.74, 0.58, 0.71, 0.82,
@@ -1736,6 +2343,52 @@ pub fn render_widget_preview_still(
     } else {
         None
     };
+
+    let sample_todos = [
+        (false, "Ship v4.0".to_string()),
+        (false, "Test multi-mon".to_string()),
+        (true, "Clean desk".to_string()),
+    ];
+    let sample_habits = [
+        ("Deep Work".to_string(), 0b0111011u8),
+        ("Walk".to_string(), 0b0011101u8),
+        ("Read".to_string(), 0b0101110u8),
+    ];
+    let sample_lyrics = [
+        (0.0f32, "Silent frames in obsidian light".to_string()),
+        (80.0f32, "Zero noise, only signal".to_string()),
+        (160.0f32, "Every pixel earned".to_string()),
+    ];
+    let sample_apps = [
+        AppAudioEntry { pid: 1, name: "Browser".into(), volume_pct: 72, muted: false },
+        AppAudioEntry { pid: 2, name: "Spotify".into(), volume_pct: 55, muted: false },
+        AppAudioEntry { pid: 3, name: "Discord".into(), volume_pct: 38, muted: true },
+    ];
+    let sample_outputs = [
+        AudioOutputDevice { id: "1".into(), name: "Studio Speakers".into(), is_default: true },
+        AudioOutputDevice { id: "2".into(), name: "Headphones".into(), is_default: false },
+    ];
+    let sample_clips = [
+        "cargo clippy --workspace --all-targets -- -D warnings".to_string(),
+        "https://github.com/HM-dev3/lite-wallpaper".to_string(),
+    ];
+    let sample_procs = [
+        ProcessEntry { pid: 100, name: "chrome".into(), cpu_pct: 8.2, ram_mb: 642 },
+        ProcessEntry { pid: 101, name: "rustc".into(), cpu_pct: 24.5, ram_mb: 488 },
+        ProcessEntry { pid: 102, name: "explorer".into(), cpu_pct: 0.4, ram_mb: 142 },
+    ];
+    let sample_gh: Vec<u8> = (0..182).map(|i| ((i * 7 + (i / 7) * 3) % 5) as u8).collect();
+    let sample_cores = [22.0f32, 18.0, 46.0, 12.0, 64.0, 28.0, 10.0, 35.0];
+    let sample_drawer = [
+        FolderItem { name: "Releases".into(), path: std::path::PathBuf::from("."), is_dir: true },
+        FolderItem { name: "wallpaper.mp4".into(), path: std::path::PathBuf::from("."), is_dir: false },
+    ];
+    let sample_fx = [
+        ("EUR".to_string(), 0.92),
+        ("GBP".to_string(), 0.79),
+        ("JPY".to_string(), 154.2),
+        ("BTC".to_string(), 96420.0),
+    ];
 
     let rdata = WidgetRenderData {
         year: 2026,
@@ -1785,6 +2438,25 @@ pub fn render_widget_preview_still(
         is_dragging: false,
         effective_locked: true,
         hover_pt: None,
+        todo_items: &sample_todos,
+        sticky_text: "Notes · Pure monochrome workspace.",
+        habit_masks: &sample_habits,
+        pomo_remaining_s: 25 * 60,
+        pomo_running: false,
+        pomo_is_break: false,
+        quote_index: 1,
+        lyrics_lines: &sample_lyrics,
+        app_sessions: &sample_apps,
+        audio_outputs: &sample_outputs,
+        clips: &sample_clips,
+        clip_copied_flash: false,
+        processes: &sample_procs,
+        github_cells: &sample_gh,
+        cpu_cores: &sample_cores,
+        drawer_title: "Downloads",
+        drawer_items: &sample_drawer,
+        ambient_levels: (35, 20, 0),
+        fx_rates: &sample_fx,
     };
 
     let (bw, bh) = base_widget_dimensions(&inst, &rdata);
@@ -1808,27 +2480,11 @@ pub fn render_widget_preview_still(
     }
 
     let pbgra = dib.copy_bgra();
-    let pad = 10i32;
-    let out_w = pw + pad * 2;
-    let out_h = ph + pad * 2;
-    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-    let denom = ((out_w + out_h).max(2) - 2) as f32;
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let diag = ((x + y) as f32 / denom).clamp(0.0, 1.0);
-            let idx = ((y * out_w + x) as usize) * 4;
-            let lum = (20.0 - diag * 9.0).round() as u8;
-            out[idx] = lum;
-            out[idx + 1] = lum;
-            out[idx + 2] = lum;
-            out[idx + 3] = 0xFF;
-        }
-    }
-    blit_premul_onto(&mut out, out_w, out_h, &pbgra, pw, ph, pad, pad);
-    Some(crate::imaging::Still::new(
-        out_w as u32,
-        out_h as u32,
-        out,
+    let _ = blit_premul_onto;
+    Some(crate::imaging::Still::new_premultiplied(
+        pw as u32,
+        ph as u32,
+        pbgra,
     ))
 }
 
@@ -2049,9 +2705,94 @@ fn compute_widget_sig(
             data.wallpaper_fps.round().to_bits().hash(&mut h);
             data.wallpaper_state.hash(&mut h);
         }
+        "todo_checklist" => {
+            for (d, t) in data.todo_items {
+                d.hash(&mut h);
+                t.hash(&mut h);
+            }
+        }
+        "sticky_note" => data.sticky_text.hash(&mut h),
+        "pomodoro_studio" => {
+            data.pomo_remaining_s.hash(&mut h);
+            data.pomo_running.hash(&mut h);
+            data.pomo_is_break.hash(&mut h);
+        }
+        "habit_streak" => {
+            for (n, m) in data.habit_masks {
+                n.hash(&mut h);
+                m.hash(&mut h);
+            }
+        }
+        "vinyl_player" | "lyrics_card" => {
+            media_gen.hash(&mut h);
+            data.second.hash(&mut h);
+            (data.media.progress * 100.0).round().to_bits().hash(&mut h);
+            data.lyrics_lines.len().hash(&mut h);
+        }
+        "app_mixer" => {
+            for s in data.app_sessions {
+                s.pid.hash(&mut h);
+                s.volume_pct.hash(&mut h);
+                s.muted.hash(&mut h);
+            }
+        }
+        "audio_switcher" => {
+            for d in data.audio_outputs {
+                d.id.hash(&mut h);
+                d.is_default.hash(&mut h);
+            }
+        }
+        "binary_clock" => data.second.hash(&mut h),
+        "quote_banner" => data.quote_index.hash(&mut h),
+        "clipboard_vault" => {
+            data.clip_copied_flash.hash(&mut h);
+            for cl in data.clips {
+                cl.hash(&mut h);
+            }
+        }
+        "process_monitor" => {
+            for p in data.processes {
+                p.pid.hash(&mut h);
+                (p.cpu_pct * 10.0).round().to_bits().hash(&mut h);
+                p.ram_mb.hash(&mut h);
+            }
+        }
+        "github_heatmap" => data.github_cells.hash(&mut h),
+        "cpu_core_grid" => {
+            for &v in data.cpu_cores {
+                (v.round() as i32).hash(&mut h);
+            }
+        }
+        "folder_drawer" => {
+            data.drawer_title.hash(&mut h);
+            for it in data.drawer_items {
+                it.name.hash(&mut h);
+                it.is_dir.hash(&mut h);
+            }
+        }
+        "ambient_mixer" => data.ambient_levels.hash(&mut h),
+        "currency_board" => {
+            for (sym, rate) in data.fx_rates {
+                sym.hash(&mut h);
+                (rate * 1000.0).round().to_bits().hash(&mut h);
+            }
+        }
         _ => {}
     }
     h.finish()
+}
+
+fn pomo_minutes_for(settings: &WidgetsSettings) -> (u32, u32) {
+    let param = settings
+        .widgets
+        .iter()
+        .find(|w| w.enabled && w.kind == "pomodoro_studio")
+        .map(|w| w.param.as_str())
+        .unwrap_or("25,5");
+    let mut ps = param.split(',');
+    let w = ps.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(25).clamp(1, 120);
+    let b = ps.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(5).clamp(1, 60);
+    (w, b)
 }
 
 fn clamp_to_monitor_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
@@ -2084,20 +2825,99 @@ fn window_class_name(hwnd: HWND) -> String {
     }
 }
 
-/// Returns the HWND directly above Explorer's desktop layer (`Progman` / `SHELLDLL_DefView` WorkerW)
-/// so desktop widgets always render above wallpaper & below normal application windows, while
-/// automatically staying visible on `Win+D`.
-fn desktop_insert_after(own_hwnds: &HashSet<isize>) -> HWND {
-    let mut desktop_top: Option<HWND> = None;
+#[derive(Clone, Debug)]
+struct DesktopLayerCandidate {
+    hwnd: isize,
+    class_name: String,
+    visible: bool,
+    is_own: bool,
+    is_topmost: bool,
+    is_cloaked: bool,
+    has_area: bool,
+    has_defview: bool,
+    has_wallpaper_host: bool,
+}
+
+fn is_shell_or_desktop_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MSTaskSwWClass"
+    )
+}
+
+/// Pure Z-order resolver returning `(insert_after_hwnd, desktop_top_hwnd)`.
+/// Recognizes Windows 10 `ClassicWorkerW` wallpaper hosts (`QuietWallProductionHost`)
+/// even when `SHELLDLL_DefView` desktop icons are hidden.
+fn resolve_desktop_z_order(layers: &[DesktopLayerCandidate]) -> (Option<isize>, Option<isize>) {
+    let Some(desktop_idx) = layers.iter().position(|c| {
+        c.visible
+            && (c.class_name == "Progman"
+                || (c.class_name == "WorkerW" && (c.has_defview || c.has_wallpaper_host)))
+    }) else {
+        return (None, None);
+    };
+    let desktop_top = layers[desktop_idx].hwnd;
+    let insert_after = layers[..desktop_idx]
+        .iter()
+        .rev()
+        .find(|c| {
+            c.visible
+                && !c.is_own
+                && !c.is_topmost
+                && !c.is_cloaked
+                && c.has_area
+                && !is_shell_or_desktop_class(&c.class_name)
+        })
+        .map(|c| c.hwnd);
+    (insert_after, Some(desktop_top))
+}
+
+fn is_window_behind_target(widget: HWND, desktop_top: HWND) -> bool {
+    let mut scan = unsafe { GetWindow(desktop_top, GW_HWNDNEXT) }.ok();
+    for _ in 0..128 {
+        let Some(next) = scan.filter(|h| !h.0.is_null()) else {
+            return false;
+        };
+        if next == widget {
+            return true;
+        }
+        scan = unsafe { GetWindow(next, GW_HWNDNEXT) }.ok();
+    }
+    false
+}
+
+/// Returns `(insert_after, desktop_top)` so desktop widgets always render directly above
+/// Explorer's desktop / live wallpaper host and below normal application windows, staying
+/// visible on `Win+D` and across desktop-icon toggles on both Windows 10 and Windows 11.
+fn desktop_insert_after(own_hwnds: &HashSet<isize>) -> (HWND, Option<HWND>) {
+    let mut layers = Vec::with_capacity(64);
     let mut cur = unsafe { GetTopWindow(None) }.ok();
-    while let Some(hwnd) = cur {
-        if !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            let cls = window_class_name(hwnd);
-            if cls == "Progman" {
-                desktop_top = Some(hwnd);
-                break;
+    for _ in 0..512 {
+        let Some(hwnd) = cur.filter(|h| !h.0.is_null()) else {
+            break;
+        };
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if visible {
+            let class_name = window_class_name(hwnd);
+            let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            let is_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+            let mut cloaked = 0u32;
+            let is_cloaked = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
             }
-            if cls == "WorkerW"
+            .is_ok()
+                && cloaked != 0;
+            let mut rc = RECT::default();
+            let has_area = unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
+                && rc.right > rc.left
+                && rc.bottom > rc.top;
+            let is_worker = class_name == "WorkerW";
+            let has_defview = is_worker
                 && unsafe {
                     FindWindowExW(
                         Some(hwnd),
@@ -2106,33 +2926,41 @@ fn desktop_insert_after(own_hwnds: &HashSet<isize>) -> HWND {
                         None,
                     )
                 }
-                .is_ok()
-            {
-                desktop_top = Some(hwnd);
+                .is_ok();
+            let has_wallpaper_host = is_worker
+                && unsafe {
+                    FindWindowExW(
+                        Some(hwnd),
+                        None,
+                        windows::core::w!("QuietWallProductionHost"),
+                        None,
+                    )
+                }
+                .is_ok();
+            let is_desktop_top =
+                class_name == "Progman" || (is_worker && (has_defview || has_wallpaper_host));
+            layers.push(DesktopLayerCandidate {
+                hwnd: hwnd.0 as isize,
+                class_name,
+                visible,
+                is_own: own_hwnds.contains(&(hwnd.0 as isize)),
+                is_topmost,
+                is_cloaked,
+                has_area,
+                has_defview,
+                has_wallpaper_host,
+            });
+            if is_desktop_top {
                 break;
             }
         }
         cur = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
     }
-
-    let Some(desk) = desktop_top else {
-        return HWND_TOP;
-    };
-
-    let mut scan = unsafe { GetWindow(desk, GW_HWNDPREV) }.ok();
-    while let Some(prev) = scan {
-        if prev.0.is_null() {
-            break;
-        }
-        if unsafe { IsWindowVisible(prev) }.as_bool() && !own_hwnds.contains(&(prev.0 as isize)) {
-            let ex = unsafe { GetWindowLongPtrW(prev, GWL_EXSTYLE) } as u32;
-            if (ex & WS_EX_TOPMOST.0) == 0 {
-                return prev;
-            }
-        }
-        scan = unsafe { GetWindow(prev, GW_HWNDPREV) }.ok();
-    }
-    HWND_TOP
+    let (insert_after, desktop_top) = resolve_desktop_z_order(&layers);
+    (
+        insert_after.map_or(HWND_TOP, |raw| HWND(raw as *mut _)),
+        desktop_top.map(|raw| HWND(raw as *mut _)),
+    )
 }
 
 fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool) {
@@ -2237,6 +3065,7 @@ fn create_widget_window(
         last_render_at: None,
         visible: false,
         last_px_rect: (0, 0, 0, 0),
+        last_dib_size: (0, 0),
         last_spotlight_z: false,
         current_dpi: dpi_for_window(hwnd),
         current_scale_pct: 100,
@@ -2457,6 +3286,10 @@ unsafe extern "system" fn widget_wndproc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DefWindowProcW(hwnd, msg, w, l)
         }
+        WM_CLIPBOARDUPDATE => {
+            push_widget_event(payload, WidgetWinInput::ClipboardUpdate);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
@@ -2466,7 +3299,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_31_widgets_offscreen_without_panics() {
+    fn renders_all_51_widgets_offscreen_without_panics() {
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
@@ -2480,21 +3313,21 @@ mod tests {
         let res = ctrl
             .capture_all_widgets(&temp_dir, &mut tel, 60.0, "video", "")
             .expect("capture_all_widgets should succeed");
-        assert_eq!(res.num_field("count"), Some(31.0));
+        assert_eq!(res.num_field("count"), Some(54.0));
         let sheet = Path::new(res.str_field("contact_sheet").unwrap());
         assert!(sheet.is_file());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
-    fn renders_preview_still_for_all_31_widgets() {
+    fn renders_preview_still_for_all_54_widgets() {
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             )
         };
-        assert_eq!(WIDGET_CATALOG.len(), 31);
+        assert_eq!(WIDGET_CATALOG.len(), 54);
         for entry in WIDGET_CATALOG {
             let still = render_widget_preview_still(entry, None)
                 .unwrap_or_else(|| panic!("preview still missing for {}", entry.slug));
@@ -2510,6 +3343,59 @@ mod tests {
                     || px[2].abs_diff(first[2]) > 20
             });
             assert!(has_detail, "preview looks uniform for {}", entry.slug);
+            if matches!(entry.number, 70..=72) {
+                if let Ok(dir) = std::env::var("LITEWALL_WIDGET_AUDIT") {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let fname = match entry.number {
+                        70 => "widget-70-hero-clock.png",
+                        71 => "widget-71-vinyl-glass.png",
+                        _ => "widget-72-glass-rings.png",
+                    };
+                    let _ = crate::imaging::save_png_from_bgra(
+                        &still.pixels,
+                        still.width,
+                        still.height,
+                        &Path::new(&dir).join(fname),
+                        still.width,
+                        still.height,
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn desktop_z_order_keeps_widgets_above_win10_workerw_when_icons_hidden() {
+        let mk = |hwnd: isize, cls: &str| DesktopLayerCandidate {
+            hwnd,
+            class_name: cls.into(),
+            visible: true,
+            is_own: false,
+            is_topmost: false,
+            is_cloaked: false,
+            has_area: true,
+            has_defview: false,
+            has_wallpaper_host: false,
+        };
+        let mut wall_worker = mk(30, "WorkerW");
+        wall_worker.has_wallpaper_host = true;
+        let mut cloaked_app = mk(20, "ApplicationFrameWindow");
+        cloaked_app.is_cloaked = true;
+        let mut tray = mk(10, "Shell_TrayWnd");
+        tray.is_topmost = true;
+        let mut own_widget = mk(25, WIDGET_WINDOW_CLASS);
+        own_widget.is_own = true;
+        let normal_app = mk(15, "Chrome_WidgetWin_1");
+        let progman = mk(40, "Progman");
+
+        let (after, top) =
+            resolve_desktop_z_order(&[tray, normal_app, cloaked_app, own_widget, wall_worker.clone(), progman]);
+        assert_eq!(after, Some(15));
+        assert_eq!(top, Some(30));
+
+        // When Studio UI closes and no normal app remains above the Win10 wallpaper WorkerW:
+        let (after_empty, top_empty) = resolve_desktop_z_order(&[wall_worker]);
+        assert_eq!(after_empty, None);
+        assert_eq!(top_empty, Some(30));
     }
 }

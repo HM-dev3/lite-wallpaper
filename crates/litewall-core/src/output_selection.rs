@@ -192,6 +192,7 @@ pub fn heal_config_assignments(config: &mut Config, outputs: &[OutputMapping]) -
         config.path = only.path;
         config.poster = only.poster;
         config.fit = only.fit;
+        config.rotation = only.rotation;
         config.settings = only.settings;
         config.output.clear();
     }
@@ -363,11 +364,15 @@ pub fn enrich_output_identity(source: &mut Config, resolution: &OutputResolution
     if resolution.concrete.assignments.len() == 1 && source.assignments.len() > 1 {
         // Legacy single-panel history can contain obsolete per-monitor entries.
         let active = &resolution.concrete.assignments[0];
-        if source.path != active.path || source.poster != active.poster || source.fit != active.fit
+        if source.path != active.path
+            || source.poster != active.poster
+            || source.fit != active.fit
+            || source.rotation != active.rotation
         {
             source.path = active.path.clone();
             source.poster = active.poster.clone();
             source.fit = active.fit.clone();
+            source.rotation = active.rotation;
             changed = true;
         }
     }

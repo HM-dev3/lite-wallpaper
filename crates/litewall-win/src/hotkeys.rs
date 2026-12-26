@@ -21,6 +21,7 @@ pub enum HotkeyAction {
     NextWallpaper = 3,
     PrevWallpaper = 4,
     RadialMenu = 5,
+    LockScreen = 6,
 }
 
 impl HotkeyAction {
@@ -31,6 +32,7 @@ impl HotkeyAction {
             3 => Some(Self::NextWallpaper),
             4 => Some(Self::PrevWallpaper),
             5 => Some(Self::RadialMenu),
+            6 => Some(Self::LockScreen),
             _ => None,
         }
     }
@@ -42,6 +44,7 @@ impl HotkeyAction {
             "next" => Some(Self::NextWallpaper),
             "previous" | "prev" => Some(Self::PrevWallpaper),
             "radial" | "wheel" | "radial-menu" | "launcher" => Some(Self::RadialMenu),
+            "lock" | "lock-screen" | "live-lock" => Some(Self::LockScreen),
             _ => None,
         }
     }
@@ -53,6 +56,7 @@ impl HotkeyAction {
             Self::NextWallpaper => "Ctrl+Alt+Right",
             Self::PrevWallpaper => "Ctrl+Alt+Left",
             Self::RadialMenu => "Ctrl+Alt+Space",
+            Self::LockScreen => "Ctrl+Alt+L",
         }
     }
 }
@@ -97,8 +101,8 @@ pub fn mods_from_binding(b: &HotkeyBinding) -> HOT_KEY_MODIFIERS {
 
 pub struct GlobalHotkeys {
     hwnd: HWND,
-    registered: [bool; 5],
-    applied_specs: [String; 5],
+    registered: [bool; 6],
+    applied_specs: [String; 6],
 }
 
 impl Default for GlobalHotkeys {
@@ -111,13 +115,14 @@ impl GlobalHotkeys {
     pub fn new() -> Self {
         Self {
             hwnd: HWND::default(),
-            registered: [false; 5],
+            registered: [false; 6],
             applied_specs: [
                 HotkeyAction::PauseResume.label().into(),
                 HotkeyAction::MuteToggle.label().into(),
                 HotkeyAction::NextWallpaper.label().into(),
                 HotkeyAction::PrevWallpaper.label().into(),
                 HotkeyAction::RadialMenu.label().into(),
+                HotkeyAction::LockScreen.label().into(),
             ],
         }
     }
@@ -137,6 +142,17 @@ impl GlobalHotkeys {
         specs: [&str; 4],
         radial_spec: Option<&str>,
     ) {
+        self.register_bindings_all(hwnd, wallpaper_enabled, specs, radial_spec, None);
+    }
+
+    pub fn register_bindings_all(
+        &mut self,
+        hwnd: HWND,
+        wallpaper_enabled: bool,
+        specs: [&str; 4],
+        radial_spec: Option<&str>,
+        lock_spec: Option<&str>,
+    ) {
         if hwnd.0.is_null() {
             return;
         }
@@ -146,14 +162,15 @@ impl GlobalHotkeys {
             HotkeyAction::NextWallpaper,
             HotkeyAction::PrevWallpaper,
         ];
-        let mut effective: [String; 5] = [
+        let mut effective: [String; 6] = [
+            String::new(),
             String::new(),
             String::new(),
             String::new(),
             String::new(),
             String::new(),
         ];
-        let mut wants: [bool; 5] = [wallpaper_enabled; 5];
+        let mut wants: [bool; 6] = [wallpaper_enabled; 6];
         for i in 0..4 {
             let trimmed = specs[i].trim();
             effective[i] = if trimmed.is_empty() {
@@ -183,6 +200,21 @@ impl GlobalHotkeys {
                 effective[4] = HotkeyAction::RadialMenu.label().to_string();
             }
         }
+        match lock_spec {
+            Some(spec) if !spec.trim().is_empty() => {
+                if let Some(parsed) = parse_hotkey_binding(spec) {
+                    effective[5] = parsed.canonical();
+                    wants[5] = true;
+                } else {
+                    effective[5] = HotkeyAction::LockScreen.label().to_string();
+                    wants[5] = true;
+                }
+            }
+            _ => {
+                wants[5] = false;
+                effective[5] = HotkeyAction::LockScreen.label().to_string();
+            }
+        }
         if self.hwnd == hwnd
             && self.applied_specs == effective
             && self.registered == wants
@@ -197,6 +229,7 @@ impl GlobalHotkeys {
             HotkeyAction::NextWallpaper,
             HotkeyAction::PrevWallpaper,
             HotkeyAction::RadialMenu,
+            HotkeyAction::LockScreen,
         ];
         for (idx, action) in actions.into_iter().enumerate() {
             if !wants[idx] {
@@ -242,6 +275,7 @@ impl GlobalHotkeys {
             HotkeyAction::NextWallpaper as i32,
             HotkeyAction::PrevWallpaper as i32,
             HotkeyAction::RadialMenu as i32,
+            HotkeyAction::LockScreen as i32,
         ];
         for (idx, id) in ids.into_iter().enumerate() {
             if self.registered[idx] {

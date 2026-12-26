@@ -6,15 +6,16 @@ use crate::json::Json;
 use crate::{Error, Result};
 
 pub const TASKBAR_STYLES: &[&str] = &[
-    "normal", "clear", "pill", "islands", "shelf", "prism", "dock", "tiles", "blur", "acrylic",
-    "tinted", "opaque",
+    "normal", "clear", "pill", "islands", "shelf", "notch", "dock", "frame", "rail", "prism",
+    "nothing", "tiles", "blur", "acrylic", "tinted", "opaque",
 ];
 pub const UI_TASKBAR_STYLES: &[(&str, &str)] = &[
     ("clear", "Clear"),
-    ("pill", "Pill"),
+    ("dock", "Unified"),
+    ("tiles", "Tiles"),
     ("islands", "Islands"),
     ("shelf", "Shelf"),
-    ("prism", "Prism"),
+    ("notch", "Notch"),
 ];
 pub const MAXIMIZED_STYLES: &[&str] = &["same", "normal", "acrylic", "blur", "opaque", "clear"];
 pub const START_MENU_STYLES: &[&str] = &["same", "normal", "acrylic", "blur"];
@@ -43,25 +44,31 @@ pub struct TaskbarSettings {
     pub start_menu_style: String,
     pub all_monitors: bool,
     pub win11_xaml_tap: bool,
+    pub rim_intensity: u8,
+    pub adaptive_frost: bool,
+    pub compact_height: bool,
 }
 
 impl Default for TaskbarSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            style: "shelf".into(),
+            style: "clear".into(),
             opacity: 0,
             tint_rgb: 0x000000,
             use_accent_color: false,
             hide_border: true,
             floating: false,
-            margin_x: 12,
+            margin_x: 14,
             margin_y: 4,
             corner_radius: 0,
             maximized_style: "same".into(),
             start_menu_style: "same".into(),
             all_monitors: true,
             win11_xaml_tap: true,
+            rim_intensity: 50,
+            adaptive_frost: true,
+            compact_height: false,
         }
     }
 }
@@ -81,9 +88,11 @@ pub fn effective_style(
         "opaque"
     } else {
         match settings.style.as_str() {
-            "clear" | "pill" | "islands" | "shelf" | "prism" => settings.style.as_str(),
-            "dock" => "shelf",
-            "tiles" => "prism",
+            "clear" | "dock" | "tiles" | "islands" | "shelf" | "notch" => {
+                settings.style.as_str()
+            }
+            "pill" | "rail" | "prism" => "dock",
+            "frame" | "nothing" => "tiles",
             _ => "clear",
         }
     }
@@ -169,7 +178,10 @@ impl TaskbarSettings {
             .set("maximized_style", self.maximized_style.clone())
             .set("start_menu_style", self.start_menu_style.clone())
             .set("all_monitors", self.all_monitors)
-            .set("win11_xaml_tap", self.win11_xaml_tap);
+            .set("win11_xaml_tap", self.win11_xaml_tap)
+            .set("rim_intensity", f64::from(self.rim_intensity.min(100)))
+            .set("adaptive_frost", self.adaptive_frost)
+            .set("compact_height", self.compact_height);
         value
     }
 
@@ -192,6 +204,9 @@ impl TaskbarSettings {
                 "start_menu_style",
                 "all_monitors",
                 "win11_xaml_tap",
+                "rim_intensity",
+                "adaptive_frost",
+                "compact_height",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -224,11 +239,15 @@ impl TaskbarSettings {
         }
         parse_bool(value, "all_monitors", &mut out.all_monitors)?;
         parse_bool(value, "win11_xaml_tap", &mut out.win11_xaml_tap)?;
+        out.rim_intensity =
+            parse_u32_range(value, "rim_intensity", 0, 100, u32::from(out.rim_intensity))? as u8;
+        parse_bool(value, "adaptive_frost", &mut out.adaptive_frost)?;
+        parse_bool(value, "compact_height", &mut out.compact_height)?;
         // Map legacy style names and normalize older backdrop styles to Clear.
         out.style = match out.style.as_str() {
-            "dock" => "shelf".into(),
-            "tiles" => "prism".into(),
-            "normal" | "clear" | "pill" | "islands" | "shelf" | "prism" => out.style,
+            "pill" | "rail" | "prism" => "dock".into(),
+            "frame" | "nothing" => "tiles".into(),
+            "normal" | "clear" | "dock" | "tiles" | "islands" | "shelf" | "notch" => out.style,
             _ => "clear".into(),
         };
         out.use_accent_color = false;
@@ -249,7 +268,8 @@ mod tests {
     fn taskbar_settings_roundtrip_and_validation() {
         let mut s = TaskbarSettings::default();
         assert!(s.enabled);
-        assert_eq!(s.style, "shelf");
+        assert_eq!(s.style, "clear");
+        assert_eq!(s.margin_x, 14);
         assert_eq!(s.opacity, 0);
         assert!(s.hide_border);
         assert!(!s.floating);
@@ -262,22 +282,30 @@ mod tests {
         s.floating = true;
         s.margin_x = 24;
         s.corner_radius = 16;
+        s.rim_intensity = 72;
+        s.adaptive_frost = false;
+        s.compact_height = true;
 
         let parsed = TaskbarSettings::parse(&s.json()).unwrap();
         assert_eq!(parsed, s);
 
-        for style in ["clear", "pill", "islands", "shelf", "prism"] {
+        for style in ["clear", "dock", "tiles", "islands", "shelf", "notch"] {
             let mut st = s.clone();
             st.style = style.into();
             assert_eq!(TaskbarSettings::parse(&st.json()).unwrap().style, style);
         }
 
-        let mut legacy_dock = s.json();
-        legacy_dock.set("style", "dock");
-        assert_eq!(TaskbarSettings::parse(&legacy_dock).unwrap().style, "shelf");
-        let mut legacy_tiles = s.json();
-        legacy_tiles.set("style", "tiles");
-        assert_eq!(TaskbarSettings::parse(&legacy_tiles).unwrap().style, "prism");
+        for legacy_dock in ["pill", "rail", "prism"] {
+            let mut j = s.json();
+            j.set("style", legacy_dock);
+            assert_eq!(TaskbarSettings::parse(&j).unwrap().style, "dock");
+        }
+
+        for legacy_tiles in ["frame", "nothing"] {
+            let mut j = s.json();
+            j.set("style", legacy_tiles);
+            assert_eq!(TaskbarSettings::parse(&j).unwrap().style, "tiles");
+        }
 
         let mut legacy = s.json();
         legacy
@@ -309,21 +337,25 @@ mod tests {
     #[test]
     fn effective_style_supports_themes_and_ignores_start_menu() {
         let mut s = TaskbarSettings::default();
-        assert_eq!(effective_style(&s, false, false, 26300), "shelf");
+        assert_eq!(effective_style(&s, false, false, 26300), "clear");
         // Start menu open never overrides taskbar appearance.
-        assert_eq!(effective_style(&s, false, true, 26300), "shelf");
-        // Default maximized_style is "same", so maximized keeps shelf.
-        assert_eq!(effective_style(&s, true, true, 26300), "shelf");
+        assert_eq!(effective_style(&s, false, true, 26300), "clear");
+        // Default maximized_style is "same", so maximized keeps clear.
+        assert_eq!(effective_style(&s, true, true, 26300), "clear");
 
-        for style in ["clear", "pill", "islands", "shelf", "prism"] {
+        for style in ["clear", "dock", "tiles", "islands", "shelf", "notch"] {
             s.style = style.into();
             assert_eq!(effective_style(&s, false, false, 26300), style);
             assert_eq!(effective_style(&s, true, true, 26300), style);
         }
-        s.style = "dock".into();
-        assert_eq!(effective_style(&s, false, false, 26300), "shelf");
-        s.style = "tiles".into();
-        assert_eq!(effective_style(&s, false, false, 26300), "prism");
+        for legacy_dock in ["pill", "rail", "prism"] {
+            s.style = legacy_dock.into();
+            assert_eq!(effective_style(&s, false, false, 26300), "dock");
+        }
+        for legacy_tiles in ["frame", "nothing"] {
+            s.style = legacy_tiles.into();
+            assert_eq!(effective_style(&s, false, false, 26300), "tiles");
+        }
 
         // Solid when maximized uses "opaque".
         s.maximized_style = "opaque".into();

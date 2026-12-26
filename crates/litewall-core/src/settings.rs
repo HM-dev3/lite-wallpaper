@@ -35,6 +35,8 @@ pub struct BehaviorSettings {
     pub day_poster: String,
     pub night_path: String,
     pub night_poster: String,
+    pub day_playlist: String,
+    pub night_playlist: String,
     pub day_hour: u8,
     pub night_hour: u8,
     pub transition_ms: u32,
@@ -48,7 +50,7 @@ impl Default for BehaviorSettings {
             focus: "keep".into(),
             covered: "pause".into(),
             power: "reduce".into(),
-            hotkeys: false,
+            hotkeys: true,
             hotkey_pause: String::new(),
             hotkey_mute: String::new(),
             hotkey_next: String::new(),
@@ -63,6 +65,8 @@ impl Default for BehaviorSettings {
             day_poster: String::new(),
             night_path: String::new(),
             night_poster: String::new(),
+            day_playlist: String::new(),
+            night_playlist: String::new(),
             day_hour: 6,
             night_hour: 18,
             transition_ms: DEFAULT_TRANSITION_MS,
@@ -203,6 +207,8 @@ pub fn sync_global_behavior(dst: &mut BehaviorSettings, src: &BehaviorSettings) 
     dst.day_poster = src.day_poster.clone();
     dst.night_path = src.night_path.clone();
     dst.night_poster = src.night_poster.clone();
+    dst.day_playlist = src.day_playlist.clone();
+    dst.night_playlist = src.night_playlist.clone();
     dst.day_hour = src.day_hour;
     dst.night_hour = src.night_hour;
     dst.transition_ms = src.transition_ms;
@@ -383,7 +389,7 @@ impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
             rate_milli: 1000,
-            fps_cap: 0,
+            fps_cap: 30,
             visual: VisualSettings::default(),
             behavior: BehaviorSettings::default(),
             audio: AudioSettings::default(),
@@ -441,6 +447,8 @@ impl PlaybackSettings {
         if self.behavior.auto_switch_mode != "off"
             || !self.behavior.day_path.is_empty()
             || !self.behavior.night_path.is_empty()
+            || !self.behavior.day_playlist.is_empty()
+            || !self.behavior.night_playlist.is_empty()
             || self.behavior.day_hour != 6
             || self.behavior.night_hour != 18
         {
@@ -452,6 +460,12 @@ impl PlaybackSettings {
                 .set("night_poster", self.behavior.night_poster.clone())
                 .set("day_hour", f64::from(self.behavior.day_hour))
                 .set("night_hour", f64::from(self.behavior.night_hour));
+            if !self.behavior.day_playlist.is_empty() {
+                behavior.set("day_playlist", self.behavior.day_playlist.clone());
+            }
+            if !self.behavior.night_playlist.is_empty() {
+                behavior.set("night_playlist", self.behavior.night_playlist.clone());
+            }
         }
         let mut audio = Json::object();
         audio
@@ -539,6 +553,8 @@ impl PlaybackSettings {
                     "day_poster",
                     "night_path",
                     "night_poster",
+                    "day_playlist",
+                    "night_playlist",
                     "day_hour",
                     "night_hour",
                     "transition_ms",
@@ -590,6 +606,8 @@ impl PlaybackSettings {
             settings.behavior.day_poster = field(behavior, "day_poster", "")?;
             settings.behavior.night_path = field(behavior, "night_path", "")?;
             settings.behavior.night_poster = field(behavior, "night_poster", "")?;
+            settings.behavior.day_playlist = field(behavior, "day_playlist", "")?;
+            settings.behavior.night_playlist = field(behavior, "night_playlist", "")?;
             if let Some(h) = behavior.get("day_hour") {
                 let x = h
                     .as_f64()

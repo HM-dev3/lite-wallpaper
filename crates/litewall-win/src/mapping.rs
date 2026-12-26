@@ -415,6 +415,7 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
             swapped_bounds
         };
         let Some(matched_target) = match_poster_target(&targets, &monitor, bounds, alt_bounds)
+            .or_else(|| (targets.len() == 1 && gdi_monitors.len() == 1).then(|| &targets[0]))
         else {
             continue;
         };
@@ -428,8 +429,11 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
         output.target = path.targetInfo.id;
         output.primary = gdi.primary;
         // Match the same HMONITOR -> DXGI adapter resolution used by the media
-        // owner. DisplayConfig source LUIDs can differ on hybrid systems.
-        let owner = match dxgi_output_owner_with_factory(&factory, monitor_handle) {
+        // owner; fall back to the DisplayConfig source LUID adapter on hybrid/indirect
+        // (USB-C / DisplayLink) setups so secondary displays never silently vanish.
+        let owner = dxgi_output_owner_with_factory(&factory, monitor_handle)
+            .or_else(|_| dxgi_adapter_by_luid(&factory, src_adapter));
+        let owner = match owner {
             Ok(owner) => owner,
             Err(_) => continue,
         };
@@ -473,18 +477,71 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
         source_ids.push((src_adapter, path.sourceInfo.id));
         result.push(output);
     }
-    for index in 0..result.len() {
-        for prior in 0..index {
-            if result[index].monitor == result[prior].monitor
-                || source_ids[index] == source_ids[prior]
-                || area(clip(result[index].bounds, result[prior].bounds)) != 0
-            {
-                result[index].supported = false;
-                result[prior].supported = false;
+    deduplicate_cloned_outputs(&mut result, &mut source_ids);
+    result
+}
+
+/// Keeps the primary (or first) output for Windows-duplicated/cloned displays that
+/// share the same `(adapter, source_id)` or identical bounds, instead of marking
+/// both displays unsupported. Truly conflicting partial overlaps are still flagged.
+fn deduplicate_cloned_outputs(result: &mut Vec<OutputMapping>, source_ids: &mut Vec<(u64, u32)>) {
+    let mut keep = vec![true; result.len()];
+    for i in 0..result.len() {
+        if !keep[i] {
+            continue;
+        }
+        for j in (i + 1)..result.len() {
+            if !keep[j] {
+                continue;
+            }
+            let same_source = source_ids[i] == source_ids[j];
+            let exact_dup_bounds = result[i].bounds == result[j].bounds;
+            let same_monitor = result[i].monitor == result[j].monitor;
+            if same_source || exact_dup_bounds || same_monitor {
+                if result[j].primary && !result[i].primary {
+                    keep[i] = false;
+                    break;
+                }
+                keep[j] = false;
+            } else if area(clip(result[i].bounds, result[j].bounds)) != 0 {
+                result[i].supported = false;
+                result[j].supported = false;
             }
         }
     }
-    result
+    let mut idx = 0usize;
+    result.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+    let mut sidx = 0usize;
+    source_ids.retain(|_| {
+        let k = keep[sidx];
+        sidx += 1;
+        k
+    });
+}
+
+fn dxgi_adapter_by_luid(
+    factory: &windows::Win32::Graphics::Dxgi::IDXGIFactory1,
+    target_luid: u64,
+) -> Result<IDXGIAdapter1> {
+    if target_luid == 0 {
+        return Err(Error::new("adapter luid missing"));
+    }
+    for index in 0..16u32 {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if luid(desc.AdapterLuid) == target_luid {
+                return Ok(adapter);
+            }
+        }
+    }
+    Err(Error::new("adapter luid not found"))
 }
 
 pub fn dxgi_output_owner(
@@ -616,5 +673,25 @@ mod tests {
             None,
         )
         .is_none());
+    }
+
+    #[test]
+    fn cloned_displays_keep_primary_instead_of_disabling_both() {
+        let mut a = OutputMapping::default();
+        a.monitor = r"\\?\display#a".into();
+        a.bounds = Rect::new(0, 0, 1920, 1080);
+        a.primary = false;
+        a.supported = true;
+
+        let mut b = a.clone();
+        b.monitor = r"\\?\display#b".into();
+        b.primary = true;
+
+        let mut list = vec![a, b];
+        let mut src = vec![(1u64, 0u32), (1u64, 0u32)];
+        super::deduplicate_cloned_outputs(&mut list, &mut src);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].primary);
+        assert!(list[0].supported);
     }
 }

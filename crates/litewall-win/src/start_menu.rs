@@ -1,5 +1,5 @@
-//! Windows 11 Start Menu Customizer via in-process XAML Diagnostics TAP
-//! (`LiteWallpaper.TaskbarTap.dll` started with `"start|<map>|<event>"`).
+//! Windows 11 Start Menu & Search Host Customizer via in-process XAML Diagnostics TAP
+//! (`LiteWallpaper.TaskbarTap.dll` started with `"start|<map>|<event>"` or `"search|<map>|<event>"`).
 //! Gracefully reports unsupported on Windows 10 (`< 22000`) with zero errors.
 
 use crate::session::windows_build;
@@ -32,7 +32,46 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 16;
+const START_TAP_SHARED_VERSION: u32 = 28;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapHostTarget {
+    StartMenu,
+    SearchHost,
+}
+
+impl TapHostTarget {
+    fn exe_name(self) -> &'static str {
+        match self {
+            Self::StartMenu => "StartMenuExperienceHost.exe",
+            Self::SearchHost => "SearchHost.exe",
+        }
+    }
+    fn core_window_title(self) -> &'static str {
+        match self {
+            Self::StartMenu => "Start",
+            Self::SearchHost => "Search",
+        }
+    }
+    fn init_prefix(self) -> &'static str {
+        match self {
+            Self::StartMenu => "start",
+            Self::SearchHost => "search",
+        }
+    }
+    fn ipc_prefix(self) -> &'static str {
+        match self {
+            Self::StartMenu => "LiteWallStartTap",
+            Self::SearchHost => "LiteWallSearchTap",
+        }
+    }
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::StartMenu => "litewall-start-tap-attach",
+            Self::SearchHost => "litewall-search-tap-attach",
+        }
+    }
+}
 
 #[repr(C)]
 struct StartTapSharedState {
@@ -57,7 +96,10 @@ struct StartTapSharedState {
     vtc_calls: AtomicU32,
     vtc_apply_ok: AtomicU32,
     diag_advise_hr: AtomicI32,
-    _reserved: [u32; 11],
+    float_gap: AtomicU32,
+    adaptive_tint_rgb: AtomicU32,
+    wallpaper_is_light: AtomicU32,
+    _reserved: [u32; 8],
 }
 const _: () = assert!(std::mem::size_of::<StartTapSharedState>() == 128);
 
@@ -72,10 +114,13 @@ struct StartTapConfigParams {
     hide_all_apps: bool,
     hide_search: bool,
     hide_footer: bool,
+    float_gap: u32,
+    adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
 }
 
 impl StartTapConfigParams {
-    fn from_settings(s: &StartMenuSettings) -> Self {
+    fn from_settings(s: &StartMenuSettings, adaptive_tint_rgb: u32, wallpaper_is_light: bool) -> Self {
         Self {
             enabled: s.enabled,
             style: start_menu_style_code(&s.style),
@@ -86,6 +131,9 @@ impl StartTapConfigParams {
             hide_all_apps: s.hide_all_apps,
             hide_search: s.hide_search,
             hide_footer: s.hide_footer,
+            float_gap: u32::from(s.float_gap.min(24)),
+            adaptive_tint_rgb: adaptive_tint_rgb & 0x00FF_FFFF,
+            wallpaper_is_light,
         }
     }
 }
@@ -101,6 +149,7 @@ struct StartTapTelemetry {
 }
 
 struct StartMenuTapBridge {
+    target: TapHostTarget,
     map_handle: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     config_event: HANDLE,
@@ -119,8 +168,9 @@ struct StartMenuTapBridge {
 }
 
 impl StartMenuTapBridge {
-    fn new() -> Self {
+    fn new(target: TapHostTarget) -> Self {
         Self {
+            target,
             map_handle: HANDLE::default(),
             view: MEMORY_MAPPED_VIEW_ADDRESS::default(),
             config_event: HANDLE::default(),
@@ -148,9 +198,9 @@ impl StartMenuTapBridge {
         }
     }
 
-    fn current_start_host_pid(&mut self) -> u32 {
+    fn current_host_pid(&mut self) -> u32 {
         let cls = to_wide("Windows.UI.Core.CoreWindow");
-        let title = to_wide("Start");
+        let title = to_wide(self.target.core_window_title());
         let hwnd =
             unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())) }.unwrap_or_default();
         if !hwnd.0.is_null() {
@@ -169,6 +219,7 @@ impl StartMenuTapBridge {
             return self.host_pid;
         }
         self.last_snapshot_at = Some(Instant::now());
+        let target_exe = self.target.exe_name();
         unsafe {
             let mut own_session = 0u32;
             let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session);
@@ -188,7 +239,7 @@ impl StartMenuTapBridge {
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
-                    if name.eq_ignore_ascii_case("StartMenuExperienceHost.exe") {
+                    if name.eq_ignore_ascii_case(target_exe) {
                         let mut sess = u32::MAX;
                         if ProcessIdToSessionId(entry.th32ProcessID, &mut sess).is_ok()
                             && sess == own_session
@@ -222,6 +273,104 @@ impl StartMenuTapBridge {
         }
     }
 
+    fn current_app_container_info(host_pid: u32) -> Option<(String, String)> {
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenAppContainerSid, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
+        };
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, host_pid).ok()?;
+            let mut tok = HANDLE::default();
+            let tok_ok = OpenProcessToken(proc_h, TOKEN_QUERY, &mut tok).is_ok();
+            let _ = CloseHandle(proc_h);
+            if !tok_ok || tok.0.is_null() {
+                return None;
+            }
+            let mut buf = [0u8; 256];
+            let mut ret_len = 0u32;
+            let got = GetTokenInformation(
+                tok,
+                TokenAppContainerSid,
+                Some(buf.as_mut_ptr().cast()),
+                buf.len() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            if !got {
+                let _ = CloseHandle(tok);
+                return None;
+            }
+            let info = &*(buf.as_ptr() as *const TOKEN_APPCONTAINER_INFORMATION);
+            if info.TokenAppContainer.0.is_null() {
+                let _ = CloseHandle(tok);
+                return None;
+            }
+            let mut sid_pwstr = windows::core::PWSTR::null();
+            let sid_str = if windows::Win32::Security::Authorization::ConvertSidToStringSidW(
+                info.TokenAppContainer,
+                &mut sid_pwstr,
+            )
+            .is_ok()
+                && !sid_pwstr.0.is_null()
+            {
+                let mut n = 0usize;
+                while *sid_pwstr.0.add(n) != 0 {
+                    n += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_pwstr.0, n));
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(sid_pwstr.0.cast()),
+                ));
+                s
+            } else {
+                let _ = CloseHandle(tok);
+                return None;
+            };
+            type GetAcPathFn = unsafe extern "system" fn(
+                HANDLE,
+                windows::Win32::Security::PSID,
+                u32,
+                *mut u16,
+                *mut u32,
+            ) -> windows::core::BOOL;
+            let ac_path = GetModuleHandleW(windows::core::w!("kernelbase.dll"))
+                .or_else(|_| GetModuleHandleW(windows::core::w!("kernel32.dll")))
+                .ok()
+                .and_then(|m| {
+                    GetProcAddress(
+                        m,
+                        windows::core::PCSTR(c"GetAppContainerNamedObjectPath".as_ptr().cast()),
+                    )
+                })
+                .and_then(|p| {
+                    let f: GetAcPathFn = std::mem::transmute(p);
+                    let mut path_buf = [0u16; 512];
+                    let mut out_len = 0u32;
+                    if f(
+                        tok,
+                        windows::Win32::Security::PSID::default(),
+                        path_buf.len() as u32,
+                        path_buf.as_mut_ptr(),
+                        &mut out_len,
+                    )
+                    .as_bool()
+                        && out_len > 1
+                    {
+                        let len = (out_len as usize).min(path_buf.len());
+                        let nul = path_buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+                        Some(String::from_utf16_lossy(&path_buf[..nul]))
+                    } else {
+                        None
+                    }
+                });
+            let _ = CloseHandle(tok);
+            ac_path.map(|p| (sid_str, p))
+        }
+    }
+
     fn ensure_mapping(&mut self, host_pid: u32) -> Option<(String, String, u32)> {
         let rt_pid = unsafe { GetCurrentProcessId() };
         if !self.view.Value.is_null()
@@ -233,7 +382,20 @@ impl StartMenuTapBridge {
             return Some((self.map_name.clone(), self.event_name.clone(), rt_pid));
         }
         self.cleanup_ipc();
-        let sddl_wide = crate::ipc::local_identity().ok().map(|id| id.sddl);
+        let ac_info = if self.target == TapHostTarget::SearchHost {
+            Self::current_app_container_info(host_pid)
+        } else {
+            None
+        };
+        let sddl_wide = if let Some((ref ac_sid, _)) = ac_info {
+            crate::ipc::task_user_sid().ok().map(|user_sid| {
+                to_wide(&format!(
+                    "D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;{ac_sid})S:(ML;;NW;;;LW)"
+                ))
+            })
+        } else {
+            crate::ipc::local_identity().ok().map(|id| id.sddl)
+        };
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let mut sa = SECURITY_ATTRIBUTES::default();
         let sa_ptr = if let Some(ref sddl) = sddl_wide {
@@ -257,10 +419,20 @@ impl StartMenuTapBridge {
             None
         };
 
-        let map_name = format!("Local\\LiteWallStartTap-v{START_TAP_SHARED_VERSION}-{host_pid}");
-        let event_name = format!("Local\\LiteWallStartTapEvt-v{START_TAP_SHARED_VERSION}-{host_pid}");
-        let map_w = to_wide(&map_name);
-        let ev_w = to_wide(&event_name);
+        let prefix = self.target.ipc_prefix();
+        let base_map = format!("{prefix}-v{START_TAP_SHARED_VERSION}-{host_pid}");
+        let base_evt = format!("{prefix}Evt-v{START_TAP_SHARED_VERSION}-{host_pid}");
+        // AppContainer processes resolve `Local\<name>` inside their own AppContainerNamedObjects
+        // directory, so create the backing objects there and pass `Local\<name>` in init_data.
+        let (create_map_name, create_event_name) = if let Some((_, ref ac_path)) = ac_info {
+            (format!("{ac_path}\\{base_map}"), format!("{ac_path}\\{base_evt}"))
+        } else {
+            (format!("Local\\{base_map}"), format!("Local\\{base_evt}"))
+        };
+        let map_name = format!("Local\\{base_map}");
+        let event_name = format!("Local\\{base_evt}");
+        let map_w = to_wide(&create_map_name);
+        let ev_w = to_wide(&create_event_name);
 
         let mapped = unsafe {
             CreateFileMappingW(
@@ -345,7 +517,7 @@ impl StartMenuTapBridge {
             self.restore_only(0);
             return;
         }
-        let host_pid = self.current_start_host_pid();
+        let host_pid = self.current_host_pid();
         if host_pid == 0 {
             self.host_pid = 0;
             return;
@@ -385,6 +557,11 @@ impl StartMenuTapBridge {
                     .store(u32::from(cfg.hide_search), Ordering::Release);
                 s.hide_footer
                     .store(u32::from(cfg.hide_footer), Ordering::Release);
+                s.float_gap.store(cfg.float_gap, Ordering::Release);
+                s.adaptive_tint_rgb
+                    .store(cfg.adaptive_tint_rgb & 0x00FF_FFFF, Ordering::Release);
+                s.wallpaper_is_light
+                    .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
                 s.seq.store(next_seq, Ordering::Release);
                 if !self.config_event.0.is_null() {
                     unsafe {
@@ -466,12 +643,13 @@ impl StartMenuTapBridge {
             } else {
                 2000
             };
-            let init_data = format!("start|{map_name}|{event_name}");
+            let target = self.target;
+            let init_data = format!("{}|{map_name}|{event_name}", target.init_prefix());
             let slot = Arc::clone(&self.init_result);
             let active_flag = Arc::clone(&self.init_active);
             active_flag.store(true, Ordering::Release);
             if std::thread::Builder::new()
-                .name("litewall-start-tap-attach".into())
+                .name(target.thread_name().into())
                 .spawn(move || {
                     struct ClearOnDrop(Arc<AtomicBool>);
                     impl Drop for ClearOnDrop {
@@ -480,7 +658,7 @@ impl StartMenuTapBridge {
                         }
                     }
                     let _clear_active = ClearOnDrop(active_flag);
-                    shutdown_legacy_start_taps(host_pid);
+                    shutdown_legacy_taps_for(target, host_pid);
                     let hr = invoke_initialize_xaml_diagnostics(
                         host_pid,
                         &dll_path,
@@ -522,7 +700,66 @@ impl StartMenuTapBridge {
                     std::thread::sleep(Duration::from_millis(8));
                 }
             }
+            return;
         }
+        let host_pid = self.current_host_pid();
+        if host_pid == 0 {
+            return;
+        }
+        let prefix = self.target.ipc_prefix();
+        let base_map = format!("{prefix}-v{START_TAP_SHARED_VERSION}-{host_pid}");
+        let base_evt = format!("{prefix}Evt-v{START_TAP_SHARED_VERSION}-{host_pid}");
+        let ac_path = if self.target == TapHostTarget::SearchHost {
+            Self::current_app_container_info(host_pid).map(|(_, p)| p)
+        } else {
+            None
+        };
+        let (map_name, evt_name) = if let Some(ref p) = ac_path {
+            (format!("{p}\\{base_map}"), format!("{p}\\{base_evt}"))
+        } else {
+            (format!("Local\\{base_map}"), format!("Local\\{base_evt}"))
+        };
+        let map_w = to_wide(&map_name);
+        let evt_w = to_wide(&evt_name);
+        unsafe {
+            if let Ok(map) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr())) {
+                let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 128);
+                if !view.Value.is_null() {
+                    let s = &*(view.Value as *const StartTapSharedState);
+                    if s.magic == START_TAP_SHARED_MAGIC
+                        && s.version.load(Ordering::Acquire) == START_TAP_SHARED_VERSION
+                    {
+                        let seq = s.seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+                        s.enabled.store(0, Ordering::Release);
+                        s.hide_recommended.store(0, Ordering::Release);
+                        s.hide_all_apps.store(0, Ordering::Release);
+                        s.hide_search.store(0, Ordering::Release);
+                        s.hide_footer.store(0, Ordering::Release);
+                        s.seq.store(seq, Ordering::Release);
+                        if let Ok(ev) = OpenEventW(
+                            EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                            false,
+                            PCWSTR(evt_w.as_ptr()),
+                        ) {
+                            let _ = SetEvent(ev);
+                            let _ = CloseHandle(ev);
+                        }
+                        if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                            while s.applied_seq.load(Ordering::Acquire) < seq
+                                && s.tap_attached.load(Ordering::Acquire) != 0
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(8));
+                            }
+                        }
+                    }
+                    let _ = UnmapViewOfFile(view);
+                }
+                let _ = CloseHandle(map);
+            }
+        }
+        shutdown_legacy_taps_for(self.target, host_pid);
     }
 
     fn cleanup_ipc(&mut self) {
@@ -631,13 +868,29 @@ impl Drop for StartMenuTapBridge {
     }
 }
 
-const LEGACY_START_TAP_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const LEGACY_START_TAP_VERSIONS: &[u32] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27,
+];
 
-fn shutdown_legacy_start_taps(host_pid: u32) {
+fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
+    let prefix = target.ipc_prefix();
+    let ac_path = if target == TapHostTarget::SearchHost {
+        StartMenuTapBridge::current_app_container_info(host_pid).map(|(_, p)| p)
+    } else {
+        None
+    };
     let mut shut_any = false;
     for &legacy_ver in LEGACY_START_TAP_VERSIONS {
-        let map_w = to_wide(&format!("Local\\LiteWallStartTap-v{legacy_ver}-{host_pid}"));
-        let evt_w = to_wide(&format!("Local\\LiteWallStartTapEvt-v{legacy_ver}-{host_pid}"));
+        let base_map = format!("{prefix}-v{legacy_ver}-{host_pid}");
+        let base_evt = format!("{prefix}Evt-v{legacy_ver}-{host_pid}");
+        let (map_name, evt_name) = if let Some(ref p) = ac_path {
+            (format!("{p}\\{base_map}"), format!("{p}\\{base_evt}"))
+        } else {
+            (format!("Local\\{base_map}"), format!("Local\\{base_evt}"))
+        };
+        let map_w = to_wide(&map_name);
+        let evt_w = to_wide(&evt_name);
         unsafe {
             let Ok(map) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr()))
             else {
@@ -680,12 +933,16 @@ fn shutdown_legacy_start_taps(host_pid: u32) {
 
 pub struct StartMenuController {
     tap: StartMenuTapBridge,
+    search_tap: StartMenuTapBridge,
     active: bool,
     tap_wanted: bool,
     last_style: String,
     last_size: String,
     last_opacity: u8,
     force_reapply: bool,
+    checked_resident_restore: bool,
+    adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
 }
 
 impl Default for StartMenuController {
@@ -697,13 +954,26 @@ impl Default for StartMenuController {
 impl StartMenuController {
     pub fn new() -> Self {
         Self {
-            tap: StartMenuTapBridge::new(),
+            tap: StartMenuTapBridge::new(TapHostTarget::StartMenu),
+            search_tap: StartMenuTapBridge::new(TapHostTarget::SearchHost),
             active: false,
             tap_wanted: false,
-            last_style: "clear".into(),
+            last_style: "bento".into(),
             last_size: "compact".into(),
             last_opacity: 0,
             force_reapply: false,
+            checked_resident_restore: false,
+            adaptive_tint_rgb: 0,
+            wallpaper_is_light: false,
+        }
+    }
+
+    pub fn set_adaptive_tint(&mut self, rgb: u32, is_light: bool) {
+        let masked = rgb & 0x00FF_FFFF;
+        if self.adaptive_tint_rgb != masked || self.wallpaper_is_light != is_light {
+            self.adaptive_tint_rgb = masked;
+            self.wallpaper_is_light = is_light;
+            self.force_reapply = true;
         }
     }
 
@@ -713,11 +983,13 @@ impl StartMenuController {
 
     pub fn reset_tap_retries(&mut self) {
         self.tap.reset_retries();
+        self.search_tap.reset_retries();
     }
 
     pub fn apply(&mut self, settings: &StartMenuSettings) {
         if !settings.enabled || !settings.win11_xaml_tap || windows_build() < 22000 {
-            if self.active || self.tap_wanted {
+            if self.active || self.tap_wanted || (!self.checked_resident_restore && windows_build() >= 22000) {
+                self.checked_resident_restore = true;
                 self.restore_live();
             }
             self.active = false;
@@ -728,26 +1000,33 @@ impl StartMenuController {
             self.force_reapply = false;
             return;
         }
+        self.checked_resident_restore = false;
         self.active = true;
         self.tap_wanted = true;
         self.last_style = settings.style.clone();
         self.last_size = settings.size.clone();
         self.last_opacity = settings.opacity;
         let force = std::mem::take(&mut self.force_reapply);
-        let params = StartTapConfigParams::from_settings(settings);
+        let params = StartTapConfigParams::from_settings(
+            settings,
+            self.adaptive_tint_rgb,
+            self.wallpaper_is_light,
+        );
         self.tap.sync(true, &params, force);
+        self.search_tap.sync(true, &params, force);
     }
 
     pub fn restore_live(&mut self) {
-        self.restore_with_wait(0);
+        self.restore_with_wait(250);
     }
 
     pub fn restore(&mut self) {
-        self.restore_with_wait(200);
+        self.restore_with_wait(250);
     }
 
     fn restore_with_wait(&mut self, wait_ms: u64) {
         self.tap.restore_only(wait_ms);
+        self.search_tap.restore_only(wait_ms);
         self.active = false;
         self.tap_wanted = false;
         self.force_reapply = false;
@@ -758,11 +1037,7 @@ impl StartMenuController {
     pub fn status_signature(&self) -> (bool, TapStatus, u32, u8) {
         let build = windows_build();
         let telem = self.tap.telemetry(self.tap_wanted);
-        let style_tag = match self.last_style.as_str() {
-            "glass" => 1,
-            "prism" | "obsidian" => 2,
-            _ => 0,
-        };
+        let style_tag = litewall_core::start_menu::start_menu_style_code(&self.last_style) as u8;
         (
             self.active && build >= 22000,
             telem.status,
@@ -774,12 +1049,16 @@ impl StartMenuController {
     pub fn status_json(&self) -> Json {
         let build = windows_build();
         let telem = self.tap.telemetry(self.tap_wanted);
+        let search_telem = self.search_tap.telemetry(self.tap_wanted);
         let tap_status = telem.status;
         let surfaces = telem.styled_surfaces;
         let style_name = match self.last_style.as_str() {
-            "glass" => "Glass",
-            "prism" | "obsidian" => "Prism",
-            _ => "Clear",
+            "glass" | "frosted" => "Frosted",
+            "docked" => "Docked",
+            "bento" | "floating" | "prism" => "Bento",
+            "frame" | "nothing" => "Wireframe",
+            "obsidian" => "Obsidian",
+            _ => "Crystal",
         };
         let style_label = if self.last_opacity == 0 {
             style_name.to_string()
@@ -824,6 +1103,11 @@ impl StartMenuController {
             .set("size", self.last_size.clone())
             .set("tap_status", tap_status.as_str())
             .set("styled_surfaces", f64::from(surfaces))
+            .set("search_tap_status", search_telem.status.as_str())
+            .set("search_styled_surfaces", f64::from(search_telem.styled_surfaces))
+            .set("search_host_pid", f64::from(self.search_tap.host_pid))
+            .set("search_last_hr", f64::from(search_telem.last_hr))
+            .set("search_vtc_calls", f64::from(search_telem.vtc_calls))
             .set("tap_last_hr", f64::from(telem.last_hr))
             .set("vtc_calls", f64::from(telem.vtc_calls))
             .set("vtc_apply_ok", f64::from(telem.vtc_apply_ok))
@@ -870,7 +1154,7 @@ mod tests {
 
     #[test]
     fn start_menu_retry_backoff_clears_init_result_without_deadlock() {
-        let mut bridge = StartMenuTapBridge::new();
+        let mut bridge = StartMenuTapBridge::new(TapHostTarget::StartMenu);
         *bridge.init_result.lock().unwrap() = Some((
             HRESULT(-2147023728),
             Instant::now() - Duration::from_secs(1),
@@ -888,7 +1172,7 @@ mod tests {
 
     #[test]
     fn start_reset_retries_preserves_inflight_while_attach_thread_active() {
-        let mut bridge = StartMenuTapBridge::new();
+        let mut bridge = StartMenuTapBridge::new(TapHostTarget::StartMenu);
         bridge.init_in_flight = true;
         bridge.retry_count = 4;
         bridge.next_retry_at = Some(Instant::now() + Duration::from_secs(1));

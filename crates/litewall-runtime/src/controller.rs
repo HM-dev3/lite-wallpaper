@@ -35,7 +35,11 @@ use litewall_core::start_menu::StartMenuSettings;
 use litewall_core::startup_trace::{startup_trace, Stage};
 use litewall_core::taskbar::TaskbarSettings;
 use litewall_core::taskbar_hud::TaskbarHudSettings;
-use litewall_core::widgets::WidgetsSettings;
+use litewall_core::cursor::CursorSettings;
+use litewall_core::lock_screen::LockScreenSettings;
+use litewall_core::top_bar::TopBarSettings;
+use litewall_core::web_wallpaper::parse_web_source;
+use litewall_core::widgets::{WidgetPresetStore, WidgetsSettings};
 use litewall_core::trace::RENEWAL_LEAD_US;
 use litewall_core::updates::UpdateInfo;
 use litewall_core::{now_us, Error, Json, Result};
@@ -53,6 +57,7 @@ use litewall_win::error::{hr, require};
 use litewall_win::handles::OwnedHandle;
 use litewall_win::hotkeys::{GlobalHotkeys, HotkeyAction, WM_HOTKEY_MSG};
 use litewall_win::ipc::PipeServer;
+use litewall_win::lock_screen::LockScreenController;
 use litewall_win::qos::{QosMode, ThreadQos};
 use litewall_win::radial::RadialOverlay;
 use litewall_win::session::{
@@ -63,6 +68,9 @@ use litewall_win::strings::to_wide;
 use litewall_win::taskbar::{TapStatus, TaskbarController};
 use litewall_win::taskbar_hud::{HudTaskbarContext, TaskbarHudController};
 use litewall_win::telemetry::SystemTelemetry;
+use litewall_win::cursor::CursorController;
+use litewall_win::top_bar::{TopBarAction, TopBarController};
+use litewall_win::webview::WebViewHost;
 use litewall_win::tray::{Action as TrayAction, RuntimeTray, TRAY_CALLBACK};
 use litewall_win::trigger::{GlobalMouseTrigger, WM_RADIAL_MOUSE_TRIGGER};
 use litewall_win::widgets::DesktopWidgetsController;
@@ -112,6 +120,8 @@ const STARTUP_HOUSEKEEPING_MESSAGE: u32 = WM_APP + 11;
 const INBOX_WAKE_MESSAGE: u32 = WM_APP + 12;
 const UI_REFRESH_MESSAGE: u32 = WM_APP + 43;
 const WIDGETS_EVENT_MESSAGE: u32 = WM_APP + 46;
+const TOP_BAR_EVENT_MSG: u32 = WM_APP + 52;
+const CURSOR_EVENT_MSG: u32 = WM_APP + 53;
 
 #[derive(Clone, Debug)]
 enum QueuedPower {
@@ -179,15 +189,43 @@ fn base_generations() -> Generations {
     Generations::new()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HibernateTrigger {
+    DisplayOff,
+    Locked,
+    TrueFullscreen,
+    VisibleDesktop,
+}
+
+impl HibernateTrigger {
+    fn requires_verified_poster(self) -> bool {
+        matches!(self, Self::VisibleDesktop)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TargetHibernateFacts {
+    ready: bool,
+    poster_verified: bool,
+    fullscreen_pauses: bool,
+    covered_pauses: bool,
+    fullscreen_inhibited: bool,
+    true_fullscreen: bool,
+    covered_certified: bool,
+}
+
 struct Target {
     mapping: OutputMapping,
     assignment: OutputAssignment,
     media: Arc<OutputRecord>,
     host: DesktopHost,
+    webview: Option<WebViewHost>,
     classifier: CoverageClassifier,
     certificate: Certificate,
     coalescer: Coalescer,
     local_mask: u32,
+    fullscreen_inhibited: bool,
+    true_fullscreen: bool,
     dynamic: bool,
     ready: bool,
     poster_verified: bool,
@@ -248,6 +286,7 @@ pub struct Controller {
     error: String,
     recovery_reason: String,
     shutdown: bool,
+    disposed: bool,
     rotations: BTreeMap<String, Rotation>,
     rng: Rng,
     started: Instant,
@@ -286,6 +325,17 @@ pub struct Controller {
     taskbar_hud_settings: TaskbarHudSettings,
     taskbar_hud: TaskbarHudController,
     taskbar_hud_dirty: bool,
+    top_bar_settings: TopBarSettings,
+    top_bar: TopBarController,
+    top_bar_fs_mons: Vec<isize>,
+    top_bar_fs_checked: Option<Instant>,
+    cursor_settings: CursorSettings,
+    cursor: CursorController,
+    adaptive_tint_poster: String,
+    lock_screen_settings: LockScreenSettings,
+    lock_screen: LockScreenController,
+    lock_media: Option<VideoSession>,
+    last_idle_trim: Option<Instant>,
     telemetry: SystemTelemetry,
     widgets_settings: WidgetsSettings,
     widgets: DesktopWidgetsController,
@@ -312,8 +362,12 @@ pub struct Controller {
     start_menu_status_sig: (bool, TapStatus, u32, u8),
     visibility_dirty_at: Option<Instant>,
     last_fullscreen_active: bool,
+    all_outputs_inhibited: bool,
+    all_outputs_true_fullscreen: bool,
     last_ui_notify: Option<Instant>,
     last_status_persist: Option<Instant>,
+    pending_poster_sync: Option<(Instant, Vec<(OutputMapping, OutputAssignment)>)>,
+    pending_start_transition: Option<(String, u32)>,
     boot_boost_until: Option<Instant>,
     hibernated: bool,
     hibernate_due_at: Option<Instant>,
@@ -355,6 +409,8 @@ impl Controller {
             box_q.hwnd = 0;
             box_q.taskbar_message = 0;
         }
+        let shared_media = litewall_win::widget_providers::MediaSessionWorker::new();
+        let shared_net = litewall_win::widget_providers::NetFeedWorker::new();
         let mut controller = Box::new(Self {
             window: HWND::default(),
             taskbar_message: 0,
@@ -398,6 +454,7 @@ impl Controller {
             error: String::new(),
             recovery_reason: String::new(),
             shutdown: false,
+            disposed: false,
             rotations: BTreeMap::new(),
             rng: Rng::from_entropy(),
             started: Instant::now(),
@@ -436,9 +493,23 @@ impl Controller {
             taskbar_hud_settings: TaskbarHudSettings::default(),
             taskbar_hud: TaskbarHudController::new(),
             taskbar_hud_dirty: false,
+            top_bar_settings: TopBarSettings::default(),
+            top_bar: TopBarController::with_shared_media(shared_media.clone()),
+            top_bar_fs_mons: Vec::new(),
+            top_bar_fs_checked: None,
+            cursor_settings: CursorSettings::default(),
+            cursor: CursorController::new(),
+            adaptive_tint_poster: String::new(),
+            lock_screen_settings: LockScreenSettings::default(),
+            lock_screen: LockScreenController::with_shared_workers(
+                shared_media.clone(),
+                shared_net.clone(),
+            ),
+            lock_media: None,
+            last_idle_trim: None,
             telemetry: SystemTelemetry::new(),
             widgets_settings: WidgetsSettings::default(),
-            widgets: DesktopWidgetsController::new(),
+            widgets: DesktopWidgetsController::with_shared_workers(shared_media, shared_net),
             widgets_dirty: false,
             wallpaper_fps_sample: None,
             last_wallpaper_fps: 0.0,
@@ -462,8 +533,12 @@ impl Controller {
             start_menu_status_sig: (false, TapStatus::Disabled, 0, 0),
             visibility_dirty_at: None,
             last_fullscreen_active: false,
+            all_outputs_inhibited: false,
+            all_outputs_true_fullscreen: false,
             last_ui_notify: None,
             last_status_persist: None,
+            pending_poster_sync: None,
+            pending_start_transition: None,
             boot_boost_until: None,
             hibernated: false,
             hibernate_due_at: None,
@@ -630,14 +705,55 @@ impl Controller {
                 self.widgets_settings = parsed;
             }
         }
+        let tb_bar_path = self.directory.join("top-bar.json");
+        if tb_bar_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&tb_bar_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TopBarSettings::parse(&v))
+            {
+                self.top_bar_settings = parsed;
+            }
+        }
+        self.top_bar
+            .set_notify_target(self.window, TOP_BAR_EVENT_MSG);
+        if self.top_bar_settings.enabled {
+            let playing = self.config.active && !self.policy.has(PAUSED);
+            self.top_bar.apply(&self.top_bar_settings, playing);
+        }
+        CursorController::recover_if_dirty();
+        let cur_path = self.directory.join("cursor.json");
+        if cur_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&cur_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| CursorSettings::parse(&v))
+            {
+                self.cursor_settings = parsed;
+            }
+        }
+        self.cursor
+            .set_notify_target(self.window, CURSOR_EVENT_MSG);
+        if self.cursor_settings.enabled {
+            self.cursor.apply(&self.cursor_settings);
+        }
+        self.sync_adaptive_wallpaper_tint();
+        let ls_path = self.directory.join("lock-screen.json");
+        if ls_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&ls_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| LockScreenSettings::parse(&v))
+            {
+                self.lock_screen_settings = parsed;
+            }
+        }
+        self.lock_screen.apply_settings(&self.lock_screen_settings);
+        self.maybe_sync_lock_poster();
         let _ = self.radial.init(self.window, &self.radial_settings);
         self.sync_radial_visibility();
-        if self.taskbar_settings.enabled {
+        if self.taskbar_settings.enabled || litewall_win::session::windows_build() >= 22000 {
             self.taskbar.apply(&self.taskbar_settings);
             self.taskbar_last_eval = Some(Instant::now());
             self.taskbar_status_sig = self.taskbar.status_signature();
             self.taskbar_recheck_until =
-                if litewall_win::session::windows_build() >= 22000 && self.taskbar_status_sig.2 == 0
+                if self.taskbar_settings.enabled
+                    && litewall_win::session::windows_build() >= 22000
+                    && self.taskbar_status_sig.2 == 0
                 {
                     Some(Instant::now() + Duration::from_secs(20))
                 } else {
@@ -650,15 +766,19 @@ impl Controller {
         if self.widgets_settings.any_active() {
             self.widgets_dirty = true;
         }
-        if self.start_menu_settings.enabled {
+        if self.start_menu_settings.enabled || litewall_win::session::windows_build() >= 22000 {
             self.start_menu.apply(&self.start_menu_settings);
             self.start_menu_last_eval = Some(Instant::now());
             self.start_menu_status_sig = self.start_menu.status_signature();
-            self.start_menu_recheck_until = if self.start_menu_status_sig.2 == 0 {
-                Some(Instant::now() + Duration::from_secs(15))
-            } else {
-                None
-            };
+            self.start_menu_recheck_until =
+                if self.start_menu_settings.enabled
+                    && litewall_win::session::windows_build() >= 22000
+                    && self.start_menu_status_sig.2 == 0
+                {
+                    Some(Instant::now() + Duration::from_secs(15))
+                } else {
+                    None
+                };
         }
         self.sync_hotkeys();
     }
@@ -989,7 +1109,11 @@ impl Controller {
         let b = &self.config.settings.behavior;
         let radial_spec = (!self.radial_capturing && self.radial_settings.enabled)
             .then_some(self.radial_settings.hotkey.as_str());
-        self.hotkeys.register_bindings_with_radial(
+        let lock_spec = self
+            .lock_screen_settings
+            .live_standby_enabled
+            .then_some(self.lock_screen_settings.hotkey.as_str());
+        self.hotkeys.register_bindings_all(
             self.window,
             wallpaper_hk,
             [
@@ -999,6 +1123,7 @@ impl Controller {
                 b.hotkey_prev.as_str(),
             ],
             radial_spec,
+            lock_spec,
         );
         let mouse_binding = radial_spec.and_then(parse_trigger_binding);
         self.mouse_trigger.sync(self.window, mouse_binding.as_ref());
@@ -1066,27 +1191,340 @@ impl Controller {
         }
     }
 
-    fn resolve_library_poster(&self, target_path: &str) -> String {
-        let Ok(library) = playlists::read_library() else {
-            return String::new();
+    fn switch_to_named_playlist(&mut self, playlist_id: &str) -> bool {
+        let Ok(lists) = playlists::load_playlists() else {
+            return false;
         };
-        let Some(items) = library.get("items").and_then(Json::as_array) else {
-            return String::new();
+        let Some(pl) = lists.iter().find(|p| p.id == playlist_id && !p.items.is_empty()) else {
+            return false;
         };
-        let target_abs = Self::normalized_path_str(target_path);
-        for item in items {
-            let Some(path) = item.get("path").and_then(Json::as_str) else {
+        let mut cmd = Command::default();
+        cmd.verb = "playlist".into();
+        cmd.playlist = pl.id.clone();
+        self.execute(cmd, None).bool_field("ok") == Some(true)
+    }
+
+    fn advance_playlists_for_trigger(&mut self, trigger: &str) {
+        if !self.config.active || self.config.assignments.is_empty() {
+            return;
+        }
+        let Ok(lists) = playlists::load_playlists() else {
+            return;
+        };
+        let mut changed = false;
+        let mut switched_path = String::new();
+        let mut assignments = self.config.assignments.clone();
+        for assignment in &mut assignments {
+            if assignment.playlist.is_empty() {
+                continue;
+            }
+            let Some(pl) = lists.iter().find(|p| p.id == assignment.playlist) else {
                 continue;
             };
-            if Self::normalized_path_str(path).eq_ignore_ascii_case(&target_abs) {
+            let should_advance = match trigger {
+                "startup" => pl.should_rotate_on_startup(),
+                "logon" => pl.should_rotate_on_logon(),
+                _ => false,
+            };
+            if !should_advance || pl.items.len() < 2 {
+                continue;
+            }
+            let next_idx = if pl.shuffle {
+                (self.rng.next_u64() as usize) % pl.items.len()
+            } else {
+                (assignment.playlist_index + 1) % pl.items.len()
+            };
+            let next_path = pl.items[next_idx].clone();
+            if !std::path::Path::new(&next_path).is_file() {
+                continue;
+            }
+            assignment.playlist_index = next_idx;
+            assignment.path = next_path.clone();
+            if infer_media_kind(&next_path) == "video" {
+                let p = self.resolve_library_poster(&next_path);
+                if !p.is_empty() {
+                    assignment.poster = p;
+                }
+            } else {
+                assignment.poster = next_path.clone();
+            }
+            switched_path = next_path;
+            changed = true;
+        }
+        if changed {
+            self.config.assignments = assignments;
+            if let Some(first) = self.config.assignments.first() {
+                self.config.path = first.path.clone();
+                self.config.poster = first.poster.clone();
+                self.config.kind = infer_media_kind(&first.path).into();
+            }
+            self.persist_config();
+            if !switched_path.is_empty() {
+                self.apply_linked_widget_preset(&switched_path);
+            }
+            if trigger == "logon" {
+                let _ = self.try_hot_swap_media();
+            }
+        }
+    }
+
+    fn apply_named_widget_preset(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let path = self.directory.join("widget-presets.json");
+        let Ok(store) = fileio::read_json(&path, fileio::MESSAGE_LIMIT)
+            .and_then(|v| WidgetPresetStore::parse(&v))
+        else {
+            return false;
+        };
+        let Some(preset) = store.find(trimmed) else {
+            return false;
+        };
+        self.widgets_settings.widgets = preset.widgets.clone();
+        self.widgets_settings.enabled = !self.widgets_settings.widgets.is_empty();
+        let _ = fileio::write_json(
+            &self.directory.join("widgets.json"),
+            &self.widgets_settings.json(),
+        );
+        self.sync_widgets(true);
+        true
+    }
+
+    fn find_linked_widget_preset(library: &Json, wallpaper_path: &str) -> Option<String> {
+        let entries = library
+            .get("items")
+            .and_then(Json::as_array)
+            .or_else(|| library.as_array())?;
+        let target_norm = Self::normalized_path_str(wallpaper_path);
+        let name = entries
+            .iter()
+            .find(|item| {
+                item.get("path")
+                    .and_then(Json::as_str)
+                    .is_some_and(|p| Self::normalized_path_str(p).eq_ignore_ascii_case(&target_norm))
+            })
+            .and_then(|item| item.get("widget_preset"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn apply_linked_widget_preset(&mut self, wallpaper_path: &str) {
+        if wallpaper_path.is_empty() {
+            return;
+        }
+        let Ok(library) = playlists::read_library() else {
+            return;
+        };
+        if let Some(preset_name) = Self::find_linked_widget_preset(&library, wallpaper_path) {
+            let _ = self.apply_named_widget_preset(&preset_name);
+        }
+    }
+
+    fn find_library_poster_in_doc(library: &Json, target_path: &str) -> Option<String> {
+        let items = library
+            .get("items")
+            .and_then(Json::as_array)
+            .or_else(|| library.as_array())?;
+        let target_abs = Self::normalized_path_str(target_path);
+        for item in items {
+            let matches_path = item
+                .get("path")
+                .and_then(Json::as_str)
+                .is_some_and(|p| Self::normalized_path_str(p).eq_ignore_ascii_case(&target_abs))
+                || item
+                    .get("prepared_path")
+                    .and_then(Json::as_str)
+                    .filter(|p| !p.is_empty())
+                    .is_some_and(|p| {
+                        Self::normalized_path_str(p).eq_ignore_ascii_case(&target_abs)
+                    });
+            if matches_path {
                 if let Some(poster) = item.get("poster").and_then(Json::as_str) {
                     if !poster.is_empty() && std::path::Path::new(poster).is_file() {
-                        return poster.to_string();
+                        return Some(poster.to_string());
                     }
                 }
             }
         }
-        String::new()
+        None
+    }
+
+    fn resolve_library_poster(&self, target_path: &str) -> String {
+        let Ok(library) = playlists::read_library() else {
+            return String::new();
+        };
+        Self::find_library_poster_in_doc(&library, target_path).unwrap_or_default()
+    }
+
+    fn resolve_fallback_poster_source(
+        data_dir: &std::path::Path,
+        library: Option<&Json>,
+        assignment_path: &str,
+        assignment_poster: &str,
+    ) -> Option<std::path::PathBuf> {
+        let kind = infer_media_kind(assignment_path);
+        if kind == "web" {
+            return (!assignment_poster.is_empty()
+                && std::path::Path::new(assignment_poster).is_file())
+            .then(|| std::path::PathBuf::from(assignment_poster));
+        }
+        if !assignment_poster.is_empty() && std::path::Path::new(assignment_poster).is_file() {
+            return Some(std::path::PathBuf::from(assignment_poster));
+        }
+        if kind != "video"
+            && !assignment_path.is_empty()
+            && std::path::Path::new(assignment_path).is_file()
+        {
+            return Some(std::path::PathBuf::from(assignment_path));
+        }
+        if let Some(lib) = library {
+            if let Some(p) = Self::find_library_poster_in_doc(lib, assignment_path) {
+                return Some(std::path::PathBuf::from(p));
+            }
+        }
+        if !assignment_poster.is_empty() {
+            if let Some(name) = std::path::Path::new(assignment_poster)
+                .file_name()
+                .and_then(|n| n.to_str())
+            {
+                if name.len() > 7 && name[..7].eq_ignore_ascii_case("poster-") {
+                    let stripped = &name[7..];
+                    for folder in ["Prepared", "Library"] {
+                        let candidate = data_dir.join(folder).join(stripped);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn heal_poster_path(
+        &self,
+        media_path: &str,
+        poster_path: &mut String,
+        library: Option<&Json>,
+    ) -> bool {
+        let kind = infer_media_kind(media_path);
+        if kind == "web" {
+            return false;
+        }
+        if !poster_path.is_empty() && std::path::Path::new(poster_path.as_str()).is_file() {
+            return false;
+        }
+        let Some(src) = Self::resolve_fallback_poster_source(
+            &self.directory,
+            library,
+            media_path,
+            poster_path,
+        ) else {
+            return false;
+        };
+        if imaging::validate_image(&src).is_err() {
+            return false;
+        }
+        if kind != "video" && src == std::path::Path::new(media_path) {
+            *poster_path = media_path.to_string();
+            return true;
+        }
+        let Ok(poster_dir) = paths::poster_directory() else {
+            return false;
+        };
+        let existing_in_poster_dir = if !poster_path.is_empty() {
+            let p = std::path::Path::new(poster_path.as_str());
+            p.parent() == Some(poster_dir.as_path())
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.len() > 7 && name[..7].eq_ignore_ascii_case("poster-"))
+        } else {
+            false
+        };
+        if existing_in_poster_dir {
+            let target = std::path::PathBuf::from(poster_path.as_str());
+            if fileio::create_parent(&target).is_ok() && fileio::copy_file(&src, &target).is_ok() {
+                return true;
+            }
+            return false;
+        }
+        let ext = src
+            .extension()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| "png".into());
+        let id = if src.parent().is_some_and(|parent| {
+            parent == self.directory.join("Library") || parent == self.directory.join("Prepared")
+        }) && src.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+            && src
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy().len() == 38)
+        {
+            src.file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(guid_string)
+        } else {
+            guid_string()
+        };
+        let target = poster_dir.join(format!("poster-{id}.{ext}"));
+        if fileio::create_parent(&target).is_ok() && fileio::copy_file(&src, &target).is_ok() {
+            *poster_path = target.to_string_lossy().to_string();
+            return true;
+        }
+        false
+    }
+
+    fn heal_config_posters(&mut self) -> bool {
+        let library = playlists::read_library().ok();
+        let mut changed = false;
+        if !self.config.path.is_empty() {
+            let media_path = self.config.path.clone();
+            let mut poster = self.config.poster.clone();
+            if self.heal_poster_path(&media_path, &mut poster, library.as_ref()) {
+                self.config.poster = poster;
+                changed = true;
+            }
+        }
+        let mut healed_assignments = Vec::new();
+        for assignment in &self.config.assignments {
+            let mut poster = assignment.poster.clone();
+            if self.heal_poster_path(&assignment.path, &mut poster, library.as_ref()) {
+                healed_assignments.push((assignment.monitor.clone(), poster));
+            }
+        }
+        for (monitor, poster) in healed_assignments {
+            if let Some(assignment) = self
+                .config
+                .assignments
+                .iter_mut()
+                .find(|a| a.monitor == monitor)
+            {
+                assignment.poster = poster;
+                changed = true;
+            }
+        }
+        if self.config.poster.is_empty()
+            || !std::path::Path::new(&self.config.poster).is_file()
+        {
+            if let Some(first_poster) = self
+                .config
+                .assignments
+                .first()
+                .map(|a| a.poster.clone())
+                .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+            {
+                self.config.poster = first_poster;
+                changed = true;
+            }
+        }
+        if changed {
+            self.adaptive_tint_poster.clear();
+        }
+        changed
     }
 
     fn handle_hotkey_action(&mut self, action: HotkeyAction) {
@@ -1099,6 +1537,9 @@ impl Controller {
                 let own_pid = unsafe { GetCurrentProcessId() };
                 self.radial
                     .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
+            }
+            HotkeyAction::LockScreen => {
+                self.activate_lock_screen();
             }
         }
     }
@@ -1162,8 +1603,8 @@ impl Controller {
         self.last_auto_switch_check = Some(Instant::now());
         let is_light = system_uses_light_theme();
         let (hour, _m, _s) = local_hour_minute();
-        let behavior = &self.config.settings.behavior;
-        let slot_name = Self::auto_switch_slot_name(behavior, is_light, hour);
+        let behavior = self.config.settings.behavior.clone();
+        let slot_name = Self::auto_switch_slot_name(&behavior, is_light, hour);
         self.auto_switch_slot = slot_name.into();
         let slot_key = if slot_name.is_empty() {
             String::new()
@@ -1171,8 +1612,16 @@ impl Controller {
             format!("{}:{slot_name}", behavior.auto_switch_mode)
         };
         self.last_auto_switch_applied_slot = slot_key;
+        let slot_pl = match slot_name {
+            "day" | "light" => behavior.day_playlist.as_str(),
+            "night" | "dark" => behavior.night_playlist.as_str(),
+            _ => "",
+        };
+        if !slot_pl.is_empty() && self.switch_to_named_playlist(slot_pl) {
+            return;
+        }
         let Some((target_path, target_poster)) =
-            litewall_core::settings::evaluate_auto_switch(behavior, is_light, hour)
+            litewall_core::settings::evaluate_auto_switch(&behavior, is_light, hour)
         else {
             return;
         };
@@ -1256,8 +1705,8 @@ impl Controller {
         self.last_auto_switch_check = Some(Instant::now());
         let is_light = system_uses_light_theme();
         let (hour, _m, _s) = local_hour_minute();
-        let behavior = &self.config.settings.behavior;
-        let slot_name = Self::auto_switch_slot_name(behavior, is_light, hour);
+        let behavior = self.config.settings.behavior.clone();
+        let slot_name = Self::auto_switch_slot_name(&behavior, is_light, hour);
         self.auto_switch_slot = slot_name.into();
         let slot_key = if slot_name.is_empty() {
             String::new()
@@ -1270,8 +1719,17 @@ impl Controller {
         {
             return;
         }
+        let slot_pl = match slot_name {
+            "day" | "light" => behavior.day_playlist.as_str(),
+            "night" | "dark" => behavior.night_playlist.as_str(),
+            _ => "",
+        };
+        if !slot_pl.is_empty() && self.switch_to_named_playlist(slot_pl) {
+            self.last_auto_switch_applied_slot = slot_key;
+            return;
+        }
         let Some((target_path, target_poster)) =
-            litewall_core::settings::evaluate_auto_switch(behavior, is_light, hour)
+            litewall_core::settings::evaluate_auto_switch(&behavior, is_light, hour)
         else {
             self.last_auto_switch_applied_slot = slot_key;
             return;
@@ -1499,7 +1957,9 @@ impl Controller {
                 continue;
             }
             let observation = observe_foreground(foreground, target.mapping.bounds_rect(), own_pid);
-            let full = observation.inhibits() || (exclusive_fs && (!multi_target || observation.valid));
+            let is_true_fs = (observation.valid && observation.fullscreen)
+                || (exclusive_fs && (!multi_target || observation.valid));
+            let full = observation.inhibits() || is_true_fs;
             any_fullscreen |= full;
             let app_rule = !fg_exe.is_empty()
                 && litewall_core::settings::matches_pause_app(
@@ -1518,6 +1978,8 @@ impl Controller {
             );
             let target = &mut self.targets[index];
             target.local_mask = decision.local;
+            target.fullscreen_inhibited = full;
+            target.true_fullscreen = is_true_fs;
             let mask = global | decision.local;
             target.media.admission.set_policy_gates(mask, None);
             if decision.release && !target.released {
@@ -1565,7 +2027,20 @@ impl Controller {
                 }
             }
         }
-        if self.hibernated && self.targets.is_empty() {
+        if !self.targets.is_empty() {
+            let mut any_dyn = false;
+            let mut all_inhibited = true;
+            let mut all_true_fs = true;
+            for target in &self.targets {
+                if target.dynamic && !target.released {
+                    any_dyn = true;
+                    all_inhibited &= target.fullscreen_inhibited;
+                    all_true_fs &= target.true_fullscreen;
+                }
+            }
+            self.all_outputs_inhibited = any_dyn && all_inhibited;
+            self.all_outputs_true_fullscreen = any_dyn && all_true_fs;
+        } else if self.hibernated && self.targets.is_empty() {
             if !fg_exe.is_empty()
                 && litewall_core::settings::matches_pause_app(
                     &self.config.settings.behavior.pause_apps,
@@ -1585,13 +2060,19 @@ impl Controller {
                     break;
                 }
             }
+            let mut all_inhibited = !self.topology.outputs.is_empty();
+            let mut all_true_fs = !self.topology.outputs.is_empty();
             for output in &self.topology.outputs {
                 let obs = observe_foreground(foreground, output.bounds_rect(), own_pid);
-                if obs.inhibits() || (exclusive_fs && (!multi_target || obs.valid)) {
-                    any_fullscreen = true;
-                    break;
-                }
+                let is_true_fs = (obs.valid && obs.fullscreen)
+                    || (exclusive_fs && (!multi_target || obs.valid));
+                let is_inhibited = obs.inhibits() || is_true_fs;
+                any_fullscreen |= is_inhibited;
+                all_inhibited &= is_inhibited;
+                all_true_fs &= is_true_fs;
             }
+            self.all_outputs_inhibited = all_inhibited;
+            self.all_outputs_true_fullscreen = all_true_fs;
         }
         self.paused_by_app_rule = any_app_rule;
         if any_app_rule != prev_paused_by_app_rule {
@@ -1698,59 +2179,113 @@ impl Controller {
         Self::config_covered_pauses(&self.config)
     }
 
-    fn hibernation_condition(&self) -> Option<Duration> {
+    fn release_all_d2d_targets(&mut self) {
+        self.taskbar_hud.release_surface_caches();
+        self.widgets.release_surface_caches();
+        if !self.radial.is_open() {
+            self.radial.release_surface_caches();
+        }
+        self.cursor.release_idle_caches();
+        self.lock_screen.release_caches();
+        litewall_win::d2d_shared::release_target();
+    }
+
+    fn decide_active_hibernation(
+        targets: &[TargetHibernateFacts],
+        global_fullscreen: bool,
+    ) -> Option<(HibernateTrigger, Duration)> {
+        if targets.is_empty() {
+            return None;
+        }
+        if targets.iter().all(|t| {
+            t.ready && t.fullscreen_pauses && (global_fullscreen || t.fullscreen_inhibited)
+        }) {
+            if targets.iter().all(|t| t.true_fullscreen) {
+                return Some((HibernateTrigger::TrueFullscreen, Duration::from_secs(8)));
+            }
+            if targets.iter().all(|t| t.poster_verified) {
+                return Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(8)));
+            }
+            return None;
+        }
+        if targets.iter().all(|t| {
+            t.ready
+                && t.poster_verified
+                && ((t.fullscreen_pauses && t.fullscreen_inhibited)
+                    || (t.covered_pauses && t.covered_certified))
+        }) {
+            return Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(12)));
+        }
+        None
+    }
+
+    fn hibernation_condition(&self) -> Option<(HibernateTrigger, Duration)> {
         if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif") {
             return None;
         }
         if self.policy.has(policy::DISPLAY_OFF) {
-            return Some(Duration::from_secs(3));
+            return Some((HibernateTrigger::DisplayOff, Duration::from_secs(3)));
         }
         if self.policy.has(SAVER) {
-            return if self.targets.iter().all(|t| t.poster_verified) {
-                Some(Duration::from_secs(3))
+            return if self.targets.is_empty() || self.targets.iter().all(|t| t.poster_verified) {
+                Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(3)))
             } else {
                 None
             };
         }
         if self.policy.has(LOCKED) {
-            return Some(Duration::from_secs(120));
+            return Some((HibernateTrigger::Locked, Duration::from_secs(10)));
         }
-        if self.paused_by_app_rule {
-            return if self.targets.iter().all(|t| t.poster_verified) {
-                Some(Duration::from_secs(60))
+        if self.policy.has(PAUSED) {
+            return if self.targets.is_empty() || self.targets.iter().all(|t| t.poster_verified) {
+                Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(15)))
             } else {
                 None
             };
         }
-        if (self.policy.has(FULLSCREEN) || self.last_fullscreen_active)
-            && self.fullscreen_pauses_playback()
-        {
-            return Some(Duration::from_secs(60));
+        if self.paused_by_app_rule {
+            return if self.targets.is_empty() || self.targets.iter().all(|t| t.poster_verified) {
+                Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(8)))
+            } else {
+                None
+            };
         }
         if !self.targets.is_empty() {
-            let dynamic: Vec<_> = self
+            let facts: Vec<TargetHibernateFacts> = self
                 .targets
                 .iter()
                 .filter(|t| t.dynamic && !t.released)
-                .collect();
-            if !dynamic.is_empty()
-                && dynamic.iter().all(|t| {
-                    t.assignment.settings.behavior.covered != "keep"
-                        && t.ready
-                        && !t.certificate.positive
-                        && ((t.notified_mask & DESKTOP_COVERED) != 0
-                            || t.coalescer.state == CoverageState::Covered)
+                .map(|t| TargetHibernateFacts {
+                    ready: t.ready,
+                    poster_verified: t.poster_verified,
+                    fullscreen_pauses: t.assignment.settings.behavior.fullscreen != "keep",
+                    covered_pauses: t.assignment.settings.behavior.covered != "keep",
+                    fullscreen_inhibited: t.fullscreen_inhibited,
+                    true_fullscreen: t.true_fullscreen,
+                    covered_certified: (t.certificate.positive
+                        && t.coalescer.state == CoverageState::Covered)
+                        || (t.notified_mask & DESKTOP_COVERED) != 0,
                 })
-            {
-                return Some(Duration::from_secs(60));
-            }
-            return None;
+                .collect();
+            return Self::decide_active_hibernation(&facts, self.policy.has(FULLSCREEN));
         }
-        if self.hibernated && self.covered_pauses_playback() {
-            let fg = unsafe { GetForegroundWindow() };
-            let own_pid = unsafe { GetCurrentProcessId() };
-            if self.foreground_covers_all_outputs(fg, own_pid) {
-                return Some(Duration::from_secs(60));
+        if self.hibernated {
+            if (self.policy.has(FULLSCREEN) || self.all_outputs_inhibited)
+                && self.fullscreen_pauses_playback()
+            {
+                let trig = if self.all_outputs_true_fullscreen {
+                    HibernateTrigger::TrueFullscreen
+                } else {
+                    HibernateTrigger::VisibleDesktop
+                };
+                return Some((trig, Duration::from_secs(8)));
+            }
+            if self.covered_pauses_playback() {
+                let fg = unsafe { GetForegroundWindow() };
+                let own_pid = unsafe { GetCurrentProcessId() };
+                if self.foreground_covers_all_outputs(fg, own_pid) {
+                    return Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(12)));
+                }
             }
         }
         None
@@ -1764,31 +2299,46 @@ impl Controller {
         }
         let cond = self.hibernation_condition();
         if self.media.is_some() {
-            if let Some(grace) = cond {
+            if let Some((trigger, grace)) = cond {
                 let due = *self
                     .hibernate_due_at
                     .get_or_insert_with(|| Instant::now() + grace);
                 if Instant::now() >= due {
-                    let posters: Vec<(OutputMapping, OutputAssignment)> = self
+                    self.flush_pending_poster_sync(true);
+                    let posters: Vec<(usize, OutputMapping, OutputAssignment)> = self
                         .targets
                         .iter()
-                        .map(|t| (t.mapping.clone(), t.assignment.clone()))
+                        .enumerate()
+                        .map(|(idx, t)| (idx, t.mapping.clone(), t.assignment.clone()))
                         .collect();
-                    self.stop_domain();
-                    for (mapping, assignment) in posters {
-                        let _ = self.poster_for(&mapping, &assignment);
+                    let mut all_posters_ok = true;
+                    for (idx, mapping, assignment) in posters {
+                        match self.poster_for(&mapping, &assignment) {
+                            Ok(()) => {
+                                self.targets[idx].poster_verified = true;
+                                self.targets[idx].poster_error.clear();
+                            }
+                            Err(err) => {
+                                self.targets[idx].poster_verified = false;
+                                self.targets[idx].poster_error = capability_message(&err);
+                                all_posters_ok = false;
+                            }
+                        }
                     }
+                    if trigger.requires_verified_poster() && !all_posters_ok {
+                        self.hibernate_due_at = None;
+                        self.notify_ui();
+                        return;
+                    }
+                    self.stop_domain();
                     self.hibernated = true;
                     self.hibernate_due_at = None;
                     self.hibernated_count = self.hibernated_count.saturating_add(1);
                     self.state = "quiescent-hibernated".into();
-                    if !self.radial.is_open() {
-                        self.radial.release_surface_caches();
-                    }
-                    if !self.taskbar_hud_settings.enabled && !self.widgets_settings.any_active() {
-                        litewall_win::d2d_shared::release_target();
-                    }
+                    self.top_bar.trim_gpu();
+                    self.release_all_d2d_targets();
                     litewall_win::process::trim_working_set();
+                    self.last_idle_trim = Some(Instant::now());
                     self.persist_status();
                     self.notify_ui();
                 }
@@ -1999,7 +2549,11 @@ impl Controller {
             return false;
         }
         let outputs_snapshot = self.topology.outputs.clone();
-        if heal_config_assignments(&mut self.config, &outputs_snapshot) {
+        let mut config_dirty = heal_config_assignments(&mut self.config, &outputs_snapshot);
+        if self.heal_config_posters() {
+            config_dirty = true;
+        }
+        if config_dirty {
             self.persist_config();
         }
         let resolved = resolve_outputs(&self.config, &self.topology.outputs);
@@ -2017,6 +2571,7 @@ impl Controller {
                     path: self.config.path.clone(),
                     poster: self.config.poster.clone(),
                     fit: self.config.fit.clone(),
+                    rotation: self.config.rotation,
                     playlist: String::new(),
                     identity: target.mapping.stable_identity.clone(),
                     settings: self.config.settings.clone(),
@@ -2035,6 +2590,7 @@ impl Controller {
             }
             let changed = target.assignment.path != assignment.path
                 || target.assignment.fit != assignment.fit
+                || target.assignment.rotation != assignment.rotation
                 || target.assignment.settings != assignment.settings;
             if changed {
                 let mut asset = self.config.clone();
@@ -2043,6 +2599,7 @@ impl Controller {
                 asset.path = assignment.path.clone();
                 asset.poster = assignment.poster.clone();
                 asset.fit = assignment.fit.clone();
+                asset.rotation = assignment.rotation;
                 asset.settings = assignment.settings.clone();
                 let preloaded = self.preloader.take(&assignment.path);
                 requests.push(MediaSwapRequest {
@@ -2066,24 +2623,58 @@ impl Controller {
                 if !crops.is_empty() {
                     media.set_span_crops(crops);
                 }
+            } else {
+                let cleared: Vec<_> = self
+                    .targets
+                    .iter()
+                    .filter(|t| t.dynamic)
+                    .map(|t| (t.media.identity, None))
+                    .collect();
+                if !cleared.is_empty() {
+                    media.set_span_crops(cleared);
+                }
             }
         } else {
             return false;
         }
 
         self.unresolved_outputs = resolved.unresolved;
+        let mut deferred_posters = Vec::new();
         for (idx, assignment) in updated_assignments {
             let mapping = self.targets[idx].mapping.clone();
             let poster_changed = self.targets[idx].assignment.poster != assignment.poster
-                || self.targets[idx].assignment.fit != assignment.fit;
+                || self.targets[idx].assignment.fit != assignment.fit
+                || self.targets[idx].assignment.rotation != assignment.rotation;
             self.targets[idx].assignment = assignment.clone();
             if poster_changed {
-                if let Err(err) = self.poster_for(&mapping, &assignment) {
+                self.targets[idx].poster_verified = false;
+                if transition_ms > 0 {
+                    deferred_posters.push((mapping, assignment));
+                } else if let Err(err) = self.poster_for(&mapping, &assignment) {
+                    self.targets[idx].poster_verified = false;
                     self.targets[idx].poster_error = capability_message(&err);
                 } else {
                     self.targets[idx].poster_verified = true;
                     self.targets[idx].poster_error.clear();
                 }
+            }
+        }
+        if !deferred_posters.is_empty() {
+            let due = Instant::now() + Duration::from_millis(u64::from(transition_ms).saturating_add(180));
+            if let Some((existing_due, existing_posters)) = &mut self.pending_poster_sync {
+                *existing_due = (*existing_due).max(due);
+                for (mapping, assignment) in deferred_posters {
+                    if let Some(pos) = existing_posters
+                        .iter()
+                        .position(|(m, _)| m.monitor == mapping.monitor)
+                    {
+                        existing_posters[pos] = (mapping, assignment);
+                    } else {
+                        existing_posters.push((mapping, assignment));
+                    }
+                }
+            } else {
+                self.pending_poster_sync = Some((due, deferred_posters));
             }
         }
         self.state = if self.config.kind == "image" {
@@ -2104,9 +2695,274 @@ impl Controller {
         true
     }
 
+    fn flush_pending_poster_sync(&mut self, force: bool) {
+        let should_flush = self
+            .pending_poster_sync
+            .as_ref()
+            .is_some_and(|(due, _)| force || Instant::now() >= *due);
+        if !should_flush {
+            return;
+        }
+        let Some((_, posters)) = self.pending_poster_sync.take() else {
+            return;
+        };
+        for (mapping, assignment) in posters {
+            let res = self.poster_for(&mapping, &assignment);
+            if let Some(target) = self
+                .targets
+                .iter_mut()
+                .find(|t| t.mapping.monitor == mapping.monitor)
+            {
+                match res {
+                    Ok(()) => {
+                        target.poster_verified = true;
+                        target.poster_error.clear();
+                    }
+                    Err(err) => {
+                        target.poster_verified = false;
+                        target.poster_error = capability_message(&err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_hot_swap_web(&mut self) -> bool {
+        if self.targets.is_empty()
+            || !self.targets.iter().all(|t| t.dynamic && t.webview.is_some())
+            || self.needs_rebuild
+            || self.hibernated
+            || !self.topology.qualified()
+            || self.topology.outputs.is_empty()
+        {
+            return false;
+        }
+        let outputs_snapshot = self.topology.outputs.clone();
+        let mut config_dirty = heal_config_assignments(&mut self.config, &outputs_snapshot);
+        if self.heal_config_posters() {
+            config_dirty = true;
+        }
+        if config_dirty {
+            self.persist_config();
+        }
+        let resolved = resolve_outputs(&self.config, &self.topology.outputs);
+        let mut updates = Vec::with_capacity(self.targets.len());
+        for (idx, target) in self.targets.iter().enumerate() {
+            let assignment = if self.config.monitor_mode == "per-monitor" {
+                resolved.concrete.assignment(&target.mapping.monitor)
+            } else {
+                OutputAssignment {
+                    monitor: target.mapping.monitor.clone(),
+                    path: self.config.path.clone(),
+                    poster: self.config.poster.clone(),
+                    fit: self.config.fit.clone(),
+                    rotation: self.config.rotation,
+                    playlist: String::new(),
+                    identity: target.mapping.stable_identity.clone(),
+                    settings: self.config.settings.clone(),
+                    playlist_index: 0,
+                }
+            };
+            if infer_media_kind(&assignment.path) != "web" {
+                return false;
+            }
+            let Ok(src) = parse_web_source(&assignment.path) else {
+                return false;
+            };
+            updates.push((idx, assignment, src));
+        }
+        let mut posters = Vec::new();
+        for (idx, assignment, src) in updates {
+            let target = &mut self.targets[idx];
+            if let Some(ref mut wv) = target.webview {
+                wv.set_muted(assignment.settings.audio.muted);
+                wv.navigate_with_poster(&src, &assignment.poster);
+                wv.ensure_visible();
+            }
+            let poster_changed = target.assignment.poster != assignment.poster
+                || target.assignment.fit != assignment.fit
+                || target.assignment.rotation != assignment.rotation;
+            target.assignment = assignment.clone();
+            if poster_changed && !assignment.poster.is_empty() {
+                posters.push((target.mapping.clone(), assignment));
+            }
+        }
+        for (mapping, assignment) in posters {
+            let _ = self.poster_for(&mapping, &assignment);
+        }
+        self.state = "video".into();
+        self.error.clear();
+        self.recovery_reason.clear();
+        self.publish_policy(false);
+        self.attach_tray();
+        self.sync_hotkeys();
+        self.notify_ui();
+        true
+    }
+
+    fn resolve_lock_poster_path(&self) -> Option<std::path::PathBuf> {
+        let candidate = if self.lock_screen_settings.sync_source == "custom"
+            && !self.lock_screen_settings.custom_poster.is_empty()
+        {
+            &self.lock_screen_settings.custom_poster
+        } else if !self.config.poster.is_empty() {
+            &self.config.poster
+        } else {
+            return None;
+        };
+        let p = std::path::PathBuf::from(candidate);
+        p.is_file().then_some(p)
+    }
+
+    fn maybe_sync_lock_poster(&self) {
+        if self.lock_screen_settings.sync_os_lock_wallpaper {
+            if let Some(p) = self.resolve_lock_poster_path() {
+                self.lock_screen.sync_os_poster(&p);
+            }
+        }
+    }
+
+    fn resolve_lock_media_source(&self) -> Option<(String, String, String)> {
+        Self::select_lock_media_source(&self.lock_screen_settings, &self.config)
+    }
+
+    fn select_lock_media_source(
+        ls: &LockScreenSettings,
+        cfg: &Config,
+    ) -> Option<(String, String, String)> {
+        if ls.sync_source == "custom"
+            && !ls.custom_path.is_empty()
+            && std::path::Path::new(&ls.custom_path).is_file()
+        {
+            return Some((
+                ls.custom_path.clone(),
+                infer_media_kind(&ls.custom_path).to_string(),
+                ls.custom_poster.clone(),
+            ));
+        }
+        if !cfg.path.is_empty() && std::path::Path::new(&cfg.path).is_file() {
+            return Some((
+                cfg.path.clone(),
+                infer_media_kind(&cfg.path).to_string(),
+                cfg.poster.clone(),
+            ));
+        }
+        None
+    }
+
+    fn stop_lock_media(&mut self) {
+        if let Some(mut media) = self.lock_media.take() {
+            media.stop();
+        }
+        self.lock_screen.set_live_video_active(false);
+    }
+
+    fn activate_lock_screen(&mut self) {
+        self.stop_lock_media();
+        let poster = self.resolve_lock_poster_path();
+        self.lock_screen.activate(poster.as_deref());
+        if self.lock_screen.is_active() {
+            self.policy.set(SAVER, true);
+            self.publish_policy(false);
+            if let Some((lock_path, lock_kind, lock_poster)) = self.resolve_lock_media_source() {
+                if matches!(lock_kind.as_str(), "video" | "gif") {
+                    let bds = self.lock_screen.backdrop_windows();
+                    if !bds.is_empty() {
+                        let mut lock_cfg = Config::default();
+                        lock_cfg.active = true;
+                        lock_cfg.path = lock_path;
+                        lock_cfg.kind = lock_kind;
+                        lock_cfg.poster = lock_poster;
+                        lock_cfg.fit = "fill".into();
+                        lock_cfg.settings.audio.muted = true;
+                        lock_cfg.settings.fps_cap = 30;
+                        lock_cfg.settings.rate_milli = 1000;
+                        lock_cfg.settings.behavior.covered = "keep".into();
+                        lock_cfg.settings.behavior.fullscreen = "keep".into();
+                        lock_cfg.settings.behavior.focus = "keep".into();
+                        lock_cfg.settings.behavior.power = "keep".into();
+                        let mut bindings = Vec::with_capacity(bds.len());
+                        for (idx, (hwnd, _rc)) in bds.into_iter().take(8).enumerate() {
+                            self.next_host += 1;
+                            self.next_incarnation += 1;
+                            let gen = Generations {
+                                shell: self.topology.birth.max(1),
+                                host: self.next_host,
+                                graphics: 1,
+                                media: self.assignment_epoch.max(1),
+                            };
+                            let rec = Arc::new(OutputRecord::new(
+                                OutputIdentity {
+                                    id: 9000 + idx as u64,
+                                    incarnation: self.next_incarnation,
+                                },
+                                gen,
+                                0,
+                                Certificate::default(),
+                            ));
+                            bindings.push(Binding {
+                                window: hwnd,
+                                output: rec,
+                                fit: "fill".into(),
+                                expected_adapter: 0,
+                                assignment: lock_cfg.clone(),
+                                effective_rate: 1000,
+                                initial_transition_poster: None,
+                            });
+                        }
+                        if let Ok(session) = VideoSession::new_with_safe_gpu(
+                            self.window,
+                            lock_cfg,
+                            bindings,
+                            self.gpu_guard.safe_gpu_mode,
+                        ) {
+                            self.lock_media = Some(session);
+                            self.lock_screen.set_live_video_active(true);
+                        }
+                    }
+                }
+            }
+            self.persist_status_throttled();
+        }
+    }
+
+    fn dismiss_lock_screen(&mut self) {
+        self.stop_lock_media();
+        if self.lock_screen.is_active() {
+            self.lock_screen.dismiss(false);
+            self.policy.set(SAVER, false);
+            self.publish_policy(false);
+            self.top_bar.trim_gpu();
+            litewall_win::process::trim_working_set();
+            self.persist_status_throttled();
+        }
+    }
+
     fn poster_for(&self, mapping: &OutputMapping, assignment: &OutputAssignment) -> Result<()> {
-        let poster = std::path::Path::new(&assignment.poster);
-        let image = imaging::compose_output_poster(poster, mapping, &assignment.fit, None)?;
+        if infer_media_kind(&assignment.path) == "web" && assignment.poster.is_empty() {
+            return Ok(());
+        }
+        let poster_path = if !assignment.poster.is_empty()
+            && std::path::Path::new(&assignment.poster).is_file()
+        {
+            std::path::PathBuf::from(&assignment.poster)
+        } else {
+            let library = playlists::read_library().ok();
+            Self::resolve_fallback_poster_source(
+                &self.directory,
+                library.as_ref(),
+                &assignment.path,
+                &assignment.poster,
+            )
+            .ok_or_else(|| Error::new("poster image file missing"))?
+        };
+        let image = imaging::compose_output_poster_rotated(
+            &poster_path,
+            mapping,
+            &assignment.fit,
+            assignment.rotation,
+            None,
+        )?;
         if let Err(reason) = wallpaper::install_managed_poster_detailed(mapping, &image.to_string_lossy())? {
             return Err(Error::new(reason));
         }
@@ -2442,6 +3298,7 @@ impl Controller {
     }
 
     fn stop_domain(&mut self) {
+        self.flush_pending_poster_sync(true);
         self.preloader.clear();
         if let Some(mut media) = self.media.take() {
             let snapshot = media.snapshot(false);
@@ -2452,6 +3309,9 @@ impl Controller {
         self.targets.clear();
         self.shell_process = None;
         self.rotations.clear();
+        self.top_bar.trim_gpu();
+        self.release_all_d2d_targets();
+        litewall_win::process::trim_working_set();
     }
 
     fn fallback_internal(&mut self, reason: &str) {
@@ -2520,7 +3380,11 @@ impl Controller {
             return Ok(());
         }
         let outputs_snapshot = self.topology.outputs.clone();
-        if heal_config_assignments(&mut self.config, &outputs_snapshot) {
+        let mut config_dirty = heal_config_assignments(&mut self.config, &outputs_snapshot);
+        if self.heal_config_posters() {
+            config_dirty = true;
+        }
+        if config_dirty {
             self.persist_config();
         }
         if restore_untargeted {
@@ -2543,6 +3407,7 @@ impl Controller {
                     path: self.config.path.clone(),
                     poster: self.config.poster.clone(),
                     fit: self.config.fit.clone(),
+                    rotation: self.config.rotation,
                     playlist: String::new(),
                     identity: mapping.stable_identity.clone(),
                     settings: self.config.settings.clone(),
@@ -2589,10 +3454,13 @@ impl Controller {
                 assignment: assignment.clone(),
                 media: media.clone(),
                 host: DesktopHost::default(),
+                webview: None,
                 classifier: CoverageClassifier::new()?,
                 certificate: Certificate::default(),
                 coalescer: Coalescer::default(),
                 local_mask: 0,
+                fullscreen_inhibited: false,
+                true_fullscreen: false,
                 dynamic: false,
                 ready: false,
                 poster_verified: false,
@@ -2681,8 +3549,46 @@ impl Controller {
         self.shell_process = Some(shell);
         let conserving = self.conserving();
         let mut bindings = Vec::new();
-        for target in &self.targets {
+        let mut web_count = 0usize;
+        for target in &mut self.targets {
             if !target.dynamic {
+                continue;
+            }
+            if infer_media_kind(&target.assignment.path) == "web" {
+                match parse_web_source(&target.assignment.path) {
+                    Ok(src) => {
+                        let rc = windows::Win32::Foundation::RECT {
+                            left: 0,
+                            top: 0,
+                            right: (target.mapping.bounds.right - target.mapping.bounds.left).max(1),
+                            bottom: (target.mapping.bounds.bottom - target.mapping.bounds.top).max(1),
+                        };
+                        match WebViewHost::create_with_poster(
+                            target.host.window(),
+                            rc,
+                            src,
+                            &target.assignment.poster,
+                        ) {
+                            Ok(mut wv) => {
+                                wv.set_muted(target.assignment.settings.audio.muted);
+                                target.webview = Some(wv);
+                                target.ready = true;
+                                web_count += 1;
+                                unsafe {
+                                    let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
+                                }
+                            }
+                            Err(err) => {
+                                failures.push(format!("web: {}", capability_message(&err)));
+                                target.dynamic = false;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        failures.push(format!("web url: {}", capability_message(&err)));
+                        target.dynamic = false;
+                    }
+                }
                 continue;
             }
             let mut asset = self.config.clone();
@@ -2691,6 +3597,7 @@ impl Controller {
             asset.path = target.assignment.path.clone();
             asset.poster = target.assignment.poster.clone();
             asset.fit = target.assignment.fit.clone();
+            asset.rotation = target.assignment.rotation;
             asset.settings = target.assignment.settings.clone();
             let binding = Binding {
                 window: target.host.window(),
@@ -2699,8 +3606,24 @@ impl Controller {
                 expected_adapter: target.mapping.adapter,
                 assignment: asset,
                 effective_rate: target.assignment.settings.effective_rate(conserving),
+                initial_transition_poster: self.pending_start_transition.clone(),
             };
             bindings.push(binding);
+        }
+        if bindings.is_empty() && web_count > 0 {
+            self.last_gov_sample_at = None;
+            self.recompute_adaptive_profile(true);
+            startup_trace().mark(Stage::Host);
+            self.state = "video".into();
+            self.error.clear();
+            self.recovery_reason.clear();
+            self.publish_policy(false);
+            self.attach_tray();
+            self.sync_hotkeys();
+            self.load_rotations();
+            self.maybe_sync_lock_poster();
+            self.notify_ui();
+            return Ok(());
         }
         match VideoSession::new_with_safe_gpu(
             self.window,
@@ -2754,33 +3677,44 @@ impl Controller {
     fn compute_span_crops(
         &self,
     ) -> Vec<(OutputIdentity, Option<windows::Win32::Foundation::RECT>)> {
-        let mut v_left = i32::MAX;
-        let mut v_top = i32::MAX;
-        let mut v_right = i32::MIN;
-        let mut v_bottom = i32::MIN;
-        for t in &self.targets {
-            if t.dynamic {
-                v_left = v_left.min(t.mapping.bounds.left);
-                v_top = v_top.min(t.mapping.bounds.top);
-                v_right = v_right.max(t.mapping.bounds.right);
-                v_bottom = v_bottom.max(t.mapping.bounds.bottom);
-            }
+        let outputs: Vec<(u64, litewall_core::coverage::Rect)> = self
+            .targets
+            .iter()
+            .filter(|t| t.dynamic)
+            .map(|t| (t.media.identity.id, t.mapping.bounds))
+            .collect();
+        if outputs.is_empty() {
+            return Vec::new();
         }
-        let v_w = i64::from((v_right - v_left).max(1));
-        let v_h = i64::from((v_bottom - v_top).max(1));
+        let (src_w, src_h) = self
+            .media
+            .as_ref()
+            .map(|m| m.source_size())
+            .unwrap_or((0, 0));
+        let computed = litewall_core::config::compute_span_crops_for_source(
+            &outputs,
+            src_w,
+            src_h,
+            &self.config.fit,
+        );
         self.targets
             .iter()
             .filter(|t| t.dynamic)
-            .map(|t| {
-                let b = t.mapping.bounds;
-                let rect = windows::Win32::Foundation::RECT {
-                    left: ((i64::from(b.left - v_left) * 10_000) / v_w).clamp(0, 9_999) as i32,
-                    top: ((i64::from(b.top - v_top) * 10_000) / v_h).clamp(0, 9_999) as i32,
-                    right: ((i64::from(b.right - v_left) * 10_000) / v_w).clamp(1, 10_000) as i32,
-                    bottom: ((i64::from(b.bottom - v_top) * 10_000) / v_h).clamp(1, 10_000)
-                        as i32,
-                };
-                (t.media.identity, Some(rect))
+            .filter_map(|t| {
+                computed
+                    .iter()
+                    .find(|&&(id, _)| id == t.media.identity.id)
+                    .map(|&(_, r)| {
+                        (
+                            t.media.identity,
+                            Some(windows::Win32::Foundation::RECT {
+                                left: r[0],
+                                top: r[1],
+                                right: r[2],
+                                bottom: r[3],
+                            }),
+                        )
+                    })
             })
             .collect()
     }
@@ -2955,6 +3889,21 @@ impl Controller {
         });
         if broken {
             self.request_rebuild("Explorer/host Z-order detached");
+            return;
+        }
+        let deep_suspended = self.lock_screen.is_active()
+            || self
+                .policy
+                .has(SUSPENDING | LOCKED | SAVER | policy::DISPLAY_OFF);
+        if !deep_suspended {
+            for target in &self.targets {
+                if let Some(ref wv) = target.webview {
+                    unsafe {
+                        let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
+                    }
+                    wv.ensure_visible();
+                }
+            }
         }
     }
 
@@ -3136,7 +4085,7 @@ impl Controller {
                         .effective(now_us_value)
                         == 0
             });
-            if !eligible || rotation.playlist.seconds == 0 {
+            if !eligible || !rotation.playlist.should_auto_rotate_interval() {
                 rotation.eligible = false;
                 rotation.due = None;
                 continue;
@@ -3230,6 +4179,42 @@ impl Controller {
     }
 
     fn validate_assignment(&self, mut assignment: OutputAssignment) -> Result<OutputAssignment> {
+        if infer_media_kind(&assignment.path) == "web" {
+            let parsed = parse_web_source(&assignment.path)?;
+            assignment.path = parsed.raw_url;
+            let copied_poster = if !assignment.poster.is_empty() {
+                if let Ok(poster_source) = paths::absolute(std::path::Path::new(&assignment.poster)) {
+                    if poster_source.is_file() && imaging::validate_image(&poster_source).is_ok() {
+                        if let Ok(poster_dir) = paths::poster_directory() {
+                            if std::fs::create_dir_all(&poster_dir).is_ok() {
+                                let ext = poster_source
+                                    .extension()
+                                    .map(|v| v.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "png".into());
+                                let target = poster_dir.join(format!("poster-{}.{ext}", guid_string()));
+                                if fileio::copy_file(&poster_source, &target).is_ok() {
+                                    Some(target.to_string_lossy().to_string())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            assignment.poster = copied_poster.unwrap_or_default();
+            return Ok(assignment);
+        }
         let source = paths::absolute(std::path::Path::new(&assignment.path))?;
         require(
             !source.to_string_lossy().starts_with(r"\\") && source.is_file(),
@@ -3412,7 +4397,7 @@ impl Controller {
         }
         if matches!(
             command.verb.as_str(),
-            "set-video" | "set-gif" | "set-image"
+            "set-video" | "set-gif" | "set-image" | "set-web"
         ) && !command.output.is_empty()
             && self.config.kind == "none"
             && self.directory.join("config.json").is_file()
@@ -3499,22 +4484,52 @@ impl Controller {
                 self.needs_rebuild = false;
                 self.rebuild_at = None;
                 self.recovery_attempts = 0;
+                let prev_config = self.config.clone();
+                let swapped_live = {
+                    self.config = next.clone();
+                    if self.media.is_some() && next.kind != "web" && prev_config.kind != "web" {
+                        self.try_hot_swap_media()
+                    } else if next.kind == "web" && prev_config.kind == "web" {
+                        self.try_hot_swap_web()
+                    } else {
+                        false
+                    }
+                };
+                if swapped_live {
+                    self.persist_config();
+                    self.sync_hotkeys();
+                    self.apply_linked_widget_preset(&self.config.path.clone());
+                    self.record_manual_auto_switch_slot();
+                    self.retire_previous_poster(&previous_poster);
+                    self.record_recent();
+                    self.persist_status();
+                    return Ok(self.snapshot(false));
+                }
                 self.config = next;
+                self.pending_start_transition = if !previous_poster.is_empty()
+                    && std::path::Path::new(&previous_poster).is_file()
+                    && self.config.settings.behavior.transition_ms > 0
+                {
+                    Some((previous_poster.clone(), self.config.settings.behavior.transition_ms))
+                } else {
+                    None
+                };
                 self.persist_config();
                 self.sync_hotkeys();
+                self.apply_linked_widget_preset(&self.config.path.clone());
                 self.record_manual_auto_switch_slot();
-                self.retire_previous_poster(&previous_poster);
                 self.generations.media_changed();
                 self.session_snapshot(true);
                 self.publish_policy(true);
-                if !self.try_hot_swap_media() {
-                    self.start_domain()?;
-                }
+                let start_res = self.start_domain();
+                self.pending_start_transition = None;
+                start_res?;
+                self.retire_previous_poster(&previous_poster);
                 self.record_recent();
                 self.persist_status();
                 Ok(self.snapshot(false))
             }
-            "set-video" | "set-gif" | "set-image" => {
+            "set-video" | "set-gif" | "set-image" | "set-web" => {
                 let outputs = self.ensure_topology_outputs();
                 self.heal_current_config(&outputs);
                 let monitor_mode = if !command.monitor_mode.is_empty() {
@@ -3525,7 +4540,7 @@ impl Controller {
                 let per_monitor = monitor_mode == "per-monitor";
                 if !command.output.is_empty()
                     && per_monitor
-                    && matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+                    && matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web")
                 {
                     let (resolved_monitor, resolved_identity) =
                         self.resolve_command_target(&outputs, &command.output, &command.identity);
@@ -3555,6 +4570,7 @@ impl Controller {
                         command.poster.clone()
                     };
                     assignment.fit = command.fit.clone();
+                    assignment.rotation = command.rotation;
                     assignment.settings = command.settings.clone();
                     merge_assignment_resolved(&mut assignments, assignment, &outputs);
                     require(assignments.len() <= 8, "Output assignment bound")?;
@@ -3590,9 +4606,12 @@ impl Controller {
                     self.config.fit = command.fit.clone();
                 }
                 let mut target_id = None;
+                let mut posters_to_sync = Vec::new();
                 for t in &mut self.targets {
                     if matches_monitor(&t.mapping.monitor) {
                         t.assignment.fit = command.fit.clone();
+                        t.poster_verified = false;
+                        posters_to_sync.push((t.mapping.clone(), t.assignment.clone()));
                         if !broadcast {
                             target_id = Some(t.media.identity);
                         }
@@ -3606,6 +4625,66 @@ impl Controller {
                 self.persist_config();
                 if let Some(media) = &self.media {
                     media.set_fit(target_id, &command.fit);
+                }
+                for (mapping, assignment) in posters_to_sync {
+                    let res = self.poster_for(&mapping, &assignment);
+                    if let Some(target) = self
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.mapping.monitor == mapping.monitor)
+                    {
+                        match res {
+                            Ok(()) => {
+                                target.poster_verified = true;
+                                target.poster_error.clear();
+                            }
+                            Err(err) => {
+                                target.poster_verified = false;
+                                target.poster_error = capability_message(&err);
+                            }
+                        }
+                    }
+                }
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "rotation" => {
+                let outputs = self.ensure_topology_outputs();
+                self.heal_current_config(&outputs);
+                let (resolved_monitor, _) =
+                    self.resolve_command_target(&outputs, &command.output, &command.identity);
+                let broadcast =
+                    command.output.is_empty() || self.config.monitor_mode != "per-monitor";
+                let matches_monitor = |monitor: &str| -> bool {
+                    broadcast
+                        || monitor == command.output
+                        || (!resolved_monitor.is_empty() && monitor == resolved_monitor)
+                };
+                if broadcast || self.config.assignments.len() <= 1 || self.targets.len() <= 1 {
+                    self.config.rotation = command.rotation;
+                }
+                let mut target_id = None;
+                let mut posters_to_sync = Vec::new();
+                for t in &mut self.targets {
+                    if matches_monitor(&t.mapping.monitor) {
+                        t.assignment.rotation = command.rotation;
+                        posters_to_sync.push((t.mapping.clone(), t.assignment.clone()));
+                        if !broadcast {
+                            target_id = Some(t.media.identity);
+                        }
+                    }
+                }
+                for assignment in &mut self.config.assignments {
+                    if matches_monitor(&assignment.monitor) {
+                        assignment.rotation = command.rotation;
+                    }
+                }
+                self.persist_config();
+                if let Some(media) = &self.media {
+                    media.set_rotation(target_id, command.rotation);
+                }
+                for (mapping, assignment) in posters_to_sync {
+                    let _ = self.poster_for(&mapping, &assignment);
                 }
                 self.persist_status();
                 Ok(self.snapshot(false))
@@ -3741,7 +4820,7 @@ impl Controller {
             "diagnostics" => Ok(self.snapshot(true)),
             "fix-fit" => {
                 wallpaper::set_wallpaper_fit_fill()?;
-                if self.config.active && self.media.is_none() {
+                if self.config.active && self.media.is_none() && self.config.kind != "web" {
                     self.start_domain()?;
                 } else if let Some(media) = &self.media {
                     media.native_state_changed();
@@ -3837,6 +4916,10 @@ impl Controller {
                     && !self.radial_settings.enabled
                     && !self.taskbar_hud_settings.enabled
                     && !self.widgets_settings.any_active()
+                    && !self.top_bar_settings.enabled
+                    && !self.cursor_settings.enabled
+                    && !self.lock_screen_settings.sync_os_lock_wallpaper
+                    && !self.lock_screen_settings.live_standby_enabled
                 {
                     self.config = candidate;
                     self.state = "stopped".into();
@@ -3844,7 +4927,9 @@ impl Controller {
                     return Ok(self.snapshot(false));
                 }
                 self.config = candidate;
-                if !self.config.active || !matches!(self.config.kind.as_str(), "video" | "gif" | "image") {
+                if !self.config.active
+                    || !matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web")
+                {
                     self.state = "desktop-tools".into();
                     self.attach_tray();
                     self.sync_hotkeys();
@@ -3860,6 +4945,7 @@ impl Controller {
                     if self.widgets_settings.any_active() {
                         self.sync_widgets(true);
                     }
+                    self.maybe_sync_lock_poster();
                     self.persist_status();
                     return Ok(self.snapshot(false));
                 }
@@ -3868,15 +4954,21 @@ impl Controller {
                 self.rebuild_at = None;
                 self.recovery_attempts = 0;
                 let topology = inspect_topology(true);
-                if self.heal_current_config(&topology.outputs) {
+                let mut config_dirty = self.heal_current_config(&topology.outputs);
+                if self.heal_config_posters() {
+                    config_dirty = true;
+                }
+                if config_dirty {
                     self.persist_config();
                 }
                 self.apply_startup_auto_switch();
+                self.advance_playlists_for_trigger("startup");
                 self.generations.media_changed();
                 self.generations.host += 1;
                 self.generations.graphics += 1;
                 self.session_snapshot(true);
                 self.start_domain_with_options(Some(topology), false)?;
+                self.maybe_sync_lock_poster();
                 self.record_recent();
                 self.persist_status();
                 Ok(self.snapshot(false))
@@ -3923,6 +5015,78 @@ impl Controller {
                     self.sync_taskbar_hud(false);
                 }
                 self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "top-bar-config" => {
+                let next = TopBarSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("top-bar.json"), &next.json());
+                self.top_bar_settings = next;
+                let playing = self.config.active && !self.policy.has(PAUSED);
+                self.top_bar.apply(&self.top_bar_settings, playing);
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "top-bar-restore" => {
+                self.top_bar_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("top-bar.json"),
+                    &self.top_bar_settings.json(),
+                );
+                self.top_bar.restore();
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "cursor-config" => {
+                let next = CursorSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("cursor.json"), &next.json());
+                self.cursor_settings = next;
+                self.cursor.apply(&self.cursor_settings);
+                self.attach_tray();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "cursor-restore" => {
+                self.cursor_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("cursor.json"),
+                    &self.cursor_settings.json(),
+                );
+                self.cursor.restore();
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-config" => {
+                let next = LockScreenSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("lock-screen.json"), &next.json());
+                self.lock_screen_settings = next;
+                self.lock_screen.apply_settings(&self.lock_screen_settings);
+        self.maybe_sync_lock_poster();
+                self.sync_hotkeys();
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-activate" => {
+                self.activate_lock_screen();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-dismiss" => {
+                self.dismiss_lock_screen();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-sync-now" => {
+                if let Some(p) = self.resolve_lock_poster_path() {
+                    self.lock_screen.sync_os_poster(&p);
+                    self.top_bar
+                        .push_notification("Lock Screen", "Syncing Windows Lock Screen poster");
+                }
+                self.persist_status_throttled();
                 Ok(self.snapshot(false))
             }
             "taskbar-hud-config" => {
@@ -3973,6 +5137,15 @@ impl Controller {
                 self.widgets_dirty = false;
                 self.persist_status();
                 Ok(self.snapshot(false))
+            }
+            "widget-preset-apply" => {
+                let name = command.payload.str_field("name").unwrap_or("").trim();
+                if self.apply_named_widget_preset(name) {
+                    self.persist_status_throttled();
+                    Ok(self.snapshot(false))
+                } else {
+                    Err(Error::new("Widget preset not found"))
+                }
             }
             "widgets-capture" => {
                 let dir = command
@@ -4102,9 +5275,11 @@ impl Controller {
         candidate.kind = match command.verb.as_str() {
             "set-video" => "video".into(),
             "set-gif" => "gif".into(),
+            "set-web" => "web".into(),
             _ => "image".into(),
         };
         candidate.fit = command.fit.clone();
+        candidate.rotation = command.rotation;
         candidate.monitor_mode = if command.monitor_mode.is_empty() {
             self.config.monitor_mode.clone()
         } else {
@@ -4121,31 +5296,69 @@ impl Controller {
             command.output.clone()
         };
         candidate.settings = command.settings.clone();
-        let absolute = paths::absolute(std::path::Path::new(&command.path))?;
-        require(
-            !absolute.to_string_lossy().starts_with(r"\\") && absolute.is_file(),
-            "local asset file required",
-        )?;
-        candidate.path = absolute.to_string_lossy().to_string();
-        if candidate.kind == "video" {
-            let poster_source = paths::absolute(std::path::Path::new(&command.poster))?;
-            imaging::validate_image(&poster_source)?;
-            let poster_dir = paths::poster_directory()?;
-            std::fs::create_dir_all(&poster_dir)
-                .map_err(|error| Error::new(format!("poster directory: {error}")))?;
-            let id = guid_string();
-            let extension = poster_source
-                .extension()
-                .map(|value| value.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let target = poster_dir.join(format!("poster-{id}.{extension}"));
-            fileio::copy_file(&poster_source, &target)?;
-            candidate.poster = target.to_string_lossy().to_string();
+        if candidate.kind == "web" {
+            let parsed = parse_web_source(&command.path)?;
+            candidate.path = parsed.raw_url;
+            let copied_poster = if !command.poster.is_empty() {
+                if let Ok(poster_source) = paths::absolute(std::path::Path::new(&command.poster)) {
+                    if poster_source.is_file() && imaging::validate_image(&poster_source).is_ok() {
+                        if let Ok(poster_dir) = paths::poster_directory() {
+                            if std::fs::create_dir_all(&poster_dir).is_ok() {
+                                let ext = poster_source
+                                    .extension()
+                                    .map(|v| v.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "png".into());
+                                let target = poster_dir.join(format!("poster-{}.{ext}", guid_string()));
+                                if fileio::copy_file(&poster_source, &target).is_ok() {
+                                    Some(target.to_string_lossy().to_string())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            candidate.poster = copied_poster.unwrap_or_default();
         } else {
-            imaging::validate_image(&absolute)?;
-            candidate.poster = candidate.path.clone();
+            let absolute = paths::absolute(std::path::Path::new(&command.path))?;
+            require(
+                !absolute.to_string_lossy().starts_with(r"\\") && absolute.is_file(),
+                "local asset file required",
+            )?;
+            candidate.path = absolute.to_string_lossy().to_string();
+            if candidate.kind == "video" {
+                let poster_source = paths::absolute(std::path::Path::new(&command.poster))?;
+                imaging::validate_image(&poster_source)?;
+                let poster_dir = paths::poster_directory()?;
+                std::fs::create_dir_all(&poster_dir)
+                    .map_err(|error| Error::new(format!("poster directory: {error}")))?;
+                let id = guid_string();
+                let extension = poster_source
+                    .extension()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let target = poster_dir.join(format!("poster-{id}.{extension}"));
+                fileio::copy_file(&poster_source, &target)?;
+                candidate.poster = target.to_string_lossy().to_string();
+            } else {
+                imaging::validate_image(&absolute)?;
+                candidate.poster = candidate.path.clone();
+            }
         }
         let can_hot_swap = self.media.is_some()
+            && candidate.kind != "web"
+            && previous_config.kind != "web"
             && candidate.monitor_mode == previous_config.monitor_mode
             && candidate.output == previous_config.output;
         if can_hot_swap {
@@ -4154,6 +5367,25 @@ impl Controller {
             if self.try_hot_swap_media() {
                 self.persist_config();
                 self.sync_hotkeys();
+                self.apply_linked_widget_preset(&self.config.path.clone());
+                self.record_manual_auto_switch_slot();
+                self.retire_previous_poster(&previous_poster);
+                self.record_recent();
+                self.persist_status();
+                return Ok(());
+            }
+            self.config = previous_config.clone();
+        } else if candidate.kind == "web"
+            && previous_config.kind == "web"
+            && candidate.monitor_mode == previous_config.monitor_mode
+            && candidate.output == previous_config.output
+        {
+            candidate.active = true;
+            self.config = candidate.clone();
+            if self.try_hot_swap_web() {
+                self.persist_config();
+                self.sync_hotkeys();
+                self.apply_linked_widget_preset(&self.config.path.clone());
                 self.record_manual_auto_switch_slot();
                 self.retire_previous_poster(&previous_poster);
                 self.record_recent();
@@ -4162,6 +5394,14 @@ impl Controller {
             }
             self.config = previous_config;
         }
+        self.pending_start_transition = if !previous_poster.is_empty()
+            && std::path::Path::new(&previous_poster).is_file()
+            && candidate.settings.behavior.transition_ms > 0
+        {
+            Some((previous_poster.clone(), candidate.settings.behavior.transition_ms))
+        } else {
+            None
+        };
         self.stop_domain();
         self.clear_resource_restore();
         self.hibernated = false;
@@ -4179,15 +5419,19 @@ impl Controller {
             &candidate.output,
             candidate.output.is_empty(),
         );
+        let applied_path = candidate.path.clone();
         candidate.active = true;
         self.config = candidate;
         self.persist_config();
         self.sync_hotkeys();
+        self.apply_linked_widget_preset(&applied_path);
         self.record_manual_auto_switch_slot();
-        self.retire_previous_poster(&previous_poster);
         self.session_snapshot(true);
         self.publish_policy(false);
-        self.start_domain()?;
+        let start_res = self.start_domain();
+        self.pending_start_transition = None;
+        start_res?;
+        self.retire_previous_poster(&previous_poster);
         self.record_recent();
         self.persist_status();
         Ok(())
@@ -4321,6 +5565,38 @@ impl Controller {
         assign.assignments = assignments;
         self.execute_inner(assign, None)?;
         Ok(())
+    }
+
+    fn sync_adaptive_wallpaper_tint(&mut self) {
+        let poster_path = if !self.config.poster.is_empty() {
+            self.config.poster.as_str()
+        } else {
+            self.config
+                .assignments
+                .first()
+                .map(|a| a.poster.as_str())
+                .unwrap_or("")
+        };
+        if poster_path == self.adaptive_tint_poster {
+            return;
+        }
+        self.adaptive_tint_poster = poster_path.to_string();
+        let (rgb, is_light) = if !poster_path.is_empty() {
+            imaging::sample_wallpaper_ambient_tint(std::path::Path::new(poster_path))
+                .unwrap_or((0, false))
+        } else {
+            (0, false)
+        };
+        self.taskbar.set_adaptive_tint(rgb, is_light);
+        self.start_menu.set_adaptive_tint(rgb, is_light);
+        self.top_bar.set_adaptive_tint(rgb, is_light);
+        self.taskbar_hud.set_adaptive_tint(rgb, is_light);
+        if self.taskbar_settings.enabled {
+            self.taskbar_dirty = true;
+        }
+        if self.start_menu_settings.enabled {
+            self.start_menu_dirty = true;
+        }
     }
 
     fn snapshot(&mut self, diagnostics: bool) -> Json {
@@ -4747,6 +6023,9 @@ impl Controller {
         value.set("notifications_sent", f64::from(self.notifications_sent));
         value.set("taskbar", self.taskbar.status_json());
         value.set("taskbar_hud", self.taskbar_hud.status_json());
+        value.set("top_bar", self.top_bar.status_json());
+        value.set("cursor", self.cursor.status_json());
+        value.set("lock_screen", self.lock_screen.status_json());
         value.set("widgets", self.widgets.status_json());
         value.set("start_menu", self.start_menu.status_json());
         value.set("radial", self.radial.status_json());
@@ -4867,6 +6146,67 @@ impl Controller {
             if widgets_due || self.widgets_dirty {
                 self.sync_widgets(false);
             }
+            self.sync_adaptive_wallpaper_tint();
+            if self.cursor_settings.enabled {
+                self.cursor.tick();
+            }
+            if self.top_bar_settings.enabled {
+                let playing = self.config.active && !self.policy.has(PAUSED);
+                self.top_bar.set_wallpaper_playing(playing);
+                self.top_bar.set_telemetry(&self.taskbar_hud.last_sample());
+                if self.top_bar_settings.hide_in_fullscreen {
+                    let due_fs = !self.top_bar.is_busy_animating()
+                        && (self.visibility_dirty
+                            || self
+                                .top_bar_fs_checked
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(450)));
+                    if due_fs {
+                        let own_pid =
+                            unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+                        self.top_bar_fs_mons = litewall_win::taskbar::enum_taskbars(true)
+                            .into_iter()
+                            .filter(|bar| {
+                                litewall_win::taskbar::monitor_has_fullscreen(
+                                    bar.hwnd,
+                                    bar.monitor,
+                                    own_pid,
+                                )
+                            })
+                            .map(|bar| bar.monitor.0 as isize)
+                            .collect();
+                        self.top_bar_fs_checked = Some(Instant::now());
+                    }
+                } else if !self.top_bar_fs_mons.is_empty() {
+                    self.top_bar_fs_mons.clear();
+                    self.top_bar_fs_checked = None;
+                }
+                let bar_actions = self.top_bar.tick(&self.top_bar_fs_mons);
+                for act in bar_actions {
+                    match act {
+                        TopBarAction::TogglePlayback => {
+                            let mut cmd = Command::default();
+                            cmd.verb = if self.policy.has(PAUSED) {
+                                "resume".into()
+                            } else {
+                                "pause".into()
+                            };
+                            let _ = self.execute_inner(cmd, None);
+                        }
+                        TopBarAction::NextWallpaper => {
+                            let mut cmd = Command::default();
+                            cmd.verb = "next".into();
+                            let _ = self.execute_inner(cmd, None);
+                            self.top_bar.push_notification("Wallpaper", "Switched to next");
+                        }
+                        TopBarAction::ActivateLockScreen => {
+                            self.activate_lock_screen();
+                        }
+                        TopBarAction::OpenStudio => {
+                            let _ = self.open_ui();
+                        }
+                    }
+                }
+            }
             self.reconcile_transient();
             self.check_terminate_gates();
             if self.needs_rebuild && self.rebuild_at.is_some_and(|at| Instant::now() >= at) {
@@ -4899,6 +6239,7 @@ impl Controller {
                 self.publish_policy(false);
             }
             self.service_coverage();
+            self.flush_pending_poster_sync(false);
             self.service_hibernation();
             self.service_rotations();
             self.service_auto_switch(AutoSwitchTrigger::Periodic);
@@ -4952,6 +6293,9 @@ impl Controller {
             }
             if let Some(hib_at) = self.hibernate_due_at {
                 deadline = Some(deadline.map_or(hib_at, |value| value.min(hib_at)));
+            }
+            if let Some((poster_at, _)) = self.pending_poster_sync.as_ref() {
+                deadline = Some(deadline.map_or(*poster_at, |value| value.min(*poster_at)));
             }
             if let Some(pipe_deadline) = pipe.deadline() {
                 deadline = Some(deadline.map_or(pipe_deadline, |value| value.min(pipe_deadline)));
@@ -5110,6 +6454,61 @@ impl Controller {
             {
                 deadline = Some(deadline.map_or(wgt_due, |value| value.min(wgt_due)));
             }
+            let (idle_lock, lock_dismissed) = self.lock_screen.tick();
+            if idle_lock {
+                self.activate_lock_screen();
+            } else if lock_dismissed {
+                self.stop_lock_media();
+                self.policy.set(SAVER, false);
+                self.publish_policy(false);
+                self.top_bar.trim_gpu();
+                litewall_win::process::trim_working_set();
+                self.persist_status_throttled();
+            }
+            let web_deep_suspend = self.lock_screen.is_active()
+                || self
+                    .policy
+                    .has(SUSPENDING | LOCKED | SAVER | policy::DISPLAY_OFF);
+            let mut web_err: Option<String> = None;
+            for target in &mut self.targets {
+                if let Some(ref mut wv) = target.webview {
+                    wv.poll_init();
+                    if web_err.is_none() {
+                        if let Some(err) = wv.init_error() {
+                            web_err = Some(err);
+                        }
+                    }
+                    let web_soft_pause = self.policy.has(PAUSED) || target.local_mask != 0;
+                    let web_muted = target.assignment.settings.audio.muted
+                        || web_soft_pause
+                        || web_deep_suspend;
+                    wv.set_muted(web_muted);
+                    wv.set_deep_suspended(web_deep_suspend);
+                    if !web_deep_suspend {
+                        wv.set_playback_paused(web_soft_pause);
+                    }
+                }
+            }
+            if let Some(err) = web_err {
+                if self.error != err {
+                    self.error = err;
+                    self.persist_status_throttled();
+                    self.notify_ui();
+                }
+            }
+            if session_blocked {
+                self.top_bar.suspend_gpu_surfaces();
+            } else {
+                if let Some(tb_bar_due) = self.top_bar.next_deadline() {
+                    deadline = Some(deadline.map_or(tb_bar_due, |value| value.min(tb_bar_due)));
+                }
+                if let Some(cur_due) = self.cursor.next_deadline() {
+                    deadline = Some(deadline.map_or(cur_due, |value| value.min(cur_due)));
+                }
+            }
+            if let Some(ls_due) = self.lock_screen.next_deadline() {
+                deadline = Some(deadline.map_or(ls_due, |value| value.min(ls_due)));
+            }
             for target in &self.targets {
                 if target.dynamic {
                     if target.certificate.positive {
@@ -5190,7 +6589,26 @@ impl Controller {
             } else {
                 false
             };
-            self.qos.set(if self.needs_rebuild || boot_boost_active {
+            let ui_animating = self.top_bar.is_animating()
+                || self.cursor.is_animating()
+                || self.radial.is_open();
+            if !ui_animating
+                && litewall_win::d2d_shared::is_target_idle_for(Duration::from_secs(15))
+            {
+                self.release_all_d2d_targets();
+            }
+            if !ui_animating
+                && (self.hibernated || self.policy.has(PAUSED) || self.state == "desktop-tools")
+                && self
+                    .last_idle_trim
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                self.last_idle_trim = Some(Instant::now());
+                self.top_bar.trim_gpu();
+                self.release_all_d2d_targets();
+                litewall_win::process::trim_working_set();
+            }
+            self.qos.set(if self.needs_rebuild || boot_boost_active || ui_animating {
                 QosMode::Deadline
             } else {
                 QosMode::Eco
@@ -5234,12 +6652,19 @@ impl Controller {
             }
             pipe.expire();
         }
+        self.stop_lock_media();
         self.stop_domain();
-        self.taskbar_hud.restore();
-        self.widgets.restore();
-        self.taskbar.restore();
-        self.start_menu.restore();
-        self.radial.destroy();
+        if !self.disposed {
+            self.disposed = true;
+            self.taskbar_hud.restore();
+            self.top_bar.restore();
+            self.cursor.restore();
+            self.lock_screen.dismiss(false);
+            self.widgets.restore();
+            self.taskbar.restore();
+            self.start_menu.restore();
+            self.radial.destroy();
+        }
         self.state = "stopped".into();
         self.persist_status();
         Ok(0)
@@ -5565,8 +6990,13 @@ impl Controller {
                 }
             },
             QueuedMsg::WtsSessionChange => {
+                let was_locked = self.policy.has(LOCKED);
                 self.session_snapshot(true);
-                if !self.policy.has(LOCKED) {
+                let now_locked = self.policy.has(LOCKED);
+                if was_locked && !now_locked {
+                    self.advance_playlists_for_trigger("logon");
+                }
+                if !now_locked {
                     self.boot_boost_until = Some(Instant::now() + Duration::from_secs(3));
                     unsafe {
                         let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
@@ -5826,11 +7256,18 @@ impl Drop for Controller {
         }
         self.hotkeys.unregister();
         self.mouse_trigger.unregister();
-        self.taskbar_hud.restore();
-        self.widgets.restore();
-        self.taskbar.restore();
-        self.start_menu.restore();
-        self.radial.destroy();
+        self.stop_lock_media();
+        if !self.disposed {
+            self.disposed = true;
+            self.taskbar_hud.restore();
+            self.top_bar.restore();
+            self.cursor.restore();
+            self.lock_screen.dismiss(false);
+            self.widgets.restore();
+            self.taskbar.restore();
+            self.start_menu.restore();
+            self.radial.destroy();
+        }
         self.tray.remove();
         self.policy.set(STOPPING, true);
         self.stop_domain();
@@ -5854,6 +7291,7 @@ impl Drop for Controller {
         if !self.window.0.is_null() && unsafe { IsWindow(Some(self.window)) }.as_bool() {
             let _ = unsafe { DestroyWindow(self.window) };
         }
+        litewall_win::d2d_shared::release_all();
     }
 }
 
@@ -5864,7 +7302,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
     if message == WM_NCDESTROY {
         return LRESULT(0);
     }
-    if message == INBOX_WAKE_MESSAGE {
+    if message == INBOX_WAKE_MESSAGE || message == TOP_BAR_EVENT_MSG || message == CURSOR_EVENT_MSG {
         return LRESULT(0);
     }
     let taskbar_msg = inbox().lock().unwrap().taskbar_message;
@@ -6009,6 +7447,22 @@ unsafe extern "system" fn event_proc(
     let _ = unsafe { PostMessageW(Some(HWND(wake_hwnd as *mut _)), INBOX_WAKE_MESSAGE, WPARAM(0), LPARAM(0)) };
 }
 
+fn is_desktop_shell_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) };
+    if len <= 0 {
+        return false;
+    }
+    let cname = strings::to_utf8_lossy(&class[..len as usize]);
+    matches!(
+        cname.as_str(),
+        "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+    )
+}
+
 fn is_control_ui_window(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -6078,13 +7532,19 @@ impl Controller {
             self.taskbar_hud_dirty = true;
         }
         if self.widgets_settings.any_active()
-            && !own_ui_hwnd
-            && matches!(
+            && (matches!(
                 event,
                 litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
                     | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
                     | litewall_win::event_hooks::EVENT_OBJECT_DESTROY
-            )
+            ) || (object == 0
+                && matches!(
+                    event,
+                    litewall_win::event_hooks::EVENT_OBJECT_HIDE
+                        | litewall_win::event_hooks::EVENT_OBJECT_SHOW
+                        | litewall_win::event_hooks::EVENT_OBJECT_REORDER
+                )
+                && (own_ui_hwnd || is_desktop_shell_window(hwnd))))
         {
             self.widgets_dirty = true;
         }
@@ -6552,5 +8012,216 @@ mod tests {
         assert!(!d.allow_crossfade);
         assert!(d.media_eco_qos);
         assert!(d.boot_boost);
+    }
+
+    #[test]
+    fn select_lock_media_source_prefers_custom_file_and_falls_back_to_desktop() {
+        let tmp = std::env::temp_dir().join(format!("litewall_lock_src_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let desk_vid = tmp.join("desk.mp4");
+        let custom_vid = tmp.join("custom.mp4");
+        let custom_img = tmp.join("custom.png");
+        std::fs::write(&desk_vid, b"x").unwrap();
+        std::fs::write(&custom_vid, b"y").unwrap();
+        std::fs::write(&custom_img, b"z").unwrap();
+
+        let mut cfg = super::Config::default();
+        cfg.path = desk_vid.to_string_lossy().into_owned();
+        cfg.poster = custom_img.to_string_lossy().into_owned();
+
+        let mut ls = super::LockScreenSettings::default();
+        ls.sync_source = "current".into();
+        let chosen = Controller::select_lock_media_source(&ls, &cfg).expect("desktop fallback");
+        assert_eq!(chosen.0, cfg.path);
+        assert_eq!(chosen.1, "video");
+
+        ls.sync_source = "custom".into();
+        ls.custom_path = custom_vid.to_string_lossy().into_owned();
+        ls.custom_poster = custom_img.to_string_lossy().into_owned();
+        let chosen_custom =
+            Controller::select_lock_media_source(&ls, &cfg).expect("custom lock video");
+        assert_eq!(chosen_custom.0, ls.custom_path);
+        assert_eq!(chosen_custom.1, "video");
+        assert_eq!(chosen_custom.2, ls.custom_poster);
+
+        ls.custom_path = tmp.join("missing.mp4").to_string_lossy().into_owned();
+        let fallback = Controller::select_lock_media_source(&ls, &cfg).expect("fallback to desk");
+        assert_eq!(fallback.0, cfg.path);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_linked_widget_preset_supports_items_object_and_legacy_array() {
+        let obj = super::Json::parse(
+            r#"{"items":[{"path":"C:\\Walls\\Night.mp4","widget_preset":"Minimal Dark"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Controller::find_linked_widget_preset(&obj, "c:/Walls/night.mp4"),
+            Some("Minimal Dark".into())
+        );
+        assert_eq!(
+            Controller::find_linked_widget_preset(&obj, "C:\\Walls\\Other.mp4"),
+            None
+        );
+
+        let legacy = super::Json::parse(
+            r#"[{"path":"D:/Media/Day.mp4","widget_preset":"  Clean Day  "}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Controller::find_linked_widget_preset(&legacy, "d:\\media\\day.mp4"),
+            Some("Clean Day".into())
+        );
+    }
+
+    #[test]
+    fn hibernation_blocks_maximized_and_covered_when_poster_unverified() {
+        use super::{Duration, HibernateTrigger, TargetHibernateFacts};
+
+        let base = TargetHibernateFacts {
+            ready: true,
+            poster_verified: false,
+            fullscreen_pauses: true,
+            covered_pauses: true,
+            fullscreen_inhibited: true,
+            true_fullscreen: false,
+            covered_certified: false,
+        };
+        assert_eq!(Controller::decide_active_hibernation(&[base], false), None);
+
+        let mut max_verified = base;
+        max_verified.poster_verified = true;
+        assert_eq!(
+            Controller::decide_active_hibernation(&[max_verified], false),
+            Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(8)))
+        );
+
+        let mut true_fs_unverified = base;
+        true_fs_unverified.true_fullscreen = true;
+        assert_eq!(
+            Controller::decide_active_hibernation(&[true_fs_unverified], false),
+            Some((HibernateTrigger::TrueFullscreen, Duration::from_secs(8)))
+        );
+
+        let mut covered_unverified = base;
+        covered_unverified.fullscreen_inhibited = false;
+        covered_unverified.covered_certified = true;
+        assert_eq!(
+            Controller::decide_active_hibernation(&[covered_unverified], false),
+            None
+        );
+
+        let mut covered_verified = covered_unverified;
+        covered_verified.poster_verified = true;
+        assert_eq!(
+            Controller::decide_active_hibernation(&[covered_verified], false),
+            Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(12)))
+        );
+
+        let visible_mon = TargetHibernateFacts {
+            ready: true,
+            poster_verified: true,
+            fullscreen_pauses: true,
+            covered_pauses: true,
+            fullscreen_inhibited: false,
+            true_fullscreen: false,
+            covered_certified: false,
+        };
+        assert_eq!(
+            Controller::decide_active_hibernation(&[max_verified, visible_mon], false),
+            None
+        );
+
+        assert_eq!(
+            Controller::decide_active_hibernation(&[max_verified, covered_verified], false),
+            Some((HibernateTrigger::VisibleDesktop, Duration::from_secs(12)))
+        );
+    }
+
+    #[test]
+    fn resolve_fallback_poster_source_recovers_missing_poster_from_library_and_prepared() {
+        let tmp = std::env::temp_dir().join(format!(
+            "litewall_poster_heal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let prepared = tmp.join("Prepared");
+        let library_dir = tmp.join("Library");
+        let posters = tmp.join("posters");
+        std::fs::create_dir_all(&prepared).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&posters).unwrap();
+
+        let guid = "{FE548A3C-A4A5-4BBA-BDD0-E16D76D35452}";
+        let orig_video = tmp.join("samurai.mp4");
+        let prep_video = prepared.join(format!("samurai-lite-{guid}.mp4"));
+        let prep_poster = prepared.join(format!("{guid}.png"));
+        let missing_poster = posters.join(format!("poster-{guid}.png"));
+        let lib_poster = library_dir.join("{11111111-1111-1111-1111-111111111111}.png");
+        let static_img = tmp.join("mountain.png");
+
+        std::fs::write(&orig_video, b"vid").unwrap();
+        std::fs::write(&prep_video, b"vid").unwrap();
+        std::fs::write(&prep_poster, b"png").unwrap();
+        std::fs::write(&lib_poster, b"png").unwrap();
+        std::fs::write(&static_img, b"img").unwrap();
+
+        let mut item = super::Json::object();
+        item.set("path", orig_video.to_string_lossy().to_string())
+            .set("prepared_path", prep_video.to_string_lossy().to_string())
+            .set("poster", lib_poster.to_string_lossy().to_string());
+        let mut arr = super::Json::array();
+        arr.push(item);
+        let mut lib_doc = super::Json::object();
+        lib_doc.set("items", arr);
+
+        // Library lookup via exact path.
+        assert_eq!(
+            Controller::resolve_fallback_poster_source(
+                &tmp,
+                Some(&lib_doc),
+                &orig_video.to_string_lossy(),
+                &missing_poster.to_string_lossy(),
+            ),
+            Some(lib_poster.clone())
+        );
+
+        // Library lookup via prepared_path.
+        assert_eq!(
+            Controller::resolve_fallback_poster_source(
+                &tmp,
+                Some(&lib_doc),
+                &prep_video.to_string_lossy(),
+                &missing_poster.to_string_lossy(),
+            ),
+            Some(lib_poster)
+        );
+
+        // Stem fallback in Prepared/ when library doc is unavailable.
+        assert_eq!(
+            Controller::resolve_fallback_poster_source(
+                &tmp,
+                None,
+                &prep_video.to_string_lossy(),
+                &missing_poster.to_string_lossy(),
+            ),
+            Some(prep_poster)
+        );
+
+        // Static image/gif falls back directly to its own media path.
+        assert_eq!(
+            Controller::resolve_fallback_poster_source(
+                &tmp,
+                None,
+                &static_img.to_string_lossy(),
+                &missing_poster.to_string_lossy(),
+            ),
+            Some(static_img)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

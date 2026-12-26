@@ -1,5 +1,5 @@
 //! Software Direct2D (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`) + DirectWrite renderers for all
-//! 31 Desktop Widgets, producing premultiplied BGRA DIB surfaces with zero GPU/VRAM bloat.
+//! 54 Desktop Widgets, producing premultiplied BGRA DIB surfaces with zero GPU/VRAM bloat.
 
 use crate::imaging::Still;
 use crate::session::windows_build;
@@ -9,10 +9,13 @@ use crate::widget_providers::{
     format_uptime, AudioState, DisplayInfo, DriveUsage, HardwareSpecs, MediaSessionInfo,
     PowerAndBtSnapshot, SparklineHistory, SpotlightResult, TickerQuote, WeatherData, SPECTRUM_BANDS,
 };
+use crate::widget_providers_v4::{AppAudioEntry, AudioOutputDevice, FolderItem, ProcessEntry};
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::widgets::{
-    dot_glyph_5x7, kanji_weekday, month_calendar_grid, parse_dock_entries, parse_world_cities,
-    word_clock_state, WeatherGlyphKind, WidgetInstance, WORD_CLOCK_ROWS,
+    active_lrc_window, bcd_clock_columns, days_until_date, dot_glyph_5x7, kanji_weekday,
+    month_calendar_grid, parse_countdown_param, parse_dock_entries, parse_world_cities,
+    solar_lunar_snapshot, word_clock_state, year_month_day_progress, WeatherGlyphKind,
+    WidgetInstance, CURATED_MINIMAL_QUOTES, WORD_CLOCK_ROWS,
 };
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -46,7 +49,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Vector2;
 
 pub struct WidgetDib {
     pub dc: HDC,
@@ -117,6 +120,15 @@ impl WidgetDib {
         let len = (self.width as usize) * (self.height as usize) * 4;
         unsafe { std::slice::from_raw_parts(self.bits, len) }.to_vec()
     }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+    }
+
+    pub fn clear_transparent(&mut self) {
+        self.bytes_mut().fill(0);
+    }
 }
 
 impl Drop for WidgetDib {
@@ -163,6 +175,25 @@ pub enum WidgetAction {
     SparklineCycle,
     OpenDrive(String),
     PingRefresh,
+    TodoToggle(usize),
+    TodoClearDone,
+    StickyPasteClipboard,
+    PomoToggle,
+    PomoReset,
+    PomoModeToggle,
+    HabitToggle(usize),
+    AppMixerSetVol(u32, u8),
+    AppMixerToggleMute(u32),
+    AudioSwitchOutput(String),
+    QuoteCycle,
+    ClipCopy(usize),
+    ProcToggleSort,
+    GithubRefresh,
+    DrawerOpenHeader,
+    DrawerOpenItem(usize),
+    AmbientSet(u8, u8, u8),
+    AmbientMuteAll,
+    FxRefresh,
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +260,25 @@ pub struct WidgetRenderData<'a> {
     pub is_dragging: bool,
     pub effective_locked: bool,
     pub hover_pt: Option<(f32, f32)>,
+    pub todo_items: &'a [(bool, String)],
+    pub sticky_text: &'a str,
+    pub habit_masks: &'a [(String, u8)],
+    pub pomo_remaining_s: u32,
+    pub pomo_running: bool,
+    pub pomo_is_break: bool,
+    pub quote_index: usize,
+    pub lyrics_lines: &'a [(f32, String)],
+    pub app_sessions: &'a [AppAudioEntry],
+    pub audio_outputs: &'a [AudioOutputDevice],
+    pub clips: &'a [String],
+    pub clip_copied_flash: bool,
+    pub processes: &'a [ProcessEntry],
+    pub github_cells: &'a [u8],
+    pub cpu_cores: &'a [f32],
+    pub drawer_title: &'a str,
+    pub drawer_items: &'a [FolderItem],
+    pub ambient_levels: (u8, u8, u8),
+    pub fx_rates: &'a [(String, f64)],
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -325,18 +375,11 @@ impl PremulWidgetCanvas {
             return false;
         };
         let bounds = dib.bounds_rect();
-        if unsafe { t.BindDC(dib.dc, &bounds) }.is_err() {
+        if !crate::d2d_shared::prepare_dc_target(t, dib.dc, &bounds, transform_scale) {
             self.release_surface_caches();
-            crate::d2d_shared::invalidate_target();
             return false;
         }
-        let m = Matrix3x2 {
-            M11: transform_scale,
-            M22: transform_scale,
-            ..Default::default()
-        };
         unsafe {
-            t.SetTransform(&m);
             t.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             t.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             t.BeginDraw();
@@ -1443,6 +1486,30 @@ pub fn render_widget(
         "hw_spec_card" => render_hw_spec_card(c, inst, w, h, data, &pal),
         "thermal_power_pill" => render_thermal_power_pill(c, inst, w, h, data, &pal),
         "display_fps_badge" => render_display_fps_badge(c, inst, w, h, data, &pal),
+
+        "todo_checklist" => render_todo_checklist(c, inst, w, h, data, &pal, &mut hits),
+        "sticky_note" => render_sticky_note(c, inst, w, h, data, &pal, &mut hits),
+        "pomodoro_studio" => render_pomodoro_studio(c, inst, w, h, data, &pal, &mut hits),
+        "countdown_card" => render_countdown_card(c, inst, w, h, data, &pal),
+        "habit_streak" => render_habit_streak(c, inst, w, h, data, &pal, &mut hits),
+        "vinyl_player" => render_vinyl_player(c, inst, w, h, data, &pal, &mut hits),
+        "lyrics_card" => render_lyrics_card(c, inst, w, h, data, &pal),
+        "app_mixer" => render_app_mixer(c, inst, w, h, data, &pal, &mut hits),
+        "audio_switcher" => render_audio_switcher(c, inst, w, h, data, &pal, &mut hits),
+        "binary_clock" => render_binary_clock(c, inst, w, h, data, &pal),
+        "life_progress" => render_life_progress(c, inst, w, h, data, &pal),
+        "sun_moon_arc" => render_sun_moon_arc(c, inst, w, h, data, &pal),
+        "quote_banner" => render_quote_banner(c, inst, w, h, data, &pal, &mut hits),
+        "clipboard_vault" => render_clipboard_vault(c, inst, w, h, data, &pal, &mut hits),
+        "process_monitor" => render_process_monitor(c, inst, w, h, data, &pal, &mut hits),
+        "github_heatmap" => render_github_heatmap(c, inst, w, h, data, &pal, &mut hits),
+        "cpu_core_grid" => render_cpu_core_grid(c, inst, w, h, data, &pal),
+        "folder_drawer" => render_folder_drawer(c, inst, w, h, data, &pal, &mut hits),
+        "ambient_mixer" => render_ambient_mixer(c, inst, w, h, data, &pal, &mut hits),
+        "currency_board" => render_currency_board(c, inst, w, h, data, &pal, &mut hits),
+        "liquid_glass_hero_clock" => render_liquid_glass_hero_clock(c, inst, w, h, data, &pal),
+        "vinyl_glass_player" => render_vinyl_glass_player(c, inst, w, h, data, &pal, &mut hits),
+        "glass_rings_pill" => render_glass_rings_pill(c, inst, w, h, data, &pal),
         _ => {}
     }
 
@@ -4115,4 +4182,2108 @@ fn render_display_fps_badge(
     c.draw_text(&top, 110.0, 13.0, w - 122.0, 18.0, FontFamilyKind::Mono, 11.5, 2, AlignKind::Left, pal.ink, 0.96, pal.halo);
     c.fill_circle(113.0, 41.0, 2.2, scol, 0.92);
     c.draw_text(&bot, 120.0, 32.0, w - 132.0, 18.0, FontFamilyKind::Mono, 9.5, 1, AlignKind::Left, pal.sub_ink, 0.72, false);
+}
+
+// ---------- Phase 7 Zero-Slop Monochrome Widgets (#50..=#69) ----------
+// Single outer surface only (or floating ink in `clear` mode).
+// Hairline 0.75px dividers, crisp typography, zero nested boxes or decorative pills.
+
+fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let max_c = max_chars.max(8);
+    for para in text.lines() {
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else if cur.chars().count() + 1 + word.chars().count() <= max_c {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+                cur.push_str(word);
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+            if lines.len() >= max_lines {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hairline_slider(
+    c: &PremulWidgetCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    pct: u8,
+    fill_rgb: u32,
+    track_rgb: u32,
+    dimmed: bool,
+) {
+    let frac = (f32::from(pct.min(100)) / 100.0).clamp(0.0, 1.0);
+    c.fill_rr(x, y, w, 2.0, 1.0, track_rgb, 0.16);
+    let fw = (w * frac).max(0.0);
+    if fw > 0.5 {
+        c.fill_rr(x, y, fw, 2.0, 1.0, fill_rgb, if dimmed { 0.34 } else { 0.94 });
+    }
+    c.fill_circle(x + fw, y + 1.0, 3.2, fill_rgb, if dimmed { 0.40 } else { 0.98 });
+}
+
+fn draw_widget_header(
+    c: &mut PremulWidgetCanvas,
+    w: f32,
+    title: &str,
+    right: &str,
+    pal: &Palette,
+    right_hover: bool,
+) {
+    c.draw_text(
+        title,
+        16.0,
+        10.0,
+        w * 0.58,
+        16.0,
+        FontFamilyKind::Mono,
+        8.5,
+        2,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.74,
+        pal.halo,
+    );
+    if !right.is_empty() {
+        c.draw_text(
+            right,
+            w * 0.45,
+            10.0,
+            w * 0.55 - 16.0,
+            16.0,
+            FontFamilyKind::Mono,
+            8.0,
+            if right_hover { 2 } else { 1 },
+            AlignKind::Right,
+            if right_hover { pal.ink } else { pal.sub_ink },
+            if right_hover { 0.98 } else { 0.58 },
+            pal.halo,
+        );
+    }
+    c.line(16.0, 30.0, w - 16.0, 30.0, pal.ink, 0.10, 0.75);
+}
+
+fn render_todo_checklist(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let done_count = data.todo_items.iter().filter(|(d, _)| *d).count();
+    let total = data.todo_items.len();
+    let right_lbl = if done_count > 0 {
+        format!("CLEAR {done_count}/{total}")
+    } else {
+        format!("{done_count}/{total}")
+    };
+    let clr_hover = done_count > 0 && pt_in_rect(data.hover_pt, w - 92.0, 4.0, 84.0, 26.0);
+    draw_widget_header(c, w, "TASKS", &right_lbl, pal, clr_hover);
+    if done_count > 0 {
+        hits.push(HitZone::new(w - 92.0, 4.0, 84.0, 26.0, WidgetAction::TodoClearDone));
+    }
+
+    if data.todo_items.is_empty() {
+        c.draw_text(
+            "No tasks — edit param (a|b|c)",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Ui,
+            10.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.56,
+            pal.halo,
+        );
+        return;
+    }
+
+    let show = data.todo_items.len().min(5);
+    let avail_h = (h - 42.0).max(40.0);
+    let row_h = (avail_h / (show.max(1) as f32)).min(38.0);
+    let scol = signal_col(pal);
+    for (idx, (done, label)) in data.todo_items.iter().take(show).enumerate() {
+        let ry = 34.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        let hovered = pt_in_rect(data.hover_pt, 10.0, ry, w - 20.0, row_h);
+        let cy = ry + row_h * 0.5;
+        let bx = 17.0;
+        let by = cy - 6.0;
+        if *done {
+            c.fill_rr(bx, by, 12.0, 12.0, 2.5, scol, 0.92);
+            let tick_rgb = if is_light_ink(pal) { 0x0B0B0D } else { 0xF5F5F7 };
+            c.stroke_polyline(
+                &[
+                    Vector2 { X: bx + 2.8, Y: cy + 0.1 },
+                    Vector2 { X: bx + 5.1, Y: cy + 2.7 },
+                    Vector2 { X: bx + 9.2, Y: cy - 2.4 },
+                ],
+                false,
+                tick_rgb,
+                0.96,
+                1.4,
+            );
+        } else {
+            c.stroke_rr(bx, by, 12.0, 12.0, 2.5, pal.ink, if hovered { 0.85 } else { 0.42 }, 1.0);
+        }
+        c.draw_text(
+            label,
+            38.0,
+            ry,
+            w - 54.0,
+            row_h,
+            FontFamilyKind::Ui,
+            11.5,
+            if *done { 1 } else { 2 },
+            AlignKind::Left,
+            if *done { pal.sub_ink } else { pal.ink },
+            if *done { 0.48 } else if hovered { 1.0 } else { 0.92 },
+            pal.halo,
+        );
+        if *done {
+            let approx_w = ((label.chars().count() as f32) * 6.0).min(w - 58.0);
+            c.line(38.0, cy + 0.5, 38.0 + approx_w, cy + 0.5, pal.sub_ink, 0.45, 0.9);
+        }
+        hits.push(HitZone::new(10.0, ry, w - 20.0, row_h, WidgetAction::TodoToggle(idx)));
+    }
+}
+
+fn render_sticky_note(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let paste_hover = pt_in_rect(data.hover_pt, w - 72.0, 4.0, 64.0, 26.0);
+    draw_widget_header(c, w, "NOTE", "PASTE", pal, paste_hover);
+    hits.push(HitZone::new(w - 72.0, 4.0, 64.0, 26.0, WidgetAction::StickyPasteClipboard));
+
+    let text = if !data.sticky_text.trim().is_empty() {
+        data.sticky_text.trim()
+    } else if !inst.param.trim().is_empty() {
+        inst.param.trim()
+    } else {
+        "Click PASTE to add clipboard text."
+    };
+    let max_chars = (((w - 32.0) / 6.1).floor() as usize).clamp(16, 44);
+    let lines = wrap_lines(text, max_chars, 7);
+    let mut y = 40.0;
+    for line in lines {
+        if y + 18.0 > h - 18.0 {
+            break;
+        }
+        c.draw_text(
+            &line,
+            16.0,
+            y,
+            w - 32.0,
+            18.0,
+            FontFamilyKind::Ui,
+            11.5,
+            1,
+            AlignKind::Left,
+            pal.ink,
+            0.88,
+            pal.halo,
+        );
+        y += 19.5;
+    }
+    c.draw_text(
+        "SCRATCHPAD",
+        16.0,
+        h - 20.0,
+        w - 32.0,
+        12.0,
+        FontFamilyKind::Mono,
+        7.5,
+        1,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.38,
+        false,
+    );
+}
+
+fn render_pomodoro_studio(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let mut ps = inst.param.split(',');
+    let work_m = ps.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(25).clamp(1, 120);
+    let brk_m = ps.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(5).clamp(1, 60);
+    let mode_lbl = if data.pomo_is_break { "BREAK" } else { "FOCUS" };
+    let cfg_lbl = format!("{work_m} / {brk_m} MIN");
+    let mode_hover = pt_in_rect(data.hover_pt, 10.0, 4.0, 82.0, 26.0);
+    draw_widget_header(c, w, mode_lbl, &cfg_lbl, pal, mode_hover);
+    hits.push(HitZone::new(10.0, 4.0, 82.0, 26.0, WidgetAction::PomoModeToggle));
+
+    let mm = data.pomo_remaining_s / 60;
+    let ss = data.pomo_remaining_s % 60;
+    let clock_str = format!("{mm:02}:{ss:02}");
+    c.draw_text(
+        &clock_str,
+        12.0,
+        34.0,
+        w - 24.0,
+        58.0,
+        FontFamilyKind::Mono,
+        42.0,
+        0,
+        AlignKind::Center,
+        pal.ink,
+        if data.pomo_running { 0.98 } else { 0.80 },
+        pal.halo,
+    );
+
+    let total_s = (if data.pomo_is_break { brk_m } else { work_m }) * 60;
+    let elapsed_frac = if total_s > 0 {
+        (total_s.saturating_sub(data.pomo_remaining_s) as f32 / total_s as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let scol = signal_col(pal);
+    let track_w = w - 32.0;
+    c.fill_rr(16.0, 99.0, track_w, 2.0, 1.0, pal.ink, 0.14);
+    if elapsed_frac > 0.005 {
+        c.fill_rr(16.0, 99.0, track_w * elapsed_frac, 2.0, 1.0, scol, 0.94);
+    }
+
+    let third = (w - 32.0) / 3.0;
+    let btn_y = 109.0;
+    let labels = [
+        (if data.pomo_running { "PAUSE" } else { "START" }, WidgetAction::PomoToggle),
+        ("RESET", WidgetAction::PomoReset),
+        ("SWITCH", WidgetAction::PomoModeToggle),
+    ];
+    for (idx, (lbl, act)) in labels.into_iter().enumerate() {
+        let bx = 16.0 + (idx as f32) * third;
+        if idx > 0 {
+            c.line(bx, btn_y + 8.0, bx, btn_y + 20.0, pal.ink, 0.14, 0.75);
+        }
+        let hov = pt_in_rect(data.hover_pt, bx, btn_y, third, 28.0);
+        c.draw_text(
+            lbl,
+            bx,
+            btn_y,
+            third,
+            28.0,
+            FontFamilyKind::Mono,
+            8.5,
+            if idx == 0 || hov { 2 } else { 1 },
+            AlignKind::Center,
+            if hov || idx == 0 { pal.ink } else { pal.sub_ink },
+            if hov { 1.0 } else if idx == 0 { 0.92 } else { 0.64 },
+            pal.halo,
+        );
+        hits.push(HitZone::new(bx, btn_y, third, 28.0, act));
+    }
+}
+
+fn render_countdown_card(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let (label, target) = parse_countdown_param(&inst.param);
+    let diff = days_until_date(target, (data.year, data.month, data.day));
+    let sub = if diff > 1 {
+        "DAYS LEFT"
+    } else if diff == 1 {
+        "DAY LEFT"
+    } else if diff == 0 {
+        "TODAY"
+    } else if diff == -1 {
+        "DAY AGO"
+    } else {
+        "DAYS AGO"
+    };
+    c.draw_text(
+        &label.to_ascii_uppercase(),
+        16.0,
+        14.0,
+        w - 32.0,
+        16.0,
+        FontFamilyKind::Mono,
+        8.5,
+        2,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.72,
+        pal.halo,
+    );
+    let big = if diff == 0 {
+        "0".to_string()
+    } else {
+        diff.abs().to_string()
+    };
+    c.draw_text(
+        &big,
+        14.0,
+        28.0,
+        w - 110.0,
+        64.0,
+        FontFamilyKind::Mono,
+        50.0,
+        0,
+        AlignKind::Left,
+        pal.ink,
+        0.98,
+        pal.halo,
+    );
+    c.draw_text(
+        sub,
+        w - 102.0,
+        60.0,
+        86.0,
+        18.0,
+        FontFamilyKind::Mono,
+        8.5,
+        2,
+        AlignKind::Right,
+        pal.sub_ink,
+        0.68,
+        pal.halo,
+    );
+    c.line(16.0, h - 30.0, w - 16.0, h - 30.0, pal.ink, 0.12, 0.75);
+    c.draw_text(
+        &format!("{:04}-{:02}-{:02}", target.0, target.1, target.2),
+        16.0,
+        h - 24.0,
+        w - 32.0,
+        16.0,
+        FontFamilyKind::Mono,
+        8.5,
+        1,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.58,
+        pal.halo,
+    );
+}
+
+fn render_habit_streak(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    draw_widget_header(c, w, "STREAK", "7D", pal, false);
+    let show = data.habit_masks.len().min(3);
+    if show == 0 {
+        c.draw_text(
+            "Configure habits (a,b,c)",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Ui,
+            10.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            pal.halo,
+        );
+        return;
+    }
+    let row_h = (h - 42.0) / (show as f32);
+    let scol = signal_col(pal);
+    for (idx, (name, mask)) in data.habit_masks.iter().take(show).enumerate() {
+        let ry = 34.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        let hovered = pt_in_rect(data.hover_pt, 10.0, ry, w - 20.0, row_h);
+        let streak = (0..7).take_while(|b| (mask & (1 << b)) != 0).count();
+        let cy = ry + row_h * 0.5;
+        c.draw_text(
+            name,
+            16.0,
+            cy - 13.0,
+            w - 132.0,
+            16.0,
+            FontFamilyKind::Ui,
+            11.0,
+            2,
+            AlignKind::Left,
+            pal.ink,
+            if hovered { 1.0 } else { 0.92 },
+            pal.halo,
+        );
+        c.draw_text(
+            &format!("{streak}d streak"),
+            16.0,
+            cy + 2.0,
+            w - 132.0,
+            13.0,
+            FontFamilyKind::Mono,
+            8.0,
+            1,
+            AlignKind::Left,
+            pal.sub_ink,
+            0.58,
+            false,
+        );
+        let sq = 9.0;
+        let gap = 4.5;
+        let start_x = w - 16.0 - (7.0 * sq + 6.0 * gap);
+        for d in 0..7 {
+            let bit = 6 - d;
+            let on = (mask & (1 << bit)) != 0;
+            let sx = start_x + (d as f32) * (sq + gap);
+            let sy = cy - sq * 0.5;
+            if on {
+                c.fill_rr(sx, sy, sq, sq, 1.5, scol, if bit == 0 { 0.98 } else { 0.72 });
+            } else {
+                c.stroke_rr(
+                    sx,
+                    sy,
+                    sq,
+                    sq,
+                    1.5,
+                    pal.ink,
+                    if bit == 0 && hovered { 0.65 } else { 0.22 },
+                    0.9,
+                );
+            }
+        }
+        hits.push(HitZone::new(10.0, ry, w - 20.0, row_h, WidgetAction::HabitToggle(idx)));
+    }
+}
+
+fn render_vinyl_player(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let scol = signal_col(pal);
+    let cx = 62.0;
+    let cy = h * 0.5;
+    let r = 45.0;
+
+    // Minimal monochrome vinyl disc with grooves and tonearm
+    c.fill_circle(cx, cy, r, 0x09090B, 0.96);
+    c.stroke_circle(cx, cy, r, pal.ink, 0.22, 1.0);
+    for gr in [39.0f32, 33.0, 27.0, 21.0] {
+        c.stroke_circle(cx, cy, gr, pal.ink, 0.08, 0.7);
+    }
+    let spin_deg = if data.media.playing {
+        ((data.second as f32) * 18.0 + data.media.progress * 360.0) % 360.0
+    } else {
+        -35.0
+    };
+    let sa = spin_deg * PI / 180.0;
+    c.line(
+        cx + sa.cos() * 14.0,
+        cy + sa.sin() * 14.0,
+        cx + sa.cos() * 38.0,
+        cy + sa.sin() * 38.0,
+        pal.ink,
+        0.18,
+        1.0,
+    );
+    c.fill_circle(cx, cy, 13.0, pal.ink, if data.media.playing { 0.92 } else { 0.26 });
+    c.fill_circle(cx, cy, 3.0, 0x09090B, 1.0);
+
+    // Hairline tonearm
+    let pivot_x = cx + 44.0;
+    let pivot_y = cy - 42.0;
+    let (tip_x, tip_y) = if data.media.playing {
+        (cx + 25.0, cy + 12.0)
+    } else {
+        (cx + 42.0, cy + 20.0)
+    };
+    c.fill_circle(pivot_x, pivot_y, 2.8, pal.ink, 0.78);
+    c.line(pivot_x, pivot_y, tip_x, tip_y, pal.ink, 0.72, 1.3);
+
+    let tx = 122.0;
+    let tw = (w - tx - 16.0).max(80.0);
+    let title = if data.media.active && !data.media.title.is_empty() {
+        data.media.title.as_str()
+    } else if !inst.param.trim().is_empty() {
+        inst.param.trim()
+    } else {
+        "No Track"
+    };
+    let artist = if data.media.active && !data.media.artist.is_empty() {
+        data.media.artist.as_str()
+    } else if data.media.playing {
+        "PLAYING"
+    } else {
+        "STANDBY"
+    };
+    c.draw_text(
+        title,
+        tx,
+        24.0,
+        tw,
+        20.0,
+        FontFamilyKind::Ui,
+        12.5,
+        2,
+        AlignKind::Left,
+        pal.ink,
+        0.96,
+        pal.halo,
+    );
+    c.draw_text(
+        artist,
+        tx,
+        44.0,
+        tw,
+        16.0,
+        FontFamilyKind::Ui,
+        9.5,
+        1,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.68,
+        false,
+    );
+    c.fill_rr(tx, 70.0, tw, 1.5, 0.75, pal.ink, 0.16);
+    let pw = (tw * data.media.progress.clamp(0.0, 1.0)).max(0.0);
+    if pw > 0.5 {
+        c.fill_rr(tx, 70.0, pw, 1.5, 0.75, scol, 0.94);
+    }
+
+    // Minimal vector transport glyphs (no inner circles/pills)
+    let by = 98.0;
+    let controls = [
+        (tx + 14.0, 0, WidgetAction::MediaPrev),
+        (tx + 50.0, 1, WidgetAction::MediaPlayPause),
+        (tx + 86.0, 2, WidgetAction::MediaNext),
+    ];
+    for (bcx, kind, act) in controls {
+        let hov = pt_in_rect(data.hover_pt, bcx - 14.0, by - 14.0, 28.0, 28.0);
+        let a = if hov { 1.0 } else { 0.80 };
+        match kind {
+            0 => draw_icon_prev(c, bcx, by, pal.ink, a),
+            1 => {
+                if data.media.playing {
+                    draw_icon_pause(c, bcx, by, pal.ink, a);
+                } else {
+                    draw_icon_play(c, bcx, by, pal.ink, a);
+                }
+            }
+            _ => draw_icon_next(c, bcx, by, pal.ink, a),
+        }
+        hits.push(HitZone::new(bcx - 14.0, by - 14.0, 28.0, 28.0, act));
+    }
+}
+
+fn render_lyrics_card(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let dur_s = if data.media.duration_exact_sec > 0.0 {
+        data.media.duration_exact_sec as f32
+    } else if data.media.duration_sec > 0 {
+        data.media.duration_sec as f32
+    } else {
+        210.0
+    };
+    let elapsed_s = data.media.progress.clamp(0.0, 1.0) * dur_s;
+    let (prev, cur, next) = if !data.lyrics_lines.is_empty() {
+        active_lrc_window(data.lyrics_lines, elapsed_s)
+    } else if data.media.active && !data.media.title.is_empty() {
+        ("", data.media.title.as_str(), "Synced lyrics pending")
+    } else {
+        ("", "Play music for live lyrics", "lrclib.net · monochrome view")
+    };
+    c.draw_text(
+        prev,
+        16.0,
+        24.0,
+        w - 32.0,
+        22.0,
+        FontFamilyKind::Ui,
+        10.5,
+        1,
+        AlignKind::Center,
+        pal.sub_ink,
+        0.34,
+        pal.halo,
+    );
+    c.draw_text(
+        cur,
+        14.0,
+        52.0,
+        w - 28.0,
+        30.0,
+        FontFamilyKind::Ui,
+        14.0,
+        2,
+        AlignKind::Center,
+        pal.ink,
+        0.98,
+        pal.halo,
+    );
+    c.draw_text(
+        next,
+        16.0,
+        88.0,
+        w - 32.0,
+        22.0,
+        FontFamilyKind::Ui,
+        10.5,
+        1,
+        AlignKind::Center,
+        pal.sub_ink,
+        0.40,
+        pal.halo,
+    );
+    c.line(w * 0.5 - 24.0, h - 28.0, w * 0.5 + 24.0, h - 28.0, pal.ink, 0.16, 0.75);
+    let meta = if data.media.active && !data.media.artist.is_empty() {
+        format!("{} · {}", data.media.title, data.media.artist)
+    } else {
+        "LYRICS".into()
+    };
+    c.draw_text(
+        &meta,
+        16.0,
+        h - 22.0,
+        w - 32.0,
+        14.0,
+        FontFamilyKind::Mono,
+        7.5,
+        1,
+        AlignKind::Center,
+        pal.sub_ink,
+        0.52,
+        pal.halo,
+    );
+}
+
+fn render_app_mixer(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let max_apps = inst.param.trim().parse::<usize>().unwrap_or(4).clamp(1, 6);
+    draw_widget_header(c, w, "MIXER", &format!("{}", data.app_sessions.len().min(max_apps)), pal, false);
+
+    if data.app_sessions.is_empty() {
+        c.draw_text(
+            "No active audio sessions",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Ui,
+            10.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            pal.halo,
+        );
+        return;
+    }
+
+    let show = data.app_sessions.len().min(max_apps);
+    let row_h = ((h - 42.0) / (show as f32)).min(39.0);
+    let scol = signal_col(pal);
+    for (idx, sess) in data.app_sessions.iter().take(show).enumerate() {
+        let ry = 34.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        let name_hov = pt_in_rect(data.hover_pt, 12.0, ry + 2.0, w - 82.0, row_h * 0.52);
+        c.draw_text(
+            &sess.name,
+            16.0,
+            ry + 4.0,
+            w - 86.0,
+            16.0,
+            FontFamilyKind::Ui,
+            10.5,
+            2,
+            AlignKind::Left,
+            if sess.muted { pal.sub_ink } else { pal.ink },
+            if sess.muted { 0.52 } else if name_hov { 1.0 } else { 0.92 },
+            pal.halo,
+        );
+        let pct_str = if sess.muted {
+            "MUTE".into()
+        } else {
+            format!("{}%", sess.volume_pct)
+        };
+        c.draw_text(
+            &pct_str,
+            w - 70.0,
+            ry + 4.0,
+            54.0,
+            16.0,
+            FontFamilyKind::Mono,
+            9.0,
+            1,
+            AlignKind::Right,
+            pal.sub_ink,
+            if sess.muted { 0.48 } else { 0.78 },
+            pal.halo,
+        );
+        hits.push(HitZone::new(
+            12.0,
+            ry + 1.0,
+            w - 24.0,
+            18.0,
+            WidgetAction::AppMixerToggleMute(sess.pid),
+        ));
+        let sy = ry + row_h - 11.0;
+        draw_hairline_slider(c, 16.0, sy, w - 32.0, sess.volume_pct, scol, pal.ink, sess.muted);
+        hits.push(HitZone::new(
+            16.0,
+            sy - 8.0,
+            w - 32.0,
+            18.0,
+            WidgetAction::AppMixerSetVol(sess.pid, sess.volume_pct),
+        ));
+    }
+}
+
+fn render_audio_switcher(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let max_dev = inst.param.trim().parse::<usize>().unwrap_or(4).clamp(1, 5);
+    draw_widget_header(
+        c,
+        w,
+        "OUTPUT",
+        &format!("{}", data.audio_outputs.len().min(max_dev)),
+        pal,
+        false,
+    );
+    if data.audio_outputs.is_empty() {
+        c.draw_text(
+            "No audio devices found",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Ui,
+            10.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            pal.halo,
+        );
+        return;
+    }
+    let show = data.audio_outputs.len().min(max_dev);
+    let row_h = ((h - 40.0) / (show as f32)).min(28.0);
+    let scol = signal_col(pal);
+    for (idx, dev) in data.audio_outputs.iter().take(show).enumerate() {
+        let ry = 33.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        let hov = pt_in_rect(data.hover_pt, 10.0, ry, w - 20.0, row_h);
+        if dev.is_default {
+            c.fill_circle(20.0, ry + row_h * 0.5, 2.6, scol, 0.96);
+        }
+        c.draw_text(
+            &dev.name,
+            30.0,
+            ry,
+            w - 94.0,
+            row_h,
+            FontFamilyKind::Ui,
+            10.5,
+            if dev.is_default { 2 } else { 1 },
+            AlignKind::Left,
+            if dev.is_default || hov { pal.ink } else { pal.sub_ink },
+            if dev.is_default { 0.98 } else if hov { 0.92 } else { 0.70 },
+            pal.halo,
+        );
+        if dev.is_default {
+            c.draw_text(
+                "ACTIVE",
+                w - 64.0,
+                ry,
+                48.0,
+                row_h,
+                FontFamilyKind::Mono,
+                7.5,
+                2,
+                AlignKind::Right,
+                scol,
+                0.86,
+                pal.halo,
+            );
+        }
+        hits.push(HitZone::new(
+            10.0,
+            ry,
+            w - 20.0,
+            row_h,
+            WidgetAction::AudioSwitchOutput(dev.id.clone()),
+        ));
+    }
+}
+
+fn render_binary_clock(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let is_12h = inst.param.trim().eq_ignore_ascii_case("12h");
+    let disp_h = if is_12h {
+        match data.hour24 % 12 {
+            0 => 12,
+            n => n,
+        }
+    } else {
+        data.hour24
+    };
+    let hint = format!("{disp_h:02}:{:02}:{:02}", data.minute, data.second);
+    draw_widget_header(c, w, "BCD", &hint, pal, false);
+    let cols = bcd_clock_columns(disp_h as u8, data.minute as u8, data.second as u8);
+    let scol = signal_col(pal);
+    let group_gap = 14.0;
+    let col_step = 24.0;
+    let total_w = 5.0 * col_step + 2.0 * group_gap;
+    let start_x = (w - total_w) * 0.5;
+    let start_y = 48.0;
+    let row_step = 18.0;
+
+    for (ci, &val) in cols.iter().enumerate() {
+        let g = (ci / 2) as f32;
+        let cx = start_x + (ci as f32) * col_step + g * group_gap;
+        for row in 0..4 {
+            let bit = 3 - row;
+            let on = (val & (1 << bit)) != 0;
+            let cy = start_y + (row as f32) * row_step;
+            if on {
+                c.fill_circle(cx, cy, 5.2, scol, 0.96);
+            } else {
+                c.stroke_circle(cx, cy, 4.8, pal.ink, 0.18, 1.0);
+            }
+        }
+    }
+    let grp_labels = ["H", "M", "S"];
+    for (gi, lbl) in grp_labels.iter().enumerate() {
+        let gx = start_x + (gi as f32) * (2.0 * col_step + group_gap) + col_step * 0.5;
+        c.draw_text(
+            lbl,
+            gx - 12.0,
+            h - 19.0,
+            24.0,
+            12.0,
+            FontFamilyKind::Mono,
+            7.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.46,
+            false,
+        );
+    }
+}
+
+fn render_life_progress(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let sub = if inst.param.trim().is_empty() {
+        "PROGRESS"
+    } else {
+        inst.param.trim()
+    };
+    draw_widget_header(c, w, &format!("{}", data.year), sub, pal, false);
+    let (yp, mp, wp, dp) =
+        year_month_day_progress(data.year, data.month, data.day, data.hour24, data.minute);
+    let rows = [("YEAR", yp), ("MONTH", mp), ("WEEK", wp), ("DAY", dp)];
+    let scol = signal_col(pal);
+    let row_h = (h - 42.0) / 4.0;
+    for (idx, (lbl, pct)) in rows.into_iter().enumerate() {
+        let ry = 36.0 + (idx as f32) * row_h;
+        c.draw_text(
+            lbl,
+            16.0,
+            ry,
+            72.0,
+            14.0,
+            FontFamilyKind::Mono,
+            8.5,
+            2,
+            AlignKind::Left,
+            pal.sub_ink,
+            0.76,
+            pal.halo,
+        );
+        c.draw_text(
+            &format!("{pct:.1}%"),
+            w - 76.0,
+            ry,
+            60.0,
+            14.0,
+            FontFamilyKind::Mono,
+            9.0,
+            2,
+            AlignKind::Right,
+            pal.ink,
+            0.94,
+            pal.halo,
+        );
+        let tw = w - 32.0;
+        let ty = ry + 19.0;
+        c.fill_rr(16.0, ty, tw, 2.0, 1.0, pal.ink, 0.14);
+        let fw = (tw * (pct / 100.0).clamp(0.0, 1.0)).max(1.0);
+        c.fill_rr(16.0, ty, fw, 2.0, 1.0, scol, 0.94);
+    }
+}
+
+fn render_sun_moon_arc(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let mut parts = inst.param.split(',');
+    let lat = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(34.5);
+    let lon = parts.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(69.2);
+    let city = parts.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Solar");
+    let local_h = f64::from(data.hour24) + f64::from(data.minute) / 60.0;
+    let (sun_t, moon_illum, moon_label) =
+        solar_lunar_snapshot(lat, lon, data.year, data.month, data.day, local_h);
+
+    let scol = signal_col(pal);
+    let cx = w * 0.5;
+    let horizon_y = 98.0;
+    let r = 64.0;
+    c.line(22.0, horizon_y, w - 22.0, horizon_y, pal.ink, 0.18, 0.75);
+    c.draw_arc(cx, horizon_y, r, 270.0, 180.0, pal.ink, 0.18, 1.1);
+    let sweep = (sun_t * 180.0).clamp(2.0, 178.0);
+    c.draw_arc(cx, horizon_y, r, 270.0, sweep, scol, 0.92, 1.8);
+    let ang = PI + sun_t * PI;
+    let sx = cx + ang.cos() * r;
+    let sy = horizon_y + ang.sin() * r;
+    c.fill_circle(sx, sy, 8.0, scol, 0.16);
+    c.fill_circle(sx, sy, 4.2, scol, 0.98);
+
+    c.draw_text(
+        &city.to_ascii_uppercase(),
+        18.0,
+        horizon_y + 16.0,
+        w * 0.45,
+        16.0,
+        FontFamilyKind::Mono,
+        8.5,
+        2,
+        AlignKind::Left,
+        pal.ink,
+        0.92,
+        pal.halo,
+    );
+    c.draw_text(
+        &format!("{:02}:{:02}", data.hour24, data.minute),
+        18.0,
+        horizon_y + 32.0,
+        w * 0.4,
+        14.0,
+        FontFamilyKind::Mono,
+        8.0,
+        1,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.60,
+        pal.halo,
+    );
+
+    draw_crescent_moon(c, w - 26.0, horizon_y + 24.0, 6.0, pal.ink, 0.85);
+    c.draw_text(
+        moon_label,
+        w * 0.42,
+        horizon_y + 16.0,
+        w * 0.58 - 40.0,
+        16.0,
+        FontFamilyKind::Mono,
+        7.5,
+        2,
+        AlignKind::Right,
+        pal.sub_ink,
+        0.74,
+        pal.halo,
+    );
+    c.draw_text(
+        &format!("{:.0}% ILLUM", moon_illum * 100.0),
+        w * 0.42,
+        horizon_y + 32.0,
+        w * 0.58 - 40.0,
+        14.0,
+        FontFamilyKind::Mono,
+        7.5,
+        1,
+        AlignKind::Right,
+        pal.sub_ink,
+        0.54,
+        pal.halo,
+    );
+}
+
+fn render_quote_banner(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let (quote, author) = if !inst.param.trim().is_empty() {
+        (inst.param.trim(), "NOTE")
+    } else {
+        CURATED_MINIMAL_QUOTES[data.quote_index % CURATED_MINIMAL_QUOTES.len()]
+    };
+    let hov = pt_in_rect(data.hover_pt, 0.0, 0.0, w, h);
+    c.line(18.0, 18.0, 42.0, 18.0, pal.ink, if hov { 0.88 } else { 0.42 }, 1.2);
+    let max_chars = (((w - 36.0) / 6.8).floor() as usize).clamp(20, 46);
+    let lines = wrap_lines(quote, max_chars, 3);
+    let mut y = 26.0;
+    for line in lines {
+        c.draw_text(
+            &line,
+            18.0,
+            y,
+            w - 36.0,
+            19.0,
+            FontFamilyKind::Serif,
+            13.0,
+            1,
+            AlignKind::Left,
+            pal.ink,
+            if hov { 1.0 } else { 0.94 },
+            pal.halo,
+        );
+        y += 19.0;
+    }
+    c.draw_text(
+        &format!("— {}", author.to_ascii_uppercase()),
+        18.0,
+        h - 24.0,
+        w - 36.0,
+        14.0,
+        FontFamilyKind::Mono,
+        7.5,
+        1,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.60,
+        pal.halo,
+    );
+    hits.push(HitZone::new(0.0, 0.0, w, h, WidgetAction::QuoteCycle));
+}
+
+fn render_clipboard_vault(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let max_clips = inst.param.trim().parse::<usize>().unwrap_or(5).clamp(1, 6);
+    let right_lbl = if data.clip_copied_flash {
+        "COPIED".into()
+    } else {
+        format!("{}", data.clips.len().min(max_clips))
+    };
+    draw_widget_header(c, w, "CLIPBOARD", &right_lbl, pal, data.clip_copied_flash);
+    if data.clips.is_empty() {
+        c.draw_text(
+            "Copy text to populate vault",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Ui,
+            10.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            pal.halo,
+        );
+        return;
+    }
+    let show = data.clips.len().min(max_clips);
+    let row_h = ((h - 40.0) / (show as f32)).min(29.0);
+    for (idx, clip) in data.clips.iter().take(show).enumerate() {
+        let ry = 33.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        let hov = pt_in_rect(data.hover_pt, 10.0, ry, w - 20.0, row_h);
+        c.draw_text(
+            &format!("{:02}", idx + 1),
+            16.0,
+            ry,
+            22.0,
+            row_h,
+            FontFamilyKind::Mono,
+            8.0,
+            1,
+            AlignKind::Left,
+            pal.sub_ink,
+            if hov { 0.90 } else { 0.48 },
+            false,
+        );
+        c.draw_text(
+            clip,
+            40.0,
+            ry,
+            w - 56.0,
+            row_h,
+            FontFamilyKind::Ui,
+            10.5,
+            if hov { 2 } else { 1 },
+            AlignKind::Left,
+            pal.ink,
+            if hov { 1.0 } else { 0.86 },
+            pal.halo,
+        );
+        hits.push(HitZone::new(10.0, ry, w - 20.0, row_h, WidgetAction::ClipCopy(idx)));
+    }
+}
+
+fn render_process_monitor(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let sort_ram = inst.param.trim().eq_ignore_ascii_case("ram");
+    let sort_lbl = if sort_ram { "SORT: RAM" } else { "SORT: CPU" };
+    let sort_hov = pt_in_rect(data.hover_pt, w - 92.0, 4.0, 84.0, 26.0);
+    draw_widget_header(c, w, "PROCESSES", sort_lbl, pal, sort_hov);
+    hits.push(HitZone::new(w - 92.0, 4.0, 84.0, 26.0, WidgetAction::ProcToggleSort));
+
+    if data.processes.is_empty() {
+        c.draw_text(
+            "Sampling processes…",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Mono,
+            9.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            false,
+        );
+        return;
+    }
+
+    let show = data.processes.len().min(4);
+    let row_h = ((h - 42.0) / (show as f32)).min(34.0);
+    let scol = signal_col(pal);
+    let max_ram = data.processes.iter().map(|p| p.ram_mb).max().unwrap_or(512).max(64) as f32;
+    for (idx, p) in data.processes.iter().take(show).enumerate() {
+        let ry = 35.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        c.draw_text(
+            &p.name,
+            16.0,
+            ry + 2.0,
+            w - 134.0,
+            row_h - 6.0,
+            FontFamilyKind::Ui,
+            10.5,
+            2,
+            AlignKind::Left,
+            pal.ink,
+            0.92,
+            pal.halo,
+        );
+        c.draw_text(
+            &format!("{:.1}%", p.cpu_pct),
+            w - 118.0,
+            ry + 2.0,
+            50.0,
+            row_h - 6.0,
+            FontFamilyKind::Mono,
+            9.0,
+            1,
+            AlignKind::Right,
+            if sort_ram { pal.sub_ink } else { pal.ink },
+            if sort_ram { 0.65 } else { 0.94 },
+            false,
+        );
+        c.draw_text(
+            &format!("{}M", p.ram_mb),
+            w - 66.0,
+            ry + 2.0,
+            50.0,
+            row_h - 6.0,
+            FontFamilyKind::Mono,
+            9.0,
+            1,
+            AlignKind::Right,
+            if sort_ram { pal.ink } else { pal.sub_ink },
+            if sort_ram { 0.94 } else { 0.65 },
+            false,
+        );
+        let frac = if sort_ram {
+            (p.ram_mb as f32 / max_ram).clamp(0.02, 1.0)
+        } else {
+            (p.cpu_pct / 50.0).clamp(0.02, 1.0)
+        };
+        c.fill_rr(16.0, ry + row_h - 3.0, (w - 32.0) * frac, 1.3, 0.5, scol, 0.65);
+    }
+}
+
+fn render_github_heatmap(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let user = if inst.param.trim().is_empty() {
+        "HM-dev3"
+    } else {
+        inst.param.trim()
+    };
+    let ref_hov = pt_in_rect(data.hover_pt, w - 78.0, 4.0, 70.0, 26.0);
+    draw_widget_header(
+        c,
+        w,
+        &user.to_ascii_uppercase(),
+        if data.github_cells.is_empty() { "SYNC" } else { "REFRESH" },
+        pal,
+        ref_hov,
+    );
+    hits.push(HitZone::new(w - 78.0, 4.0, 70.0, 26.0, WidgetAction::GithubRefresh));
+
+    let cols = 26usize;
+    let rows = 7usize;
+    let cell = 7.4;
+    let gap = 2.6;
+    let grid_w = (cols as f32) * cell + ((cols - 1) as f32) * gap;
+    let ox = (w - grid_w) * 0.5;
+    let oy = 40.0;
+    let need = cols * rows;
+    let start_idx = data.github_cells.len().saturating_sub(need);
+    let slice = &data.github_cells[start_idx..];
+    let alphas = [0.07f32, 0.24, 0.46, 0.72, 0.96];
+    let scol = signal_col(pal);
+
+    for col in 0..cols {
+        for row in 0..rows {
+            let idx = col * rows + row;
+            let lvl = slice.get(idx).copied().unwrap_or(0).min(4) as usize;
+            let cx = ox + (col as f32) * (cell + gap);
+            let cy = oy + (row as f32) * (cell + gap);
+            c.fill_rr(cx, cy, cell, cell, 1.2, scol, alphas[lvl]);
+        }
+    }
+    let lx = w - 16.0 - 5.0 * 9.0;
+    c.draw_text("LESS", lx - 32.0, h - 20.0, 28.0, 12.0, FontFamilyKind::Mono, 6.8, 1, AlignKind::Right, pal.sub_ink, 0.46, false);
+    for (i, &a) in alphas.iter().enumerate() {
+        c.fill_rr(lx + (i as f32) * 8.5, h - 17.5, 6.0, 6.0, 1.0, scol, a);
+    }
+    c.draw_text("MORE", 16.0, h - 20.0, 100.0, 12.0, FontFamilyKind::Mono, 6.8, 1, AlignKind::Left, pal.sub_ink, 0.46, false);
+}
+
+fn render_cpu_core_grid(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let cores = data.cpu_cores;
+    let avg = if cores.is_empty() {
+        data.sample.cpu_pct
+    } else {
+        cores.iter().sum::<f32>() / (cores.len() as f32)
+    };
+    let title = if inst.param.trim().is_empty() {
+        "CORES"
+    } else {
+        inst.param.trim()
+    };
+    draw_widget_header(
+        c,
+        w,
+        title,
+        &format!("{}T · {avg:.0}%", cores.len()),
+        pal,
+        false,
+    );
+    if cores.is_empty() {
+        c.draw_text(
+            "Sampling cores…",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Mono,
+            9.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            false,
+        );
+        return;
+    }
+
+    let scol = signal_col(pal);
+    let inner_w = w - 32.0;
+    let rows = if cores.len() > 16 { 2usize } else { 1usize };
+    let per_row = cores.len().div_ceil(rows);
+    let row_gap = 12.0;
+    let bar_zone_h = ((h - 46.0 - if rows == 2 { row_gap } else { 0.0 }) / (rows as f32)).max(24.0);
+
+    for r in 0..rows {
+        let slice_start = r * per_row;
+        let slice_end = (slice_start + per_row).min(cores.len());
+        let cnt = slice_end - slice_start;
+        if cnt == 0 {
+            continue;
+        }
+        let step = inner_w / (cnt as f32);
+        let bw = (step * 0.64).clamp(3.0, 14.0);
+        let base_y = 38.0 + (r as f32) * (bar_zone_h + row_gap) + bar_zone_h;
+        c.line(16.0, base_y, w - 16.0, base_y, pal.ink, 0.14, 0.75);
+        for (i, &pct) in cores[slice_start..slice_end].iter().enumerate() {
+            let bx = 16.0 + (i as f32) * step + (step - bw) * 0.5;
+            c.fill_rr(bx, base_y - bar_zone_h, bw, bar_zone_h - 1.0, 1.0, pal.ink, 0.07);
+            let bh = ((pct.clamp(2.0, 100.0) / 100.0) * (bar_zone_h - 1.0)).max(2.0);
+            c.fill_rr(
+                bx,
+                base_y - bh,
+                bw,
+                bh,
+                1.0,
+                scol,
+                (0.32 + (pct / 100.0) * 0.66).clamp(0.30, 0.98),
+            );
+        }
+    }
+}
+
+fn render_folder_drawer(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let hdr_hov = pt_in_rect(data.hover_pt, 10.0, 4.0, w - 20.0, 26.0);
+    let title = if data.drawer_title.trim().is_empty() {
+        "DOWNLOADS".to_string()
+    } else {
+        data.drawer_title.to_ascii_uppercase()
+    };
+    draw_widget_header(c, w, &title, "OPEN", pal, hdr_hov);
+    hits.push(HitZone::new(10.0, 4.0, w - 20.0, 26.0, WidgetAction::DrawerOpenHeader));
+
+    if data.drawer_items.is_empty() {
+        c.draw_text(
+            "Folder is empty",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Ui,
+            10.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            pal.halo,
+        );
+        return;
+    }
+
+    let show = data.drawer_items.len().min(5);
+    let row_h = ((h - 40.0) / (show as f32)).min(29.0);
+    for (idx, it) in data.drawer_items.iter().take(show).enumerate() {
+        let ry = 33.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        let hov = pt_in_rect(data.hover_pt, 10.0, ry, w - 20.0, row_h);
+        let cy = ry + row_h * 0.5;
+        if it.is_dir {
+            c.stroke_rr(17.0, cy - 3.5, 7.0, 6.5, 1.0, pal.ink, if hov { 0.96 } else { 0.60 }, 1.0);
+        } else {
+            c.fill_circle(20.5, cy, 2.0, pal.sub_ink, if hov { 0.96 } else { 0.62 });
+        }
+        c.draw_text(
+            &it.name,
+            32.0,
+            ry,
+            w - 48.0,
+            row_h,
+            FontFamilyKind::Ui,
+            10.5,
+            if hov { 2 } else { 1 },
+            AlignKind::Left,
+            pal.ink,
+            if hov { 1.0 } else { 0.88 },
+            pal.halo,
+        );
+        hits.push(HitZone::new(10.0, ry, w - 20.0, row_h, WidgetAction::DrawerOpenItem(idx)));
+    }
+}
+
+fn render_ambient_mixer(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let (rain, brown, wind) = data.ambient_levels;
+    let any_on = rain > 0 || brown > 0 || wind > 0;
+    let mute_hov = any_on && pt_in_rect(data.hover_pt, w - 82.0, 4.0, 74.0, 26.0);
+    draw_widget_header(
+        c,
+        w,
+        "AMBIENT",
+        if any_on { "MUTE ALL" } else { "IDLE" },
+        pal,
+        mute_hov,
+    );
+    if any_on {
+        hits.push(HitZone::new(w - 82.0, 4.0, 74.0, 26.0, WidgetAction::AmbientMuteAll));
+    }
+    let scol = signal_col(pal);
+    let channels = [
+        ("RAIN", rain, (1, 0, 0)),
+        ("BROWN", brown, (0, 1, 0)),
+        ("WIND", wind, (0, 0, 1)),
+    ];
+    let row_h = (h - 42.0) / 3.0;
+    for (idx, (lbl, pct, mask)) in channels.into_iter().enumerate() {
+        let ry = 35.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        c.draw_text(
+            lbl,
+            16.0,
+            ry + 4.0,
+            120.0,
+            14.0,
+            FontFamilyKind::Mono,
+            8.5,
+            2,
+            AlignKind::Left,
+            if pct > 0 { pal.ink } else { pal.sub_ink },
+            if pct > 0 { 0.94 } else { 0.62 },
+            pal.halo,
+        );
+        c.draw_text(
+            &format!("{pct}%"),
+            w - 64.0,
+            ry + 4.0,
+            48.0,
+            14.0,
+            FontFamilyKind::Mono,
+            8.5,
+            1,
+            AlignKind::Right,
+            pal.sub_ink,
+            if pct > 0 { 0.88 } else { 0.50 },
+            false,
+        );
+        let sy = ry + row_h - 11.0;
+        draw_hairline_slider(c, 16.0, sy, w - 32.0, pct, scol, pal.ink, pct == 0);
+        hits.push(HitZone::new(
+            16.0,
+            sy - 9.0,
+            w - 32.0,
+            19.0,
+            WidgetAction::AmbientSet(mask.0, mask.1, mask.2),
+        ));
+    }
+}
+
+fn render_currency_board(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 14.0, data);
+    let base = inst
+        .param
+        .split_once(':')
+        .map(|(b, _)| b.trim())
+        .filter(|b| !b.is_empty())
+        .unwrap_or("USD")
+        .to_ascii_uppercase();
+    let ref_hov = pt_in_rect(data.hover_pt, w - 76.0, 4.0, 68.0, 26.0);
+    draw_widget_header(c, w, &format!("FX · {base}"), "REFRESH", pal, ref_hov);
+    hits.push(HitZone::new(w - 76.0, 4.0, 68.0, 26.0, WidgetAction::FxRefresh));
+
+    if data.fx_rates.is_empty() {
+        c.draw_text(
+            "Fetching rates…",
+            16.0,
+            40.0,
+            w - 32.0,
+            h - 56.0,
+            FontFamilyKind::Mono,
+            9.5,
+            1,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.55,
+            false,
+        );
+        return;
+    }
+
+    let show = data.fx_rates.len().min(4);
+    let row_h = ((h - 40.0) / (show as f32)).min(30.0);
+    for (idx, (sym, rate)) in data.fx_rates.iter().take(show).enumerate() {
+        let ry = 34.0 + (idx as f32) * row_h;
+        if idx > 0 {
+            c.line(16.0, ry, w - 16.0, ry, pal.ink, 0.08, 0.75);
+        }
+        c.draw_text(
+            sym,
+            16.0,
+            ry,
+            72.0,
+            row_h,
+            FontFamilyKind::Mono,
+            10.0,
+            2,
+            AlignKind::Left,
+            pal.ink,
+            0.94,
+            pal.halo,
+        );
+        let fmt_val = if *rate >= 1000.0 {
+            format!("{rate:.0}")
+        } else if *rate >= 10.0 {
+            format!("{rate:.2}")
+        } else {
+            format!("{rate:.4}")
+        };
+        c.draw_text(
+            &fmt_val,
+            w * 0.42,
+            ry,
+            w * 0.58 - 16.0,
+            row_h,
+            FontFamilyKind::Mono,
+            10.5,
+            1,
+            AlignKind::Right,
+            pal.ink,
+            0.90,
+            pal.halo,
+        );
+    }
+}
+
+/// #70 — iOS 26 Liquid Glass Hero Clock: tall condensed carved-glass numerals + date eyebrow.
+fn render_liquid_glass_hero_clock(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    if inst.surface != "clear" {
+        draw_surface(c, inst, w, h, 24.0, data);
+    }
+    let dow_name = match data.dow % 7 {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        _ => "Saturday",
+    };
+    let mon_name = match data.month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        _ => "December",
+    };
+    let date_eyebrow = format!("{dow_name}, {} {mon_name}", data.day);
+    c.draw_text(
+        &date_eyebrow,
+        12.0,
+        10.0,
+        w - 24.0,
+        24.0,
+        FontFamilyKind::Ui,
+        17.5,
+        2,
+        AlignKind::Center,
+        pal.ink,
+        0.92,
+        true,
+    );
+
+    let is_12h = inst.param.trim().eq_ignore_ascii_case("12h");
+    let hh = if is_12h {
+        let h12 = data.hour24 % 12;
+        if h12 == 0 { 12 } else { h12 }
+    } else {
+        data.hour24
+    };
+    let hh_str = format!("{hh:02}");
+    let mm_str = format!("{:02}", data.minute);
+
+    // Tall condensed translucent glass numerals using Direct2D vertical transform.
+    let cx = w * 0.5;
+    let cy = h * 0.59;
+    let (Some(t), Some(b)) = (c.target.clone(), c.brush.clone()) else {
+        return;
+    };
+    let num_size = (h * 0.54).clamp(62.0, 126.0);
+    let saved = {
+        let mut m = windows_numerics::Matrix3x2::identity();
+        unsafe { t.GetTransform(&mut m) };
+        m
+    };
+    let stretch = windows_numerics::Matrix3x2 {
+        M11: 0.78,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.24,
+        M31: cx - cx * 0.78,
+        M32: cy - cy * 1.24,
+    };
+    unsafe {
+        t.SetTransform(&stretch);
+    }
+    let gap = 16.0;
+    let col_w = w * 0.44;
+    let left_x = cx - col_w - gap * 0.5;
+    let right_x = cx + gap * 0.5;
+    let top_y = cy - num_size * 0.58;
+
+    // Soft layered depth drop shadow + bright upper specular highlight bevel + frosted core
+    for (ox, oy, rgb, alpha) in [
+        (0.0f32, 3.5f32, 0x000000u32, 0.24f32),
+        (-1.2, -1.2, 0xFFFFFF, 0.55),
+        (1.0, 1.0, 0xDCE6F5, 0.24),
+        (0.0, 0.0, pal.ink, 0.44),
+    ] {
+        c.draw_text(
+            &hh_str,
+            left_x + ox,
+            top_y + oy,
+            col_w,
+            num_size * 1.15,
+            FontFamilyKind::Ui,
+            num_size,
+            3,
+            AlignKind::Right,
+            rgb,
+            alpha,
+            false,
+        );
+        c.draw_text(
+            &mm_str,
+            right_x + ox,
+            top_y + oy,
+            col_w,
+            num_size * 1.15,
+            FontFamilyKind::Ui,
+            num_size,
+            3,
+            AlignKind::Left,
+            rgb,
+            alpha,
+            false,
+        );
+    }
+    unsafe {
+        t.SetTransform(&saved);
+        // Sculpted floating glass colon dots between hours & minutes
+        for dy in [-18.0f32, 18.0f32] {
+            b.SetColor(&PremulWidgetCanvas::rgba(0x000000, 0.20));
+            t.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy + dy + 2.0),
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                &b,
+            );
+            b.SetColor(&PremulWidgetCanvas::rgba(0xFFFFFF, 0.58));
+            t.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy + dy),
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &b,
+            );
+            b.SetColor(&PremulWidgetCanvas::rgba(0xFFFFFF, 0.80));
+            t.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx, cy + dy),
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &b,
+                0.9,
+                None,
+            );
+        }
+    }
+}
+
+/// #71 — Spinning Vinyl Glass Player (Video 3): frosted glass capsule + live album art vinyl.
+fn render_vinyl_glass_player(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+    hits: &mut Vec<HitZone>,
+) {
+    draw_surface(c, inst, w, h, 22.0, data);
+    let cx = 56.0;
+    let cy = h * 0.5;
+    let disc_r = 40.0;
+    // Outer spinning dark vinyl disc with subtle grooves
+    c.fill_circle(cx, cy, disc_r, 0x0B0C10, 0.96);
+    c.stroke_circle(cx, cy, disc_r, 0xFFFFFF, 0.22, 1.0);
+    for gr in [33.0f32, 26.0, 20.0] {
+        c.stroke_circle(cx, cy, gr, 0xFFFFFF, 0.08, 0.7);
+    }
+    let spin_ang = if data.media.playing {
+        (data.second as f32 * 0.52) % (2.0 * PI)
+    } else {
+        0.55
+    };
+    c.line(
+        cx + spin_ang.cos() * 14.0,
+        cy + spin_ang.sin() * 14.0,
+        cx + spin_ang.cos() * 35.0,
+        cy + spin_ang.sin() * 35.0,
+        0xFFFFFF,
+        0.22,
+        1.1,
+    );
+    // Real live album art center label (clipped circularly) or sleek monochrome spindle
+    let label_r = 16.0;
+    let mut drew_art = false;
+    if let Some(ref thumb) = data.media.album_art {
+        if let (Some(f), Some(t)) = (c.factory.clone(), c.target.clone()) {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            if let Ok(bmp) = unsafe {
+                t.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: thumb.width,
+                        height: thumb.height,
+                    },
+                    Some(thumb.pbgra.as_ptr() as *const _),
+                    thumb.width * 4,
+                    &props,
+                )
+            } {
+                if let (Ok(layer), Ok(geo)) = unsafe {
+                    (
+                        t.CreateLayer(None),
+                        f.CreateEllipseGeometry(&D2D1_ELLIPSE {
+                            point: Vector2::new(cx, cy),
+                            radiusX: label_r,
+                            radiusY: label_r,
+                        }),
+                    )
+                } {
+                    let dst = D2D_RECT_F {
+                        left: cx - label_r,
+                        top: cy - label_r,
+                        right: cx + label_r,
+                        bottom: cy + label_r,
+                    };
+                    unsafe {
+                        let params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+                            contentBounds: dst,
+                            geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: windows_numerics::Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+                        };
+                        t.PushLayer(&params, &layer);
+                        t.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        t.PopLayer();
+                    }
+                    drew_art = true;
+                }
+            }
+        }
+    }
+    if !drew_art {
+        c.fill_circle(cx, cy, label_r, pal.accent, 0.72);
+    }
+    c.fill_circle(cx, cy, 3.2, 0x0B0C10, 1.0);
+
+    let tx = 112.0;
+    let tw = (w - tx - 16.0).max(80.0);
+    let title = if !data.media.title.is_empty() {
+        data.media.title.as_str()
+    } else if !inst.param.trim().is_empty() {
+        inst.param.trim()
+    } else {
+        "Seaside Line"
+    };
+    let artist = if !data.media.artist.is_empty() {
+        data.media.artist.as_str()
+    } else if data.media.playing {
+        "Now Playing"
+    } else {
+        "Standby"
+    };
+    c.draw_text(
+        title,
+        tx,
+        20.0,
+        tw,
+        22.0,
+        FontFamilyKind::Ui,
+        14.0,
+        2,
+        AlignKind::Left,
+        pal.ink,
+        0.96,
+        pal.halo,
+    );
+    c.draw_text(
+        artist,
+        tx,
+        42.0,
+        tw,
+        16.0,
+        FontFamilyKind::Ui,
+        10.2,
+        1,
+        AlignKind::Left,
+        pal.sub_ink,
+        0.78,
+        false,
+    );
+    // Hairline progress line
+    c.fill_rr(tx, 64.0, tw, 2.0, 1.0, pal.ink, 0.16);
+    if data.media.progress > 0.01 {
+        c.fill_rr(tx, 64.0, tw * data.media.progress.clamp(0.0, 1.0), 2.0, 1.0, pal.ink, 0.92);
+    }
+    // Interactive Prev / Play-Pause / Next controls
+    let by = 86.0;
+    for (bcx, kind, act) in [
+        (tx + 14.0, 0, WidgetAction::MediaPrev),
+        (tx + 54.0, 1, WidgetAction::MediaPlayPause),
+        (tx + 94.0, 2, WidgetAction::MediaNext),
+    ] {
+        let hov = pt_in_rect(data.hover_pt, bcx - 14.0, by - 14.0, 28.0, 28.0);
+        let a = if hov { 1.0 } else { 0.84 };
+        match kind {
+            0 => draw_icon_prev(c, bcx, by, pal.ink, a),
+            1 => {
+                if data.media.playing {
+                    draw_icon_pause(c, bcx, by, pal.ink, a);
+                } else {
+                    draw_icon_play(c, bcx, by, pal.ink, a);
+                }
+            }
+            _ => draw_icon_next(c, bcx, by, pal.ink, a),
+        }
+        hits.push(HitZone::new(bcx - 14.0, by - 14.0, 28.0, 28.0, act));
+    }
+}
+
+/// #72 — Liquid Glass Telemetry Rings Pill (Video 3): BAT | CPU | RAM glass ring gauges.
+fn render_glass_rings_pill(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 24.0, data);
+    let bat_pct = if data.power.has_battery {
+        f32::from(data.power.battery_pct)
+    } else {
+        100.0
+    };
+    let items: [(&str, f32, u32); 3] = [
+        ("BAT", bat_pct, if bat_pct <= 20.0 { 0xFF5A5F } else { 0x2CE69B }),
+        ("CPU", data.sample.cpu_pct.clamp(0.0, 100.0), 0xFFFFFF),
+        ("RAM", data.sample.ram_pct.clamp(0.0, 100.0), 0xA8C5FF),
+    ];
+    let slot_w = (w - 24.0) / 3.0;
+    let r = (h * 0.25).clamp(16.0, 22.0);
+    let cy = h * 0.44;
+    for (i, (lbl, pct, col)) in items.into_iter().enumerate() {
+        let cx = 12.0 + slot_w * (i as f32 + 0.5);
+        c.stroke_circle(cx, cy, r, pal.ink, 0.16, 3.0);
+        if pct > 0.5 {
+            c.draw_arc(
+                cx,
+                cy,
+                r,
+                0.0,
+                (pct / 100.0).clamp(0.01, 0.999) * 360.0,
+                col,
+                0.96,
+                3.0,
+            );
+        }
+        c.draw_text(
+            &format!("{pct:.0}"),
+            cx - r,
+            cy - 9.0,
+            r * 2.0,
+            18.0,
+            FontFamilyKind::Ui,
+            10.5,
+            2,
+            AlignKind::Center,
+            pal.ink,
+            0.96,
+            false,
+        );
+        c.draw_text(
+            lbl,
+            cx - slot_w * 0.45,
+            cy + r + 2.0,
+            slot_w * 0.90,
+            13.0,
+            FontFamilyKind::Ui,
+            7.8,
+            2,
+            AlignKind::Center,
+            pal.sub_ink,
+            0.80,
+            false,
+        );
+    }
 }

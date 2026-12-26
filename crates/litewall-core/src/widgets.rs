@@ -1,12 +1,13 @@
-//! Platform-independent configuration, 31-widget catalog metadata, JSON serialization,
-//! placement helpers, and pure logic formatters (Word Clock, Calendar, Dot-Matrix, Math, World TZ)
+//! Platform-independent configuration, 54-widget catalog metadata, JSON serialization,
+//! placement helpers, and pure logic formatters (Word Clock, Calendar, Dot-Matrix, Math, World TZ,
+//! Countdown, Life Progress, BCD Clock, Solar/Lunar, LRC Lyrics, GitHub Heatmap, FX Rates)
 //! for Desktop Widgets. Zero Windows API usage.
 
 use crate::config::{field, keys};
 use crate::json::Json;
 use crate::{Error, Result};
 
-pub const MAX_WIDGETS: usize = 32;
+pub const MAX_WIDGETS: usize = 64;
 
 pub const WIDGET_ACCENT_PRESETS: &[(&str, u32)] = &[
     ("Platinum", 0xF5F5F7),
@@ -30,6 +31,14 @@ pub const WIDGET_TEXT_MODES: &[(&str, &str)] = &[
     ("light", "Light Text"),
     ("dark", "Dark Text"),
 ];
+
+pub const WIDGET_VISIBILITY_RULES: &[(&str, &str)] = &[
+    ("always", "Always"),
+    ("music", "Music Playing"),
+    ("battery", "On Battery"),
+];
+
+pub const MAX_WIDGET_PRESETS: usize = 24;
 
 pub const WIDGET_SNAP_PRESETS: &[(&str, &str)] = &[
     ("custom", "Keep Position"),
@@ -58,7 +67,7 @@ pub struct WidgetCatalogEntry {
     pub interactive: bool,
 }
 
-/// Exact 31 user-selected desktop widgets (`#1-5`, `#7-16`, `#18-22`, `#25-27`, `#29-35`, `#49`).
+/// All 54 desktop widgets (`#1-5`, `#7-16`, `#18-22`, `#25-27`, `#29-35`, `#49`, `#50-72`).
 pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
     WidgetCatalogEntry {
         number: 1,
@@ -494,6 +503,328 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         summary: "Vertical Japanese kanji & city banner",
         interactive: false,
     },
+    WidgetCatalogEntry {
+        number: 50,
+        slug: "todo_checklist",
+        name: "Todo Checklist",
+        category: "productivity",
+        default_w: 272,
+        default_h: 228,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "Ship v4.0|Test multi-mon|Clean desk",
+        param_label: "Items (| separated)",
+        summary: "Minimal checkable task list",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 51,
+        slug: "sticky_note",
+        name: "Sticky Note",
+        category: "productivity",
+        default_w: 256,
+        default_h: 204,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "Notes · Double-click to paste from clipboard",
+        param_label: "Note Text",
+        summary: "Clean scratchpad note",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 52,
+        slug: "pomodoro_studio",
+        name: "Pomodoro Studio",
+        category: "productivity",
+        default_w: 260,
+        default_h: 148,
+        default_surface: "nothing",
+        default_accent: 0xF5F5F7,
+        default_param: "25,5",
+        param_label: "Work,Break Minutes",
+        summary: "Focus timer with hairline progress",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 53,
+        slug: "countdown_card",
+        name: "Event Countdown",
+        category: "productivity",
+        default_w: 252,
+        default_h: 132,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "New Year,2027-01-01",
+        param_label: "Event,YYYY-MM-DD",
+        summary: "Floating days-left countdown",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 54,
+        slug: "habit_streak",
+        name: "Habit Streak",
+        category: "productivity",
+        default_w: 276,
+        default_h: 156,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "Deep Work,Walk,Read",
+        param_label: "Habits (, separated)",
+        summary: "7-day monochrome habit matrix",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 55,
+        slug: "vinyl_player",
+        name: "Vinyl Turntable",
+        category: "audio",
+        default_w: 284,
+        default_h: 136,
+        default_surface: "obsidian",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Player Label",
+        summary: "Spinning minimal vinyl + media controls",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 56,
+        slug: "lyrics_card",
+        name: "Live Lyrics",
+        category: "audio",
+        default_w: 296,
+        default_h: 152,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "online",
+        param_label: "Mode (online / local)",
+        summary: "Synced .lrc / lrclib minimalist lyrics",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 57,
+        slug: "app_mixer",
+        name: "App Volume Mixer",
+        category: "audio",
+        default_w: 276,
+        default_h: 196,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "4",
+        param_label: "Max Apps (1–6)",
+        summary: "Per-app WASAPI volume hairlines",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 58,
+        slug: "audio_switcher",
+        name: "Audio Output Switcher",
+        category: "audio",
+        default_w: 264,
+        default_h: 144,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "4",
+        param_label: "Max Outputs",
+        summary: "One-click default speaker switcher",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 59,
+        slug: "binary_clock",
+        name: "Binary / BCD Clock",
+        category: "clocks",
+        default_w: 232,
+        default_h: 128,
+        default_surface: "nothing",
+        default_accent: 0xF5F5F7,
+        default_param: "24h",
+        param_label: "Format (24h / 12h)",
+        summary: "6-column 4-bit BCD dot matrix",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 60,
+        slug: "life_progress",
+        name: "Year & Day Progress",
+        category: "clocks",
+        default_w: 268,
+        default_h: 164,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Subtitle",
+        summary: "Year, month, week & day hairlines",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 61,
+        slug: "sun_moon_arc",
+        name: "Sun & Moon Arc",
+        category: "clocks",
+        default_w: 268,
+        default_h: 156,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "34.5,69.2,Kabul",
+        param_label: "Lat,Lon,Label",
+        summary: "Pure-math solar arc & lunar phase",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 62,
+        slug: "quote_banner",
+        name: "Minimal Quote",
+        category: "productivity",
+        default_w: 308,
+        default_h: 112,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Custom Quote",
+        summary: "Typography quote — click to cycle",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 63,
+        slug: "clipboard_vault",
+        name: "Clipboard History",
+        category: "productivity",
+        default_w: 276,
+        default_h: 188,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "5",
+        param_label: "Max Clips (1–6)",
+        summary: "Event-driven recent clips vault",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 64,
+        slug: "process_monitor",
+        name: "Top Processes",
+        category: "system",
+        default_w: 284,
+        default_h: 176,
+        default_surface: "obsidian",
+        default_accent: 0xF5F5F7,
+        default_param: "cpu",
+        param_label: "Sort (cpu / ram)",
+        summary: "Top 4 processes — click header to sort",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 65,
+        slug: "github_heatmap",
+        name: "GitHub Contributions",
+        category: "system",
+        default_w: 300,
+        default_h: 136,
+        default_surface: "nothing",
+        default_accent: 0xF5F5F7,
+        default_param: "HM-dev3",
+        param_label: "GitHub Username",
+        summary: "5-shade monochrome commit heatmap",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 66,
+        slug: "cpu_core_grid",
+        name: "CPU Core Matrix",
+        category: "system",
+        default_w: 276,
+        default_h: 152,
+        default_surface: "obsidian",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Header Note",
+        summary: "Per-logical-core usage micro-bars",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 67,
+        slug: "folder_drawer",
+        name: "Folder Quick Drawer",
+        category: "productivity",
+        default_w: 276,
+        default_h: 184,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "Downloads",
+        param_label: "Folder Path or Downloads/Desktop",
+        summary: "Recent files quick launcher",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 68,
+        slug: "ambient_mixer",
+        name: "Ambient Soundscape",
+        category: "audio",
+        default_w: 272,
+        default_h: 156,
+        default_surface: "obsidian",
+        default_accent: 0xF5F5F7,
+        default_param: "0,0,0",
+        param_label: "Rain,Brown,Wind %",
+        summary: "Procedural rain, brown & wind synth",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 69,
+        slug: "currency_board",
+        name: "Currency & Crypto Rates",
+        category: "productivity",
+        default_w: 272,
+        default_h: 160,
+        default_surface: "obsidian",
+        default_accent: 0xF5F5F7,
+        default_param: "USD:EUR,GBP,JPY,BTC",
+        param_label: "BASE:SYM,SYM",
+        summary: "Live FX & crypto rates board",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 70,
+        slug: "liquid_glass_hero_clock",
+        name: "iOS 26 Liquid Glass Hero Clock",
+        category: "clocks",
+        default_w: 440,
+        default_h: 210,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "24h",
+        param_label: "Time Format (24h / 12h)",
+        summary: "Tall carved frosted-glass numerals",
+        interactive: false,
+    },
+    WidgetCatalogEntry {
+        number: 71,
+        slug: "vinyl_glass_player",
+        name: "Spinning Vinyl Glass Player",
+        category: "audio",
+        default_w: 336,
+        default_h: 112,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Fallback Track Title",
+        summary: "Frosted capsule with spinning album vinyl",
+        interactive: true,
+    },
+    WidgetCatalogEntry {
+        number: 72,
+        slug: "glass_rings_pill",
+        name: "Liquid Glass Telemetry Rings",
+        category: "system",
+        default_w: 254,
+        default_h: 82,
+        default_surface: "glass",
+        default_accent: 0xF5F5F7,
+        default_param: "",
+        param_label: "Optional Subtitle",
+        summary: "Triple BAT / CPU / RAM glass ring pill",
+        interactive: false,
+    },
 ];
 
 pub fn find_catalog(id_or_slug: &str) -> Option<&'static WidgetCatalogEntry> {
@@ -522,6 +853,7 @@ pub struct WidgetInstance {
     pub surface: String,
     pub accent_rgb: u32,
     pub text_mode: String,
+    pub visibility: String,
     pub param: String,
 }
 
@@ -540,6 +872,7 @@ impl WidgetInstance {
             surface: entry.default_surface.into(),
             accent_rgb: entry.default_accent,
             text_mode: "auto".into(),
+            visibility: "always".into(),
             param: entry.default_param.into(),
         }
     }
@@ -582,6 +915,7 @@ impl WidgetInstance {
             .set("surface", self.surface.clone())
             .set("accent_rgb", f64::from(self.accent_rgb))
             .set("text_mode", self.text_mode.clone())
+            .set("visibility", self.visibility.clone())
             .set("param", self.param.clone());
         obj
     }
@@ -602,6 +936,7 @@ impl WidgetInstance {
                 "surface",
                 "accent_rgb",
                 "text_mode",
+                "visibility",
                 "param",
             ],
         )?;
@@ -677,16 +1012,47 @@ impl WidgetInstance {
         } else {
             "auto".into()
         };
+        let visibility = field(value, "visibility", "always")?.to_ascii_lowercase();
+        out.visibility = if matches!(visibility.as_str(), "always" | "music" | "battery") {
+            visibility
+        } else {
+            "always".into()
+        };
         out.param = field(value, "param", entry.default_param)?;
         Ok(out)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidgetsSettings {
     pub enabled: bool,
     pub global_locked: bool,
     pub widgets: Vec<WidgetInstance>,
+}
+
+impl Default for WidgetsSettings {
+    fn default() -> Self {
+        let mut widgets = Vec::new();
+        if let Some(entry) = find_catalog("mond_clock") {
+            let mut w = WidgetInstance::from_catalog(entry, "mond_clock_1".into(), 639, 28);
+            w.scale_pct = 126;
+            w.surface = "clear".into();
+            w.accent_rgb = 0x00F5_F5F7;
+            w.opacity_pct = 0;
+            w.text_mode = "auto".into();
+            w.param = "24h".into();
+            w.locked = true;
+            w.enabled = true;
+            w.monitor.clear();
+            w.visibility = "always".into();
+            widgets.push(w);
+        }
+        Self {
+            enabled: true,
+            global_locked: false,
+            widgets,
+        }
+    }
 }
 
 impl WidgetsSettings {
@@ -796,6 +1162,7 @@ impl WidgetsSettings {
             if list.len() > MAX_WIDGETS {
                 return Err(Error::new("too many desktop widgets"));
             }
+            out.widgets.clear();
             let mut seen_uids = std::collections::BTreeSet::new();
             for item in list {
                 let mut w = WidgetInstance::parse(item)?;
@@ -807,6 +1174,111 @@ impl WidgetsSettings {
             }
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidgetPreset {
+    pub name: String,
+    pub widgets: Vec<WidgetInstance>,
+}
+
+impl WidgetPreset {
+    pub fn json(&self) -> Json {
+        let mut obj = Json::object();
+        obj.set("name", self.name.clone());
+        let mut arr = Json::array();
+        for w in self.widgets.iter().take(MAX_WIDGETS) {
+            arr.push(w.json());
+        }
+        obj.set("widgets", arr);
+        obj
+    }
+
+    pub fn parse(value: &Json) -> Result<Self> {
+        keys(value, &["name", "widgets"])?;
+        let name = field(value, "name", "")?.trim().to_string();
+        if name.is_empty() || name.len() > 64 {
+            return Err(Error::new("invalid widget preset name"));
+        }
+        let mut widgets = Vec::new();
+        if let Some(arr) = value.get("widgets").and_then(Json::as_array) {
+            if arr.len() > MAX_WIDGETS {
+                return Err(Error::new("too many widgets in preset"));
+            }
+            for item in arr {
+                widgets.push(WidgetInstance::parse(item)?);
+            }
+        }
+        Ok(Self { name, widgets })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WidgetPresetStore {
+    pub presets: Vec<WidgetPreset>,
+}
+
+impl WidgetPresetStore {
+    pub fn json(&self) -> Json {
+        let mut obj = Json::object();
+        obj.set("schema", 1);
+        let mut arr = Json::array();
+        for p in self.presets.iter().take(MAX_WIDGET_PRESETS) {
+            arr.push(p.json());
+        }
+        obj.set("presets", arr);
+        obj
+    }
+
+    pub fn parse(value: &Json) -> Result<Self> {
+        keys(value, &["schema", "presets"])?;
+        let mut presets = Vec::new();
+        if let Some(arr) = value.get("presets").and_then(Json::as_array) {
+            for item in arr.iter().take(MAX_WIDGET_PRESETS) {
+                presets.push(WidgetPreset::parse(item)?);
+            }
+        }
+        Ok(Self { presets })
+    }
+
+    pub fn save_preset(&mut self, name: &str, widgets: Vec<WidgetInstance>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+        {
+            existing.widgets = widgets;
+        } else {
+            if self.presets.len() >= MAX_WIDGET_PRESETS {
+                self.presets.remove(0);
+            }
+            self.presets.push(WidgetPreset {
+                name: trimmed.to_string(),
+                widgets,
+            });
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Option<&WidgetPreset> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.presets.len();
+        let trimmed = name.trim();
+        self.presets.retain(|p| !p.name.eq_ignore_ascii_case(trimmed));
+        self.presets.len() != before
     }
 }
 
@@ -1389,19 +1861,238 @@ pub fn format_math_result(v: f64) -> String {
     }
 }
 
+// ---------- Phase 7 Pure Logic Helpers (`#50..=#69`) ----------
+
+pub const CURATED_MINIMAL_QUOTES: &[(&str, &str)] = &[
+    ("Simplicity is the ultimate sophistication.", "da Vinci"),
+    ("Less, but better.", "Dieter Rams"),
+    ("Focus is saying no to a hundred good ideas.", "Steve Jobs"),
+    ("Order is the shape upon which beauty depends.", "Pearl S. Buck"),
+    ("Quiet the mind, and the work becomes sharp.", "Anonymous"),
+    ("Remove anything that does not serve the signal.", "Minimalist Note"),
+    ("Consistency outperforms intensity.", "Anonymous"),
+    ("Good design is as little design as possible.", "Dieter Rams"),
+    ("Make it work, make it clear, make it fast.", "Engineering Axiom"),
+    ("Calm space creates clear thought.", "Anonymous"),
+    ("Small disciplined steps compound silently.", "Anonymous"),
+    ("Perfection is achieved when nothing is left to take away.", "Saint-Exupéry"),
+];
+
+pub fn parse_countdown_param(param: &str) -> (String, (i32, u32, u32)) {
+    let mut parts = param.splitn(2, ',');
+    let label = parts.next().unwrap_or("Target").trim();
+    let date_s = parts.next().unwrap_or("2027-01-01").trim();
+    let mut ds = date_s.split('-');
+    let y = ds.next().and_then(|s| s.parse().ok()).unwrap_or(2027);
+    let m = ds
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 12);
+    let d = ds
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, u32::from(days_in_month(y, m)));
+    (
+        if label.is_empty() {
+            "Target".into()
+        } else {
+            label.to_string()
+        },
+        (y, m, d),
+    )
+}
+
+fn gregorian_jdn(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let a = (14 - m) / 12;
+    let y2 = y + 4800 - a;
+    let m2 = m + 12 * a - 3;
+    d + (153 * m2 + 2) / 5 + 365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 - 32045
+}
+
+pub fn days_until_date(target: (i32, u32, u32), today: (i32, u32, u32)) -> i64 {
+    gregorian_jdn(target.0, target.1, target.2) - gregorian_jdn(today.0, today.1, today.2)
+}
+
+/// Returns `(year_pct, month_pct, week_pct, day_pct)` in `[0.0, 100.0]`.
+pub fn year_month_day_progress(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+) -> (f32, f32, f32, f32) {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let total_year_days = if is_leap { 366.0 } else { 365.0 };
+    let mut doy = 0u32;
+    for m in 1..month.clamp(1, 12) {
+        doy += u32::from(days_in_month(year, m));
+    }
+    let dim = u32::from(days_in_month(year, month.clamp(1, 12)));
+    let frac_day = ((hour.min(23) * 60 + minute.min(59)) as f32) / 1440.0;
+    let cur_doy = (doy + day.clamp(1, dim).saturating_sub(1)) as f32 + frac_day;
+    let year_pct = (cur_doy / total_year_days * 100.0).clamp(0.0, 100.0);
+    let month_pct =
+        ((day.clamp(1, dim).saturating_sub(1) as f32 + frac_day) / dim as f32 * 100.0)
+            .clamp(0.0, 100.0);
+    // ISO Monday-based weekday from JDN: (jdn + 0) % 7 where 0 = Mon
+    let dow_mon = (gregorian_jdn(year, month.clamp(1, 12), day.clamp(1, dim)) % 7) as f32;
+    let week_pct = ((dow_mon + frac_day) / 7.0 * 100.0).clamp(0.0, 100.0);
+    let day_pct = (frac_day * 100.0).clamp(0.0, 100.0);
+    (year_pct, month_pct, week_pct, day_pct)
+}
+
+pub fn bcd_clock_columns(hour: u8, minute: u8, second: u8) -> [u8; 6] {
+    [
+        (hour / 10) & 0x0F,
+        (hour % 10) & 0x0F,
+        (minute / 10) & 0x0F,
+        (minute % 10) & 0x0F,
+        (second / 10) & 0x0F,
+        (second % 10) & 0x0F,
+    ]
+}
+
+/// Returns `(sun_arc_progress_0_to_1, moon_illum_0_to_1, moon_phase_name)`.
+pub fn solar_lunar_snapshot(
+    lat: f64,
+    _lon: f64,
+    year: i32,
+    month: u32,
+    day: u32,
+    local_hour: f64,
+) -> (f32, f32, &'static str) {
+    let mut doy = 0u32;
+    for m in 1..month.clamp(1, 12) {
+        doy += u32::from(days_in_month(year, m));
+    }
+    doy += day.clamp(1, 31);
+    let decl_deg = -23.44 * ((2.0 * std::f64::consts::PI / 365.0) * (f64::from(doy) + 10.0)).cos();
+    let lat_rad = lat.clamp(-65.0, 65.0).to_radians();
+    let decl_rad = decl_deg.to_radians();
+    let cos_ha = (-lat_rad.tan() * decl_rad.tan()).clamp(-0.98, 0.98);
+    let half_day_h = cos_ha.acos().to_degrees() / 15.0;
+    let sunrise = (12.0 - half_day_h).clamp(1.0, 11.0);
+    let sunset = (12.0 + half_day_h).clamp(13.0, 23.0);
+    let sun_t = ((local_hour - sunrise) / (sunset - sunrise)).clamp(0.0, 1.0) as f32;
+
+    // Lunar synodic phase relative to known new moon JDN 2451550.1 (2000-01-06).
+    let jdn = gregorian_jdn(year, month.clamp(1, 12), day.clamp(1, 31)) as f64 + (local_hour - 12.0) / 24.0;
+    let days_since = jdn - 2_451_550.1;
+    let synodic = 29.530_588_853;
+    let phase = ((days_since % synodic) + synodic) % synodic / synodic;
+    let illum = (0.5 * (1.0 - (2.0 * std::f64::consts::PI * phase).cos())) as f32;
+    let label = match phase {
+        p if !(0.06..0.94).contains(&p) => "NEW",
+        p if p < 0.22 => "WAXING CRESC",
+        p if p < 0.29 => "FIRST QTR",
+        p if p < 0.46 => "WAXING GIB",
+        p if p < 0.55 => "FULL",
+        p if p < 0.72 => "WANING GIB",
+        p if p < 0.79 => "LAST QTR",
+        _ => "WANING CRESC",
+    };
+    (sun_t, illum.clamp(0.0, 1.0), label)
+}
+
+pub fn parse_lrc_lines(text: &str) -> Vec<(f32, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            continue;
+        };
+        let Some((ts, body)) = rest.split_once(']') else {
+            continue;
+        };
+        let Some((min_s, sec_s)) = ts.split_once(':') else {
+            continue;
+        };
+        let (Ok(m), Ok(s)) = (min_s.parse::<f32>(), sec_s.parse::<f32>()) else {
+            continue;
+        };
+        let lyric = body.trim();
+        if !lyric.is_empty() {
+            out.push((m * 60.0 + s, lyric.to_string()));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+pub fn active_lrc_window(lines: &[(f32, String)], elapsed_s: f32) -> (&str, &str, &str) {
+    if lines.is_empty() {
+        return ("", "No synced lyrics", "");
+    }
+    let idx = lines
+        .iter()
+        .rposition(|(t, _)| *t <= elapsed_s)
+        .unwrap_or(0);
+    let prev = if idx > 0 { lines[idx - 1].1.as_str() } else { "" };
+    let cur = lines[idx].1.as_str();
+    let next = lines.get(idx + 1).map(|(_, s)| s.as_str()).unwrap_or("");
+    (prev, cur, next)
+}
+
+pub fn parse_github_contribution_levels(html: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let needle = "data-level=\"";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        if let Some(ch) = after.as_bytes().first().copied() {
+            if (b'0'..=b'4').contains(&ch) {
+                out.push(ch - b'0');
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
+pub fn parse_fx_rates(json_text: &str, pairs: &[&str]) -> Vec<(String, f64)> {
+    let Ok(val) = Json::parse(json_text) else {
+        return Vec::new();
+    };
+    let rates = val
+        .get("rates")
+        .or_else(|| val.get("data").and_then(|d| d.get("rates")));
+    let Some(obj) = rates else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &sym in pairs {
+        let key = sym.trim().to_ascii_uppercase();
+        if let Some(n) = obj.num_field(&key).or_else(|| {
+            obj.str_field(&key)
+                .and_then(|s| s.parse::<f64>().ok())
+        }) {
+            if n.is_finite() && n > 0.0 {
+                out.push((key, n));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_31_selected_widgets() {
-        let expected: [u8; 31] = [
+    fn catalog_contains_all_54_widgets() {
+        let expected: [u8; 54] = [
             1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 25, 26, 27, 29,
-            30, 31, 32, 33, 34, 35, 49,
+            30, 31, 32, 33, 34, 35, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+            65, 66, 67, 68, 69, 70, 71, 72,
         ];
         let mut actual: Vec<u8> = WIDGET_CATALOG.iter().map(|e| e.number).collect();
         actual.sort_unstable();
-        assert_eq!(actual.len(), 31);
+        assert_eq!(actual.len(), 54);
         assert_eq!(actual.as_slice(), &expected);
         for e in WIDGET_CATALOG {
             assert_eq!(find_catalog(e.slug).map(|c| c.number), Some(e.number));
@@ -1413,12 +2104,56 @@ mod tests {
     }
 
     #[test]
-    fn default_widgets_settings_are_empty_and_disabled() {
+    fn phase7_pure_widget_helpers_work() {
+        let (lbl, dt) = parse_countdown_param("Launch,2027-01-01");
+        assert_eq!(lbl, "Launch");
+        assert_eq!(days_until_date(dt, (2026, 12, 25)), 7);
+        assert_eq!(days_until_date((2024, 3, 1), (2024, 2, 28)), 2); // leap year
+
+        let (yp, mp, wp, dp) = year_month_day_progress(2026, 1, 1, 12, 0);
+        assert!((dp - 50.0).abs() < 0.1);
+        assert!(yp < 1.0 && mp < 5.0 && (0.0..=100.0).contains(&wp));
+
+        assert_eq!(bcd_clock_columns(23, 59, 8), [2, 3, 5, 9, 0, 8]);
+
+        let (sun_t, moon_i, phase) = solar_lunar_snapshot(34.5, 69.2, 2026, 12, 25, 12.0);
+        assert!((0.0..=1.0).contains(&sun_t));
+        assert!((0.0..=1.0).contains(&moon_i));
+        assert!(!phase.is_empty());
+
+        let lrc = parse_lrc_lines("[00:10.00]Line A\n[00:25.50]Line B\n[00:40.00]Line C");
+        assert_eq!(active_lrc_window(&lrc, 26.0), ("Line A", "Line B", "Line C"));
+
+        let gh = parse_github_contribution_levels(r#"<td data-level="0"></td><td data-level="4"></td>"#);
+        assert_eq!(gh, vec![0, 4]);
+
+        let fx = parse_fx_rates(r#"{"rates":{"EUR":0.92,"GBP":"0.79"}}"#, &["EUR", "GBP"]);
+        assert_eq!(fx.len(), 2);
+        assert!((fx[0].1 - 0.92).abs() < 1e-6);
+    }
+
+    #[test]
+    fn default_widgets_settings_include_mond_clock_and_parse_empty_array() {
         let def = WidgetsSettings::default();
-        assert!(!def.enabled);
+        assert!(def.enabled);
         assert!(!def.global_locked);
-        assert!(def.widgets.is_empty());
-        assert!(!def.any_active());
+        assert!(def.any_active());
+        assert_eq!(def.widgets.len(), 1);
+        let w = &def.widgets[0];
+        assert_eq!(w.uid, "mond_clock_1");
+        assert_eq!(w.kind, "mond_clock");
+        assert_eq!((w.x, w.y, w.scale_pct), (639, 28, 126));
+        assert_eq!(w.surface, "clear");
+        assert_eq!(w.accent_rgb, 0x00F5_F5F7);
+        assert_eq!(w.opacity_pct, 0);
+        assert_eq!(w.param, "24h");
+        assert!(w.locked && w.enabled);
+
+        let empty = Json::parse(r#"{"schema":1,"enabled":false,"widgets":[]}"#).unwrap();
+        let parsed = WidgetsSettings::parse(&empty).unwrap();
+        assert!(!parsed.enabled);
+        assert!(parsed.widgets.is_empty());
+        assert!(!parsed.any_active());
     }
 
     #[test]
@@ -1489,5 +2224,23 @@ mod tests {
         let (x, y) = snap_position("bottom-right", 240, 100, 100, 50, 1920, 1040);
         assert_eq!(x, 100 + 1920 - 240 - 28);
         assert_eq!(y, 50 + 1040 - 100 - 28);
+    }
+
+    #[test]
+    fn widget_visibility_and_preset_store_roundtrip() {
+        let mut s = WidgetsSettings::starter_pack(1920, 1080);
+        s.widgets[0].visibility = "music".into();
+        s.widgets[1].visibility = "battery".into();
+        let parsed = WidgetsSettings::parse(&s.json()).unwrap();
+        assert_eq!(parsed.widgets[0].visibility, "music");
+        assert_eq!(parsed.widgets[1].visibility, "battery");
+
+        let mut store = WidgetPresetStore::default();
+        store.save_preset("Minimal", s.widgets.clone());
+        assert_eq!(store.presets.len(), 1);
+        let store_p = WidgetPresetStore::parse(&Json::parse(&store.json().dump()).unwrap()).unwrap();
+        assert_eq!(store_p.find("minimal").unwrap().widgets.len(), 5);
+        assert!(store.remove("Minimal"));
+        assert!(store.presets.is_empty());
     }
 }

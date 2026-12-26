@@ -1,4 +1,4 @@
-# Known Limitations — Lite Wallpaper 3.0.4
+# Known Limitations — Lite Wallpaper 4.0.0
 
 ## Verification scope
 - Verified locally on Windows 11 x64 with full workspace compilation (`--release`, static MSVC CRT), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), full `cargo test --workspace` suite (75+ tests), Setup Wizard `--verify-payload` & `check-package.ps1` integrity checks, and UI/Setup visual captures.
@@ -17,5 +17,6 @@
 
 ## Behavior & Offline Optimizer
 - Low-memory conditions hold static wallpaper and re-check on a bounded cadence before resuming playback automatically.
+- Browser/URL wallpapers require the system Microsoft Edge WebView2 Runtime (zero `WebView2Loader.dll` bundled). Windows `Win+L` lock screen sync uses native WinRT `LockScreen::SetImageFileAsync` alongside an optional pre-lock Live Standby overlay.
 - **Offline Optimizer** requires stopped playback, uses Media Foundation H.264 encoding, preserves originals untouched, and writes lossy copies only when requested.
 - Release binaries without an Authenticode certificate remain unsigned.

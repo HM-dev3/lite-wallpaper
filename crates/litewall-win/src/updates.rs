@@ -240,6 +240,164 @@ pub fn fetch_manifest(url: &str, allow_local_http: bool, timeout_ms: u32) -> Res
     String::from_utf8(body).map_err(|_| Error::new("invalid UTF-8 update payload"))
 }
 
+/// Strict HTTPS parser for background media/metadata fetches (`fetch_https_bytes`).
+/// Permits standard query characters (`&`, `=`, `%`, `+`, `:`) while blocking non-HTTPS,
+/// control chars, whitespace, quotes, angle brackets, pipes, backticks, backslashes, and userinfo.
+fn parse_https_fetch_url(url: &str) -> Result<ParsedEndpoint> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '<' | '>' | '"' | '\'' | '\\' | '|' | '`')
+        })
+    {
+        return Err(Error::new("invalid HTTPS fetch URL"));
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(Error::new("HTTPS required"));
+    };
+    let slash_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..slash_idx];
+    let raw_tail = &rest[slash_idx..];
+    let tail_no_frag = raw_tail.split('#').next().unwrap_or("");
+    let path = if tail_no_frag.is_empty() {
+        "/".to_string()
+    } else if tail_no_frag.starts_with('/') {
+        tail_no_frag.to_string()
+    } else {
+        format!("/{tail_no_frag}")
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(Error::new("invalid HTTPS fetch host"));
+    }
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| Error::new("invalid HTTPS fetch port"))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 443)
+    };
+    let host_trimmed = host.trim_end_matches('.');
+    if host.is_empty()
+        || host_trimmed.is_empty()
+        || !host_trimmed.contains('.')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(Error::new("invalid HTTPS fetch domain"));
+    }
+    Ok(ParsedEndpoint {
+        secure: true,
+        host,
+        port,
+        path,
+    })
+}
+
+/// Fetches raw bytes from a strict HTTPS URL via WinHTTP (capped at 4 MiB).
+pub fn fetch_https_bytes(url: &str, max_bytes: usize, timeout_ms: u32) -> Result<Vec<u8>> {
+    const HARD_CAP: usize = 4 * 1024 * 1024;
+    let limit = max_bytes.clamp(1, HARD_CAP);
+    let ep = parse_https_fetch_url(url)?;
+    let agent = to_wide(&format!("LiteWallpaper/{}", build::VERSION));
+    let host_w = to_wide(&ep.host);
+    let verb_w = to_wide("GET");
+    let path_w = to_wide(&ep.path);
+    let headers_w = to_wide("Accept: */*\r\n");
+
+    let session = WinHttpHandle::wrap(
+        unsafe {
+            WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        },
+        "WinHttpOpen",
+    )?;
+    let to = i32::try_from(timeout_ms).unwrap_or(4_000);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.get(), to, to, to, to);
+    }
+    let connect = WinHttpHandle::wrap(
+        unsafe { WinHttpConnect(session.get(), PCWSTR(host_w.as_ptr()), ep.port, 0) },
+        "WinHttpConnect",
+    )?;
+    let request = WinHttpHandle::wrap(
+        unsafe {
+            WinHttpOpenRequest(
+                connect.get(),
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        },
+        "WinHttpOpenRequest",
+    )?;
+    unsafe {
+        WinHttpSendRequest(
+            request.get(),
+            Some(&headers_w[..headers_w.len() - 1]),
+            None,
+            0,
+            0,
+            0,
+        )
+        .map_err(|_| Error::new("WinHttpSendRequest"))?;
+        WinHttpReceiveResponse(request.get(), std::ptr::null_mut())
+            .map_err(|_| Error::new("WinHttpReceiveResponse"))?;
+    }
+    let mut status_code: u32 = 0;
+    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+    let mut header_index: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast::<c_void>()),
+            &mut status_len,
+            &mut header_index,
+        )
+        .map_err(|_| Error::new("WinHttpQueryHeaders status"))?;
+    }
+    if status_code != 200 {
+        return Err(Error::new(format!("HTTP {status_code}")));
+    }
+    let mut body = Vec::with_capacity(limit.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        if body.len() >= limit {
+            break;
+        }
+        let mut read: u32 = 0;
+        unsafe {
+            WinHttpReadData(
+                request.get(),
+                chunk.as_mut_ptr().cast::<c_void>(),
+                chunk.len() as u32,
+                &mut read,
+            )
+            .map_err(|_| Error::new("WinHttpReadData"))?;
+        }
+        if read == 0 {
+            break;
+        }
+        let take = (read as usize).min(limit.saturating_sub(body.len()));
+        body.extend_from_slice(&chunk[..take]);
+    }
+    Ok(body)
+}
+
 pub fn load_state() -> UpdateState {
     let Ok(dir) = paths::data_directory() else {
         return UpdateState::default();
@@ -323,5 +481,30 @@ mod tests {
 
         assert!(parse_endpoint("http://example.com/latest.json", true).is_err());
         assert!(parse_endpoint("https://192.168.1.10/latest.json", false).is_err());
+    }
+
+    #[test]
+    fn parse_https_fetch_url_allows_oembed_ampersand_and_blocks_unsafe() {
+        let ep = parse_https_fetch_url(
+            "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=LXb3EKWsInQ&format=json",
+        )
+        .unwrap();
+        assert!(ep.secure);
+        assert_eq!(ep.host, "www.youtube.com");
+        assert_eq!(ep.port, 443);
+        assert_eq!(
+            ep.path,
+            "/oembed?url=https://www.youtube.com/watch?v=LXb3EKWsInQ&format=json"
+        );
+        for bad in [
+            "http://www.youtube.com/oembed?a=1&b=2",
+            "https://user:pass@example.com/x",
+            "https://example.com/<script>",
+            "https://localhost/test",
+            "https://example.com/a|b",
+            "https://example.com/a b",
+        ] {
+            assert!(parse_https_fetch_url(bad).is_err(), "should reject: {bad}");
+        }
     }
 }
