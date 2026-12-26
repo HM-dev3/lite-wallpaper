@@ -40,6 +40,7 @@ pub const SUPPORT_LINK: SupportLink = SupportLink {
     url: "https://buymeacoffee.com/Lite.Wallpaper",
 };
 
+#[allow(dead_code)]
 pub const YOUTUBE_CHANNEL_LINK: SupportLink = SupportLink {
     name: "Help & YouTube Guides",
     label: "Help ↗",
