@@ -849,6 +849,12 @@ internal sealed class SetupWizard : Form
 
     private int _page;
     private bool _working;
+    private bool _autoUpdate;
+    private bool _hasPriorPrefs;
+    private bool _prefStartMenu = true;
+    private bool _prefDesktop = true;
+    private bool _prefStartup = true;
+    private bool _prefLaunch = true;
     private readonly long _requiredBytes;
     private readonly string _priorInstallPath;
     private string _selectedDestination;
@@ -869,7 +875,13 @@ internal sealed class SetupWizard : Form
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            using (var wizard = new SetupWizard()) {
+            bool autoUpdate = false;
+            for (int i = 0; i < args.Length; i++) {
+                if (string.Equals(args[i], "--auto-update", StringComparison.OrdinalIgnoreCase)) {
+                    autoUpdate = true;
+                }
+            }
+            using (var wizard = new SetupWizard(autoUpdate)) {
                 if (args.Length == 2 && args[0] == "--layout-smoke") {
                     Directory.CreateDirectory(args[1]);
                     wizard.Show();
@@ -900,14 +912,18 @@ internal sealed class SetupWizard : Form
         }
     }
 
-    SetupWizard()
+    SetupWizard() : this(false) { }
+
+    SetupWizard(bool autoUpdate)
     {
         using (var g = CreateGraphics()) {
             _scale = Math.Max(1.0f, g.DpiX / 96.0f);
         }
 
+        _autoUpdate = autoUpdate;
         _priorInstallPath = ReadRegisteredInstallPath();
-        _selectedDestination = !string.IsNullOrEmpty(_priorInstallPath) ? _priorInstallPath : DefaultDestination;
+        LoadInstallPrefs();
+        _selectedDestination = !string.IsNullOrEmpty(_selectedDestination) ? _selectedDestination : (!string.IsNullOrEmpty(_priorInstallPath) ? _priorInstallPath : DefaultDestination);
         _requiredBytes = MeasureRequiredBytes();
 
         Text = "Lite Wallpaper Setup";
@@ -1002,6 +1018,13 @@ internal sealed class SetupWizard : Form
             } else if (_page == 1) {
                 if (ValidateDestination()) await RunInstall();
             } else if (_page == 3) {
+                SaveInstallPrefs(
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiteWallpaper"),
+                    _selectedDestination,
+                    _chkStartMenu.Checked,
+                    _chkDesktop.Checked,
+                    _chkStartup.Checked,
+                    _chkLaunch.Checked);
                 if (_chkLaunch.Checked) {
                     try {
                         string exe = Path.Combine(_selectedDestination, "LiteWallpaper.exe");
@@ -1024,6 +1047,14 @@ internal sealed class SetupWizard : Form
         };
 
         FormClosing += delegate(object sender, FormClosingEventArgs e) { if (_working) e.Cancel = true; };
+        Shown += async delegate {
+            if (_autoUpdate && (_hasPriorPrefs || !string.IsNullOrEmpty(_priorInstallPath))) {
+                SetPage(1);
+                if (ValidateDestination()) {
+                    await RunInstall(true);
+                }
+            }
+        };
         SetPage(0);
     }
 
@@ -1192,10 +1223,10 @@ internal sealed class SetupWizard : Form
         optsHeader.Text = "SHORTCUTS & STARTUP";
         optsHeader.SetBounds(S(16), S(14), innerW - S(32), S(18));
 
-        _chkStartMenu = new ModernCheckBox("Create Start Menu shortcut", "Adds Lite Wallpaper to your Windows Start menu", true, _scale);
-        _chkDesktop = new ModernCheckBox("Create Desktop shortcut", "Quick access shortcut on your Desktop", true, _scale);
-        bool fresh = string.IsNullOrEmpty(_priorInstallPath) && !HasUserStore();
-        bool startupInitial = fresh || IsStartupRegistered();
+        _chkStartMenu = new ModernCheckBox("Create Start Menu shortcut", "Adds Lite Wallpaper to your Windows Start menu", _prefStartMenu, _scale);
+        _chkDesktop = new ModernCheckBox("Create Desktop shortcut", "Quick access shortcut on your Desktop", _prefDesktop, _scale);
+        bool fresh = string.IsNullOrEmpty(_priorInstallPath) && !HasUserStore() && !_hasPriorPrefs;
+        bool startupInitial = fresh || _prefStartup;
         _chkStartup = new ModernCheckBox("Start Lite Wallpaper runtime on logon", "Runs lightweight background engine automatically (recommended)", startupInitial, _scale);
 
         int chkH = S(44);
@@ -1341,7 +1372,7 @@ internal sealed class SetupWizard : Form
 
         var launchCard = new RoundedCard(SetupTheme.Surface, SetupTheme.BorderSoft, _scale);
         launchCard.SetBounds(pad, S(282), innerW, S(64));
-        _chkLaunch = new ModernCheckBox("Open Lite Wallpaper now", "Launch the control panel to pick or customize a wallpaper", true, _scale);
+        _chkLaunch = new ModernCheckBox("Open Lite Wallpaper now", "Launch the control panel to pick or customize a wallpaper", _prefLaunch, _scale);
         _chkLaunch.SetBounds(S(8), S(8), innerW - S(16), S(48));
         launchCard.Controls.Add(_chkLaunch);
 
@@ -1502,7 +1533,12 @@ internal sealed class SetupWizard : Form
     [DllImport("shell32.dll")]
     private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 
-    private async Task RunInstall()
+    private Task RunInstall()
+    {
+        return RunInstall(false);
+    }
+
+    private async Task RunInstall(bool closeAfterAutoUpdate)
     {
         _working = true;
         _progressBar.Fraction = 0.05;
@@ -1515,16 +1551,27 @@ internal sealed class SetupWizard : Form
         bool desktop = _chkDesktop.Checked;
         bool startMenu = _chkStartMenu.Checked;
         bool startup = _chkStartup.Checked;
+        bool launchAfter = _chkLaunch != null ? _chkLaunch.Checked : _prefLaunch;
 
         try {
             await Task.Run(delegate {
-                InstallNative(dest, desktop, startMenu, startup);
+                InstallNative(dest, desktop, startMenu, startup, launchAfter);
             });
 
             _progressAnimTimer.Stop();
             _progressBar.Fraction = 1.0;
             _progressPctLabel.Text = "100%";
             _working = false;
+            if (closeAfterAutoUpdate) {
+                if (launchAfter) {
+                    try {
+                        string exe = Path.Combine(dest, "LiteWallpaper.exe");
+                        Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = dest });
+                    } catch { }
+                }
+                Close();
+                return;
+            }
             SetPage(3);
         } catch (Exception error) {
             _progressAnimTimer.Stop();
@@ -1534,7 +1581,7 @@ internal sealed class SetupWizard : Form
         }
     }
 
-    private void InstallNative(string dest, bool desktopShortcut, bool startMenuShortcut, bool startupRequested)
+    private void InstallNative(string dest, bool desktopShortcut, bool startMenuShortcut, bool startupRequested, bool launchAfterInstall)
     {
         SetStage(0.22, "1/4 · Verifying environment and embedded package checksums...");
         string destFull = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
@@ -1652,6 +1699,7 @@ internal sealed class SetupWizard : Form
                     if (File.Exists(welcomeState)) File.Delete(welcomeState);
                 } catch { }
                 if (emptyStore) {
+                    bool isWin11 = Environment.OSVersion.Version.Build >= 22000;
                     string selFile = Path.Combine(storeDir, "selection.json");
                     Directory.CreateDirectory(storeDir);
                     var initial = new Dictionary<string, object>();
@@ -1669,19 +1717,22 @@ internal sealed class SetupWizard : Form
                         var tbDefault = new Dictionary<string, object>();
                         tbDefault["schema"] = 1;
                         tbDefault["enabled"] = true;
-                        tbDefault["style"] = "shelf";
+                        tbDefault["style"] = "clear";
                         tbDefault["opacity"] = 0;
                         tbDefault["tint_rgb"] = 0;
                         tbDefault["use_accent_color"] = false;
                         tbDefault["hide_border"] = true;
                         tbDefault["floating"] = false;
-                        tbDefault["margin_x"] = 12;
+                        tbDefault["margin_x"] = 14;
                         tbDefault["margin_y"] = 4;
                         tbDefault["corner_radius"] = 0;
                         tbDefault["maximized_style"] = "same";
                         tbDefault["start_menu_style"] = "same";
                         tbDefault["all_monitors"] = true;
                         tbDefault["win11_xaml_tap"] = true;
+                        tbDefault["rim_intensity"] = 50;
+                        tbDefault["adaptive_frost"] = true;
+                        tbDefault["compact_height"] = false;
                         WriteAtomicUtf8(tbFile, new JavaScriptSerializer().Serialize(tbDefault));
                     }
                     string hudFile = Path.Combine(storeDir, "taskbar-hud.json");
@@ -1693,22 +1744,26 @@ internal sealed class SetupWizard : Form
                         hudDefault["show_ram"] = true;
                         hudDefault["show_gpu"] = true;
                         hudDefault["show_net"] = true;
-                        hudDefault["show_ssd"] = true;
+                        hudDefault["show_ssd"] = false;
                         hudDefault["cpu_unit"] = "pct";
                         hudDefault["ram_unit"] = "pct";
                         hudDefault["gpu_unit"] = "pct";
                         hudDefault["net_unit"] = "bytes";
                         hudDefault["ssd_unit"] = "speed";
-                        hudDefault["refresh_ms"] = 2000;
+                        hudDefault["refresh_ms"] = 1000;
                         hudDefault["compact"] = false;
                         hudDefault["avoid_widgets"] = false;
+                        hudDefault["style_preset"] = "minimal";
+                        hudDefault["accent_theme"] = "mono";
+                        hudDefault["show_clock"] = false;
+                        hudDefault["show_battery"] = false;
                         WriteAtomicUtf8(hudFile, new JavaScriptSerializer().Serialize(hudDefault));
                     }
                     string smFile = Path.Combine(storeDir, "start-menu.json");
                     if (!File.Exists(smFile)) {
                         var smDefault = new Dictionary<string, object>();
                         smDefault["schema"] = 1;
-                        smDefault["enabled"] = true;
+                        smDefault["enabled"] = isWin11;
                         smDefault["style"] = "glass";
                         smDefault["opacity"] = 0;
                         smDefault["corner_radius"] = 28;
@@ -1718,18 +1773,64 @@ internal sealed class SetupWizard : Form
                         smDefault["hide_search"] = false;
                         smDefault["hide_footer"] = false;
                         smDefault["win11_xaml_tap"] = true;
+                        smDefault["float_gap"] = 0;
                         WriteAtomicUtf8(smFile, new JavaScriptSerializer().Serialize(smDefault));
+                    }
+                    string topBarFile = Path.Combine(storeDir, "top-bar.json");
+                    if (!File.Exists(topBarFile)) {
+                        var tb2 = new Dictionary<string, object>();
+                        tb2["schema"] = 1; tb2["enabled"] = true; tb2["mode"] = "notch"; tb2["surface"] = "frame";
+                        tb2["opacity"] = 78; tb2["all_monitors"] = false; tb2["hide_in_fullscreen"] = true;
+                        tb2["show_media"] = true; tb2["media_only_when_playing"] = true; tb2["show_brightness"] = true;
+                        tb2["show_volume"] = true; tb2["show_clock"] = true; tb2["show_battery"] = true;
+                        tb2["show_notifications"] = true; tb2["show_quick_actions"] = true; tb2["height_px"] = 29;
+                        tb2["mascot"] = "eyes"; tb2["glow_theme"] = "violet"; tb2["scale_pct"] = 100;
+                        tb2["minimal_notch"] = false; tb2["show_shelf"] = true;
+                        WriteAtomicUtf8(topBarFile, new JavaScriptSerializer().Serialize(tb2));
+                    }
+                    string curFile = Path.Combine(storeDir, "cursor.json");
+                    if (!File.Exists(curFile)) {
+                        var cur = new Dictionary<string, object>();
+                        cur["schema"] = 1; cur["enabled"] = true; cur["pack"] = "sakura_petal"; cur["size_px"] = 40;
+                        cur["primary_rgb"] = 16777215; cur["accent_rgb"] = 3725823; cur["outline_width"] = 2;
+                        cur["reactive_click_shapes"] = true; cur["click_ripple"] = true; cur["glow_pct"] = 45; cur["cursor_trail"] = false;
+                        WriteAtomicUtf8(curFile, new JavaScriptSerializer().Serialize(cur));
+                    }
+                    string lockFile = Path.Combine(storeDir, "lock-screen.json");
+                    if (!File.Exists(lockFile)) {
+                        var lk = new Dictionary<string, object>();
+                        lk["schema"] = 1; lk["sync_os_lock_wallpaper"] = true; lk["sync_source"] = "current";
+                        lk["custom_path"] = ""; lk["custom_poster"] = ""; lk["live_standby_enabled"] = true;
+                        lk["idle_minutes"] = 0; lk["hotkey"] = "Ctrl+Alt+L"; lk["lock_windows_on_wake"] = false;
+                        lk["all_monitors"] = true; lk["show_clock"] = true; lk["show_date"] = true; lk["show_weather"] = true;
+                        lk["show_media"] = true; lk["show_battery"] = true; lk["clock_style"] = "editorial";
+                        lk["clock_24h"] = false; lk["weather_city"] = ""; lk["widget_surface"] = "clear"; lk["screensaver_mode"] = false;
+                        WriteAtomicUtf8(lockFile, new JavaScriptSerializer().Serialize(lk));
+                    }
+                    string setupFile = Path.Combine(storeDir, "setup-recommendations.json");
+                    if (!File.Exists(setupFile)) {
+                        var sr = new Dictionary<string, object>();
+                        sr["schema"] = 1; sr["completed"] = false;
+                        sr["apply_taskbar"] = true; sr["apply_start_menu"] = isWin11; sr["auto_optimize_wallpapers"] = true;
+                        WriteAtomicUtf8(setupFile, new JavaScriptSerializer().Serialize(sr));
                     }
                     string wgtFile = Path.Combine(storeDir, "widgets.json");
                     if (!File.Exists(wgtFile)) {
+                        var w0 = new Dictionary<string, object>();
+                        w0["uid"] = "mond_clock_1"; w0["kind"] = "mond_clock"; w0["x"] = 639; w0["y"] = 28;
+                        w0["scale_pct"] = 126; w0["surface"] = "clear"; w0["accent_rgb"] = 16119287;
+                        w0["opacity_pct"] = 0; w0["text_mode"] = "auto"; w0["param"] = "24h";
+                        w0["locked"] = true; w0["enabled"] = true; w0["monitor"] = ""; w0["visibility"] = "always";
                         var wgtDefault = new Dictionary<string, object>();
                         wgtDefault["schema"] = 1;
-                        wgtDefault["enabled"] = false;
+                        wgtDefault["enabled"] = true;
                         wgtDefault["global_locked"] = false;
-                        wgtDefault["widgets"] = new object[0];
+                        wgtDefault["widgets"] = new object[] { w0 };
                         WriteAtomicUtf8(wgtFile, new JavaScriptSerializer().Serialize(wgtDefault));
                     }
                 }
+
+                SaveInstallPrefs(storeDir, destFull, startMenuShortcut, desktopShortcut, startupRequested, launchAfterInstall);
 
                 if (startupRequested) {
                     SetStartupTask(installedRuntime);
@@ -2082,6 +2183,62 @@ internal sealed class SetupWizard : Form
                 return string.IsNullOrEmpty(prefix) ? "(root)" : prefix.TrimEnd('/');
             }
         }
+    }
+
+    static string InstallPrefsPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LiteWallpaper", "install-prefs.json");
+    }
+
+    private void LoadInstallPrefs()
+    {
+        _hasPriorPrefs = false;
+        _prefStartMenu = true;
+        _prefDesktop = true;
+        bool fresh = string.IsNullOrEmpty(_priorInstallPath) && !HasUserStore();
+        _prefStartup = fresh || IsStartupRegistered();
+        _prefLaunch = true;
+        _selectedDestination = _priorInstallPath;
+
+        string prefsFile = InstallPrefsPath();
+        if (File.Exists(prefsFile)) {
+            try {
+                var obj = ReadManifest(prefsFile);
+                if (obj != null) {
+                    _hasPriorPrefs = true;
+                    object v;
+                    if (obj.TryGetValue("install_dir", out v) && v is string && !string.IsNullOrWhiteSpace((string)v)) {
+                        _selectedDestination = ((string)v).Trim();
+                    }
+                    if (obj.TryGetValue("start_menu_shortcut", out v) && v is bool) _prefStartMenu = (bool)v;
+                    if (obj.TryGetValue("desktop_shortcut", out v) && v is bool) _prefDesktop = (bool)v;
+                    if (obj.TryGetValue("startup_on_logon", out v) && v is bool) _prefStartup = (bool)v;
+                    if (obj.TryGetValue("launch_after_install", out v) && v is bool) _prefLaunch = (bool)v;
+                    return;
+                }
+            } catch { }
+        }
+        if (!string.IsNullOrEmpty(_priorInstallPath)) {
+            string programsLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Lite Wallpaper.lnk");
+            string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Lite Wallpaper.lnk");
+            _prefStartMenu = File.Exists(programsLnk);
+            _prefDesktop = File.Exists(desktopLnk);
+        }
+    }
+
+    static void SaveInstallPrefs(string storeDir, string installDir, bool startMenu, bool desktop, bool startup, bool launchAfter)
+    {
+        try {
+            Directory.CreateDirectory(storeDir);
+            var obj = new Dictionary<string, object>();
+            obj["schema"] = 1;
+            obj["install_dir"] = installDir;
+            obj["start_menu_shortcut"] = startMenu;
+            obj["desktop_shortcut"] = desktop;
+            obj["startup_on_logon"] = startup;
+            obj["launch_after_install"] = launchAfter;
+            WriteAtomicUtf8(Path.Combine(storeDir, "install-prefs.json"), new JavaScriptSerializer().Serialize(obj));
+        } catch { }
     }
 
     static string ReadRegisteredInstallPath()

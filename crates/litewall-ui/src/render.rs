@@ -1615,16 +1615,33 @@ fn switch_control(c: &mut Canvas, r: Rect, on: bool, enabled: bool) {
     );
 }
 
+pub const YOUTUBE_PILL_W: f32 = 74.0;
 pub const GUIDE_PILL_W: f32 = 72.0;
 pub const SNOW_PILL_W: f32 = 32.0;
 pub const WHEEL_PILL_W: f32 = 80.0;
 pub const SUPPORT_PILL_W: f32 = 98.0;
 
-pub fn telemetry_pill_w(telemetry: &str, s: &Scene, header_right: f32) -> f32 {
+pub fn telemetry_pill_w(telemetry: &str, update_version: &str, s: &Scene, header_right: f32) -> f32 {
     if telemetry.is_empty() {
         0.0
     } else {
-        let max_room = (header_right - s.center.x - 500.0).max(0.0);
+        let update_w = if update_version.is_empty() {
+            0.0
+        } else {
+            update_pill_w(update_version) + 10.0
+        };
+        let pills_w = YOUTUBE_PILL_W
+            + 8.0
+            + GUIDE_PILL_W
+            + 8.0
+            + SNOW_PILL_W
+            + 8.0
+            + WHEEL_PILL_W
+            + 8.0
+            + SUPPORT_PILL_W
+            + 10.0
+            + update_w;
+        let max_room = (header_right - s.center.x - pills_w - 210.0).max(0.0);
         if max_room < 110.0 {
             0.0
         } else {
@@ -1736,8 +1753,10 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View, snow: &SnowField) {
         _ => ("Preferences", "Profiles, auto-pause, hotkeys & rules"),
     };
     let header_right = s.right.right();
-    let pill_w = telemetry_pill_w(&v.telemetry, s, header_right);
-    let reserve_right = GUIDE_PILL_W
+    let pill_w = telemetry_pill_w(&v.telemetry, &v.update_version, s, header_right);
+    let reserve_right = YOUTUBE_PILL_W
+        + 8.0
+        + GUIDE_PILL_W
         + 8.0
         + SNOW_PILL_W
         + 8.0
@@ -1848,6 +1867,31 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View, snow: &SnowField) {
         } else {
             FAINT
         },
+    );
+}
+
+pub fn youtube_help_pill(c: &mut Canvas, r: Rect, v: &Component) {
+    let hover = v.hover || v.pressed;
+    c.fill_rgba(r, WHITE, if hover { 0.11 } else { 0.044 }, 14.0);
+    if v.focus || hover {
+        c.border_rgba(r, WHITE, if v.focus { 0.85 } else { 0.30 }, 1.0, 14.0);
+    }
+    let ir = Rect::new(r.x + 9.0, r.y + (r.h - 10.0) * 0.5, 14.0, 10.0);
+    c.border_rgba(ir, WHITE, if hover { 0.96 } else { 0.80 }, 1.1, 3.0);
+    // Tiny monochrome play glyph centered inside rounded rectangle
+    let px = ir.x + 5.8;
+    let py = ir.y + ir.h * 0.5;
+    c.line_rgba(px, py - 2.4, px, py + 2.4, WHITE, if hover { 0.98 } else { 0.86 }, 1.2);
+    c.line_rgba(px, py - 2.2, px + 3.4, py, WHITE, if hover { 0.98 } else { 0.86 }, 1.2);
+    c.line_rgba(px, py + 2.2, px + 3.4, py, WHITE, if hover { 0.98 } else { 0.86 }, 1.2);
+    c.label_rgba(
+        "Help ↗",
+        Rect::new(r.x + 25.0, r.y, r.w - 30.0, r.h),
+        10.2,
+        WHITE,
+        if hover { 0.98 } else { 0.84 },
+        true,
+        true,
     );
 }
 
@@ -4424,32 +4468,49 @@ pub fn setup_modal(c: &mut Canvas, win_w: f32, win_h: f32, state: &SetupModalSta
     c.label("Apply & Continue", m.apply, 12.5, INK_DARK, true, true);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateInstallState {
+    Idle,
+    Downloading { downloaded: u64, total: u64 },
+    Verifying,
+    Launching,
+    Error(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UpdateModalLayout {
     pub card: Rect,
     pub close: Rect,
     pub download: Rect,
     pub later: Rect,
+    pub progress: Rect,
 }
 
-pub fn update_modal_layout(win_w: f32, win_h: f32) -> UpdateModalLayout {
-    let card_w = (win_w - 48.0).clamp(360.0, 580.0);
-    let card_h = (win_h - 48.0).clamp(300.0, 424.0);
+pub fn update_modal_layout_for(win_w: f32, win_h: f32, has_installer: bool) -> UpdateModalLayout {
+    let card_w = (win_w - 48.0).clamp(380.0, 588.0);
+    let card_h = (win_h - 48.0).clamp(320.0, 444.0);
     let x = ((win_w - card_w) * 0.5).max(16.0);
     let y = ((win_h - card_h) * 0.5).max(16.0);
     let card = Rect::new(x, y, card_w, card_h);
     let close = Rect::new(card.right() - 42.0, card.y + 14.0, 28.0, 28.0);
     let btn_y = card.bottom() - 54.0;
-    let dl_w = 176.0_f32.min((card_w - 64.0) * 0.56);
-    let later_w = 92.0_f32.min((card_w - 64.0) - dl_w - 10.0);
-    let download = Rect::new(card.right() - 22.0 - dl_w, btn_y, dl_w, 34.0);
-    let later = Rect::new(download.x - 10.0 - later_w, btn_y, later_w, 34.0);
-    UpdateModalLayout { card, close, download, later }
+    let progress = Rect::new(card.x + 24.0, btn_y - 38.0, card_w - 48.0, 26.0);
+    if has_installer {
+        let dl_w = 186.0_f32.min((card_w - 64.0) * 0.54);
+        let rel_w = 136.0_f32.min((card_w - 64.0) - dl_w - 10.0);
+        let download = Rect::new(card.right() - 22.0 - dl_w, btn_y, dl_w, 34.0);
+        let later = Rect::new(download.x - 10.0 - rel_w, btn_y, rel_w, 34.0);
+        UpdateModalLayout { card, close, download, later, progress }
+    } else {
+        let rel_w = 176.0_f32.min(card_w - 48.0);
+        let later = Rect::new(card.right() - 22.0 - rel_w, btn_y, rel_w, 34.0);
+        UpdateModalLayout { card, close, download: Rect::default(), later, progress }
+    }
 }
 
-pub fn update_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
-    let m = update_modal_layout(win_w, win_h);
-    if m.download.contains(x, y) { 1 }
+pub fn update_modal_hit_for(x: f32, y: f32, win_w: f32, win_h: f32, has_installer: bool) -> i32 {
+    let m = update_modal_layout_for(win_w, win_h, has_installer);
+    if has_installer && m.download.contains(x, y) { 1 }
     else if m.later.contains(x, y) { 2 }
     else if m.close.contains(x, y) { 3 }
     else if m.card.contains(x, y) { 0 }
@@ -4461,10 +4522,18 @@ pub fn update_modal(
     win_w: f32,
     win_h: f32,
     info: &litewall_core::updates::UpdateInfo,
+    install_state: &UpdateInstallState,
     hover_hit: i32,
     pressed_hit: i32,
 ) {
-    let m = update_modal_layout(win_w, win_h);
+    let has_installer = !info.installer_url.is_empty();
+    let m = update_modal_layout_for(win_w, win_h, has_installer);
+    let busy = matches!(
+        install_state,
+        UpdateInstallState::Downloading { .. }
+            | UpdateInstallState::Verifying
+            | UpdateInstallState::Launching
+    );
     c.offset(0.0, 0.0);
     c.fill_rgba(Rect::new(0.0, 0.0, win_w, win_h), PURE_BLACK, 0.78, 0.0);
     c.fill_vertical(m.card, 18.0, (0x161616, 0.99), (0x070707, 0.99));
@@ -4478,41 +4547,116 @@ pub fn update_modal(
     c.label(&format!("Lite Wallpaper {short} is ready"), Rect::new(pad_x, m.card.y + 34.0, content_w - 40.0, 30.0), 19.0, WHITE, true, false);
 
     c.fill_rgba(m.close, WHITE, if pressed_hit == 3 { 0.14 } else if hover_hit == 3 { 0.09 } else { 0.04 }, 8.0);
-    c.label("×", m.close, 15.0, TEXT, false, true);
+    c.label("×", m.close, 15.0, if busy { MUTED } else { TEXT }, false, true);
 
     let lead = if info.notes.trim().is_empty() {
         "A newer official release of Lite Wallpaper is available on GitHub."
     } else {
         info.notes.trim()
     };
-    c.label(lead, Rect::new(pad_x, m.card.y + 70.0, content_w, 42.0), 12.0, TEXT, false, false);
+    c.label(lead, Rect::new(pad_x, m.card.y + 70.0, content_w, 40.0), 12.0, TEXT, false, false);
 
-    let div_y = m.card.y + 120.0;
+    let div_y = m.card.y + 116.0;
     whisper_divider(c, pad_x, div_y, m.card.right() - 24.0);
     eyebrow(c, "WHAT'S NEW & FIXED", Rect::new(pad_x, div_y + 12.0, content_w, 16.0));
 
     let footer_div_y = m.card.bottom() - 68.0;
-    let list_top = div_y + 34.0;
+    let show_strip = !has_installer || !matches!(install_state, UpdateInstallState::Idle);
+    let list_bottom = if show_strip { m.progress.y - 8.0 } else { footer_div_y - 6.0 };
+    let list_top = div_y + 32.0;
     let fallback_detail = ["Download the latest installer or portable build cleanly from GitHub Releases.".to_string()];
     let items: &[String] = if info.details.is_empty() { &fallback_detail } else { &info.details };
     for (idx, item) in items.iter().enumerate() {
-        let row_y = list_top + idx as f32 * 28.0;
-        if row_y + 24.0 > footer_div_y - 6.0 { break; }
-        c.fill(Rect::new(pad_x + 2.0, row_y + 9.0, 4.0, 4.0), if idx == 0 { WHITE } else { TEXT2 }, 2.0);
-        c.label(item, Rect::new(pad_x + 14.0, row_y, content_w - 14.0, 20.0), 11.5, if idx == 0 { TEXT } else { TEXT2 }, false, false);
+        let row_y = list_top + idx as f32 * 25.0;
+        if row_y + 22.0 > list_bottom { break; }
+        c.fill(Rect::new(pad_x + 2.0, row_y + 8.0, 4.0, 4.0), if idx == 0 { WHITE } else { TEXT2 }, 2.0);
+        c.label(item, Rect::new(pad_x + 14.0, row_y, content_w - 14.0, 20.0), 11.2, if idx == 0 { TEXT } else { TEXT2 }, false, false);
+    }
+
+    if !has_installer {
+        c.fill_rgba(m.progress, WHITE, 0.05, 8.0);
+        c.border_rgba(m.progress, WHITE, 0.16, 1.0, 8.0);
+        c.label(
+            "No automatic installer for this device — use Go to Release to download manually.",
+            Rect::new(m.progress.x + 12.0, m.progress.y, m.progress.w - 24.0, m.progress.h),
+            10.2,
+            TEXT2,
+            false,
+            true,
+        );
+    } else {
+        match install_state {
+            UpdateInstallState::Idle => {}
+            UpdateInstallState::Downloading { downloaded, total } => {
+                let frac = if *total > 0 { (*downloaded as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let pct = (frac * 100.0).round() as u32;
+                let dl_mb = *downloaded as f32 / (1024.0 * 1024.0);
+                let txt = if *total > 0 {
+                    let tot_mb = *total as f32 / (1024.0 * 1024.0);
+                    format!("Downloading {} · {pct}% ({dl_mb:.1} / {tot_mb:.1} MB)", info.installer_name)
+                } else {
+                    format!("Downloading {} · {dl_mb:.1} MB", info.installer_name)
+                };
+                c.label(&txt, Rect::new(m.progress.x, m.progress.y - 2.0, m.progress.w, 16.0), 10.2, TEXT, false, false);
+                let bar = Rect::new(m.progress.x, m.progress.y + 16.0, m.progress.w, 6.0);
+                c.fill_rgba(bar, WHITE, 0.10, 3.0);
+                if frac > 0.0 {
+                    c.fill(Rect::new(bar.x, bar.y, (bar.w * frac).max(6.0), bar.h), WHITE, 3.0);
+                }
+            }
+            UpdateInstallState::Verifying => {
+                c.label("Verifying SHA-256 checksum...", m.progress, 10.5, TEXT, false, false);
+            }
+            UpdateInstallState::Launching => {
+                c.label("Starting verified installer with saved preferences...", m.progress, 10.5, WHITE, true, false);
+            }
+            UpdateInstallState::Error(msg) => {
+                c.fill_rgba(m.progress, WHITE, 0.06, 8.0);
+                c.border_rgba(m.progress, WHITE, 0.24, 1.0, 8.0);
+                c.label(msg, Rect::new(m.progress.x + 10.0, m.progress.y, m.progress.w - 20.0, m.progress.h), 10.2, TEXT, false, false);
+            }
+        }
     }
 
     whisper_divider(c, pad_x, footer_div_y, m.card.right() - 24.0);
-    let hint_w = (m.later.x - pad_x - 12.0).max(0.0);
+    let hint_w = (m.later.x - pad_x - 10.0).max(0.0);
     if hint_w >= 80.0 {
-        c.label_rgba("Opens official GitHub Release", Rect::new(pad_x, m.download.y, hint_w, m.download.h), 10.0, WHITE, 0.44, false, false);
+        let hint_txt = if has_installer {
+            "SHA-256 verified · Remembers setup choices"
+        } else {
+            "Opens official GitHub Release"
+        };
+        c.label_rgba(hint_txt, Rect::new(pad_x, m.later.y, hint_w, m.later.h), 9.8, WHITE, 0.44, false, false);
     }
 
-    c.fill_rgba(m.later, WHITE, if pressed_hit == 2 { 0.14 } else if hover_hit == 2 { 0.09 } else { 0.04 }, 8.0);
-    c.label("Later", m.later, 11.5, TEXT, false, true);
+    if has_installer {
+        c.fill_rgba(m.later, WHITE, if pressed_hit == 2 { 0.14 } else if hover_hit == 2 { 0.09 } else { 0.04 }, 8.0);
+        c.border_rgba(m.later, WHITE, if hover_hit == 2 { 0.34 } else { 0.14 }, 1.0, 8.0);
+        c.label("Go to Release ↗", m.later, 11.2, TEXT, false, true);
 
-    c.fill_vertical(m.download, 8.0, (if pressed_hit == 1 { WHITE_PRESS } else { WHITE }, 1.0), (if pressed_hit == 1 { WHITE_PRESS } else { WHITE_HI }, 1.0));
-    c.label("Download Update ↗", m.download, 11.5, INK_DARK, true, true);
+        let dl_label = match install_state {
+            UpdateInstallState::Downloading { downloaded, total } if *total > 0 => {
+                let pct = ((*downloaded as f64 / *total as f64).clamp(0.0, 1.0) * 100.0).round() as u32;
+                format!("Downloading {pct}%")
+            }
+            UpdateInstallState::Downloading { .. } => "Downloading...".to_string(),
+            UpdateInstallState::Verifying => "Verifying...".to_string(),
+            UpdateInstallState::Launching => "Launching...".to_string(),
+            UpdateInstallState::Error(_) => "Retry Install".to_string(),
+            UpdateInstallState::Idle => "Download & Install".to_string(),
+        };
+        if busy {
+            c.fill_rgba(m.download, WHITE, 0.14, 8.0);
+            c.border_rgba(m.download, WHITE, 0.28, 1.0, 8.0);
+            c.label(&dl_label, m.download, 11.2, TEXT, true, true);
+        } else {
+            c.fill_vertical(m.download, 8.0, (if pressed_hit == 1 { WHITE_PRESS } else { WHITE }, 1.0), (if pressed_hit == 1 { WHITE_PRESS } else { WHITE_HI }, 1.0));
+            c.label(&dl_label, m.download, 11.2, INK_DARK, true, true);
+        }
+    } else {
+        c.fill_vertical(m.later, 8.0, (if pressed_hit == 2 { WHITE_PRESS } else { WHITE }, 1.0), (if pressed_hit == 2 { WHITE_PRESS } else { WHITE_HI }, 1.0));
+        c.label("Go to Release ↗", m.later, 11.2, INK_DARK, true, true);
+    }
 }
 
 #[cfg(test)]
@@ -4545,17 +4689,23 @@ mod tests {
     #[test]
     fn update_modal_layout_fits_and_separates_hit_zones() {
         for &(w, h) in &[(1100.0, 660.0), (1440.0, 860.0)] {
-            let m = super::update_modal_layout(w, h);
+            let m = super::update_modal_layout_for(w, h, true);
             assert!(m.card.x >= 16.0 && m.card.y >= 16.0);
             assert!(m.card.right() <= w - 16.0 && m.card.bottom() <= h - 16.0);
             assert!(m.card.contains(m.download.x + 1.0, m.download.y + 1.0));
             assert!(m.card.contains(m.later.x + 1.0, m.later.y + 1.0));
             assert!(m.card.contains(m.close.x + 1.0, m.close.y + 1.0));
             assert!(m.later.right() < m.download.x);
-            assert_eq!(super::update_modal_hit(m.download.x + 5.0, m.download.y + 5.0, w, h), 1);
-            assert_eq!(super::update_modal_hit(m.later.x + 5.0, m.later.y + 5.0, w, h), 2);
-            assert_eq!(super::update_modal_hit(m.close.x + 5.0, m.close.y + 5.0, w, h), 3);
-            assert_eq!(super::update_modal_hit(2.0, 2.0, w, h), -1);
+            assert_eq!(super::update_modal_hit_for(m.download.x + 5.0, m.download.y + 5.0, w, h, true), 1);
+            assert_eq!(super::update_modal_hit_for(m.later.x + 5.0, m.later.y + 5.0, w, h, true), 2);
+            assert_eq!(super::update_modal_hit_for(m.close.x + 5.0, m.close.y + 5.0, w, h, true), 3);
+            assert_eq!(super::update_modal_hit_for(2.0, 2.0, w, h, true), -1);
+
+            let mu = super::update_modal_layout_for(w, h, false);
+            assert!(mu.card.contains(mu.later.x + 1.0, mu.later.y + 1.0));
+            assert_eq!(super::update_modal_hit_for(mu.later.x + 5.0, mu.later.y + 5.0, w, h, false), 2);
+            assert_eq!(super::update_modal_hit_for(mu.close.x + 5.0, mu.close.y + 5.0, w, h, false), 3);
+            assert_eq!(super::update_modal_hit_for(mu.card.x + 5.0, mu.card.y + 5.0, w, h, false), 0);
         }
     }
 

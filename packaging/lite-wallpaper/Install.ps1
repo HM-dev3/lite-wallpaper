@@ -359,6 +359,20 @@ if ($startupEnabled) {
     Remove-LiteStartupTask ''
 }
 
+try {
+    $storeDir = Join-Path $env:LOCALAPPDATA 'LiteWallpaper'
+    New-Item -ItemType Directory -Path $storeDir -Force | Out-Null
+    $prefs = @{
+        schema = 1
+        install_dir = $destFull
+        start_menu_shortcut = (-not $NoStartMenuShortcut)
+        desktop_shortcut = [bool]$DesktopShortcut
+        startup_on_logon = [bool]$startupEnabled
+        launch_after_install = (-not $NoLaunch)
+    }
+    [IO.File]::WriteAllText((Join-Path $storeDir 'install-prefs.json'), ($prefs | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+} catch { }
+
 $toolsActive = $false
 foreach ($toolJson in @('taskbar.json', 'start-menu.json', 'taskbar-hud.json', 'top-bar.json', 'cursor.json', 'widgets.json', 'radial-wheel.json', 'lock-screen.json')) {
     $tp = Join-Path $env:LOCALAPPDATA ('LiteWallpaper\' + $toolJson)

@@ -20,7 +20,9 @@ Major v4.0 release built 100% in pure Rust with strict monochrome (`R == G == B`
 - **#35 Critical Taskbar Leak / Stuck State:** `ModifyingGuard` + snapshot guards, `ClearValue` restore, `remove_tray_subclasses_on_ui_thread`, full DWM/region/repaint cleanup, elevated-safe runtime exit watchdog, and disabled-boot shared-memory cleanup.
 - **#37 Windows 10 Widgets Vanishing:** Preserves z-order above Win10 `ClassicWorkerW` when desktop icons are hidden or Studio closes.
 - **#32 Live Stats HUD & #34 Crossfade Transitions:** Fixed HUD width stability and dual-pocket layout so all enabled metrics stay visible without overlap or jitter; removed `allow_crossfade` swap gating and added video loop crossfade (thanks to `@amanjangrawork-lab`, PR #36).
-- **Maximized-App Stale Wallpaper & Studio Exit Crash (`0xc000000d`):** Self-healing poster fallback with verified-poster hibernation gating prevents stale wallpapers behind transparent taskbars when apps maximize; reverse-order D2D/DWrite teardown + `ExitCode` return eliminates Studio close crashes.
+- **Maximized-App Stale Wallpaper & Studio Exit Crash (`0xc000000d`):** Self-healing poster fallback with verified-poster hibernation gating prevents stale wallpapers behind transparent taskbars when apps maximize; reverse-order D2D/DWrite teardown (including `release_widget_preview_canvas()`) + `ExitCode` return eliminates Studio close crashes including on the Widgets page.
+- **One-Click Verified Auto-Updater (#33) & YouTube Help Shortcut:** Added **Download & Install** alongside **Go to Release ↗** with pure-Rust streaming SHA-256 verification, HTTPS-only redirects, unsupported-device fallback notice, remembered Setup preferences (`install-prefs.json`), and `--auto-update` support (thanks to `@opsonusdh`). Added a monochrome **`Help ↗`** header pill linking to `https://www.youtube.com/@Hasib_on`.
+- **Win+D Widgets & Modern Level 1 FPS (#38):** Kept `Progman`-owned layered widgets visible on `Win+D` / Show Desktop and preserved native FPS on `Modern` hardware at governor level 1 (thanks to `@Pratyush-Tekale`).
 
 ## Honest OS & Runtime Notes
 

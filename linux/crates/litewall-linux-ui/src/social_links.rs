@@ -40,6 +40,13 @@ pub const SUPPORT_LINK: SupportLink = SupportLink {
     url: "https://buymeacoffee.com/Lite.Wallpaper",
 };
 
+pub const YOUTUBE_CHANNEL_LINK: SupportLink = SupportLink {
+    name: "Help & YouTube Guides",
+    label: "Help ↗",
+    subtitle: "youtube.com/@Hasib_on",
+    url: "https://www.youtube.com/@Hasib_on",
+};
+
 pub struct WallpaperSources;
 
 impl WallpaperSources {
@@ -121,5 +128,18 @@ mod tests {
         assert_eq!(SUPPORT_LINK.url, "https://buymeacoffee.com/Lite.Wallpaper");
         assert!(litewall_core::build::safe_link(SUPPORT_LINK.url));
         assert!(!SocialLinks::all.iter().any(|link| link.url == SUPPORT_LINK.url));
+    }
+
+    #[test]
+    fn youtube_channel_link_is_exact_safe_and_separate_from_social_links() {
+        use super::YOUTUBE_CHANNEL_LINK;
+        assert_eq!(
+            YOUTUBE_CHANNEL_LINK.url,
+            "https://www.youtube.com/@Hasib_on"
+        );
+        assert!(litewall_core::build::safe_link(YOUTUBE_CHANNEL_LINK.url));
+        assert!(!SocialLinks::all
+            .iter()
+            .any(|link| link.url == YOUTUBE_CHANNEL_LINK.url));
     }
 }

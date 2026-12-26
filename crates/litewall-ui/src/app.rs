@@ -9,7 +9,7 @@ use crate::layout::{
     LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PAGE_PREFERENCES, PLAYLIST_ROW_HEIGHT, PREFS_TAB_ABOUT,
     PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL, SNOW_BUTTON, SOCIAL_BUTTON_BASE, SUPPORT_BUTTON,
     UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON, WGT_ACTIVE_ROW_HEIGHT,
-    WGT_CATALOG_ROW_HEIGHT,
+    WGT_CATALOG_ROW_HEIGHT, YT_HELP_BUTTON,
 };
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
@@ -118,6 +118,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const LAYOUT_MESSAGE: u32 = WM_APP + 44;
 const UPDATE_MESSAGE: u32 = WM_APP + 45;
 const WEB_MODAL_PREVIEW_MSG: u32 = WM_APP + 46;
+const UPDATE_DL_PROGRESS_MSG: u32 = WM_APP + 47;
+const UPDATE_DL_DONE_MSG: u32 = WM_APP + 48;
 
 type WebModalPreviewResult = (u64, String, String, String, Option<Arc<Still>>);
 const TIMER_UPDATE_GLOW: usize = 4;
@@ -794,6 +796,9 @@ struct App {
     update_modal_open: bool,
     update_modal_hover: i32,
     update_modal_pressed: i32,
+    update_install_state: render::UpdateInstallState,
+    update_dl_progress: Arc<Mutex<(u64, u64)>>,
+    update_dl_result: Arc<Mutex<Option<std::result::Result<PathBuf, String>>>>,
     guide_modal_open: bool,
     guide_modal_tab: i32,
     guide_modal_hover: i32,
@@ -1209,6 +1214,9 @@ impl App {
             update_modal_open: false,
             update_modal_hover: 0,
             update_modal_pressed: 0,
+            update_install_state: render::UpdateInstallState::Idle,
+            update_dl_progress: Arc::new(Mutex::new((0, 0))),
+            update_dl_result: Arc::new(Mutex::new(None)),
             guide_modal_open: false,
             guide_modal_tab: 0,
             guide_modal_hover: 0,
@@ -1557,6 +1565,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Wheel", WHEEL_BUTTON),
         (Kind::Button, "Snowfall", SNOW_BUTTON),
         (Kind::Button, "Guide", BTN_GUIDE),
+        (Kind::Button, "Help", YT_HELP_BUTTON),
         (Kind::Button, "Auto-Optimize", BTN_FOOTER_AUTO_OPT),
         (Kind::Button, "[x] Enable taskbar", CHK_TB_ENABLED),
         (Kind::Button, "Reset", BTN_TB_RESTORE),
@@ -2224,6 +2233,7 @@ impl App {
             (BTN_DESKTOP_TAB_WHEEL, "Radial app and shortcut launcher wheel"),
             (SNOW_BUTTON, "Toggle ambient winter snowfall effect"),
             (BTN_GUIDE, "Open animated section guide & performance tips"),
+            (YT_HELP_BUTTON, "Need help? Watch setup & troubleshooting guides on YouTube (@Hasib_on)"),
             (BTN_FOOTER_AUTO_OPT, "Auto-Optimize on Apply (ON = tune heavy videos to 1080p 30 FPS for lower GPU & RAM; OFF = apply untouched original)"),
             (CHK_TOPBAR_ENABLED, "Enable Dynamic Island / Top Control Bar"),
             (BTN_TOPBAR_RESTORE, "Disable and reset Dynamic Island settings"),
@@ -2418,11 +2428,15 @@ impl App {
     fn sync_update_badge(&mut self) {
         let header_right = self.scene.right.right();
         let telemetry = self.telemetry_text();
-        let pill_w = render::telemetry_pill_w(&telemetry, &self.scene, header_right);
         let update_opt = self.available_update.clone();
+        let update_short = update_opt
+            .as_ref()
+            .map(|info| litewall_core::updates::short_version(&info.version))
+            .unwrap_or_default();
+        let pill_w = render::telemetry_pill_w(&telemetry, &update_short, &self.scene, header_right);
 
         let (visible, rect, short, name) = if let Some(info) = update_opt {
-            let short = litewall_core::updates::short_version(&info.version);
+            let short = update_short;
             let uw = render::update_pill_w(&short);
             let ux = if pill_w > 0.0 {
                 header_right - pill_w - 10.0 - uw
@@ -2462,6 +2476,8 @@ impl App {
         let snow_rect = Rect::new(wheel_rect.x - 8.0 - snw, 15.0, snw, 28.0);
         let gw = render::GUIDE_PILL_W;
         let guide_rect = Rect::new(snow_rect.x - 8.0 - gw, 15.0, gw, 28.0);
+        let ytw = render::YOUTUBE_PILL_W;
+        let yt_rect = Rect::new(guide_rect.x - 8.0 - ytw, 15.0, ytw, 28.0);
 
         for placement in &mut self.scene.controls {
             if placement.id == UPDATE_BUTTON {
@@ -2481,6 +2497,9 @@ impl App {
             } else if placement.id == BTN_GUIDE {
                 placement.visible = true;
                 placement.rect = guide_rect;
+            } else if placement.id == YT_HELP_BUTTON {
+                placement.visible = true;
+                placement.rect = yt_rect;
             }
         }
         if let Some(widget) = self.controls.get_mut(&UPDATE_BUTTON) {
@@ -2507,6 +2526,12 @@ impl App {
             widget.visible = true;
             widget.rect = guide_rect;
         }
+        if let Some(widget) = self.controls.get_mut(&YT_HELP_BUTTON) {
+            widget.visible = true;
+            widget.rect = yt_rect;
+            widget.name = "Need help? YouTube guides (@Hasib_on)".into();
+            widget.hint = YOUTUBE_CHANNEL_LINK.subtitle.into();
+        }
         if !self.window.0.is_null() {
             unsafe {
                 if visible && !self.static_capture_glow {
@@ -2516,6 +2541,64 @@ impl App {
                 }
             }
         }
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        if info.installer_url.is_empty() {
+            return;
+        }
+        self.update_install_state = render::UpdateInstallState::Downloading {
+            downloaded: 0,
+            total: 0,
+        };
+        if let Ok(mut g) = self.update_dl_progress.lock() {
+            *g = (0, 0);
+        }
+        if let Ok(mut g) = self.update_dl_result.lock() {
+            *g = None;
+        }
+        let hwnd_raw = self.window.0 as isize;
+        let prog_arc = self.update_dl_progress.clone();
+        let res_arc = self.update_dl_result.clone();
+        std::thread::spawn(move || {
+            let last_post = std::cell::Cell::new(Instant::now() - Duration::from_secs(1));
+            let res = litewall_win::updates::download_verified_installer(
+                &info,
+                false,
+                |downloaded, total| {
+                    if let Ok(mut g) = prog_arc.lock() {
+                        *g = (downloaded, total);
+                    }
+                    let finished = total > 0 && downloaded >= total;
+                    if finished || last_post.get().elapsed() >= Duration::from_millis(80) {
+                        last_post.set(Instant::now());
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                                UPDATE_DL_PROGRESS_MSG,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                },
+            )
+            .map_err(|e| e.to_string());
+            if let Ok(mut g) = res_arc.lock() {
+                *g = Some(res);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                    UPDATE_DL_DONE_MSG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn welcome_subscribed_elapsed_ms(&self) -> Option<u64> {
@@ -5524,6 +5607,10 @@ impl App {
             render::guide_pill(&mut self.canvas, rect, &component, self.guide_modal_open);
             return;
         }
+        if widget.id == YT_HELP_BUTTON {
+            render::youtube_help_pill(&mut self.canvas, rect, &component);
+            return;
+        }
         if widget.id == BTN_FOOTER_AUTO_OPT {
             let cinema_override = self.settings.behavior.adaptive_mode == "quality";
             render::auto_opt_footer_pill(
@@ -6174,6 +6261,7 @@ impl App {
                         self.scene.width,
                         self.scene.height,
                         info,
+                        &self.update_install_state,
                         self.update_modal_hover,
                         self.update_modal_pressed,
                     );
@@ -6324,6 +6412,7 @@ impl Drop for App {
         self.thumbnail = None;
         self.brand = None;
         self.canvas.release_all();
+        litewall_win::widgets::release_widget_preview_canvas();
         litewall_win::d2d_shared::release_all();
     }
 }
@@ -6496,6 +6585,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         app.capture_window(Path::new(path))?;
         app.canvas.release_render_target();
+        litewall_win::widgets::release_widget_preview_canvas();
         litewall_win::d2d_shared::release_all();
         unsafe {
             let _ = DestroyWindow(app.window);
@@ -6900,6 +6990,63 @@ impl App {
                 }
                 LRESULT(0)
             }
+            UPDATE_DL_PROGRESS_MSG => {
+                if matches!(
+                    self.update_install_state,
+                    render::UpdateInstallState::Downloading { .. }
+                        | render::UpdateInstallState::Verifying
+                ) {
+                    if let Ok(guard) = self.update_dl_progress.lock() {
+                        let (downloaded, total) = *guard;
+                        self.update_install_state = if total > 0 && downloaded >= total {
+                            render::UpdateInstallState::Verifying
+                        } else {
+                            render::UpdateInstallState::Downloading { downloaded, total }
+                        };
+                    }
+                    self.repaint();
+                }
+                LRESULT(0)
+            }
+            UPDATE_DL_DONE_MSG => {
+                let result = self
+                    .update_dl_result
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(res) = result {
+                    match res {
+                        Ok(path) => {
+                            self.update_install_state = render::UpdateInstallState::Launching;
+                            self.repaint();
+                            if litewall_win::updates::launch_downloaded_installer(
+                                Some(self.window),
+                                &path,
+                                true,
+                            ) {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(self.window),
+                                        WM_CLOSE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            } else {
+                                self.update_install_state = render::UpdateInstallState::Error(
+                                    "Could not launch installer — use Go to Release.".into(),
+                                );
+                                self.repaint();
+                            }
+                        }
+                        Err(msg) => {
+                            self.update_install_state = render::UpdateInstallState::Error(msg);
+                            self.repaint();
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             COMPLETED_MESSAGE => {
                 self.complete();
                 LRESULT(0)
@@ -6993,6 +7140,7 @@ impl App {
                 }
                 self.finish_worker(Duration::from_millis(800));
                 self.canvas.release_render_target();
+                litewall_win::widgets::release_widget_preview_canvas();
                 litewall_win::d2d_shared::release_all();
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -7952,7 +8100,23 @@ impl App {
             return;
         }
         if self.update_modal_open {
-            let hit = render::update_modal_hit(x, y, self.scene.width, self.scene.height);
+            let has_installer = self
+                .available_update
+                .as_ref()
+                .is_some_and(|i| !i.installer_url.is_empty());
+            let busy = matches!(
+                self.update_install_state,
+                render::UpdateInstallState::Downloading { .. }
+                    | render::UpdateInstallState::Verifying
+                    | render::UpdateInstallState::Launching
+            );
+            let hit = render::update_modal_hit_for(
+                x,
+                y,
+                self.scene.width,
+                self.scene.height,
+                has_installer,
+            );
             if message == WM_MOUSEMOVE {
                 let hover = hit.max(0);
                 if self.update_modal_hover != hover {
@@ -7961,9 +8125,11 @@ impl App {
                 }
             } else if message == WM_LBUTTONDOWN {
                 if hit == -1 {
-                    self.update_modal_open = false;
-                    self.update_modal_hover = 0;
-                    self.update_modal_pressed = 0;
+                    if !busy {
+                        self.update_modal_open = false;
+                        self.update_modal_hover = 0;
+                        self.update_modal_pressed = 0;
+                    }
                 } else {
                     self.update_modal_pressed = hit;
                 }
@@ -7971,16 +8137,28 @@ impl App {
             } else if message == WM_LBUTTONUP {
                 let pressed = std::mem::take(&mut self.update_modal_pressed);
                 if pressed != 0 && pressed == hit {
-                    if pressed == 1 {
-                        if let Some(info) = self.available_update.clone() {
-                            self.open_external(&litewall_core::updates::release_page_url(
-                                &info.url,
-                                &info.version,
-                            ));
+                    match pressed {
+                        1 if has_installer && !busy => {
+                            self.start_update_download();
                         }
+                        2 => {
+                            if let Some(info) = self.available_update.clone() {
+                                self.open_external(&litewall_core::updates::release_page_url(
+                                    &info.url,
+                                    &info.version,
+                                ));
+                            }
+                            if !busy {
+                                self.update_modal_open = false;
+                                self.update_modal_hover = 0;
+                            }
+                        }
+                        3 if !busy => {
+                            self.update_modal_open = false;
+                            self.update_modal_hover = 0;
+                        }
+                        _ => {}
                     }
-                    self.update_modal_open = false;
-                    self.update_modal_hover = 0;
                 }
                 self.repaint();
             }
@@ -8273,21 +8451,31 @@ impl App {
             return;
         }
         if self.update_modal_open {
-            if key == VK_ESCAPE.0 as u32 {
+            let busy = matches!(
+                self.update_install_state,
+                render::UpdateInstallState::Downloading { .. }
+                    | render::UpdateInstallState::Verifying
+                    | render::UpdateInstallState::Launching
+            );
+            if key == VK_ESCAPE.0 as u32 && !busy {
                 self.update_modal_open = false;
                 self.update_modal_hover = 0;
                 self.update_modal_pressed = 0;
                 self.repaint();
-            } else if key == VK_RETURN.0 as u32 {
+            } else if key == VK_RETURN.0 as u32 && !busy {
                 if let Some(info) = self.available_update.clone() {
-                    self.open_external(&litewall_core::updates::release_page_url(
-                                &info.url,
-                                &info.version,
-                            ));
+                    if !info.installer_url.is_empty() {
+                        self.start_update_download();
+                    } else {
+                        self.open_external(&litewall_core::updates::release_page_url(
+                            &info.url,
+                            &info.version,
+                        ));
+                        self.update_modal_open = false;
+                        self.update_modal_hover = 0;
+                        self.update_modal_pressed = 0;
+                    }
                 }
-                self.update_modal_open = false;
-                self.update_modal_hover = 0;
-                self.update_modal_pressed = 0;
                 self.repaint();
             }
             return;
@@ -8871,6 +9059,10 @@ impl App {
         }
         if id == SUPPORT_BUTTON {
             self.open_external(SUPPORT_LINK.url);
+            return true;
+        }
+        if id == YT_HELP_BUTTON {
+            self.open_external(YOUTUBE_CHANNEL_LINK.url);
             return true;
         }
         if id == WHEEL_BUTTON || id == BTN_RADIAL_OPEN {
@@ -13477,6 +13669,7 @@ mod wiring_tests {
             BTN_WGT_PARAM_SAVE,
             BTN_WGT_PARAM_BROWSE,
             BTN_WGT_PARAM_RESET,
+            YT_HELP_BUTTON,
         ]
         .into_iter()
         .chain((0..SocialLinks::all.len() as i32).map(|i| SOCIAL_BUTTON_BASE + i))

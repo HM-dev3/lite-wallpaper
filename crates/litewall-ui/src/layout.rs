@@ -111,6 +111,7 @@ pub const BTN_LS_CHOOSE_WALLPAPER: i32 = 770;
 pub const BTN_TOPBAR_PREVIEW_MODE: i32 = 771;
 pub const BTN_FOOTER_AUTO_OPT: i32 = 772;
 pub const BTN_GUIDE: i32 = 773;
+pub const YT_HELP_BUTTON: i32 = 774;
 pub const LIBRARY_ROW_HEIGHT: f32 = 66.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
@@ -261,6 +262,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
     put(WHEEL_BUTTON, Pane::Shell, hr - 312.0, 15.0, 80.0, 28.0);
     put(SNOW_BUTTON, Pane::Shell, hr - 352.0, 15.0, 32.0, 28.0);
     put(BTN_GUIDE, Pane::Shell, hr - 432.0, 15.0, 72.0, 28.0);
+    put(YT_HELP_BUTTON, Pane::Shell, hr - 514.0, 15.0, 74.0, 28.0);
 
     let panel_h = (content_h - 4.0).max(200.0);
     if page == PAGE_WALLPAPER {

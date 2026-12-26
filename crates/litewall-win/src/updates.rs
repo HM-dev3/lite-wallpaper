@@ -5,24 +5,30 @@ use crate::paths;
 use crate::strings::to_wide;
 use litewall_core::build;
 use litewall_core::updates::{
-    is_newer, parse_release_manifest, should_check, UpdateInfo, UpdateState,
+    is_newer, is_valid_sha256_hex, parse_release_manifest, parse_sha256sums_entry,
+    release_download_url, should_check, Sha256Hasher, UpdateInfo, UpdateState,
 };
 use litewall_core::{Error, Result};
 use std::ffi::c_void;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 100 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u32 = 5_000;
+const DOWNLOAD_TIMEOUT_MS: u32 = 30_000;
 
 struct WinHttpHandle(*mut c_void);
 
@@ -460,6 +466,258 @@ pub fn open_https_url(hwnd: Option<HWND>, url: &str) -> bool {
     res.0 as isize > 32
 }
 
+/// Downloads the official Windows installer asset into `%TEMP%\LiteWallpaper-Update\`,
+/// streaming SHA-256 verification on the fly before atomically renaming `.part` -> `.exe`.
+pub fn download_verified_installer<F>(
+    info: &UpdateInfo,
+    allow_local_http: bool,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u64, u64),
+{
+    let name = info.installer_name.trim();
+    if name.is_empty()
+        || name.contains(['/', '\\'])
+        || name.contains("..")
+        || !name.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err(Error::new(
+            "No compatible Windows installer for this device — use Go to Release.",
+        ));
+    }
+
+    let url = if allow_local_http {
+        info.installer_url.trim().to_string()
+    } else {
+        release_download_url(&info.installer_url).ok_or_else(|| {
+            Error::new("Untrusted installer URL — use Go to Release.")
+        })?
+    };
+
+    let expected_sha = if is_valid_sha256_hex(&info.installer_sha256) {
+        info.installer_sha256.trim().to_ascii_lowercase()
+    } else if !info.checksums_url.is_empty() {
+        let sums_url = if allow_local_http {
+            info.checksums_url.trim().to_string()
+        } else {
+            release_download_url(&info.checksums_url).ok_or_else(|| {
+                Error::new("Untrusted checksums URL — use Go to Release.")
+            })?
+        };
+        let sums_body = fetch_manifest(&sums_url, allow_local_http, DEFAULT_TIMEOUT_MS)?;
+        parse_sha256sums_entry(&sums_body, name).ok_or_else(|| {
+            Error::new("Missing SHA-256 checksum for installer — use Go to Release.")
+        })?
+    } else {
+        return Err(Error::new(
+            "Installer checksum unavailable — use Go to Release.",
+        ));
+    };
+
+    let ep = parse_endpoint(&url, allow_local_http)?;
+    let agent = to_wide(&format!("LiteWallpaper/{}", build::VERSION));
+    let host_w = to_wide(&ep.host);
+    let verb_w = to_wide("GET");
+    let path_w = to_wide(&ep.path);
+    let headers_w = to_wide("Accept: application/octet-stream\r\n");
+
+    let session = WinHttpHandle::wrap(
+        unsafe {
+            WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        },
+        "WinHttpOpen",
+    )?;
+    let to = i32::try_from(DOWNLOAD_TIMEOUT_MS).unwrap_or(30_000);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.get(), to, to, to, to);
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            Some(session.get()),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy.to_ne_bytes()),
+        );
+    }
+
+    let connect = WinHttpHandle::wrap(
+        unsafe { WinHttpConnect(session.get(), PCWSTR(host_w.as_ptr()), ep.port, 0) },
+        "WinHttpConnect",
+    )?;
+    let flags = if ep.secure {
+        WINHTTP_FLAG_SECURE
+    } else {
+        Default::default()
+    };
+    let request = WinHttpHandle::wrap(
+        unsafe {
+            WinHttpOpenRequest(
+                connect.get(),
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            )
+        },
+        "WinHttpOpenRequest",
+    )?;
+
+    unsafe {
+        WinHttpSendRequest(
+            request.get(),
+            Some(&headers_w[..headers_w.len() - 1]),
+            None,
+            0,
+            0,
+            0,
+        )
+        .map_err(|_| Error::new("Download failed — check connection or use Go to Release."))?;
+        WinHttpReceiveResponse(request.get(), std::ptr::null_mut())
+            .map_err(|_| Error::new("Download failed — no response from GitHub."))?;
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+    let mut header_index: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast::<c_void>()),
+            &mut status_len,
+            &mut header_index,
+        )
+        .map_err(|_| Error::new("WinHttpQueryHeaders status"))?;
+    }
+    if status_code != 200 {
+        return Err(Error::new(format!(
+            "Download returned HTTP {status_code} — use Go to Release."
+        )));
+    }
+
+    let mut content_len_str = [0u16; 32];
+    let mut cl_bytes = (content_len_str.len() * 2) as u32;
+    let mut cl_idx = 0u32;
+    let total_bytes: u64 = unsafe {
+        if WinHttpQueryHeaders(
+            request.get(),
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(content_len_str.as_mut_ptr().cast::<c_void>()),
+            &mut cl_bytes,
+            &mut cl_idx,
+        )
+        .is_ok()
+        {
+            let chars = (cl_bytes as usize / 2).min(content_len_str.len());
+            String::from_utf16_lossy(&content_len_str[..chars])
+                .trim_matches('\0')
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    };
+    if total_bytes > MAX_INSTALLER_BYTES {
+        return Err(Error::new("Installer exceeds maximum allowed size."));
+    }
+
+    let temp_dir = std::env::temp_dir().join("LiteWallpaper-Update");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|_| Error::new("Could not create temporary update folder."))?;
+    let part_path = temp_dir.join(format!("{name}.part"));
+    let final_path = temp_dir.join(name);
+
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|_| Error::new("Could not write temporary installer file."))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut downloaded: u64 = 0;
+    let mut chunk = vec![0u8; 64 * 1024];
+
+    let read_result = (|| -> Result<()> {
+        loop {
+            let mut read: u32 = 0;
+            unsafe {
+                WinHttpReadData(
+                    request.get(),
+                    chunk.as_mut_ptr().cast::<c_void>(),
+                    chunk.len() as u32,
+                    &mut read,
+                )
+                .map_err(|_| Error::new("Download interrupted — use Go to Release."))?;
+            }
+            if read == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(u64::from(read));
+            if downloaded > MAX_INSTALLER_BYTES {
+                return Err(Error::new("Installer exceeds maximum allowed size."));
+            }
+            let slice = &chunk[..read as usize];
+            file.write_all(slice)
+                .map_err(|_| Error::new("Could not write downloaded chunk."))?;
+            hasher.update(slice);
+            on_progress(downloaded, total_bytes);
+        }
+        file.flush()
+            .map_err(|_| Error::new("Could not flush downloaded installer."))?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(err) = read_result {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    let actual_sha = hasher.finish_hex();
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(Error::new(
+            "Checksum verification failed — use Go to Release.",
+        ));
+    }
+
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&part_path, &final_path)
+        .map_err(|_| Error::new("Could not finalize verified installer file."))?;
+    Ok(final_path)
+}
+
+/// Launches a downloaded verified installer, optionally requesting `--auto-update`.
+pub fn launch_downloaded_installer(hwnd: Option<HWND>, path: &Path, auto_update: bool) -> bool {
+    let op = to_wide("open");
+    let target = to_wide(&path.to_string_lossy());
+    let params_w = if auto_update {
+        Some(to_wide("--auto-update"))
+    } else {
+        None
+    };
+    let dir_w = path.parent().map(|p| to_wide(&p.to_string_lossy()));
+    let res = unsafe {
+        ShellExecuteW(
+            hwnd,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            params_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            dir_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            SW_SHOWNORMAL,
+        )
+    };
+    res.0 as isize > 32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +764,77 @@ mod tests {
         ] {
             assert!(parse_https_fetch_url(bad).is_err(), "should reject: {bad}");
         }
+    }
+
+    #[test]
+    fn download_verified_installer_streams_and_verifies_sha256_against_local_server() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let payload = b"MZ-synthetic-setup-payload-for-sha256-test".to_vec();
+        let good_sha = litewall_core::updates::sha256_hex(&payload);
+        let sums = format!("{good_sha}  Test-Setup.exe\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let payload_srv = payload.clone();
+        let sums_srv = sums.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                let (ctype, body): (&str, &[u8]) = if head.starts_with("GET /SHA256SUMS.txt") {
+                    ("text/plain", sums_srv.as_bytes())
+                } else {
+                    ("application/octet-stream", &payload_srv)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        // 1. Valid checksum resolved from SHA256SUMS.txt succeeds.
+        let mut progress_calls = 0usize;
+        let info_ok = UpdateInfo {
+            version: "4.0.1".into(),
+            url: "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.1".into(),
+            notes: "test".into(),
+            details: vec![],
+            installer_url: format!("http://127.0.0.1:{port}/Test-Setup.exe"),
+            installer_name: "Test-Setup.exe".into(),
+            installer_sha256: String::new(),
+            checksums_url: format!("http://127.0.0.1:{port}/SHA256SUMS.txt"),
+        };
+        let path = download_verified_installer(&info_ok, true, |dl, tot| {
+            assert!(dl <= tot);
+            progress_calls += 1;
+        })
+        .expect("verified download");
+        assert!(progress_calls >= 1);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        let _ = std::fs::remove_file(&path);
+
+        // 2. Bad checksum fails and deletes .part file cleanly.
+        let info_bad = UpdateInfo {
+            installer_sha256: "0".repeat(64),
+            ..info_ok
+        };
+        let err = download_verified_installer(&info_bad, true, |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("Checksum verification failed"));
+        let part = std::env::temp_dir()
+            .join("LiteWallpaper-Update")
+            .join("Test-Setup.exe.part");
+        assert!(!part.exists());
+
+        let _ = server.join();
     }
 }

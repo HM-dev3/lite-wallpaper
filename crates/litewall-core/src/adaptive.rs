@@ -173,7 +173,9 @@ pub fn compute_adaptive_profile(
     let adaptive_fps_cap = match mode {
         AdaptiveMode::Quality => 0,
         AdaptiveMode::Auto => match tier {
-            HardwareTier::Modern => [0, 30, 24, 15][lvl as usize],
+            // Modern hardware keeps native frame rate through level 1 so a single
+            // burst of late frames no longer pins 4K60 sources to 30 FPS.
+            HardwareTier::Modern => [0, 0, 30, 24][lvl as usize],
             HardwareTier::Standard => [30, 24, 20, 15][lvl as usize],
             HardwareTier::Legacy => [24, 20, 15, 12][lvl as usize],
         },
@@ -433,6 +435,12 @@ mod tests {
         assert_eq!(s0.partial_occlusion_pct, 85);
         assert_eq!(s0.hud_min_refresh_ms, 3000);
         assert!(s0.media_eco_qos);
+
+        let m1 = compute_adaptive_profile(HardwareTier::Modern, AdaptiveMode::Auto, 1, false);
+        assert_eq!(m1.governor_level, 1);
+        assert_eq!(m1.adaptive_fps_cap, 0, "Modern level 1 must not cap FPS");
+        let m2 = compute_adaptive_profile(HardwareTier::Modern, AdaptiveMode::Auto, 2, false);
+        assert_eq!(m2.adaptive_fps_cap, 30);
 
         let l0 = compute_adaptive_profile(HardwareTier::Legacy, AdaptiveMode::Auto, 0, false);
         assert_eq!(l0.render_scale_pct, 70);
