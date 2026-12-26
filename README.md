@@ -26,7 +26,7 @@
 
 <p>
   <a href="#download-v400">Download</a> ·
-  <a href="#real-live-footage-showcase-v300">Live Footage</a> ·
+  <a href="#real-live-footage-showcase-v400">Live Footage</a> ·
   <a href="#visual-showcase">Showcase</a> ·
   <a href="#core-engineering-capabilities">Capabilities</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -38,7 +38,7 @@
 
 <br />
 
-<img src="./docs/images/hero-banner.png" alt="Lite Wallpaper 3.0 Showcase" width="100%" />
+<img src="./docs/images/hero-banner.png" alt="Lite Wallpaper 4.0 Showcase" width="100%" />
 
 </div>
 
@@ -52,21 +52,20 @@
 
 ---
 
-## Real Live Footage Showcase (v3.0.0)
+## Real Live Footage Showcase (v4.0.0)
 
-Real unedited Windows 11 desktop captures showing **4K & 1080p live wallpapers**, **Smooth GPU Crossfade transitions**, **5-App Liquid-Glass Radial Wheel**, **Glass Shelf / Pill / Prism Taskbar + Live Stats HUD**, **Safe-Clamped Compact Glass Start Menu**, and **31 Native Direct2D Widgets**:
+Real unedited Windows 11 desktop captures showing **4K Samurai Warrior & live wallpapers**, **Smooth GPU Crossfade transitions**, **Expanded Dynamic Island Control Center**, **Glass Taskbar + Compact Glass Start Menu**, **54 Native Direct2D Widgets**, **8 Animated Cursor Packs**, **5-App Liquid-Glass Radial Wheel**, **Live Standby Lock Screen**, and **real Task Manager footprint (`13.4 MB` live / `10.8 MB` idle)**:
 
 <div align="center">
-  <img src="./docs/images/v3-live-preview.gif" alt="Lite Wallpaper 3.0.0 Real Desktop Live Preview — Crossfade, Radial Wheel, Glass Taskbar & Widgets" width="100%" />
+  <img src="./docs/images/v4-live-preview.gif" alt="Lite Wallpaper 4.0.0 Real Desktop Live Preview — Dynamic Island, 54 Widgets, Animated Cursors, Glass Taskbar, Radial Wheel & Lock Screen" width="100%" />
   <br /><br />
-  <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v3.0.0/LiteWallpaper-3.0.0-Real-Showcase-16x9.mp4">
-    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 3.0.0 Real Live Footage Showcase" width="100%" />
+  <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.0/LiteWallpaper-4.0.0-Real-Showcase-16x9.mp4">
+    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 4.0.0 Real Live Footage Showcase" width="100%" />
   </a>
   <p>
-    <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v3.0.0/LiteWallpaper-3.0.0-Real-Showcase-16x9.mp4"><strong>Watch Real Showcase MP4 (1080p · v3.0.0 Release)</strong></a> ·
-    <a href="./docs/media/LiteWallpaper-3.0.0-Real-Showcase-16x9.mp4"><strong>Repo Copy</strong></a> ·
-    <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v3.0.0/LiteWallpaper-3.0.0-Features-Tour-16x9.mp4"><strong>Watch Features &amp; Capabilities Tour MP4</strong></a> ·
-    <a href="./docs/media/LiteWallpaper-3.0.0-Features-Tour-16x9.mp4"><strong>Repo Copy</strong></a>
+    <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.0/LiteWallpaper-4.0.0-Real-Showcase-16x9.mp4"><strong>Watch Real Showcase MP4 (1080p · v4.0.0 Release)</strong></a> ·
+    <a href="./docs/media/LiteWallpaper-4.0.0-Real-Showcase-16x9.mp4"><strong>Repo Copy</strong></a> ·
+    <a href="https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.0/LiteWallpaper-4.0.0-Empire-9x16.mp4"><strong>Watch Official 4.0.0 Launch Film (9:16 · 60 FPS · Release)</strong></a>
     <br />
     <sub>Open Source Native Release — <a href="https://hasibm.com">hasibm.com</a> · <a href="https://github.com/HM-dev3/lite-wallpaper">github.com/HM-dev3/lite-wallpaper</a></sub>
   </p>
@@ -140,84 +139,124 @@ Get-FileHash .\LiteWallpaper-4.0.0-windows-x64.zip -Algorithm SHA256
 
 ## Visual Showcase
 
-### Real Windows 11 Live Desktop Captures
+### Real Windows 11 Live Desktop Captures (v4.0.0)
 
 <table>
   <tr>
     <td width="33%" valign="top">
       <a href="./docs/images/real-desktop-showcase.png">
-        <img src="./docs/images/real-desktop-showcase.png" alt="Live Wallpaper, Glass Shelf Taskbar, Live HUD & Direct2D Widgets" width="100%" />
+        <img src="./docs/images/real-desktop-showcase.png" alt="4K Samurai Warrior Live Wallpaper, Dynamic Island, Mond Clock & Clear Taskbar" width="100%" />
       </a>
-      <p align="center"><strong>Live Wallpaper + Widgets + Glass Shelf</strong><br /><sub>DXVA video behind Shelf Taskbar, Live Stats HUD &amp; editorial/telemetry widgets</sub></p>
+      <p align="center"><strong>4K Live Wallpaper + Notch + HUD</strong><br /><sub>DXVA video behind Clear Taskbar, Mond serif clock, Dynamic Island &amp; Live Stats HUD</sub></p>
+    </td>
+    <td width="33%" valign="top">
+      <a href="./docs/images/real-dynamic-island.png">
+        <img src="./docs/images/real-dynamic-island.png" alt="Expanded Dynamic Island Control Center over Celestial Veil Live Wallpaper" width="100%" />
+      </a>
+      <p align="center"><strong>Expanded Dynamic Island Hub</strong><br /><sub>Brightness &amp; volume sliders, media transport, Lock, Shot &amp; Studio quick actions</sub></p>
+    </td>
+    <td width="33%" valign="top">
+      <a href="./docs/images/real-widgets-cursors.png">
+        <img src="./docs/images/real-widgets-cursors.png" alt="54 Native Direct2D Widgets and Animated Custom Cursor over Black Skull" width="100%" />
+      </a>
+      <p align="center"><strong>54 Widgets + Animated Cursor</strong><br /><sub>Vinyl Turntable, Calendar, Weather, Telemetry gauges, Twin Island &amp; Azure Chrome cursor</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="./docs/images/real-startmenu.png">
+        <img src="./docs/images/real-startmenu.png" alt="Compact Glass Start Menu & Glass Taskbar over Live Drift Car Wallpaper" width="100%" />
+      </a>
+      <p align="center"><strong>Compact Glass Start Menu</strong><br /><sub>Translucent Windows 11 Start styling &amp; glass taskbar over live video (pins blurred for privacy)</sub></p>
     </td>
     <td width="33%" valign="top">
       <a href="./docs/images/real-radial-wheel.png">
-        <img src="./docs/images/real-radial-wheel.png" alt="5-App Liquid-Glass Radial Wheel over 4K Live Wallpaper" width="100%" />
+        <img src="./docs/images/real-radial-wheel.png" alt="5-App Liquid-Glass Radial Wheel over Live Wallpaper and Widgets" width="100%" />
       </a>
-      <p align="center"><strong>5-App Radial Wheel on 4K Desktop</strong><br /><sub>This PC · Browser · Task Manager · Drive D · Settings in spring-animated glass</sub></p>
+      <p align="center"><strong>5-App Radial App Wheel</strong><br /><sub>This PC · Browser · Task Manager · Drive D · Settings in spring-animated glass</sub></p>
     </td>
     <td width="33%" valign="top">
-      <a href="./docs/images/real-startmenu.png">
-        <img src="./docs/images/real-startmenu.png" alt="Safe-Clamped Compact Glass Start Menu over Live Desktop" width="100%" />
+      <a href="./docs/images/real-lockscreen.png">
+        <img src="./docs/images/real-lockscreen.png" alt="Monochrome Live Standby Lock Screen Overlay with Now Playing Controls" width="100%" />
       </a>
-      <p align="center"><strong>Compact Glass Start Menu</strong><br /><sub>Translucent Windows 11 Start styling clamped safely across screen sizes</sub></p>
+      <p align="center"><strong>Live Standby Lock Screen</strong><br /><sub>Pre-lock monochrome clock, date, battery &amp; Now Playing controls alongside Win+L sync</sub></p>
     </td>
   </tr>
 </table>
 
 ### Monochrome Direct2D Studio (`LiteWallpaper.exe`)
 
-Every screen inside **Lite Wallpaper 3.0.0** is crafted in a restrained **Pure Monochrome Sunlit** palette (`#050505` obsidian surfaces, crisp `1px` borders, subtle top-left directional depth, and aligned layouts across scaling levels from `1100×660` up to 4K DPI).
+Every screen inside **Lite Wallpaper 4.0.0** is crafted in a restrained **Pure Monochrome Sunlit** palette (`#050505` obsidian surfaces, crisp `1px` borders, subtle Winter Snowfall ambiance, directional depth, and aligned layouts across scaling levels from `1100×660` up to 4K DPI).
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-wallpaper-playback.png">
-        <img src="./docs/images/ui-wallpaper-playback.png" alt="Wallpaper Studio — Display, Motion & Crossfade" width="100%" />
+        <img src="./docs/images/ui-wallpaper-playback.png" alt="Wallpaper Stage — Display, Rotation, Motion & Crossfade" width="100%" />
       </a>
-      <p align="center"><strong>Wallpaper Studio — Playback, Framing &amp; Crossfade</strong><br /><sub>Library filtering, live 16:9 canvas, display framing, speed, FPS cap &amp; Off / 300ms / 500ms / 1s GPU crossfade</sub></p>
+      <p align="center"><strong>Stage — Playback, Rotation &amp; Crossfade</strong><br /><sub>Library filters, 0°/90°/180°/270° rotation, Auto-Optimize, speed, FPS cap &amp; GPU crossfade</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-wallpaper-adjust.png">
-        <img src="./docs/images/ui-wallpaper-adjust.png" alt="Wallpaper Studio — Hardware Picture & Audio" width="100%" />
+        <img src="./docs/images/ui-wallpaper-adjust.png" alt="Wallpaper Stage — Hardware Picture & WASAPI Audio" width="100%" />
       </a>
-      <p align="center"><strong>Live Color Filters &amp; WASAPI Audio</strong><br /><sub>Hardware Brightness, Contrast, Saturation, Hue, Sharpness sliders plus smart fullscreen &amp; concurrent audio auto-mute</sub></p>
+      <p align="center"><strong>Live Color Filters &amp; WASAPI Audio</strong><br /><sub>Hardware Brightness, Contrast, Saturation, Hue, Sharpness sliders &amp; smart auto-mute</sub></p>
     </td>
   </tr>
   <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-island.png">
+        <img src="./docs/images/ui-desktop-island.png" alt="Desktop Studio — Dynamic Island & Top Control Bar" width="100%" />
+      </a>
+      <p align="center"><strong>Dynamic Island &amp; Top Control Bar</strong><br /><sub>Notch / Dynamic / Twin / Orb / Edge / Menu Bar modes, mascots, ambient glow &amp; modules</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-cursors.png">
+        <img src="./docs/images/ui-desktop-cursors.png" alt="Desktop Studio — 8 Animated Custom Cursor Packs" width="100%" />
+      </a>
+      <p align="center"><strong>8 Animated Custom Cursor Packs</strong><br /><sub>Azure Chrome, Sakura Aurora, My Melody, Matrix, Rin, Black Cat, Pixel &amp; Old School with ripples</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-lockscreen.png">
+        <img src="./docs/images/ui-desktop-lockscreen.png" alt="Desktop Studio — Lock Screen Sync & Live Standby" width="100%" />
+      </a>
+      <p align="center"><strong>Lock Screen Sync &amp; Live Standby</strong><br /><sub>Native Windows Win+L poster sync plus configurable pre-lock Live Standby overlay</sub></p>
+    </td>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-desktop-tools.png">
-        <img src="./docs/images/ui-desktop-tools.png" alt="Desktop Tools — Taskbar, Live HUD, Start Menu & Radial App Launcher" width="100%" />
+        <img src="./docs/images/ui-desktop-tools.png" alt="Desktop Studio — Taskbar Glass Styles" width="100%" />
       </a>
-      <p align="center"><strong>Desktop Tools &amp; Radial App Wheel</strong><br /><sub>5 live Taskbar styles, Start Menu styling, Live Stats HUD, and 5 universal Radial Wheel defaults</sub></p>
+      <p align="center"><strong>Taskbar Glass Studio (TAP v33)</strong><br /><sub>Clear, Unified, Tiles, Islands, Shelf &amp; Notch styles with Rim Glow &amp; Adaptive Frost</sub></p>
     </td>
+  </tr>
+  <tr>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-widgets.png">
-        <img src="./docs/images/ui-widgets.png" alt="31 Native Direct2D Desktop Widgets Studio" width="100%" />
+        <img src="./docs/images/ui-widgets.png" alt="54 Native Direct2D Desktop Widgets Studio" width="100%" />
       </a>
-      <p align="center"><strong>31 Native Desktop Widgets</strong><br /><sub>Interactive live preview, Starter Pack, surface styles (Clear/Glass/Nothing), accents, scale &amp; drag locking</sub></p>
+      <p align="center"><strong>54 Native Desktop Widgets</strong><br /><sub>Interactive live preview, wallpaper-linked presets (#24), conditional visibility &amp; Starter Pack</sub></p>
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-playlists.png">
-        <img src="./docs/images/ui-playlists.png" alt="Playlists & Timed Rotation" width="100%" />
+        <img src="./docs/images/ui-playlists.png" alt="Playlists & Rotation Modes" width="100%" />
       </a>
-      <p align="center"><strong>Playlists &amp; Timed Rotation</strong><br /><sub>Custom playlists with drag-free reordering, shuffle, loop, and configurable rotation intervals (10 s – 24 h)</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <a href="./docs/images/ui-preferences.png">
-        <img src="./docs/images/ui-preferences.png" alt="Preferences, Adaptive Presets, Smart Automation & Optimizer" width="100%" />
-      </a>
-      <p align="center"><strong>Adaptive Engine, Smart Automation &amp; Optimizer</strong><br /><sub>Auto (Adaptive) / Eco / Quality presets, global hotkeys, per-app pause, light/dark auto-switch &amp; tier-aware optimizer</sub></p>
+      <p align="center"><strong>Playlists &amp; Rotation Modes</strong><br /><sub>Manual, Timed, On Startup, On Logon &amp; Both modes with quick intervals, shuffle &amp; loop (#25)</sub></p>
     </td>
   </tr>
   <tr>
-    <td colspan="2" valign="top">
-      <a href="./docs/images/ui-update-available.png">
-        <img src="./docs/images/ui-update-available.png" alt="Lite Wallpaper 3.0 Update Changelog Modal" width="100%" />
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-preferences.png">
+        <img src="./docs/images/ui-preferences.png" alt="Preferences, Adaptive Engine & Offline Optimizer" width="100%" />
       </a>
-      <p align="center"><strong>Rich Update Notifications &amp; "What's New &amp; Fixed" Modal</strong><br /><sub>Glowing <code>Update X.Y ↗</code> header pill and system tray toast highlight every new feature &amp; fix before you download</sub></p>
+      <p align="center"><strong>Adaptive Engine &amp; Offline Optimizer</strong><br /><sub>Adaptive / Eco / Cinema profiles, global hotkeys, Auto-Optimize toggle &amp; H.264 optimizer</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-update-available.png">
+        <img src="./docs/images/ui-update-available.png" alt="Lite Wallpaper 4.0 Update Changelog Modal" width="100%" />
+      </a>
+      <p align="center"><strong>Update Notifications &amp; Changelog Modal</strong><br /><sub>Glowing <code>Update X.Y ↗</code> header pill and tray toast summarize every feature &amp; fix</sub></p>
     </td>
   </tr>
 </table>
@@ -244,14 +283,14 @@ Every screen inside **Lite Wallpaper 3.0.0** is crafted in a restrained **Pure M
 ## Core Engineering Capabilities
 
 ### Media, Crossfade & Direct3D 11 Pipeline
-- **Multi-Format Playback:** Native **MP4 / M4V / MOV / MKV / WebM / AVI / WMV** hardware video (`H.264`, `HEVC Main`, `AV1 Profile 0`, `VP8`, `VP9` up to `4K 60 FPS`), **animated GIFs**, and **static images up to `8K`**.
+- **Multi-Format Playback:** Native **MP4 / M4V / MOV / MKV / WebM / AVI / WMV** hardware video (`H.264`, `HEVC Main`, `AV1 Profile 0`, `VP8`, `VP9` up to `4K 60 FPS`), **animated GIFs**, **static images up to `8K`**, and **Browser / URL / YouTube wallpapers** via dynamic Edge WebView2 COM hosting (zero `WebView2Loader.dll` bundled).
 - **3-Tier Hardware + Dynamic Fallback (`HW NV12` → `SW NV12` → `SW RGB32`):** Uses zero-copy DXVA `NV12` on modern GPUs, a GPU shader `MAP_WRITE_DISCARD` `SW NV12` path that cuts CPU→GPU upload bandwidth by 62.5% on software fallback, and clean WDDM 1.x / D3D Feature Level `10_1` compatibility (`0x8876086A` bypass).
-- **Smooth HLSL Crossfade Transitions (#9):** Dual-stream quintic pixel shaders (`PS_NV12_CROSSFADE` and `PS_BGRA_CROSSFADE`) paired with a bounded background `WallpaperPreloader` (max 2 items / `64 MB` ceiling) deliver smooth `300ms / 500ms / 1s` transitions on keyboard shortcuts or playlist rotation.
+- **Smooth HLSL Crossfade Transitions (#9 & #34):** Dual-stream quintic pixel shaders (`PS_NV12_CROSSFADE` and `PS_BGRA_CROSSFADE`) with video loop crossfades paired with a bounded background `WallpaperPreloader` (max 2 items / `8 MB` ceiling + OS file-cache fallback) deliver smooth `300ms / 500ms / 1s` transitions on keyboard shortcuts, loops, or playlist rotation.
 - **Live Hardware Visual Controls & Motion Precision:** Real-time **Brightness**, **Contrast**, **Saturation**, **Hue**, and **Sharpness**, playback speed (`0.10×` – `4.00×`), and per-output frame rate caps (**Native**, **30**, **60**, **120 FPS**).
 
 ### Desktop Customization, Widgets, Displays & Audio
-- **Taskbar, Start Menu, Live HUD & Radial Wheel:** Native DWM + Windows 11 Explorer XAML tap styling (`LiteWallpaper.TaskbarTap.dll`) across 5 Taskbar styles, safe-clamped Compact Glass Start Menu, adaptive-throttled Live CPU/RAM/GPU/NET/SSD HUD, and spring-animated Radial App Wheel (`This PC`, `Browser`, `Task Manager`, `Drive D`, `Settings` by default).
-- **31 Native Direct2D Widgets:** Shared GPU Direct2D/WIC surface cache rendering editorial clocks, Nothing dot-matrix dials, liquid-glass cards, audio spectrum/controls, and system telemetry meters cleanly behind desktop icons.
+- **Dynamic Island, Taskbar, Start Menu, Cursors, Lock Screen & Radial Wheel:** Native DWM + Windows 11 Explorer XAML tap styling (`LiteWallpaper.TaskbarTap.dll`, TAP v33 / Start v28), **Dynamic Island & Top Control Bar** sharing the primary hardware `ID3D11Device`, **8 animated custom cursor packs** (`LiteWallpaper.Cursors.pak`, streaming 64 KB extractor + `.pak-stamp` disk cache), **Lock Screen Sync + Live Standby**, stable Live CPU/RAM/GPU/NET/SSD HUD, and spring-animated Radial App Wheel.
+- **54 Native Direct2D Widgets:** Shared GPU Direct2D/WIC surface cache rendering editorial clocks, Nothing dot-matrix dials, liquid-glass cards, audio spectrum/controls, productivity/focus modules, and system telemetry meters cleanly behind desktop icons with wallpaper-linked presets (#24).
 - **Multi-Display & Intelligent WASAPI Audio:** Up to two unambiguous SDR displays (**Per-Monitor**, **Duplicate**, **Span** + **Fill / Fit / Stretch / Center**), stereo-safe WASAPI playback with `AUTOCONVERTPCM`, `audio_domain` sync, endpoint hot-switch recovery, **Auto-mute in fullscreen**, and **Auto-mute on other audio**.
 - **Global Hotkeys, App Rules, Auto-Switch & Tier-Aware Optimizer:** System-wide `RegisterHotKey` shortcuts (`Ctrl+Alt+P/M/Left/Right`), **Per-App Smart Pause Rules**, **Smart Auto-Switch** (Light/Dark or Day/Night schedule), and tier-aware offline H.264 optimization.
 
@@ -285,10 +324,10 @@ flowchart LR
 | Crate | Role | Key Responsibilities |
 | --- | --- | --- |
 | [`litewall-core`](crates/litewall-core) | Pure Core Logic | Config/selection schema, `AdaptiveGovernor` & tier logic, Radial Wheel/Taskbar/Start Menu/Widget models, occlusion policy engine, update changelog parser |
-| [`litewall-win`](crates/litewall-win) | Win32 & Desktop Surfaces | `Progman`/`WorkerW` self-healing, 31 Direct2D widget renderers & telemetry providers, Radial Wheel host, Taskbar styler & HUD, IPC client/server, Task Scheduler management |
-| [`litewall-media`](crates/litewall-media) | GPU Media & Crossfade Pipeline | Direct3D 11 device & VideoProcessor, 3-tier `HW NV12` / `SW NV12` / `SW RGB32` decode, precompiled HLSL crossfade shaders, bounded `WallpaperPreloader`, DXGI flip swapchains, WASAPI audio |
+| [`litewall-win`](crates/litewall-win) | Win32 & Desktop Surfaces | `Progman`/`WorkerW` self-healing, 54 Direct2D widget renderers & telemetry providers, Dynamic Island, 8 animated cursor packs, Lock Screen sync/Standby, dynamic Edge WebView2 host, shared `ID3D11Device`, Radial Wheel, Taskbar styler & HUD, IPC |
+| [`litewall-media`](crates/litewall-media) | GPU Media & Crossfade Pipeline | Direct3D 11 device & VideoProcessor, 3-tier `HW NV12` / `SW NV12` / `SW RGB32` decode, precompiled HLSL crossfade & loop fade shaders, bounded `8 MB` `WallpaperPreloader`, DXGI flip swapchains, WASAPI audio |
 | [`litewall-runtime`](crates/litewall-runtime) | Headless Background Engine | Controller message loop (`WNDCLASSEXW`), closed-loop adaptive governor, pre-unlock priming, bounded recovery ladder, tray menu & rich update toast, playlist rotation |
-| [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Start Menu & Taskbar visual tree styling inside Explorer / `StartMenuExperienceHost` with hot-swap contract versioning (`v14`) |
+| [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Start Menu & Taskbar visual tree styling inside Explorer / `StartMenuExperienceHost` with hot-swap contract versioning (Taskbar `v33` / Start `v28`) |
 | [`litewall-ui`](crates/litewall-ui) | Control Studio App | Custom Direct2D / DirectWrite monochrome renderer across 5 pages (**Wallpaper**, **Playlists**, **Preferences**, **Desktop**, **Widgets**), update changelog modal, background jobs, `--capture` mode |
 
 ---
@@ -300,7 +339,7 @@ flowchart LR
 | **Idle UI Memory Footprint** | `0 MiB` when closed (`LiteWallpaper.exe` terminates cleanly; does not minimize to background RAM) |
 | **Runtime Dependencies** | Self-contained static MSVC CRT executables — `0` external VC++/WebView/Chromium DLLs |
 | **CPU Frame Readbacks** | `0` (`application_cpu_readbacks = 0`; decoded NV12/BGRA textures stay on GPU) |
-| **Retained Frame Cap** | Max `3` decoded GPU frames per decoder domain + bounded `64 MB` preloader cache |
+| **Retained Frame Cap** | Max `3` decoded GPU frames per decoder domain + bounded `8 MB` preloader cache (OS file-cache fallback) |
 | **Older / Constrained Hardware** | Automatic `Standard`/`Legacy` tier scaling (`SW NV12`, `70–85%` render scale, `85%` coverage pause, `3–5s` HUD cadence) |
 | **Fullscreen & Covered Desktop** | Automatically pauses presentation & pumps `0` frames under fullscreen games/apps or covered desktops |
 
