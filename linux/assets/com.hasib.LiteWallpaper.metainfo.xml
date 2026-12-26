@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.0.1" date="2026-12-26">
+      <description>
+        <p>Focused bug-fix and performance release fixing Dynamic Island fullscreen detection and idle CPU spin, adding direct inline typing for Focus Sticky Note and Minimal Quote widgets, optimizing hidden HUD telemetry and unfocused Studio timers, improving adaptive CPU spike throttling, and launching the Studio update modal directly from tray notifications.</p>
+      </description>
+    </release>
     <release version="4.0.0" date="2026-12-26">
       <description>
         <p>Major 4.0.0 release introducing Dynamic Island and Top Control Bar, 54 native desktop widgets with wallpaper-linked presets (#24), 8 animated cursor packs, Lock Screen sync and Live Standby, Web and YouTube wallpapers via dynamic Edge WebView2, up to 85% lower hibernated RAM, playlist rotation modes (#25), and fixes for #32, #34, #35, and #37.</p>
