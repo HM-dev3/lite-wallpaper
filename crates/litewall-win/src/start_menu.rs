@@ -5,7 +5,7 @@
 use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
-    invoke_initialize_xaml_diagnostics, is_policy_block_hr, is_transient_xaml_attach_result,
+    invoke_initialize_xaml_diagnostics_wait, is_policy_block_hr, is_transient_xaml_attach_result,
     resolve_tap_dll_path, TapStatus,
 };
 use litewall_core::start_menu::{start_menu_size_code, start_menu_style_code, StartMenuSettings};
@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 28;
+const START_TAP_SHARED_VERSION: u32 = 29;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapHostTarget {
@@ -156,6 +156,7 @@ struct StartMenuTapBridge {
     map_name: String,
     event_name: String,
     host_pid: u32,
+    legacy_cleaned_pid: u32,
     init_result: Arc<Mutex<Option<(HRESULT, Instant)>>>,
     init_in_flight: bool,
     init_active: Arc<AtomicBool>,
@@ -177,6 +178,7 @@ impl StartMenuTapBridge {
             map_name: String::new(),
             event_name: String::new(),
             host_pid: 0,
+            legacy_cleaned_pid: 0,
             init_result: Arc::new(Mutex::new(None)),
             init_in_flight: false,
             init_active: Arc::new(AtomicBool::new(false)),
@@ -522,10 +524,10 @@ impl StartMenuTapBridge {
             self.host_pid = 0;
             return;
         }
-        let Some(dll_path) = resolve_tap_dll_path() else {
+        if !crate::taskbar::has_canonical_tap_dll() {
             self.dll_missing = true;
             return;
-        };
+        }
         self.dll_missing = false;
         if self.host_pid != host_pid {
             self.host_pid = host_pid;
@@ -636,13 +638,19 @@ impl StartMenuTapBridge {
         {
             self.init_in_flight = true;
             self.next_retry_at = None;
-            let max_endpoints = if self.retry_count < 20 {
-                64
+            let (max_endpoints, wait_ms) = if self.retry_count == 0 {
+                (64, 2500)
+            } else if self.retry_count < 20 {
+                (128, 0)
             } else if self.retry_count < 45 {
-                256
+                (512, 0)
             } else {
-                2000
+                (2000, 0)
             };
+            let need_legacy_clean = self.legacy_cleaned_pid != host_pid;
+            if need_legacy_clean {
+                self.legacy_cleaned_pid = host_pid;
+            }
             let target = self.target;
             let init_data = format!("{}|{map_name}|{event_name}", target.init_prefix());
             let slot = Arc::clone(&self.init_result);
@@ -658,12 +666,19 @@ impl StartMenuTapBridge {
                         }
                     }
                     let _clear_active = ClearOnDrop(active_flag);
-                    shutdown_legacy_taps_for(target, host_pid);
-                    let hr = invoke_initialize_xaml_diagnostics(
+                    if need_legacy_clean {
+                        shutdown_legacy_taps_for(target, host_pid);
+                    }
+                    let Some(dll_path) = resolve_tap_dll_path() else {
+                        *slot.lock().unwrap() = Some((HRESULT(-2147024894), Instant::now()));
+                        return;
+                    };
+                    let hr = invoke_initialize_xaml_diagnostics_wait(
                         host_pid,
                         &dll_path,
                         &init_data,
                         max_endpoints,
+                        wait_ms,
                     );
                     *slot.lock().unwrap() = Some((hr, Instant::now()));
                 })
@@ -829,7 +844,7 @@ impl StartMenuTapBridge {
                 return out;
             }
             if (hr.is_ok() && vtc_active)
-                || (is_transient_xaml_attach_result(hr, completed_at) && self.retry_count < 60)
+                || (is_transient_xaml_attach_result(hr, completed_at) && self.retry_count < 90)
             {
                 out.status = TapStatus::Pending;
                 return out;
@@ -868,11 +883,6 @@ impl Drop for StartMenuTapBridge {
     }
 }
 
-const LEGACY_START_TAP_VERSIONS: &[u32] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-    27,
-];
-
 fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
     let prefix = target.ipc_prefix();
     let ac_path = if target == TapHostTarget::SearchHost {
@@ -881,7 +891,7 @@ fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
         None
     };
     let mut shut_any = false;
-    for &legacy_ver in LEGACY_START_TAP_VERSIONS {
+    for legacy_ver in 1u32..START_TAP_SHARED_VERSION {
         let base_map = format!("{prefix}-v{legacy_ver}-{host_pid}");
         let base_evt = format!("{prefix}Evt-v{legacy_ver}-{host_pid}");
         let (map_name, evt_name) = if let Some(ref p) = ac_path {
@@ -1133,6 +1143,7 @@ mod tests {
 
     #[test]
     fn start_shared_state_matches_tap_dll_contract() {
+        assert_eq!(START_TAP_SHARED_VERSION, 29);
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, shutdown), 48);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, tap_attached), 52);

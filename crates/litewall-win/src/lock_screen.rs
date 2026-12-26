@@ -28,7 +28,6 @@ use litewall_core::Json;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCSTR, PCWSTR};
@@ -50,9 +49,9 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
     EnumDisplayMonitors, FillRect, GetMonitorInfoW, GetStockObject, InvalidateRect, ScreenToClient,
-    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLACK_BRUSH, BLENDFUNCTION, DIB_RGB_COLORS, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ,
-    HMONITOR, MONITORINFO, PAINTSTRUCT, SRCCOPY,
+    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, ValidateRect, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, BLENDFUNCTION, DIB_RGB_COLORS, HALFTONE, HBITMAP,
+    HBRUSH, HDC, HGDIOBJ, HMONITOR, MONITORINFO, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -63,27 +62,30 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, SetFocus, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetLastInputInfo, SetFocus, LASTINPUTINFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW, PostMessageW,
     RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_HAND,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CLIPCHILDREN,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_HAND, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_EX_STYLE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
 const LOCK_BACKDROP_CLASS: &str = "LiteWallpaper.LockBackdrop";
+const LOCK_VIDEO_CLASS: &str = "LiteWallpaper.LockVideo";
 const LOCK_WIDGET_CLASS: &str = "LiteWallpaper.LockWidgets";
 const DISMISS_DRAG_PX: i32 = 16;
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(60);
-const GRACE_PERIOD: Duration = Duration::from_millis(650);
-
-static LOCK_VIDEO_LIVE: AtomicBool = AtomicBool::new(false);
+const GRACE_PERIOD: Duration = Duration::from_millis(850);
+const MAX_LAUNCH_WAIT: Duration = Duration::from_millis(4000);
 
 fn lock_windows_workstation() {
     type LockFn = unsafe extern "system" fn() -> i32;
@@ -151,6 +153,33 @@ pub(crate) fn exceeds_dismiss_distance(origin: (i32, i32), cur: (i32, i32)) -> b
     let dx = (cur.0 - origin.0).abs();
     let dy = (cur.1 - origin.1).abs();
     dx > DISMISS_DRAG_PX || dy > DISMISS_DRAG_PX
+}
+
+pub(crate) fn should_arm_grace(elapsed: Duration, launch_keys_held: bool) -> bool {
+    elapsed >= GRACE_PERIOD && (!launch_keys_held || elapsed >= MAX_LAUNCH_WAIT)
+}
+
+fn any_launch_key_held(hotkey_spec: &str) -> bool {
+    let is_down = |vk: i32| (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0;
+    for vk in [0x01, 0x02, 0x04, 0x10, 0x11, 0x12, 0x5B, 0x5C] {
+        if is_down(vk) {
+            return true;
+        }
+    }
+    if let Some(binding) = litewall_core::settings::parse_hotkey_binding(hotkey_spec) {
+        if let Some(vk) = crate::hotkeys::vk_from_key_name(&binding.key) {
+            if is_down(vk as i32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn poster_sync_key(path: &Path) -> Option<(PathBuf, u64, u64)> {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let facts = crate::fileio::file_facts(&abs).ok()?;
+    Some((abs, facts.size, facts.modified))
 }
 
 /// Computes a centered cover-fit source rectangle `(sx, sy, sw, sh)` matching
@@ -507,6 +536,7 @@ struct LockMonitorWindow {
     rect: RECT,
     is_primary: bool,
     backdrop_hwnd: HWND,
+    video_hwnd: HWND,
     widget_hwnd: HWND,
     dpi: u32,
     dib: Option<WidgetDib>,
@@ -603,6 +633,7 @@ pub struct LockScreenController {
     sync_status: Arc<Mutex<String>>,
     sync_in_flight: Arc<Mutex<bool>>,
     pending_sync: Arc<Mutex<Option<PathBuf>>>,
+    last_synced_poster: Arc<Mutex<Option<(PathBuf, u64, u64)>>>,
     last_video_error: String,
     notify_hwnd: isize,
     notify_msg: u32,
@@ -649,6 +680,7 @@ impl LockScreenController {
             )),
             sync_in_flight: Arc::new(Mutex::new(false)),
             pending_sync: Arc::new(Mutex::new(None)),
+            last_synced_poster: Arc::new(Mutex::new(None)),
             last_video_error: String::new(),
             notify_hwnd: 0,
             notify_msg: 0,
@@ -693,8 +725,14 @@ impl LockScreenController {
     pub fn backdrop_windows(&self) -> Vec<(HWND, RECT)> {
         self.windows
             .iter()
-            .filter(|w| !w.backdrop_hwnd.0.is_null())
-            .map(|w| (w.backdrop_hwnd, w.rect))
+            .filter_map(|w| {
+                let target = if !w.video_hwnd.0.is_null() {
+                    w.video_hwnd
+                } else {
+                    w.backdrop_hwnd
+                };
+                (!target.0.is_null()).then_some((target, w.rect))
+            })
             .collect()
     }
 
@@ -702,11 +740,30 @@ impl LockScreenController {
         let next = live && self.active;
         if self.live_video != next {
             self.live_video = next;
-            LOCK_VIDEO_LIVE.store(next, Ordering::Release);
             for w in &self.windows {
-                if !w.backdrop_hwnd.0.is_null() {
-                    unsafe {
-                        let _ = InvalidateRect(Some(w.backdrop_hwnd), None, false);
+                unsafe {
+                    if next {
+                        if !w.video_hwnd.0.is_null() {
+                            let _ = ShowWindow(w.video_hwnd, SW_SHOWNOACTIVATE);
+                        }
+                        if !w.widget_hwnd.0.is_null() {
+                            let _ = SetWindowPos(
+                                w.widget_hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                            );
+                        }
+                    } else {
+                        if !w.video_hwnd.0.is_null() {
+                            let _ = ShowWindow(w.video_hwnd, SW_HIDE);
+                        }
+                        if !w.backdrop_hwnd.0.is_null() {
+                            let _ = InvalidateRect(Some(w.backdrop_hwnd), None, false);
+                        }
                     }
                 }
             }
@@ -745,10 +802,20 @@ impl LockScreenController {
         }
     }
 
+    pub fn sync_os_poster_force(&self, image_path: &Path) {
+        *self.last_synced_poster.lock().unwrap() = None;
+        self.sync_os_poster(image_path);
+    }
+
     pub fn sync_os_poster(&self, image_path: &Path) {
         if !image_path.is_file() {
             *self.sync_status.lock().unwrap() = "No poster image available for sync".into();
             return;
+        }
+        if let Some(key) = poster_sync_key(image_path) {
+            if self.last_synced_poster.lock().unwrap().as_ref() == Some(&key) {
+                return;
+            }
         }
         {
             *self.pending_sync.lock().unwrap() = Some(image_path.to_path_buf());
@@ -761,6 +828,7 @@ impl LockScreenController {
         let status_out = self.sync_status.clone();
         let busy_out = self.sync_in_flight.clone();
         let pending_out = self.pending_sync.clone();
+        let synced_out = self.last_synced_poster.clone();
         let wake_hwnd = self.notify_hwnd;
         let wake_msg = self.notify_msg;
         let _ = std::thread::Builder::new()
@@ -777,8 +845,14 @@ impl LockScreenController {
                         }
                         continue;
                     };
+                    let key = poster_sync_key(&p);
                     let msg = match sync_os_lock_screen_blocking(&p) {
-                        Ok(ok) => ok,
+                        Ok(ok) => {
+                            if let Some(k) = key {
+                                *synced_out.lock().unwrap() = Some(k);
+                            }
+                            ok
+                        }
                         Err(e) => e,
                     };
                     *status_out.lock().unwrap() = msg;
@@ -805,7 +879,6 @@ impl LockScreenController {
         self.ensure_classes();
         LOCK_EVENTS.with(|c| c.borrow_mut().clear());
         LOCK_MEDIA_HITS.with(|c| c.borrow_mut().clear());
-        LOCK_VIDEO_LIVE.store(false, Ordering::Release);
         self.live_video = false;
         self.preview_only = preview_only;
         self.last_video_error.clear();
@@ -813,7 +886,7 @@ impl LockScreenController {
         self.last_cursor_pos = None;
         self.last_input_tick = 0;
         self.grace_armed = false;
-        self.activated_at = Some(Instant::now());
+        self.activated_at = None;
         self.media_worker
             .set_enabled_for(WorkerConsumer::LockScreen, self.settings.show_media);
         self.net_worker.configure_for(
@@ -829,6 +902,7 @@ impl LockScreenController {
             .map(Into::into)
             .unwrap_or_default();
         let bd_cls = to_wide(LOCK_BACKDROP_CLASS);
+        let vid_cls = to_wide(LOCK_VIDEO_CLASS);
         let wg_cls = to_wide(LOCK_WIDGET_CLASS);
 
         if let Some(p) = poster_path.filter(|p| p.is_file()) {
@@ -875,6 +949,23 @@ impl LockScreenController {
             if bd_hwnd.0.is_null() {
                 continue;
             }
+            let vid_hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(vid_cls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    w,
+                    h,
+                    Some(bd_hwnd),
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            }
+            .unwrap_or_default();
             let wg_hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -914,6 +1005,7 @@ impl LockScreenController {
                 rect,
                 is_primary,
                 backdrop_hwnd: bd_hwnd,
+                video_hwnd: vid_hwnd,
                 widget_hwnd: wg_hwnd,
                 dpi,
                 dib: None,
@@ -953,12 +1045,13 @@ impl LockScreenController {
         self.last_battery_key = (pwr.has_battery, pwr.battery_pct, pwr.charging);
         self.media_info = self.media_worker.info();
         self.render_widgets();
+        // Start grace timer only after decode, window creation, raise, and initial widget paint.
+        self.activated_at = Some(Instant::now());
     }
 
     /// Destroys Lock Screen windows and releases caches. Call `stop_lock_media()`
     /// BEFORE calling `dismiss()` so DXGI swapchains never race HWND destruction.
     pub fn dismiss(&mut self, invoke_os_lock: bool) {
-        LOCK_VIDEO_LIVE.store(false, Ordering::Release);
         LOCK_MEDIA_HITS.with(|c| c.borrow_mut().clear());
         LOCK_EVENTS.with(|c| c.borrow_mut().clear());
         if !self.active && self.windows.is_empty() {
@@ -982,6 +1075,9 @@ impl LockScreenController {
             unsafe {
                 if !w.widget_hwnd.0.is_null() {
                     let _ = DestroyWindow(w.widget_hwnd);
+                }
+                if !w.video_hwnd.0.is_null() {
+                    let _ = DestroyWindow(w.video_hwnd);
                 }
                 if !w.backdrop_hwnd.0.is_null() {
                     let _ = DestroyWindow(w.backdrop_hwnd);
@@ -1038,12 +1134,12 @@ impl LockScreenController {
             return LockTickOutcome::default();
         }
 
-        let grace_over = self.activated_at.is_some_and(|t| t.elapsed() >= GRACE_PERIOD);
+        let elapsed = self.activated_at.map_or(Duration::ZERO, |t| t.elapsed());
         let events: Vec<LockEvent> = LOCK_EVENTS.with(|c| c.borrow_mut().drain(..).collect());
-        if !grace_over {
-            return LockTickOutcome::default();
-        }
         if !self.grace_armed {
+            if !should_arm_grace(elapsed, any_launch_key_held(&self.settings.hotkey)) {
+                return LockTickOutcome::default();
+            }
             self.grace_armed = true;
             let pos = cursor_screen_pos();
             self.move_origin = pos;
@@ -1151,6 +1247,7 @@ impl LockScreenController {
             .map(Into::into)
             .unwrap_or_default();
         let bd_cls = to_wide(LOCK_BACKDROP_CLASS);
+        let vid_cls = to_wide(LOCK_VIDEO_CLASS);
         let wg_cls = to_wide(LOCK_WIDGET_CLASS);
         unsafe {
             let bwc = WNDCLASSEXW {
@@ -1162,6 +1259,15 @@ impl LockScreenController {
                 ..Default::default()
             };
             let _ = RegisterClassExW(&bwc);
+            let vwc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(video_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(vid_cls.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&vwc);
             let wwc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -1646,36 +1752,34 @@ unsafe extern "system" fn backdrop_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            if !LOCK_VIDEO_LIVE.load(Ordering::Acquire) {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-                let _ = FillRect(hdc, &rc, black);
-                let dst_w = rc.right - rc.left;
-                let dst_h = rc.bottom - rc.top;
-                if dst_w > 0 && dst_h > 0 {
-                    LOCK_BACKDROP_CACHE.with(|cell| {
-                        if let Some((_, ref bmp)) = *cell.borrow() {
-                            let (sx, sy, sw, sh) =
-                                compute_cover_src_rect(bmp.w, bmp.h, dst_w, dst_h);
-                            let _ = SetStretchBltMode(hdc, HALFTONE);
-                            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-                            let _ = StretchBlt(
-                                hdc,
-                                0,
-                                0,
-                                dst_w,
-                                dst_h,
-                                Some(bmp.dc),
-                                sx,
-                                sy,
-                                sw,
-                                sh,
-                                SRCCOPY,
-                            );
-                        }
-                    });
-                }
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+            let _ = FillRect(hdc, &rc, black);
+            let dst_w = rc.right - rc.left;
+            let dst_h = rc.bottom - rc.top;
+            if dst_w > 0 && dst_h > 0 {
+                LOCK_BACKDROP_CACHE.with(|cell| {
+                    if let Some((_, ref bmp)) = *cell.borrow() {
+                        let (sx, sy, sw, sh) =
+                            compute_cover_src_rect(bmp.w, bmp.h, dst_w, dst_h);
+                        let _ = SetStretchBltMode(hdc, HALFTONE);
+                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                        let _ = StretchBlt(
+                            hdc,
+                            0,
+                            0,
+                            dst_w,
+                            dst_h,
+                            Some(bmp.dc),
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            SRCCOPY,
+                        );
+                    }
+                });
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1689,6 +1793,35 @@ unsafe extern "system" fn backdrop_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => LRESULT(0),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn video_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(Some(hwnd), None);
+            LRESULT(0)
+        }
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_SETCURSOR => {
+            let _ = SetCursor(None);
+            LRESULT(1)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            push_lock_event(LockEvent::KeyPress);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
+            push_lock_event(LockEvent::DismissInput);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -1838,5 +1971,15 @@ mod tests {
                 invoke_os_lock: true,
             }
         );
+    }
+
+    #[test]
+    fn should_arm_grace_waits_for_grace_period_and_launch_key_release() {
+        assert!(!should_arm_grace(Duration::from_millis(0), false));
+        assert!(!should_arm_grace(Duration::from_millis(849), false));
+        assert!(should_arm_grace(Duration::from_millis(850), false));
+        assert!(!should_arm_grace(Duration::from_millis(1000), true));
+        assert!(!should_arm_grace(Duration::from_millis(3999), true));
+        assert!(should_arm_grace(Duration::from_millis(4000), true));
     }
 }

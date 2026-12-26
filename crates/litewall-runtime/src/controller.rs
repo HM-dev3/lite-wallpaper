@@ -73,6 +73,7 @@ use litewall_win::top_bar::{TopBarAction, TopBarController};
 use litewall_win::webview::WebViewHost;
 use litewall_win::tray::{Action as TrayAction, RuntimeTray, TRAY_CALLBACK};
 use litewall_win::trigger::{GlobalMouseTrigger, WM_RADIAL_MOUSE_TRIGGER};
+use litewall_win::widget_providers::GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS;
 use litewall_win::widgets::DesktopWidgetsController;
 use litewall_win::{fileio, imaging, paths, strings, wallpaper};
 use std::collections::{BTreeMap, VecDeque};
@@ -380,6 +381,7 @@ pub struct Controller {
     pending_poster_sync: Option<(Instant, Vec<(OutputMapping, OutputAssignment)>)>,
     pending_start_transition: Option<(String, u32)>,
     boot_boost_until: Option<Instant>,
+    post_boot_z_verify_at: Option<Instant>,
     hibernated: bool,
     hibernate_due_at: Option<Instant>,
     hibernated_count: u64,
@@ -391,6 +393,10 @@ pub struct Controller {
     last_gov_cpu_100ns: u64,
     last_gov_drops: u64,
     logical_cpus: u32,
+    remaining_tools_loaded: bool,
+    top_bar_loaded: bool,
+    deferred_tools_due: Option<Instant>,
+    deferred_tint_due: Option<Instant>,
 }
 
 impl Controller {
@@ -560,6 +566,7 @@ impl Controller {
             pending_poster_sync: None,
             pending_start_transition: None,
             boot_boost_until: None,
+            post_boot_z_verify_at: None,
             hibernated: false,
             hibernate_due_at: None,
             hibernated_count: 0,
@@ -571,6 +578,10 @@ impl Controller {
             last_gov_cpu_100ns: 0,
             last_gov_drops: 0,
             logical_cpus,
+            remaining_tools_loaded: false,
+            top_bar_loaded: false,
+            deferred_tools_due: None,
+            deferred_tint_due: None,
         });
         controller.initialize()?;
         Ok(controller)
@@ -646,6 +657,15 @@ impl Controller {
             )?;
             self.power_notifications.push(notification);
         }
+        if let Ok(notification) = unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(self.window.0),
+                &GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        } {
+            self.power_notifications.push(notification);
+        }
         self.memory_low = Some(
             OwnedHandle::new(hr(
                 unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) },
@@ -682,18 +702,33 @@ impl Controller {
             .set_notify_target(self.window, WIDGETS_EVENT_MESSAGE);
         self.lock_screen
             .set_notify_target(self.window, LOCK_SCREEN_SYNC_DONE_MESSAGE);
-        self.load_desktop_tools();
+        self.kickstart_shell_taps_early();
         Ok(())
     }
 
-    fn load_desktop_tools(&mut self) {
+    /// Loads only Taskbar & Start Menu settings and kicks off asynchronous TAP attachment
+    /// before wallpaper startup probes Explorer or starts GPU decode.
+    fn kickstart_shell_taps_early(&mut self) {
         let tb_path = self.directory.join("taskbar.json");
         if tb_path.is_file() {
-            if let Ok(parsed) =
-                fileio::read_json(&tb_path, fileio::MESSAGE_LIMIT).and_then(|v| TaskbarSettings::parse(&v))
+            if let Ok(parsed) = fileio::read_json(&tb_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TaskbarSettings::parse(&v))
             {
                 self.taskbar_settings = parsed;
             }
+        }
+        if self.taskbar_settings.enabled || litewall_win::session::windows_build() >= 22000 {
+            self.taskbar.apply(&self.taskbar_settings);
+            self.taskbar_last_eval = Some(Instant::now());
+            self.taskbar_status_sig = self.taskbar.status_signature();
+            self.taskbar_recheck_until = if self.taskbar_settings.enabled
+                && litewall_win::session::windows_build() >= 22000
+                && self.taskbar_status_sig.2 == 0
+            {
+                Some(Instant::now() + Duration::from_secs(30))
+            } else {
+                None
+            };
         }
         let sm_path = self.directory.join("start-menu.json");
         if sm_path.is_file() {
@@ -703,6 +738,40 @@ impl Controller {
                 self.start_menu_settings = parsed;
             }
         }
+        if self.start_menu_settings.enabled || litewall_win::session::windows_build() >= 22000 {
+            self.start_menu.apply(&self.start_menu_settings);
+            self.start_menu_last_eval = Some(Instant::now());
+            self.start_menu_status_sig = self.start_menu.status_signature();
+            self.start_menu_recheck_until = if self.start_menu_settings.enabled
+                && litewall_win::session::windows_build() >= 22000
+                && self.start_menu_status_sig.2 == 0
+            {
+                Some(Instant::now() + Duration::from_secs(25))
+            } else {
+                None
+            };
+        }
+        let tb_bar_path = self.directory.join("top-bar.json");
+        if tb_bar_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&tb_bar_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| TopBarSettings::parse(&v))
+            {
+                self.top_bar_settings = parsed;
+            }
+        }
+        self.top_bar
+            .set_notify_target(self.window, TOP_BAR_EVENT_MSG);
+        if self.top_bar_settings.enabled {
+            self.top_bar.apply(&self.top_bar_settings, true);
+        }
+        self.top_bar_loaded = true;
+    }
+
+    fn load_remaining_desktop_tools(&mut self) {
+        if self.remaining_tools_loaded {
+            return;
+        }
+        self.remaining_tools_loaded = true;
         let rad_path = self.directory.join("radial-wheel.json");
         if rad_path.is_file() {
             if let Ok(parsed) =
@@ -727,21 +796,16 @@ impl Controller {
                 self.widgets_settings = parsed;
             }
         }
-        let tb_bar_path = self.directory.join("top-bar.json");
-        if tb_bar_path.is_file() {
-            if let Ok(parsed) = fileio::read_json(&tb_bar_path, fileio::MESSAGE_LIMIT)
-                .and_then(|v| TopBarSettings::parse(&v))
-            {
-                self.top_bar_settings = parsed;
+        if !self.top_bar_loaded {
+            let tb_bar_path = self.directory.join("top-bar.json");
+            if tb_bar_path.is_file() {
+                if let Ok(parsed) = fileio::read_json(&tb_bar_path, fileio::MESSAGE_LIMIT)
+                    .and_then(|v| TopBarSettings::parse(&v))
+                {
+                    self.top_bar_settings = parsed;
+                }
             }
         }
-        self.top_bar
-            .set_notify_target(self.window, TOP_BAR_EVENT_MSG);
-        if self.top_bar_settings.enabled {
-            let playing = self.config.active && !self.policy.has(PAUSED);
-            self.top_bar.apply(&self.top_bar_settings, playing);
-        }
-        CursorController::recover_if_dirty();
         let cur_path = self.directory.join("cursor.json");
         if cur_path.is_file() {
             if let Ok(parsed) = fileio::read_json(&cur_path, fileio::MESSAGE_LIMIT)
@@ -750,12 +814,24 @@ impl Controller {
                 self.cursor_settings = parsed;
             }
         }
+        CursorController::recover_if_dirty_unless_applying(self.cursor_settings.enabled);
         self.cursor
             .set_notify_target(self.window, CURSOR_EVENT_MSG);
         if self.cursor_settings.enabled {
             self.cursor.apply(&self.cursor_settings);
         }
-        self.sync_adaptive_wallpaper_tint();
+        if !self.top_bar_loaded {
+            self.top_bar
+                .set_notify_target(self.window, TOP_BAR_EVENT_MSG);
+            if self.top_bar_settings.enabled {
+                let playing = self.config.active && !self.policy.has(PAUSED);
+                self.top_bar.apply(&self.top_bar_settings, playing);
+            }
+            self.top_bar_loaded = true;
+        }
+        if self.deferred_tint_due.is_none() {
+            self.sync_adaptive_wallpaper_tint();
+        }
         let ls_path = self.directory.join("lock-screen.json");
         if ls_path.is_file() {
             if let Ok(parsed) = fileio::read_json(&ls_path, fileio::MESSAGE_LIMIT)
@@ -768,39 +844,11 @@ impl Controller {
         self.maybe_sync_lock_poster();
         let _ = self.radial.init(self.window, &self.radial_settings);
         self.sync_radial_visibility();
-        if self.taskbar_settings.enabled || litewall_win::session::windows_build() >= 22000 {
-            self.taskbar.apply(&self.taskbar_settings);
-            self.taskbar_last_eval = Some(Instant::now());
-            self.taskbar_status_sig = self.taskbar.status_signature();
-            self.taskbar_recheck_until =
-                if self.taskbar_settings.enabled
-                    && litewall_win::session::windows_build() >= 22000
-                    && self.taskbar_status_sig.2 == 0
-                {
-                    Some(Instant::now() + Duration::from_secs(20))
-                } else {
-                    None
-                };
-        }
         if self.taskbar_hud_settings.enabled {
             self.taskbar_hud_dirty = true;
         }
         if self.widgets_settings.any_active() {
             self.widgets_dirty = true;
-        }
-        if self.start_menu_settings.enabled || litewall_win::session::windows_build() >= 22000 {
-            self.start_menu.apply(&self.start_menu_settings);
-            self.start_menu_last_eval = Some(Instant::now());
-            self.start_menu_status_sig = self.start_menu.status_signature();
-            self.start_menu_recheck_until =
-                if self.start_menu_settings.enabled
-                    && litewall_win::session::windows_build() >= 22000
-                    && self.start_menu_status_sig.2 == 0
-                {
-                    Some(Instant::now() + Duration::from_secs(15))
-                } else {
-                    None
-                };
         }
         self.sync_hotkeys();
     }
@@ -968,10 +1016,13 @@ impl Controller {
     }
 
     fn sync_taskbar_hud(&mut self, poll: bool) {
-        self.taskbar_hud_dirty = false;
-        if self.shutdown {
+        if self.shutdown || self.lock_screen.is_active() {
+            if self.lock_screen.is_active() && self.taskbar_hud_settings.enabled {
+                self.taskbar_hud_dirty = true;
+            }
             return;
         }
+        self.taskbar_hud_dirty = false;
         let ctx = self.hud_context();
         let effective = self.effective_hud_settings();
         self.taskbar_hud.sync_with_telemetry(
@@ -1040,10 +1091,13 @@ impl Controller {
     }
 
     fn sync_widgets(&mut self, force_redraw: bool) {
-        self.widgets_dirty = false;
-        if self.shutdown {
+        if self.shutdown || self.lock_screen.is_active() {
+            if self.lock_screen.is_active() && self.widgets_settings.any_active() {
+                self.widgets_dirty = true;
+            }
             return;
         }
+        self.widgets_dirty = false;
         let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
         let light_theme = system_uses_light_theme();
         let fps = self.current_wallpaper_fps();
@@ -1568,7 +1622,9 @@ impl Controller {
                 }
             }
             HotkeyAction::LockScreen => {
-                self.activate_lock_screen(false);
+                if !self.lock_screen.is_active() {
+                    self.activate_lock_screen(false);
+                }
             }
             HotkeyAction::TopBar => {
                 if !self.lock_screen.is_active() {
@@ -1963,11 +2019,23 @@ impl Controller {
         self.saver_active || self.energy_saver_active || self.ac_dc == 1
     }
 
+    fn desktop_policy_mask_for(global: u32, local_mask: u32, lock_active: bool) -> u32 {
+        let lock_pause = if lock_active { PAUSED } else { 0 };
+        global | local_mask | lock_pause
+    }
+
+    fn desktop_policy_mask(&self, local_mask: u32) -> u32 {
+        Self::desktop_policy_mask_for(
+            self.global_mask(),
+            local_mask,
+            self.lock_screen.is_active(),
+        )
+    }
+
     fn publish_policy(&mut self, acknowledge: bool) {
         if self.shutdown {
             return;
         }
-        let global = self.global_mask();
         let foreground = unsafe { GetForegroundWindow() };
         self.foreground = foreground;
         let own_pid = unsafe { GetCurrentProcessId() };
@@ -2010,16 +2078,11 @@ impl Controller {
                     app_rule,
                 },
             );
+            let mask = self.desktop_policy_mask(decision.local);
             let target = &mut self.targets[index];
             target.local_mask = decision.local;
             target.fullscreen_inhibited = full;
             target.true_fullscreen = is_true_fs;
-            let lock_pause = if self.lock_screen.is_active() {
-                PAUSED
-            } else {
-                0
-            };
-            let mask = global | decision.local | lock_pause;
             target.media.admission.set_policy_gates(mask, None);
             if decision.release && !target.released {
                 releases.push(index);
@@ -2043,10 +2106,14 @@ impl Controller {
                 if let Some(media) = &self.media {
                     let old_mask = target.notified_mask;
                     let gates = target.media.admission.read(false, None).gates;
-                    if gates == 0 && target.media.presentation_blocked() {
+                    if !self.lock_screen.is_active()
+                        && gates == 0
+                        && (target.media.presentation_blocked()
+                            || (old_mask != 0 && old_mask != u32::MAX))
+                    {
                         unblock_occlusion = true;
                     }
-                    if gates == 0 && target.ready && old_mask != 0 {
+                    if !self.lock_screen.is_active() && gates == 0 && old_mask != 0 {
                         became_visible = true;
                     }
                     if gates == 0 && old_mask != 0 && old_mask != u32::MAX {
@@ -2339,6 +2406,18 @@ impl Controller {
             self.hibernate_due_at = None;
             return;
         }
+        if self.lock_screen.is_active() {
+            self.hibernate_due_at = None;
+            return;
+        }
+        if self.policy.has(LOCKED) {
+            self.session_snapshot(true);
+            if !self.policy.has(LOCKED) {
+                self.hibernate_due_at = None;
+                self.publish_policy(false);
+                return;
+            }
+        }
         let cond = self.hibernation_condition();
         if self.media.is_some() {
             if let Some((trigger, grace)) = cond {
@@ -2418,10 +2497,11 @@ impl Controller {
         if let Some(media) = &self.media {
             media.remove_output(identity);
         }
+        let mask = self.desktop_policy_mask(FULLSCREEN);
         self.targets[index]
             .media
             .admission
-            .set_policy_gates(self.global_mask() | FULLSCREEN, None);
+            .set_policy_gates(mask, None);
         let mapping = self.targets[index].mapping.clone();
         let assignment = self.targets[index].assignment.clone();
         match self.poster_for(&mapping, &assignment) {
@@ -2963,6 +3043,13 @@ impl Controller {
         let Some((lock_path, lock_kind, lock_poster)) = self.lock_media_source.clone() else {
             return;
         };
+        if lock_kind == "web" {
+            self.lock_screen.set_video_error(
+                "Web/YouTube wallpapers cannot animate in Live Lock — pick a local video or GIF",
+            );
+            self.lock_screen.set_live_video_active(false);
+            return;
+        }
         if !matches!(lock_kind.as_str(), "video" | "gif") {
             return;
         }
@@ -3108,7 +3195,6 @@ impl Controller {
         if index >= self.targets.len() {
             return;
         }
-        let global = self.global_mask();
         let target = &mut self.targets[index];
         if !target.certificate.positive && target.coalescer.dirty && !immediate {
             return;
@@ -3123,13 +3209,11 @@ impl Controller {
         }
         target.coalescer.invalidate(now, immediate);
         let token = self.coverage_token(index);
+        let mask = self.desktop_policy_mask(self.targets[index].local_mask);
         let target = &mut self.targets[index];
         target.proof = token;
         target.media.admission.scope(token);
-        target
-            .media
-            .admission
-            .set_policy_gates(global | target.local_mask, None);
+        target.media.admission.set_policy_gates(mask, None);
         if had_positive {
             target.media.admission.revoke_coverage(None);
         }
@@ -3246,10 +3330,11 @@ impl Controller {
                             CoverageState::Covered,
                             hints,
                         );
-                        self.targets[index].media.admission.set_policy_gates(
-                            self.global_mask() | self.targets[index].local_mask,
-                            None,
-                        );
+                        let mask = self.desktop_policy_mask(self.targets[index].local_mask);
+                        self.targets[index]
+                            .media
+                            .admission
+                            .set_policy_gates(mask, None);
                         continue;
                     }
                 }
@@ -3309,10 +3394,11 @@ impl Controller {
                 if self.targets[index].certificate.positive {
                     self.targets[index].certificate.revoke();
                 }
-                self.targets[index].media.admission.set_policy_gates(
-                    self.global_mask() | self.targets[index].local_mask,
-                    None,
-                );
+                let mask = self.desktop_policy_mask(self.targets[index].local_mask);
+                self.targets[index]
+                    .media
+                    .admission
+                    .set_policy_gates(mask, None);
                 if has_cov {
                     self.targets[index].media.admission.revoke_coverage(None);
                 }
@@ -3478,13 +3564,14 @@ impl Controller {
     }
 
     fn start_domain(&mut self) -> Result<()> {
-        self.start_domain_with_options(None, true)
+        self.start_domain_with_options(None, true, false)
     }
 
     fn start_domain_with_options(
         &mut self,
         pre_probed: Option<Topology>,
         restore_untargeted: bool,
+        defer_poster_sync: bool,
     ) -> Result<()> {
         self.stop_domain();
         self.hibernated = false;
@@ -3533,6 +3620,7 @@ impl Controller {
         let global = self.global_mask();
         let mut dynamic = 0usize;
         let mut failures = Vec::new();
+        let mut deferred_boot_posters: Vec<(OutputMapping, OutputAssignment)> = Vec::new();
         for mapping in self.topology.outputs.clone().into_iter().take(8) {
             let assignment = if self.config.monitor_mode == "per-monitor" {
                 resolved.concrete.assignment(&mapping.monitor)
@@ -3605,10 +3693,18 @@ impl Controller {
                 notified_mask: u32::MAX,
                 released: false,
             };
-            match self.poster_for(&mapping, &assignment) {
-                Ok(()) => target.poster_verified = true,
-                Err(error) => {
-                    target.poster_error = capability_message(&error);
+            if defer_poster_sync
+                && !assignment.poster.is_empty()
+                && std::path::Path::new(&assignment.poster).is_file()
+            {
+                target.poster_verified = true;
+                deferred_boot_posters.push((mapping.clone(), assignment.clone()));
+            } else {
+                match self.poster_for(&mapping, &assignment) {
+                    Ok(()) => target.poster_verified = true,
+                    Err(error) => {
+                        target.poster_error = capability_message(&error);
+                    }
                 }
             }
             if !mapping.supported {
@@ -3624,8 +3720,9 @@ impl Controller {
                     .create_output(&self.topology, &mapping, self.window, callback)
                 {
                     Ok(()) => {
+                        let mask = self.desktop_policy_mask(0);
                         target.dynamic = true;
-                        target.media.admission.set_policy_gates(global, None);
+                        target.media.admission.set_policy_gates(mask, None);
                         dynamic += 1;
                     }
                     Err(error) => failures.push(format!("host: {}", capability_message(&error))),
@@ -3756,7 +3853,9 @@ impl Controller {
             self.attach_tray();
             self.sync_hotkeys();
             self.load_rotations();
-            self.maybe_sync_lock_poster();
+            if self.remaining_tools_loaded {
+                self.maybe_sync_lock_poster();
+            }
             self.notify_ui();
             return Ok(());
         }
@@ -3788,7 +3887,30 @@ impl Controller {
                 self.attach_tray();
                 self.sync_hotkeys();
                 self.load_rotations();
-                self.schedule_neighbor_preload();
+                if !deferred_boot_posters.is_empty() {
+                    let due = Instant::now() + Duration::from_millis(2500);
+                    if let Some((existing_due, existing_posters)) = &mut self.pending_poster_sync {
+                        *existing_due = (*existing_due).max(due);
+                        for (mapping, assignment) in deferred_boot_posters {
+                            if let Some(pos) = existing_posters
+                                .iter()
+                                .position(|(m, _)| m.monitor == mapping.monitor)
+                            {
+                                existing_posters[pos] = (mapping, assignment);
+                            } else {
+                                existing_posters.push((mapping, assignment));
+                            }
+                        }
+                    } else {
+                        self.pending_poster_sync = Some((due, deferred_boot_posters));
+                    }
+                }
+                if self.remaining_tools_loaded {
+                    self.maybe_sync_lock_poster();
+                }
+                if !defer_poster_sync {
+                    self.schedule_neighbor_preload();
+                }
                 self.notify_ui();
                 Ok(())
             }
@@ -3861,7 +3983,7 @@ impl Controller {
         let module = unsafe { GetModuleHandleW(None) };
         if let Ok(module) = module {
             self.tray
-                .attach(self.window, windows::Win32::Foundation::HINSTANCE(module.0));
+                .attach_async(self.window, windows::Win32::Foundation::HINSTANCE(module.0));
         }
     }
 
@@ -4524,6 +4646,9 @@ impl Controller {
     }
 
     fn execute_inner(&mut self, command: Command, restored: Option<&Config>) -> Result<Json> {
+        if !matches!(command.verb.as_str(), "start" | "autostart") {
+            self.load_remaining_desktop_tools();
+        }
         if command.run_for > 0 {
             self.run_deadline = Some(Instant::now() + Duration::from_secs(u64::from(command.run_for)));
         }
@@ -4633,6 +4758,7 @@ impl Controller {
                 if swapped_live {
                     self.persist_config();
                     self.sync_hotkeys();
+                    self.maybe_sync_lock_poster();
                     self.apply_linked_widget_preset(&self.config.path.clone());
                     self.record_manual_auto_switch_slot();
                     self.retire_previous_poster(&previous_poster);
@@ -5032,7 +5158,7 @@ impl Controller {
             "start" | "autostart" => {
                 self.hibernated = false;
                 self.hibernate_due_at = None;
-                self.boot_boost_until = Some(Instant::now() + Duration::from_secs(8));
+                self.boot_boost_until = Some(Instant::now() + Duration::from_secs(15));
                 let candidate = match restored {
                     Some(config) => config.clone(),
                     None => {
@@ -5044,6 +5170,11 @@ impl Controller {
                         }
                     }
                 };
+                let has_media = candidate.active
+                    && matches!(candidate.kind.as_str(), "video" | "gif" | "image" | "web");
+                if !has_media {
+                    self.load_remaining_desktop_tools();
+                }
                 if command.verb == "autostart"
                     && !candidate.active
                     && !self.taskbar_settings.enabled
@@ -5062,9 +5193,7 @@ impl Controller {
                     return Ok(self.snapshot(false));
                 }
                 self.config = candidate;
-                if !self.config.active
-                    || !matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web")
-                {
+                if !has_media {
                     self.state = "desktop-tools".into();
                     self.attach_tray();
                     self.sync_hotkeys();
@@ -5102,8 +5231,23 @@ impl Controller {
                 self.generations.host += 1;
                 self.generations.graphics += 1;
                 self.session_snapshot(true);
-                self.start_domain_with_options(Some(topology), false)?;
-                self.maybe_sync_lock_poster();
+                self.start_domain_with_options(
+                    Some(topology),
+                    false,
+                    command.verb == "autostart",
+                )?;
+                if command.verb == "autostart" {
+                    self.deferred_tools_due = Some(Instant::now() + Duration::from_millis(60));
+                    self.deferred_tint_due = Some(Instant::now() + Duration::from_millis(1600));
+                } else {
+                    self.load_remaining_desktop_tools();
+                }
+                if self.taskbar_settings.enabled && self.taskbar_status_sig.2 == 0 {
+                    self.taskbar_dirty = true;
+                }
+                if self.start_menu_settings.enabled && self.start_menu_status_sig.2 == 0 {
+                    self.start_menu_dirty = true;
+                }
                 self.record_recent();
                 self.persist_status();
                 Ok(self.snapshot(false))
@@ -5112,6 +5256,9 @@ impl Controller {
                 let next = TaskbarSettings::parse(&command.payload)?;
                 let _ = fileio::write_json(&self.directory.join("taskbar.json"), &next.json());
                 self.taskbar_settings = next;
+                if self.taskbar_settings.enabled && !self.taskbar.is_tap_attached() {
+                    self.taskbar.reset_tap_retries();
+                }
                 self.taskbar.apply(&self.taskbar_settings);
                 self.taskbar_last_eval = Some(Instant::now());
                 self.taskbar_dirty = false;
@@ -5142,6 +5289,7 @@ impl Controller {
                     &self.taskbar_settings.json(),
                 );
                 self.taskbar.restore_live();
+                self.taskbar.reset_tap_retries();
                 self.taskbar_dirty = false;
                 self.taskbar_dirty_at = None;
                 self.taskbar_recheck_until = None;
@@ -5232,7 +5380,7 @@ impl Controller {
             }
             "lock-screen-sync-now" => {
                 if let Some(p) = self.resolve_lock_poster_path() {
-                    self.lock_screen.sync_os_poster(&p);
+                    self.lock_screen.sync_os_poster_force(&p);
                     self.top_bar
                         .push_notification("Lock Screen", "Syncing Windows Lock Screen poster");
                 } else {
@@ -5322,6 +5470,11 @@ impl Controller {
                 let next = StartMenuSettings::parse(&command.payload)?;
                 let _ = fileio::write_json(&self.directory.join("start-menu.json"), &next.json());
                 self.start_menu_settings = next;
+                if self.start_menu_settings.enabled
+                    && self.start_menu.status_signature().1 != TapStatus::Attached
+                {
+                    self.start_menu.reset_tap_retries();
+                }
                 self.start_menu.apply(&self.start_menu_settings);
                 self.start_menu_last_eval = Some(Instant::now());
                 self.start_menu_dirty = false;
@@ -5520,6 +5673,7 @@ impl Controller {
             if self.try_hot_swap_media() {
                 self.persist_config();
                 self.sync_hotkeys();
+                self.maybe_sync_lock_poster();
                 self.apply_linked_widget_preset(&self.config.path.clone());
                 self.record_manual_auto_switch_slot();
                 self.retire_previous_poster(&previous_poster);
@@ -5538,6 +5692,7 @@ impl Controller {
             if self.try_hot_swap_web() {
                 self.persist_config();
                 self.sync_hotkeys();
+                self.maybe_sync_lock_poster();
                 self.apply_linked_widget_preset(&self.config.path.clone());
                 self.record_manual_auto_switch_slot();
                 self.retire_previous_poster(&previous_poster);
@@ -6267,6 +6422,22 @@ impl Controller {
             if self.start_menu_dirty {
                 self.sync_start_menu();
             }
+            self.tray.poll_async_attach();
+            if self
+                .deferred_tools_due
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                self.deferred_tools_due = None;
+                self.load_remaining_desktop_tools();
+            }
+            if self
+                .deferred_tint_due
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                self.deferred_tint_due = None;
+                self.sync_adaptive_wallpaper_tint();
+                self.schedule_neighbor_preload();
+            }
             if !self.lock_screen.is_active()
                 && (self.radial_vis_dirty
                     || self
@@ -6481,6 +6652,22 @@ impl Controller {
             let mut deadline: Option<Instant> = None;
             if let Some(run) = self.run_deadline {
                 deadline = Some(deadline.map_or(run, |value| value.min(run)));
+            }
+            if self
+                .post_boot_z_verify_at
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                self.post_boot_z_verify_at = None;
+                self.ensure_hosts_attached();
+            }
+            if let Some(z_at) = self.post_boot_z_verify_at {
+                deadline = Some(deadline.map_or(z_at, |value| value.min(z_at)));
+            }
+            if let Some(tools_at) = self.deferred_tools_due {
+                deadline = Some(deadline.map_or(tools_at, |value| value.min(tools_at)));
+            }
+            if let Some(tint_at) = self.deferred_tint_due {
+                deadline = Some(deadline.map_or(tint_at, |value| value.min(tint_at)));
             }
             if let Some(hib_at) = self.hibernate_due_at {
                 deadline = Some(deadline.map_or(hib_at, |value| value.min(hib_at)));
@@ -6986,14 +7173,27 @@ impl Controller {
                     }
                     return;
                 }
+                let mut rebuild_for_host = false;
                 if let Some(target) = self
                     .targets
                     .iter_mut()
                     .find(|target| target.media.generations.host == host)
                 {
                     target.ready = true;
-                    unsafe {
-                        let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
+                    let attached = target.host.ensure_attached(&self.topology, true);
+                    if attached {
+                        unsafe {
+                            let _ = ShowWindow(target.host.window(), SW_SHOWNOACTIVATE);
+                        }
+                    } else {
+                        rebuild_for_host = true;
+                    }
+                    startup_trace().mark(Stage::Present);
+                    if self.deferred_tools_due.is_some() {
+                        self.deferred_tools_due = Some(Instant::now());
+                    }
+                    if self.boot_boost_until.is_some() && self.post_boot_z_verify_at.is_none() {
+                        self.post_boot_z_verify_at = Some(Instant::now() + Duration::from_secs(2));
                     }
                     self.state = if self.config.kind == "image" {
                         "static-gpu"
@@ -7011,6 +7211,9 @@ impl Controller {
                     self.gpu_stable_since.get_or_insert(now_ready);
                     self.recompute_adaptive_profile(true);
                     self.notify_ui();
+                }
+                if rebuild_for_host {
+                    self.request_rebuild("Explorer/host Z-order detached on first present");
                 }
             }
             QueuedMsg::VideoFailed { host } => {
@@ -7188,54 +7391,63 @@ impl Controller {
                     self.service_auto_switch(AutoSwitchTrigger::SystemEvent);
                 }
                 QueuedPower::Setting { guid, value } => {
-                    let mut display_restored = false;
-                    if guid == GUID_CONSOLE_DISPLAY_STATE {
-                        self.policy.set(policy::DISPLAY_OFF, value == 0);
-                        display_restored = value != 0;
-                        if let Some(media) = &self.lock_media {
-                            media.set_all_output_gates(if value == 0 {
-                                policy::DISPLAY_OFF
-                            } else {
-                                0
-                            });
-                            if value != 0 {
-                                media.presentation_changed();
-                            }
+                    if guid == GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS {
+                        let pct = value.min(100) as u8;
+                        self.top_bar.on_system_brightness_changed(pct);
+                        if self.widgets_settings.any_active() {
+                            self.widgets.on_system_brightness_changed(pct);
+                            self.widgets_dirty = true;
                         }
-                        if value == 0 {
-                            self.taskbar_hud.restore();
-                            self.widgets.restore();
-                        } else {
-                            if self.taskbar_hud_settings.enabled {
-                                self.taskbar_hud_dirty = true;
+                    } else {
+                        let mut display_restored = false;
+                        if guid == GUID_CONSOLE_DISPLAY_STATE {
+                            self.policy.set(policy::DISPLAY_OFF, value == 0);
+                            display_restored = value != 0;
+                            if let Some(media) = &self.lock_media {
+                                media.set_all_output_gates(if value == 0 {
+                                    policy::DISPLAY_OFF
+                                } else {
+                                    0
+                                });
+                                if value != 0 {
+                                    media.presentation_changed();
+                                }
                             }
+                            if value == 0 {
+                                self.taskbar_hud.restore();
+                                self.widgets.restore();
+                            } else {
+                                if self.taskbar_hud_settings.enabled {
+                                    self.taskbar_hud_dirty = true;
+                                }
+                                if self.widgets_settings.any_active() {
+                                    self.widgets_dirty = true;
+                                }
+                            }
+                        } else if guid == GUID_POWER_SAVING_STATUS {
+                            self.saver_active = value != 0;
+                            self.energy_saver_active = self.saver_active;
                             if self.widgets_settings.any_active() {
+                                self.widgets.invalidate_hardware_caches();
+                                self.widgets_dirty = true;
+                            }
+                        } else if guid == GUID_ACDC_POWER_SOURCE {
+                            self.ac_dc = value as u8;
+                            if self.widgets_settings.any_active() {
+                                self.widgets.invalidate_hardware_caches();
                                 self.widgets_dirty = true;
                             }
                         }
-                    } else if guid == GUID_POWER_SAVING_STATUS {
-                        self.saver_active = value != 0;
-                        self.energy_saver_active = self.saver_active;
-                        if self.widgets_settings.any_active() {
-                            self.widgets.invalidate_hardware_caches();
-                            self.widgets_dirty = true;
+                        self.resource_snapshot(true);
+                        self.power_policy();
+                        self.invalidate_all_coverage();
+                        self.publish_policy(false);
+                        if display_restored {
+                            if let Some(media) = &self.media {
+                                media.presentation_changed();
+                            }
+                            self.ensure_hosts_attached();
                         }
-                    } else if guid == GUID_ACDC_POWER_SOURCE {
-                        self.ac_dc = value as u8;
-                        if self.widgets_settings.any_active() {
-                            self.widgets.invalidate_hardware_caches();
-                            self.widgets_dirty = true;
-                        }
-                    }
-                    self.resource_snapshot(true);
-                    self.power_policy();
-                    self.invalidate_all_coverage();
-                    self.publish_policy(false);
-                    if display_restored {
-                        if let Some(media) = &self.media {
-                            media.presentation_changed();
-                        }
-                        self.ensure_hosts_attached();
                     }
                 }
             },
@@ -7437,6 +7649,11 @@ impl Controller {
             x if x == TrayAction::OpenWheel as u32 => {
                 self.radial.open_at_cursor();
             }
+            x if x == TrayAction::LockScreen as u32 => {
+                if !self.lock_screen.is_active() {
+                    self.activate_lock_screen(false);
+                }
+            }
             x if x == TrayAction::ToggleTaskbar as u32 => {
                 self.taskbar_settings.enabled = !self.taskbar_settings.enabled;
                 let _ = fileio::write_json(
@@ -7611,7 +7828,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         Some(QueuedMsg::TrayCallback { lparam: l.0 })
     } else if message == WM_COMMAND {
         let id = (w.0 as u32) & 0xFFFF;
-        if (TrayAction::Open as u32..=TrayAction::ToggleTaskbar as u32).contains(&id) {
+        if (TrayAction::Open as u32..=TrayAction::LockScreen as u32).contains(&id) {
             Some(QueuedMsg::TrayCommand { id })
         } else {
             None
@@ -8372,6 +8589,38 @@ mod tests {
         assert_eq!(resolved_img, custom_img);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_gate_fast_recheck_beats_locked_hibernation_grace() {
+        use super::SessionGate;
+        const {
+            let locked_grace_us = 10_000_000i64;
+            assert!(SessionGate::FAST_LOGON_RECHECK_US < locked_grace_us);
+            assert!(SessionGate::IDLE_RECHECK_US < locked_grace_us);
+            assert!(SessionGate::FAST_LOGON_RECHECK_US <= 1_000_000);
+        }
+    }
+
+    #[test]
+    fn desktop_policy_mask_retains_pause_while_lock_screen_active() {
+        use super::{DESKTOP_COVERED, FULLSCREEN, PAUSED};
+        assert_eq!(
+            Controller::desktop_policy_mask_for(0, 0, true) & PAUSED,
+            PAUSED
+        );
+        assert_eq!(
+            Controller::desktop_policy_mask_for(0, FULLSCREEN, true),
+            FULLSCREEN | PAUSED
+        );
+        assert_eq!(
+            Controller::desktop_policy_mask_for(0, FULLSCREEN, false),
+            FULLSCREEN
+        );
+        assert_eq!(
+            Controller::desktop_policy_mask_for(DESKTOP_COVERED, 0, true),
+            DESKTOP_COVERED | PAUSED
+        );
     }
 
     #[test]

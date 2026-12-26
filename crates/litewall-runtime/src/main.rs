@@ -15,7 +15,8 @@ use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject,
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, ReleaseMutex, SetPriorityClass,
+    WaitForSingleObject, HIGH_PRIORITY_CLASS,
 };
 
 struct Apartment {
@@ -409,82 +410,6 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
         }
         let dir = paths::data_directory()?;
         let file = dir.join("config.json");
-        let taskbar_on = if dir.join("taskbar.json").is_file() {
-            read_json(&dir.join("taskbar.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::taskbar::TaskbarSettings::parse(&v))
-                .is_ok_and(|s| s.enabled)
-        } else {
-            litewall_core::taskbar::TaskbarSettings::default().enabled
-        };
-        let start_menu_on = if litewall_win::session::windows_build() < 22000 {
-            false
-        } else if dir.join("start-menu.json").is_file() {
-            read_json(
-                &dir.join("start-menu.json"),
-                litewall_win::fileio::MESSAGE_LIMIT,
-            )
-            .and_then(|v| litewall_core::start_menu::StartMenuSettings::parse(&v))
-            .is_ok_and(|s| s.enabled)
-        } else {
-            litewall_core::start_menu::StartMenuSettings::default().enabled
-        };
-        let radial_on = if dir.join("radial-wheel.json").is_file() {
-            read_json(&dir.join("radial-wheel.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::radial::RadialSettings::parse(&v))
-                .is_ok_and(|s| s.enabled)
-        } else {
-            litewall_core::radial::RadialSettings::default().enabled
-        };
-        let hud_on = if dir.join("taskbar-hud.json").is_file() {
-            read_json(&dir.join("taskbar-hud.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::taskbar_hud::TaskbarHudSettings::parse(&v))
-                .is_ok_and(|s| s.enabled)
-        } else {
-            litewall_core::taskbar_hud::TaskbarHudSettings::default().enabled
-        };
-        let widgets_on = if dir.join("widgets.json").is_file() {
-            read_json(&dir.join("widgets.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::widgets::WidgetsSettings::parse(&v))
-                .is_ok_and(|s| s.any_active())
-        } else {
-            litewall_core::widgets::WidgetsSettings::default().any_active()
-        };
-        let top_bar_on = if dir.join("top-bar.json").is_file() {
-            read_json(&dir.join("top-bar.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::top_bar::TopBarSettings::parse(&v))
-                .is_ok_and(|s| s.enabled)
-        } else {
-            litewall_core::top_bar::TopBarSettings::default().enabled
-        };
-        let cursor_on = if dir.join("cursor.json").is_file() {
-            read_json(&dir.join("cursor.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::cursor::CursorSettings::parse(&v))
-                .is_ok_and(|s| s.enabled)
-        } else {
-            litewall_core::cursor::CursorSettings::default().enabled
-        };
-        let lock_screen_on = if dir.join("lock-screen.json").is_file() {
-            read_json(&dir.join("lock-screen.json"), litewall_win::fileio::MESSAGE_LIMIT)
-                .and_then(|v| litewall_core::lock_screen::LockScreenSettings::parse(&v))
-                .is_ok_and(|s| s.sync_os_lock_wallpaper || s.live_standby_enabled)
-        } else {
-            let d = litewall_core::lock_screen::LockScreenSettings::default();
-            d.sync_os_lock_wallpaper || d.live_standby_enabled
-        };
-        let any_tool_on = any_desktop_tool_enabled([
-            taskbar_on,
-            start_menu_on,
-            radial_on,
-            hud_on,
-            widgets_on,
-            top_bar_on,
-            cursor_on,
-            lock_screen_on,
-        ]);
-        if command.verb == "autostart" && !file.is_file() && !any_tool_on {
-            record_autostart("inactive:no-assignment", "");
-            return Ok(0);
-        }
         litewall_core::startup_trace::startup_trace()
             .mark(litewall_core::startup_trace::Stage::ConfigBegin);
         let config = if file.is_file() {
@@ -494,13 +419,92 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
         };
         litewall_core::startup_trace::startup_trace()
             .mark(litewall_core::startup_trace::Stage::ConfigLoaded);
-        if command.verb == "autostart"
-            && (!config.active
-                || !matches!(config.kind.as_str(), "video" | "gif" | "image" | "web"))
-            && !any_tool_on
-        {
-            record_autostart("inactive", "");
-            return Ok(0);
+        let config_has_media = config.active
+            && matches!(config.kind.as_str(), "video" | "gif" | "image" | "web");
+        if command.verb == "autostart" && !config_has_media {
+            let taskbar_on = if dir.join("taskbar.json").is_file() {
+                read_json(&dir.join("taskbar.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::taskbar::TaskbarSettings::parse(&v))
+                    .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::taskbar::TaskbarSettings::default().enabled
+            };
+            let start_menu_on = if litewall_win::session::windows_build() < 22000 {
+                false
+            } else if dir.join("start-menu.json").is_file() {
+                read_json(
+                    &dir.join("start-menu.json"),
+                    litewall_win::fileio::MESSAGE_LIMIT,
+                )
+                .and_then(|v| litewall_core::start_menu::StartMenuSettings::parse(&v))
+                .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::start_menu::StartMenuSettings::default().enabled
+            };
+            let radial_on = if dir.join("radial-wheel.json").is_file() {
+                read_json(&dir.join("radial-wheel.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::radial::RadialSettings::parse(&v))
+                    .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::radial::RadialSettings::default().enabled
+            };
+            let hud_on = if dir.join("taskbar-hud.json").is_file() {
+                read_json(&dir.join("taskbar-hud.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::taskbar_hud::TaskbarHudSettings::parse(&v))
+                    .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::taskbar_hud::TaskbarHudSettings::default().enabled
+            };
+            let widgets_on = if dir.join("widgets.json").is_file() {
+                read_json(&dir.join("widgets.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::widgets::WidgetsSettings::parse(&v))
+                    .is_ok_and(|s| s.any_active())
+            } else {
+                litewall_core::widgets::WidgetsSettings::default().any_active()
+            };
+            let top_bar_on = if dir.join("top-bar.json").is_file() {
+                read_json(&dir.join("top-bar.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::top_bar::TopBarSettings::parse(&v))
+                    .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::top_bar::TopBarSettings::default().enabled
+            };
+            let cursor_on = if dir.join("cursor.json").is_file() {
+                read_json(&dir.join("cursor.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::cursor::CursorSettings::parse(&v))
+                    .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::cursor::CursorSettings::default().enabled
+            };
+            let lock_screen_on = if dir.join("lock-screen.json").is_file() {
+                read_json(&dir.join("lock-screen.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::lock_screen::LockScreenSettings::parse(&v))
+                    .is_ok_and(|s| s.sync_os_lock_wallpaper || s.live_standby_enabled)
+            } else {
+                let d = litewall_core::lock_screen::LockScreenSettings::default();
+                d.sync_os_lock_wallpaper || d.live_standby_enabled
+            };
+            let any_tool_on = any_desktop_tool_enabled([
+                taskbar_on,
+                start_menu_on,
+                radial_on,
+                hud_on,
+                widgets_on,
+                top_bar_on,
+                cursor_on,
+                lock_screen_on,
+            ]);
+            if !any_tool_on {
+                record_autostart(
+                    if !file.is_file() {
+                        "inactive:no-assignment"
+                    } else {
+                        "inactive"
+                    },
+                    "",
+                );
+                return Ok(0);
+            }
         }
         if read_fatal_exit().is_object() {
             eprintln!(
@@ -554,23 +558,33 @@ fn main() {
         .skip(1)
         .map(|value| value.to_string_lossy().to_string())
         .collect();
-    if args.len() == 5 && args[0] == "--tap-inject" {
+    if (args.len() == 5 || args.len() == 6) && args[0] == "--tap-inject" {
         let pid = args[1].parse::<u32>().unwrap_or(0);
         let dll = std::path::PathBuf::from(&args[2]);
         let init_data = &args[3];
         let max_endpoints = args[4].parse::<u32>().unwrap_or(1);
-        let hr = litewall_win::taskbar::invoke_initialize_xaml_diagnostics_inproc(
+        let wait_ms = args
+            .get(5)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let hr = litewall_win::taskbar::invoke_initialize_xaml_diagnostics_inproc_wait(
             pid,
             &dll,
             init_data,
             max_endpoints,
+            wait_ms,
         );
         println!("HR={}", hr.0);
         let _ = std::io::Write::flush(&mut std::io::stdout());
         std::process::exit(0);
     }
-    let _ = litewall_core::startup_trace::startup_trace();
     let autostart = std::env::args_os().any(|value| value == "--autostart");
+    if autostart {
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        }
+    }
+    let _ = litewall_core::startup_trace::startup_trace();
     match run_cli(args) {
         Ok(code) => std::process::exit(code),
         Err(error) => {

@@ -88,6 +88,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const SYSTEM_BATTERY_STATE_LEVEL: i32 = 5;
+/// Windows Display power-setting subgroup (`SUB_VIDEO`).
+pub const GUID_VIDEO_SUBGROUP: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
+/// Windows Display brightness power setting (`VIDEONORMALLEVEL`).
+pub const GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS: GUID =
+    GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
 const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
 
@@ -1003,6 +1008,9 @@ struct BrightnessWorkerState {
 
 pub struct BrightnessController {
     cached_pct: Arc<AtomicU8>,
+    seq: Arc<AtomicU64>,
+    wake_hwnd: Arc<AtomicIsize>,
+    wake_msg: Arc<AtomicU32>,
     last_probe: Option<Instant>,
     worker_state: Arc<(Mutex<BrightnessWorkerState>, Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -1014,10 +1022,23 @@ impl Default for BrightnessController {
     }
 }
 
+fn notify_brightness_wake(wake_hwnd: &AtomicIsize, wake_msg: &AtomicU32) {
+    let h = wake_hwnd.load(Ordering::Acquire);
+    let msg = wake_msg.load(Ordering::Acquire);
+    if h != 0 && msg != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 impl BrightnessController {
     pub fn new() -> Self {
         Self {
             cached_pct: Arc::new(AtomicU8::new(80)),
+            seq: Arc::new(AtomicU64::new(0)),
+            wake_hwnd: Arc::new(AtomicIsize::new(0)),
+            wake_msg: Arc::new(AtomicU32::new(0)),
             last_probe: None,
             worker_state: Arc::new((
                 Mutex::new(BrightnessWorkerState {
@@ -1032,8 +1053,29 @@ impl BrightnessController {
         }
     }
 
+    pub fn set_wake_target(&self, hwnd: HWND, msg: u32) {
+        self.wake_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        self.wake_msg.store(msg, Ordering::Release);
+    }
+
     pub fn current_pct(&self) -> u8 {
         self.cached_pct.load(Ordering::Relaxed)
+    }
+
+    /// Records an OS-reported brightness value without queuing a hardware write.
+    pub fn sync_observed_pct(&self, pct: u8) {
+        self.cached_pct.store(pct.min(100), Ordering::Release);
+    }
+
+    /// Returns `Some(pct)` once whenever the background probe observes a new brightness value.
+    pub fn poll_change(&self, last_seq: &mut u64) -> Option<u8> {
+        let cur_seq = self.seq.load(Ordering::Acquire);
+        if cur_seq != *last_seq {
+            *last_seq = cur_seq;
+            Some(self.cached_pct.load(Ordering::Acquire))
+        } else {
+            None
+        }
     }
 
     fn ensure_worker(&mut self) {
@@ -1042,6 +1084,9 @@ impl BrightnessController {
         }
         let shared = Arc::clone(&self.worker_state);
         let cached = Arc::clone(&self.cached_pct);
+        let seq = Arc::clone(&self.seq);
+        let wake_hwnd = Arc::clone(&self.wake_hwnd);
+        let wake_msg = Arc::clone(&self.wake_msg);
         self.worker = std::thread::Builder::new()
             .name("litewall-brightness".into())
             .spawn(move || {
@@ -1061,33 +1106,40 @@ impl BrightnessController {
                         (p, r)
                     };
                     if let Some(target) = next_pct {
-                        let set_ok = set_lcd_brightness(target)
-                            || (!dxva2_failed && {
+                        let set_ok = if has_lcd_panel() {
+                            set_power_policy_brightness(target) || set_lcd_brightness(target)
+                        } else {
+                            !dxva2_failed && {
                                 let ok = set_dxva2_brightness(target);
                                 if !ok {
                                     dxva2_failed = true;
                                 }
                                 ok
-                            });
+                            }
+                        };
                         if set_ok {
                             shared.0.lock().unwrap().gamma_applied = false;
                         } else if set_display_gamma_pct(target) {
                             shared.0.lock().unwrap().gamma_applied = target < 100;
                         }
                     } else if do_refresh {
-                        let got = query_lcd_brightness().or_else(|| {
-                            if dxva2_failed {
-                                None
-                            } else {
-                                let v = query_dxva2_brightness();
-                                if v.is_none() {
-                                    dxva2_failed = true;
-                                }
-                                v
+                        let got = if has_lcd_panel() {
+                            query_lcd_brightness().or_else(query_power_policy_brightness)
+                        } else if dxva2_failed {
+                            None
+                        } else {
+                            let v = query_dxva2_brightness();
+                            if v.is_none() {
+                                dxva2_failed = true;
                             }
-                        });
+                            v
+                        };
                         if let Some(pct) = got {
-                            cached.store(pct, Ordering::Relaxed);
+                            let prev = cached.swap(pct, Ordering::AcqRel);
+                            if prev != pct || seq.load(Ordering::Acquire) == 0 {
+                                seq.fetch_add(1, Ordering::AcqRel);
+                                notify_brightness_wake(&wake_hwnd, &wake_msg);
+                            }
                         }
                     }
                 }
@@ -1096,9 +1148,13 @@ impl BrightnessController {
     }
 
     pub fn refresh(&mut self) {
+        self.refresh_if_stale(Duration::from_secs(5));
+    }
+
+    pub fn refresh_if_stale(&mut self, max_age: Duration) {
         if self
             .last_probe
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            .is_some_and(|t| t.elapsed() < max_age)
         {
             return;
         }
@@ -1113,8 +1169,8 @@ impl BrightnessController {
     }
 
     pub fn set_pct(&mut self, pct: u8) {
-        let clamped = pct.clamp(10, 100);
-        self.cached_pct.store(clamped, Ordering::Relaxed);
+        let clamped = pct.min(100);
+        self.cached_pct.store(clamped, Ordering::Release);
         self.ensure_worker();
         if self.worker.is_some() {
             let (lock, cvar) = &*self.worker_state;
@@ -1122,7 +1178,12 @@ impl BrightnessController {
             st.pending_pct = Some(clamped);
             cvar.notify_one();
         } else {
-            if set_lcd_brightness(clamped) || set_dxva2_brightness(clamped) {
+            let set_ok = if has_lcd_panel() {
+                set_power_policy_brightness(clamped) || set_lcd_brightness(clamped)
+            } else {
+                set_dxva2_brightness(clamped)
+            };
+            if set_ok {
                 self.worker_state.0.lock().unwrap().gamma_applied = false;
                 return;
             }
@@ -1151,6 +1212,119 @@ impl Drop for BrightnessController {
             let _ = set_display_gamma_pct(100);
         }
     }
+}
+
+type PowerReadValueIndexFn =
+    unsafe extern "system" fn(*const c_void, *const GUID, *const GUID, *const GUID, *mut u32) -> u32;
+type PowerWriteValueIndexFn =
+    unsafe extern "system" fn(*const c_void, *const GUID, *const GUID, *const GUID, u32) -> u32;
+
+struct PowerBrightnessFns {
+    get_scheme: PowerGetSchemeFn,
+    set_scheme: PowerSetSchemeFn,
+    read_ac: PowerReadValueIndexFn,
+    read_dc: PowerReadValueIndexFn,
+    write_ac: PowerWriteValueIndexFn,
+    write_dc: PowerWriteValueIndexFn,
+    local_free: LocalFreeFn,
+}
+
+fn power_brightness_fns() -> Option<PowerBrightnessFns> {
+    static FNS: OnceLock<Option<[usize; 7]>> = OnceLock::new();
+    let addrs = *FNS.get_or_init(|| unsafe {
+        let powr = GetModuleHandleW(windows::core::w!("powrprof.dll"))
+            .or_else(|_| LoadLibraryW(windows::core::w!("powrprof.dll")))
+            .ok()?;
+        let get = GetProcAddress(powr, PCSTR(c"PowerGetActiveScheme".as_ptr().cast()))? as usize;
+        let set = GetProcAddress(powr, PCSTR(c"PowerSetActiveScheme".as_ptr().cast()))? as usize;
+        let rac = GetProcAddress(powr, PCSTR(c"PowerReadACValueIndex".as_ptr().cast()))? as usize;
+        let rdc = GetProcAddress(powr, PCSTR(c"PowerReadDCValueIndex".as_ptr().cast()))? as usize;
+        let wac = GetProcAddress(powr, PCSTR(c"PowerWriteACValueIndex".as_ptr().cast()))? as usize;
+        let wdc = GetProcAddress(powr, PCSTR(c"PowerWriteDCValueIndex".as_ptr().cast()))? as usize;
+        let k32 = GetModuleHandleW(windows::core::w!("kernel32.dll")).ok()?;
+        let lf = GetProcAddress(k32, PCSTR(c"LocalFree".as_ptr().cast()))? as usize;
+        Some([get, set, rac, rdc, wac, wdc, lf])
+    });
+    addrs.map(|a| unsafe {
+        PowerBrightnessFns {
+            get_scheme: std::mem::transmute::<usize, PowerGetSchemeFn>(a[0]),
+            set_scheme: std::mem::transmute::<usize, PowerSetSchemeFn>(a[1]),
+            read_ac: std::mem::transmute::<usize, PowerReadValueIndexFn>(a[2]),
+            read_dc: std::mem::transmute::<usize, PowerReadValueIndexFn>(a[3]),
+            write_ac: std::mem::transmute::<usize, PowerWriteValueIndexFn>(a[4]),
+            write_dc: std::mem::transmute::<usize, PowerWriteValueIndexFn>(a[5]),
+            local_free: std::mem::transmute::<usize, LocalFreeFn>(a[6]),
+        }
+    })
+}
+
+fn is_ac_power() -> bool {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() && sps.ACLineStatus == 1
+}
+
+fn query_power_policy_brightness() -> Option<u8> {
+    let fns = power_brightness_fns()?;
+    let mut ptr: *mut GUID = std::ptr::null_mut();
+    if unsafe { (fns.get_scheme)(std::ptr::null(), &mut ptr) } != 0 || ptr.is_null() {
+        return None;
+    }
+    let active = unsafe { *ptr };
+    unsafe {
+        let _ = (fns.local_free)(ptr.cast());
+    }
+    let mut val = 0u32;
+    let read_fn = if is_ac_power() {
+        fns.read_ac
+    } else {
+        fns.read_dc
+    };
+    let status = unsafe {
+        read_fn(
+            std::ptr::null(),
+            &active,
+            &GUID_VIDEO_SUBGROUP,
+            &GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS,
+            &mut val,
+        )
+    };
+    (status == 0).then_some(val.min(100) as u8)
+}
+
+fn set_power_policy_brightness(pct: u8) -> bool {
+    let Some(fns) = power_brightness_fns() else {
+        return false;
+    };
+    let mut ptr: *mut GUID = std::ptr::null_mut();
+    if unsafe { (fns.get_scheme)(std::ptr::null(), &mut ptr) } != 0 || ptr.is_null() {
+        return false;
+    }
+    let active = unsafe { *ptr };
+    unsafe {
+        let _ = (fns.local_free)(ptr.cast());
+    }
+    let write_fn = if is_ac_power() {
+        fns.write_ac
+    } else {
+        fns.write_dc
+    };
+    let written = unsafe {
+        write_fn(
+            std::ptr::null(),
+            &active,
+            &GUID_VIDEO_SUBGROUP,
+            &GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS,
+            u32::from(pct.min(100)),
+        )
+    };
+    if written != 0 {
+        return false;
+    }
+    unsafe { (fns.set_scheme)(std::ptr::null(), &active) == 0 }
+}
+
+fn has_lcd_panel() -> bool {
+    open_lcd_handle().is_some()
 }
 
 fn open_lcd_handle() -> Option<OwnedHandle> {
@@ -1192,9 +1366,18 @@ fn query_lcd_brightness() -> Option<u8> {
     }
     .is_ok();
     if ok {
-        let mut sps = SYSTEM_POWER_STATUS::default();
-        let ac = unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() && sps.ACLineStatus == 1;
-        Some((if ac { db.uc_ac_brightness } else { db.uc_dc_brightness }).min(100))
+        let pct = match db.uc_display_policy {
+            1 => db.uc_ac_brightness,
+            2 => db.uc_dc_brightness,
+            _ => {
+                if is_ac_power() {
+                    db.uc_ac_brightness
+                } else {
+                    db.uc_dc_brightness
+                }
+            }
+        };
+        Some(pct.min(100))
     } else {
         None
     }
@@ -4935,5 +5118,28 @@ mod tests {
         assert!(!smtc_action_succeeded(Err(windows::core::Error::from_hresult(
             windows::core::HRESULT(0x8000_4005u32 as i32),
         ))));
+    }
+
+    #[test]
+    fn brightness_controller_sync_poll_and_clamp() {
+        let ctl = BrightnessController::new();
+        let mut last_seq = 0u64;
+        assert_eq!(ctl.current_pct(), 80);
+        assert_eq!(ctl.poll_change(&mut last_seq), None);
+
+        // sync_observed_pct clamps to 100 and updates cached_pct without waking seq.
+        ctl.sync_observed_pct(140);
+        assert_eq!(ctl.current_pct(), 100);
+        assert_eq!(ctl.poll_change(&mut last_seq), None);
+
+        ctl.sync_observed_pct(42);
+        assert_eq!(ctl.current_pct(), 42);
+
+        // Simulated worker probe publish updates seq and returns once per sequence bump.
+        ctl.cached_pct.store(67, Ordering::Release);
+        ctl.seq.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(ctl.poll_change(&mut last_seq), Some(67));
+        assert_eq!(ctl.poll_change(&mut last_seq), None);
+        drop(ctl);
     }
 }

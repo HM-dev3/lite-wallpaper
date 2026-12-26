@@ -476,7 +476,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         // Left column: Live Interactive Desktop Preview + Frameless Master Toggle & Status
         let c_w = cw - 2.0;
         let preview_h = if inspector_tab == DESKTOP_TAB_LOCK_SCREEN {
-            (content_h - 156.0).clamp(200.0, 340.0)
+            (content_h - 196.0).clamp(185.0, 296.0)
         } else {
             (content_h - 148.0).clamp(210.0, 340.0)
         };
@@ -496,7 +496,7 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             put(676, Pane::Center, 16.0, py + 52.0, c_w - 166.0, 30.0);
             put(677, Pane::Center, c_w - 138.0, py + 52.0, 122.0, 30.0);
             put(675, Pane::Center, 16.0, py + 88.0, c_w - 32.0, 20.0);
-            scene.center_height = (py + 114.0).min(content_h);
+            scene.center_height = (py + 156.0).min(content_h);
         } else if inspector_tab == DESKTOP_TAB_TOP_BAR
             || inspector_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR
         {

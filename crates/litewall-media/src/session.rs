@@ -777,7 +777,7 @@ impl VideoSession {
             device_invalidation_requested: AtomicBool::new(false),
             fullscreen_active: AtomicBool::new(false),
             audio_muted_effective: AtomicBool::new(config.settings.audio.muted),
-            ignore_dxgi_occlusion: AtomicBool::new(false),
+            ignore_dxgi_occlusion: AtomicBool::new(overlay_mode),
             force_software_decode: AtomicBool::new(force_software_decode),
             safe_gpu_mode: AtomicBool::new(safe_gpu_mode),
             overlay_mode: AtomicBool::new(overlay_mode),
@@ -4242,6 +4242,21 @@ impl MediaOwner {
         if result == DXGI_STATUS_OCCLUDED_HR
             && !self.shared.ignore_dxgi_occlusion.load(Ordering::Relaxed)
         {
+            if self.presenters[index].preunlock_priming && self.presenters[index].presents == 0 {
+                // Pre-unlock prime decoded and submitted frame 1 while locked on Winlogon:
+                // mark ready so the controller attaches & reveals the host window BEFORE unlock,
+                // then block further presents until WTS_SESSION_UNLOCK wakes us.
+                let _ = self.domains[domain_index]
+                    .fanout
+                    .as_mut()
+                    .map(|fanout| fanout.presented(identity, future.sequence));
+                self.presenters[index].rendered = false;
+                self.presenters[index].presents = 1;
+                self.shared.counters.presents.fetch_add(1, Ordering::Relaxed);
+                self.presenters[index].first = false;
+                self.shared
+                    .post(VIDEO_READY_MESSAGE, &self.presenters[index].output);
+            }
             self.presenters[index].output.set_presentation_blocked(true);
             self.presenters[index].last_occlusion_probe = now_ticks();
             self.shared

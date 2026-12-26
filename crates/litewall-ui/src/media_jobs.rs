@@ -162,46 +162,42 @@ struct DecodedFrame {
     height: u32,
 }
 
-fn decode_frame(
-    reader: &IMFSourceReader,
+fn avg_bgra_luma(bgra: &[u8]) -> f32 {
+    if bgra.len() < 4 {
+        return 0.0;
+    }
+    let px_count = bgra.len() / 4;
+    let stride = (px_count / 2048).max(1);
+    let mut sum = 0.0f64;
+    let mut sampled = 0u64;
+    let mut idx = 0usize;
+    while idx < px_count {
+        let off = idx * 4;
+        let b = f64::from(bgra[off]);
+        let g = f64::from(bgra[off + 1]);
+        let r = f64::from(bgra[off + 2]);
+        sum += 0.114 * b + 0.587 * g + 0.299 * r;
+        sampled += 1;
+        idx += stride;
+    }
+    if sampled == 0 {
+        0.0
+    } else {
+        (sum / sampled as f64) as f32
+    }
+}
+
+pub(crate) fn frame_is_near_black(bgra: &[u8]) -> bool {
+    avg_bgra_luma(bgra) < 12.0
+}
+
+fn decode_sample_to_frame(
+    sample: &IMFSample,
+    actual: &IMFMediaType,
     native_width: u32,
     native_height: u32,
 ) -> Result<DecodedFrame> {
-    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    let rgb = unsafe { MFCreateMediaType()? };
-    unsafe {
-        rgb.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        rgb.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-        reader.SetCurrentMediaType(stream, None, &rgb)?;
-    }
-    let mut sample: Option<IMFSample> = None;
-    for _ in 0..64 {
-        let mut flags = 0u32;
-        let mut pts = 0i64;
-        let mut read: Option<IMFSample> = None;
-        unsafe {
-            reader.ReadSample(
-                stream,
-                0,
-                None,
-                Some(&mut flags),
-                Some(&mut pts),
-                Some(&mut read),
-            )?;
-        }
-        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0
-            || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0
-        {
-            break;
-        }
-        if read.is_some() {
-            sample = read;
-            break;
-        }
-    }
-    let sample = sample.ok_or_else(|| Error::new("No presentable video frame"))?;
-    let actual = unsafe { reader.GetCurrentMediaType(stream)? };
-    let (decoded_width, decoded_height) = capability::mf_size(&actual, &MF_MT_FRAME_SIZE)?;
+    let (decoded_width, decoded_height) = capability::mf_size(actual, &MF_MT_FRAME_SIZE)?;
     if decoded_width == 0
         || decoded_height == 0
         || decoded_width > 7680
@@ -210,21 +206,17 @@ fn decode_frame(
     {
         return Err(Error::new("preview pixel budget"));
     }
-    let (mut width, mut height, left, top) = (
+    let (mut width, mut height) = (
         decoded_width.min(native_width),
         decoded_height.min(native_height),
-        0,
-        0,
     );
     let (mut crop_left, mut crop_top) = (0u32, 0u32);
-    if let Some((x, y, cx, cy)) = media_type_aperture(&actual, decoded_width, decoded_height) {
+    if let Some((x, y, cx, cy)) = media_type_aperture(actual, decoded_width, decoded_height) {
         crop_left = x;
         crop_top = y;
         width = cx;
         height = cy;
     }
-    let _ = left;
-    let _ = top;
     let buffer = unsafe { sample.ConvertToContiguousBuffer()? };
     let mut out = vec![0u8; width as usize * height as usize * 4];
     let two_d: Option<IMF2DBuffer> = buffer.cast().ok();
@@ -302,6 +294,59 @@ fn decode_frame(
         width,
         height,
     })
+}
+
+fn decode_frame(
+    reader: &IMFSourceReader,
+    native_width: u32,
+    native_height: u32,
+) -> Result<DecodedFrame> {
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let rgb = unsafe { MFCreateMediaType()? };
+    unsafe {
+        rgb.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        rgb.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(stream, None, &rgb)?;
+    }
+    let mut best: Option<(DecodedFrame, f32)> = None;
+    let mut decoded_count = 0u32;
+    for _ in 0..96 {
+        let mut flags = 0u32;
+        let mut pts = 0i64;
+        let mut read: Option<IMFSample> = None;
+        unsafe {
+            reader.ReadSample(
+                stream,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut pts),
+                Some(&mut read),
+            )?;
+        }
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0
+            || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0
+        {
+            break;
+        }
+        let Some(sample) = read else {
+            continue;
+        };
+        let actual = unsafe { reader.GetCurrentMediaType(stream)? };
+        let frame = decode_sample_to_frame(&sample, &actual, native_width, native_height)?;
+        let luma = avg_bgra_luma(&frame.pixels);
+        let near_black = frame_is_near_black(&frame.pixels);
+        decoded_count += 1;
+        if best.as_ref().is_none_or(|(_, prev)| luma > *prev) {
+            best = Some((frame, luma));
+        }
+        // Stop immediately on a non-black frame; otherwise inspect up to 24 more frames to skip fade-in intros.
+        if !near_black || decoded_count > 24 {
+            break;
+        }
+    }
+    best.map(|(frame, _)| frame)
+        .ok_or_else(|| Error::new("No presentable video frame"))
 }
 
 pub fn media_kind_for_path(path: &Path) -> &'static str {
@@ -1581,5 +1626,15 @@ mod tests {
             effective_source_within_4k_budget(3840, 2176, None),
             None
         );
+    }
+
+    #[test]
+    fn frame_is_near_black_detects_fade_in_frames() {
+        let black = [0u8, 0, 0, 255].repeat(64);
+        let dim = [10u8, 10, 10, 255].repeat(64);
+        let bright = [80u8, 80, 80, 255].repeat(64);
+        assert!(super::frame_is_near_black(&black));
+        assert!(super::frame_is_near_black(&dim));
+        assert!(!super::frame_is_near_black(&bright));
     }
 }

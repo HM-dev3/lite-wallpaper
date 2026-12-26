@@ -330,6 +330,14 @@ impl DesktopWidgetsController {
         self.audio_at = None;
     }
 
+    pub fn on_system_brightness_changed(&mut self, pct: u8) {
+        let clamped = pct.min(100);
+        self.brightness.sync_observed_pct(clamped);
+        self.audio_cache.brightness_pct = clamped;
+        self.audio_at = None;
+        self.last_sync_at = None;
+    }
+
     pub fn take_updates(&mut self, settings: &mut WidgetsSettings) -> bool {
         if self.pending_positions.is_empty() && self.pending_params.is_empty() {
             return false;

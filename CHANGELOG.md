@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.3 — Fast Boot, Dynamic Island Brightness Sync, Taskbar Attach Fix (#45) & Start Menu
+
+- **Win11 Taskbar Attach & Fallback (#45):** Scans all `VisualDiagConnection` endpoints instead of stopping on the first busy/stale slot, detects real conflicting stylers (`Windhawk`, `TranslucentTB`, `StartAllBack`, `ExplorerPatcher`, `RoundedTB`, `TaskbarX`) before pausing, automatically falls back to Win32 styling when XAML TAP is unavailable instead of falsely reporting Windhawk, self-heals cached `TapCache` DLL paths, and resets retries on **Apply** / **Restore**.
+- **Faster Boot & Instant Dynamic Island:** Removed the recursive AppContainer ACL rewrite across `WebView2Data`/cursor caches (`shell_detected` dropped from `6,769 ms` to `85.8 ms`), moved `Shell_NotifyIconW(NIM_ADD)` off the main thread (eliminating a `4.45 s` stall), starts Dynamic Island immediately at boot, and defers non-critical tools until after frame 1 (`first_successful_present` in `~585 ms`).
+- **Dynamic Island Brightness Sync:** Listens to Windows `GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS` notifications, controls internal LCD brightness through Windows Power Manager (`powrprof.dll` loaded dynamically), adds `0–100%` slider clamping with smooth `brightness_fill_p` spring + live OSD popup on external Fn-key/Quick Settings changes, and echoes real-time brightness to desktop widgets.
+- **Unified Taskbar & Start Menu (TAP v34 / Start v29):** Fixed Unified Taskbar pill anchor persistence and transient miss handling, kept the Start Menu power & account footer visible by default under the Minimal preset, and raised safe Start Menu heights so footer controls never clip.
+- **Lock Screen Live Standby:** Suppressed Live Stats HUD and desktop widget bleed while Live Standby is active and clarified `Win+L` (`Winlogon` Secure Desktop OS limit) vs `Ctrl+Alt+L` / Auto-Idle live playback with **Lock Win on wake**.
+
 ## 4.0.2 — Dynamic Island Controls & Peek, Windows 10 Taskbar Fix, Script-Free ZIP & Lock Screen
 
 - **Dynamic Island Controls & Placement (#39):** Added configurable hover delay (`0–1500 ms`), modifier-hover (`Ctrl`/`Alt`/`Shift`) and click-only triggers, global toggle hotkey, 6 anchor presets plus `Alt+Drag` free custom positioning, per-app hide and auto-reposition rules, and a clean 2-tab Studio UI (`Style & Modules` | `Trigger & Placement`).

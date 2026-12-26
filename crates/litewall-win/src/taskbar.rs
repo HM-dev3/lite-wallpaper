@@ -36,8 +36,14 @@ use windows::Win32::Security::Authorization::{
     TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    ACL, ACE_FLAGS, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    EqualSid, GetAce, GetAclInformation, AclSizeInformation, ACCESS_ALLOWED_ACE, ACE_FLAGS,
+    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+    INHERIT_ONLY_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{
@@ -46,8 +52,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcessId, GetExitCodeProcess, OpenEventW, OpenProcess, SetEvent,
+    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
@@ -60,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 33;
+const TAP_SHARED_VERSION: u32 = 34;
 const TAP_SHARED_SIZE: usize = 512;
 const TAP_BAR_SLOTS: usize = 8;
 const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -650,14 +656,117 @@ struct TapBridge {
     map_name: String,
     event_name: String,
     explorer_pid: u32,
+    legacy_cleaned_pid: u32,
     init_result: Arc<Mutex<Option<(HRESULT, Instant)>>>,
     init_in_flight: bool,
     init_active: Arc<AtomicBool>,
     dll_missing: bool,
     retry_count: u32,
     next_retry_at: Option<Instant>,
+    conflicting_styler: Option<&'static str>,
+    conflict_checked: bool,
     seq: u32,
     last_pushed: Option<TapConfigParams>,
+}
+
+pub(crate) fn classify_conflicting_process_name(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("windhawk.exe") {
+        Some("Windhawk")
+    } else if name.eq_ignore_ascii_case("translucenttb.exe") {
+        Some("TranslucentTB")
+    } else if name.eq_ignore_ascii_case("roundedtb.exe") {
+        Some("RoundedTB")
+    } else if name.eq_ignore_ascii_case("taskbarx.exe") {
+        Some("TaskbarX")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn classify_conflicting_module_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower == "windhawk.dll" || lower.starts_with("wh-taskbar") {
+        Some("Windhawk")
+    } else if lower.starts_with("startallback") {
+        Some("StartAllBack")
+    } else if lower.starts_with("ep_taskbar") || lower.starts_with("explorerpatcher") {
+        Some("ExplorerPatcher")
+    } else if lower == "translucenttb.dll" || lower == "explorerhooks.dll" {
+        Some("TranslucentTB")
+    } else {
+        None
+    }
+}
+
+fn wide_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn detect_conflicting_taskbar_styler(shell_pid: u32) -> Option<&'static str> {
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    let exe = wide_z_to_string(&pe.szExeFile);
+                    if let Some(found) = classify_conflicting_process_name(&exe) {
+                        let _ = CloseHandle(snap);
+                        return Some(found);
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        if shell_pid != 0 {
+            if let Ok(snap) =
+                CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, shell_pid)
+            {
+                let mut me = MODULEENTRY32W {
+                    dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if Module32FirstW(snap, &mut me).is_ok() {
+                    loop {
+                        let module = wide_z_to_string(&me.szModule);
+                        if let Some(found) = classify_conflicting_module_name(&module) {
+                            let _ = CloseHandle(snap);
+                            return Some(found);
+                        }
+                        if Module32NextW(snap, &mut me).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn classify_tap_terminal_status(
+    hr: HRESULT,
+    timed_out_ok: bool,
+    conflicting_styler: Option<&'static str>,
+) -> TapStatus {
+    if is_policy_block_hr(hr) {
+        TapStatus::PolicyBlocked
+    } else if conflicting_styler.is_some() {
+        TapStatus::SlotBusy
+    } else if hr.is_err() {
+        TapStatus::Failed(hr.0)
+    } else if timed_out_ok {
+        TapStatus::Failed(-2147467259)
+    } else {
+        TapStatus::Pending
+    }
 }
 
 pub(crate) fn is_transient_xaml_attach_result(hr: HRESULT, completed_at: Instant) -> bool {
@@ -676,7 +785,52 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn ensure_appcontainer_rx_acl(path: &Path) -> bool {
+unsafe fn dacl_already_grants_rx(dacl: *const ACL, sids: &[PSID; 2], rx_mask: u32) -> bool {
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    if dacl.is_null() {
+        return false;
+    }
+    let mut size_info = ACL_SIZE_INFORMATION::default();
+    if GetAclInformation(
+        dacl,
+        (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+        AclSizeInformation,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut matched = [false; 2];
+    for i in 0..size_info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if GetAce(dacl, i, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+            continue;
+        }
+        let header = &*(ace_ptr as *const ACE_HEADER);
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+            || (header.AceFlags & (INHERIT_ONLY_ACE.0 as u8)) != 0
+        {
+            continue;
+        }
+        let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+        if (ace.Mask & rx_mask) != rx_mask {
+            continue;
+        }
+        let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+        for (idx, req_sid) in sids.iter().enumerate() {
+            if !matched[idx] && EqualSid(ace_sid, *req_sid).is_ok() {
+                matched[idx] = true;
+            }
+        }
+        if matched[0] && matched[1] {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_appcontainer_rx_acl_with_inherit(path: &Path, inherit_children: bool) -> bool {
     // FILE_GENERIC_READ (0x00120089) | FILE_GENERIC_EXECUTE (0x001200A0) = 0x001200A9
     const RX_ACCESS: u32 = 0x0012_00A9;
     let wide_path = to_wide(&path.to_string_lossy());
@@ -717,7 +871,19 @@ fn ensure_appcontainer_rx_acl(path: &Path) -> bool {
             return false;
         }
 
-        let inheritance: ACE_FLAGS = if path.is_dir() {
+        if dacl_already_grants_rx(old_dacl as *const ACL, &sid_ptrs, RX_ACCESS) {
+            if !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            for s in sid_ptrs {
+                if !s.0.is_null() {
+                    let _ = LocalFree(Some(HLOCAL(s.0)));
+                }
+            }
+            return true;
+        }
+
+        let inheritance: ACE_FLAGS = if inherit_children && path.is_dir() {
             CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
         } else {
             NO_INHERITANCE
@@ -766,6 +932,10 @@ fn ensure_appcontainer_rx_acl(path: &Path) -> bool {
     }
 }
 
+fn ensure_appcontainer_rx_acl(path: &Path) -> bool {
+    ensure_appcontainer_rx_acl_with_inherit(path, false)
+}
+
 fn find_canonical_tap_dll() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -778,14 +948,45 @@ fn find_canonical_tap_dll() -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn has_canonical_tap_dll() -> bool {
+    find_canonical_tap_dll().is_some()
+}
+
 fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
+    let canon_meta = std::fs::metadata(canonical).ok()?;
+    let canon_len = canon_meta.len();
+    let canon_mtime_ns = canon_meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let data_dir = crate::paths::data_directory().ok()?;
+    let cache_dir = data_dir.join("TapCache");
+    let stamp_path = cache_dir.join(format!(".stamp-v{TAP_SHARED_VERSION}"));
+    let expected_prefix = format!("{canon_len}:{canon_mtime_ns}:");
+    let dll_prefix = format!("LiteWallpaper.TaskbarTap.v{TAP_SHARED_VERSION}-");
+    if let Ok(stamp) = std::fs::read_to_string(&stamp_path) {
+        if let Some(target_name) = stamp.trim().strip_prefix(&expected_prefix) {
+            if !target_name.is_empty()
+                && !target_name.contains(['/', '\\'])
+                && target_name.starts_with(&dll_prefix)
+                && target_name.ends_with(".dll")
+            {
+                let staged = cache_dir.join(target_name);
+                if std::fs::metadata(&staged).is_ok_and(|m| m.len() == canon_len) {
+                    return Some(staged);
+                }
+            }
+        }
+    }
+
     let bytes = std::fs::read(canonical).ok()?;
     let hash = fnv1a64(&bytes);
-    let data_dir = crate::paths::data_directory().ok()?;
-    let _ = ensure_appcontainer_rx_acl(&data_dir);
-    let cache_dir = data_dir.join("TapCache");
+    // Grant RX on data_dir WITHOUT inheriting onto WebView2Data/cursor-cache (898+ files).
+    let _ = ensure_appcontainer_rx_acl_with_inherit(&data_dir, false);
     std::fs::create_dir_all(&cache_dir).ok()?;
-    let _ = ensure_appcontainer_rx_acl(&cache_dir);
+    let _ = ensure_appcontainer_rx_acl_with_inherit(&cache_dir, true);
 
     let target_name = format!("LiteWallpaper.TaskbarTap.v{TAP_SHARED_VERSION}-{hash:016x}.dll");
     let staged = cache_dir.join(&target_name);
@@ -797,7 +998,7 @@ fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
         let pid = unsafe { GetCurrentProcessId() };
         let tmp = cache_dir.join(format!(".stage-{pid}-{hash:016x}.tmp"));
         std::fs::write(&tmp, &bytes).ok()?;
-        let _ = ensure_appcontainer_rx_acl(&tmp);
+        let _ = ensure_appcontainer_rx_acl_with_inherit(&tmp, false);
         if std::fs::rename(&tmp, &staged).is_err() {
             let _ = std::fs::remove_file(&tmp);
             if !staged.is_file() {
@@ -805,7 +1006,7 @@ fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
             }
         }
     }
-    let _ = ensure_appcontainer_rx_acl(&staged);
+    let _ = ensure_appcontainer_rx_acl_with_inherit(&staged, false);
 
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
         for entry in entries.flatten() {
@@ -817,21 +1018,31 @@ fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
             }
         }
     }
+    let _ = std::fs::write(
+        &stamp_path,
+        format!("{canon_len}:{canon_mtime_ns}:{target_name}"),
+    );
     Some(staged)
 }
 
 pub(crate) fn resolve_tap_dll_path() -> Option<PathBuf> {
-    static RESOLVED_TAP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    RESOLVED_TAP_PATH
-        .get_or_init(|| {
-            let canonical = find_canonical_tap_dll()?;
-            if let Some(staged) = stage_versioned_tap_dll(&canonical) {
-                return Some(staged);
-            }
-            let _ = ensure_appcontainer_rx_acl(&canonical);
-            Some(canonical)
-        })
-        .clone()
+    static RESOLVED_TAP_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let cache = RESOLVED_TAP_PATH.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap();
+    if let Some(ref existing) = *guard {
+        if existing.is_file() {
+            return Some(existing.clone());
+        }
+    }
+    let canonical = find_canonical_tap_dll()?;
+    let resolved = if let Some(staged) = stage_versioned_tap_dll(&canonical) {
+        staged
+    } else {
+        let _ = ensure_appcontainer_rx_acl(&canonical);
+        canonical
+    };
+    *guard = Some(resolved.clone());
+    Some(resolved)
 }
 
 impl TapBridge {
@@ -843,12 +1054,15 @@ impl TapBridge {
             map_name: String::new(),
             event_name: String::new(),
             explorer_pid: 0,
+            legacy_cleaned_pid: 0,
             init_result: Arc::new(Mutex::new(None)),
             init_in_flight: false,
             init_active: Arc::new(AtomicBool::new(false)),
             dll_missing: false,
             retry_count: 0,
             next_retry_at: None,
+            conflicting_styler: None,
+            conflict_checked: false,
             seq: 1,
             last_pushed: None,
         }
@@ -857,6 +1071,8 @@ impl TapBridge {
     fn reset_retries(&mut self) {
         self.retry_count = 0;
         self.next_retry_at = None;
+        self.conflicting_styler = None;
+        self.conflict_checked = false;
         if !self.init_active.load(Ordering::Acquire) {
             self.init_in_flight = false;
             *self.init_result.lock().unwrap() = None;
@@ -1029,7 +1245,7 @@ impl TapBridge {
         if shell_pid == 0 {
             return;
         }
-        if let Some(dll_path) = Self::resolve_tap_dll() {
+        if has_canonical_tap_dll() {
             self.dll_missing = false;
             if self.explorer_pid != shell_pid {
                 self.explorer_pid = shell_pid;
@@ -1138,19 +1354,40 @@ impl TapBridge {
                     }
                 }
             }
+            if !self.init_in_flight && !self.init_active.load(Ordering::Acquire) {
+                if let Some((hr, completed_at)) = *self.init_result.lock().unwrap() {
+                    let timed_out_ok = hr.is_ok()
+                        && !vtc_active
+                        && completed_at.elapsed() >= Duration::from_millis(3500);
+                    let terminal_err = hr.is_err()
+                        && !is_policy_block_hr(hr)
+                        && (!Self::is_transient_attach_result(hr, completed_at)
+                            || self.retry_count >= 90);
+                    if (terminal_err || timed_out_ok) && !self.conflict_checked {
+                        self.conflicting_styler = detect_conflicting_taskbar_styler(shell_pid);
+                        self.conflict_checked = true;
+                    }
+                }
+            }
             if !self.init_in_flight
                 && !self.init_active.load(Ordering::Acquire)
                 && self.init_result.lock().unwrap().is_none()
             {
                 self.init_in_flight = true;
                 self.next_retry_at = None;
-                let max_endpoints = if self.retry_count < 20 {
-                    64
+                let (max_endpoints, wait_ms) = if self.retry_count == 0 {
+                    (64, 4500)
+                } else if self.retry_count < 20 {
+                    (128, 0)
                 } else if self.retry_count < 45 {
-                    256
+                    (512, 0)
                 } else {
-                    2000
+                    (2000, 0)
                 };
+                let need_legacy_clean = self.legacy_cleaned_pid != shell_pid;
+                if need_legacy_clean {
+                    self.legacy_cleaned_pid = shell_pid;
+                }
                 let init_data = format!("{map_name}|{event_name}");
                 let slot = Arc::clone(&self.init_result);
                 let active_flag = Arc::clone(&self.init_active);
@@ -1165,12 +1402,20 @@ impl TapBridge {
                             }
                         }
                         let _clear_active = ClearOnDrop(active_flag);
-                        shutdown_legacy_taps(shell_pid);
-                        let hr = invoke_initialize_xaml_diagnostics(
+                        if need_legacy_clean {
+                            shutdown_legacy_taps(shell_pid);
+                        }
+                        let Some(dll_path) = TapBridge::resolve_tap_dll() else {
+                            *slot.lock().unwrap() =
+                                Some((HRESULT(-2147024894), Instant::now()));
+                            return;
+                        };
+                        let hr = invoke_initialize_xaml_diagnostics_wait(
                             shell_pid,
                             &dll_path,
                             &init_data,
                             max_endpoints,
+                            wait_ms,
                         );
                         *slot.lock().unwrap() = Some((hr, Instant::now()));
                     })
@@ -1331,28 +1576,15 @@ impl TapBridge {
                 return out;
             }
             if (hr.is_ok() && vtc_active)
-                || (Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 60)
+                || (Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 90)
             {
                 out.status = TapStatus::Pending;
                 return out;
             }
-            if hr.is_err() {
-                let code = hr.0;
-                // E_FAIL / ERROR_NOT_FOUND / ERROR_ALREADY_EXISTS typically mean another XAML tool
-                // (e.g. Windhawk taskbar styler or TranslucentTB) owns VisualDiagConnection*.
-                if code == -2147467259
-                    || code == -2147023728
-                    || code == -2147024713
-                    || code == -2147024809
-                {
-                    out.status = TapStatus::SlotBusy;
-                } else {
-                    out.status = TapStatus::Failed(code);
-                }
-                return out;
-            }
-            if completed_at.elapsed() >= Duration::from_millis(3500) {
-                out.status = TapStatus::SlotBusy;
+            let timed_out_ok =
+                hr.is_ok() && !vtc_active && completed_at.elapsed() >= Duration::from_millis(3500);
+            if hr.is_err() || timed_out_ok {
+                out.status = classify_tap_terminal_status(hr, timed_out_ok, self.conflicting_styler);
                 return out;
             }
         }
@@ -1374,7 +1606,7 @@ impl Drop for TapBridge {
 
 fn shutdown_legacy_taps(shell_pid: u32) {
     let mut shut_any = false;
-    for legacy_ver in 3u32..=32u32 {
+    for legacy_ver in 3u32..TAP_SHARED_VERSION {
         let map_w = to_wide(&format!("Local\\LiteWallTap-v{legacy_ver}-{shell_pid}"));
         let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{legacy_ver}-{shell_pid}"));
         unsafe {
@@ -1422,6 +1654,17 @@ pub fn invoke_initialize_xaml_diagnostics_inproc(
     init_data: &str,
     max_endpoints: u32,
 ) -> HRESULT {
+    invoke_initialize_xaml_diagnostics_inproc_wait(shell_pid, dll_path, init_data, max_endpoints, 0)
+}
+
+pub fn invoke_initialize_xaml_diagnostics_inproc_wait(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    max_endpoints: u32,
+    wait_ms: u64,
+) -> HRESULT {
+    const STILL_ACTIVE_CODE: u32 = 259;
     unsafe {
         let Ok(module) = LoadLibraryW(windows::core::w!("Windows.UI.Xaml.dll")) else {
             return HRESULT(-1);
@@ -1436,20 +1679,55 @@ pub fn invoke_initialize_xaml_diagnostics_inproc(
         let empty = to_wide("");
         let tap_w = to_wide(&dll_path.to_string_lossy());
         let data_w = to_wide(init_data);
-        let mut hr = HRESULT(-2147023728); // ERROR_NOT_FOUND
-        for idx in 1..=max_endpoints.max(1) {
-            let endpoint = to_wide(&format!("VisualDiagConnection{idx}"));
-            hr = init_fn(
-                PCWSTR(endpoint.as_ptr()),
-                shell_pid,
-                PCWSTR(empty.as_ptr()),
-                PCWSTR(tap_w.as_ptr()),
-                &CLSID_LITEWALL_TASKBAR_TAP,
-                PCWSTR(data_w.as_ptr()),
-            );
-            if hr.0 != -2147023728 {
+        let endpoints: Vec<Vec<u16>> = (1..=max_endpoints.max(1))
+            .map(|idx| to_wide(&format!("VisualDiagConnection{idx}")))
+            .collect();
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut hr;
+        loop {
+            let mut best_hr = HRESULT(-2147023728);
+            let mut stop_now = false;
+            for endpoint in &endpoints {
+                let cur_hr = init_fn(
+                    PCWSTR(endpoint.as_ptr()),
+                    shell_pid,
+                    PCWSTR(empty.as_ptr()),
+                    PCWSTR(tap_w.as_ptr()),
+                    &CLSID_LITEWALL_TASKBAR_TAP,
+                    PCWSTR(data_w.as_ptr()),
+                );
+                if cur_hr.is_ok() || is_policy_block_hr(cur_hr) {
+                    best_hr = cur_hr;
+                    stop_now = true;
+                    break;
+                }
+                if cur_hr.0 != -2147023728 && best_hr.0 == -2147023728 {
+                    best_hr = cur_hr;
+                }
+            }
+            hr = best_hr;
+            if stop_now
+                || (hr.0 != -2147023728 && hr.0 != -2147467259)
+                || wait_ms == 0
+                || Instant::now() >= deadline
+            {
                 break;
             }
+            let alive = if let Ok(hproc) =
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
+            {
+                let mut exit_code = 0u32;
+                let ok = GetExitCodeProcess(hproc, &mut exit_code).is_ok()
+                    && exit_code == STILL_ACTIVE_CODE;
+                let _ = CloseHandle(hproc);
+                ok
+            } else {
+                false
+            };
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
         hr
     }
@@ -1458,11 +1736,22 @@ pub fn invoke_initialize_xaml_diagnostics_inproc(
 /// Runs `InitializeXamlDiagnosticsEx` in a short-lived `--tap-inject` child of
 /// `LiteWallpaper.Runtime.exe` so `Windows.UI.Xaml.dll` and WinUI runtime state
 /// are never pinned inside the long-lived background process.
+#[allow(dead_code)]
 pub(crate) fn invoke_initialize_xaml_diagnostics(
     shell_pid: u32,
     dll_path: &std::path::Path,
     init_data: &str,
     max_endpoints: u32,
+) -> HRESULT {
+    invoke_initialize_xaml_diagnostics_wait(shell_pid, dll_path, init_data, max_endpoints, 0)
+}
+
+pub(crate) fn invoke_initialize_xaml_diagnostics_wait(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    max_endpoints: u32,
+    wait_ms: u64,
 ) -> HRESULT {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
@@ -1472,11 +1761,12 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
     const E_FAIL_HR: i32 = -2147467259;
 
     let Ok(exe) = std::env::current_exe() else {
-        return invoke_initialize_xaml_diagnostics_inproc(
+        return invoke_initialize_xaml_diagnostics_inproc_wait(
             shell_pid,
             dll_path,
             init_data,
             max_endpoints,
+            wait_ms,
         );
     };
     let is_runtime_exe = exe
@@ -1487,26 +1777,31 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
                 || n.eq_ignore_ascii_case("litewallpaperruntime.exe")
         });
     if !is_runtime_exe {
-        return invoke_initialize_xaml_diagnostics_inproc(
+        return invoke_initialize_xaml_diagnostics_inproc_wait(
             shell_pid,
             dll_path,
             init_data,
             max_endpoints,
+            wait_ms,
         );
     }
 
-    let mut child = match Command::new(&exe)
-        .args([
-            "--tap-inject",
-            &shell_pid.to_string(),
-            &dll_path.to_string_lossy(),
-            init_data,
-            &max_endpoints.to_string(),
-        ])
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--tap-inject",
+        &shell_pid.to_string(),
+        &dll_path.to_string_lossy(),
+        init_data,
+        &max_endpoints.to_string(),
+    ]);
+    if wait_ms > 0 {
+        cmd.arg(wait_ms.to_string());
+    }
+    let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | 0x0000_0080)
         .spawn()
     {
         Ok(child) => child,
@@ -1516,16 +1811,17 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
                     return policy_hr;
                 }
             }
-            return invoke_initialize_xaml_diagnostics_inproc(
+            return invoke_initialize_xaml_diagnostics_inproc_wait(
                 shell_pid,
                 dll_path,
                 init_data,
                 max_endpoints,
+                wait_ms,
             );
         }
     };
 
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_millis(8_000u64.saturating_add(wait_ms));
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -1535,7 +1831,7 @@ pub(crate) fn invoke_initialize_xaml_diagnostics(
                     let _ = child.wait();
                     return HRESULT(E_FAIL_HR);
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(8));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -1873,6 +2169,10 @@ impl TaskbarController {
 
     pub fn reset_tap_retries(&mut self) {
         self.tap.reset_retries();
+    }
+
+    pub fn is_tap_attached(&self) -> bool {
+        self.tap.telemetry(self.tap_wanted).status == TapStatus::Attached
     }
 
     pub fn is_fullscreen_paused(&self) -> bool {
@@ -2433,7 +2733,13 @@ impl TaskbarController {
                     }
                 }
                 TapStatus::SlotBusy => {
-                    "Paused — another taskbar styler (e.g. Windhawk) is active".to_string()
+                    if let Some(name) = self.tap.conflicting_styler {
+                        format!(
+                            "Paused — {name} is active (disable its taskbar mod or close it, then click Apply)"
+                        )
+                    } else {
+                        "Paused — another taskbar styler is active".to_string()
+                    }
                 }
                 TapStatus::PolicyBlocked => {
                     "Blocked by Smart App Control · using Windows fallback".to_string()
@@ -2442,7 +2748,9 @@ impl TaskbarController {
                     "LiteWallpaper.TaskbarTap.dll missing · fallback active".to_string()
                 }
                 TapStatus::Pending => "Attaching to Windows 11 taskbar...".to_string(),
-                TapStatus::Failed(hr) => format!("Fallback active (HRESULT=0x{:08X})", hr as u32),
+                TapStatus::Failed(hr) => {
+                    format!("Win32 fallback active · {style_label} (XAML TAP unavailable: 0x{:08X})", hr as u32)
+                }
                 TapStatus::Disabled => format!("Fallback active · {style_label}"),
                 TapStatus::NotNeeded => style_label.to_string(),
             }
@@ -2465,7 +2773,8 @@ impl TaskbarController {
             .set("fullscreen_paused", self.was_fullscreen)
             .set("transparency_enabled", self.last_transparency_enabled)
             .set("swca_ok", self.last_swca_ok)
-            .set("swca_error", f64::from(self.last_swca_err));
+            .set("swca_error", f64::from(self.last_swca_err))
+            .set("conflicting_styler", self.tap.conflicting_styler.unwrap_or(""));
         obj
     }
 }
@@ -2484,7 +2793,7 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 33);
+        assert_eq!(TAP_SHARED_VERSION, 34);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
@@ -2660,8 +2969,108 @@ mod tests {
         ));
         std::fs::write(&tmp, b"tap-acl-check").unwrap();
         let granted = ensure_appcontainer_rx_acl(&tmp);
-        let _ = std::fs::remove_file(&tmp);
         assert!(granted);
+        // Verify second pass sees the granted RX ACEs in-place (zero rewrite needed).
+        let already = unsafe {
+            let wide_path = to_wide(&tmp.to_string_lossy());
+            let sids_w = [to_wide("S-1-15-2-1"), to_wide("S-1-5-32-545")];
+            let mut sids = [PSID::default(); 2];
+            assert!(ConvertStringSidToSidW(PCWSTR(sids_w[0].as_ptr()), &mut sids[0]).is_ok());
+            assert!(ConvertStringSidToSidW(PCWSTR(sids_w[1].as_ptr()), &mut sids[1]).is_ok());
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = GetNamedSecurityInfoW(
+                PCWSTR(wide_path.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                &mut sd,
+            );
+            let ok = err == ERROR_SUCCESS
+                && dacl_already_grants_rx(dacl as *const ACL, &sids, 0x0012_00A9);
+            if !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            for s in sids {
+                if !s.0.is_null() {
+                    let _ = LocalFree(Some(HLOCAL(s.0)));
+                }
+            }
+            ok
+        };
+        let _ = std::fs::remove_file(&tmp);
+        assert!(already);
+
+        // Non-inheriting directory grant must succeed without propagating onto child files.
+        let dir = std::env::temp_dir().join(format!(
+            "litewall-acl-dir-test-{}",
+            unsafe { GetCurrentProcessId() }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("child.txt");
+        std::fs::write(&child, b"no-inherit").unwrap();
+        assert!(ensure_appcontainer_rx_acl_with_inherit(&dir, false));
+        let child_has_all_apps = unsafe {
+            let wide_path = to_wide(&child.to_string_lossy());
+            let sid_w = to_wide("S-1-15-2-1");
+            let mut sid = PSID::default();
+            assert!(ConvertStringSidToSidW(PCWSTR(sid_w.as_ptr()), &mut sid).is_ok());
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let err = GetNamedSecurityInfoW(
+                PCWSTR(wide_path.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                &mut sd,
+            );
+            let mut found = false;
+            if err == ERROR_SUCCESS && !dacl.is_null() {
+                let mut info = ACL_SIZE_INFORMATION::default();
+                if GetAclInformation(
+                    dacl as *const ACL,
+                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+                .is_ok()
+                {
+                    for i in 0..info.AceCount {
+                        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+                        if GetAce(dacl as *const ACL, i, &mut ace_ptr).is_ok() && !ace_ptr.is_null()
+                        {
+                            let hdr = &*(ace_ptr as *const ACE_HEADER);
+                            if hdr.AceType == 0 && (hdr.AceFlags & (INHERIT_ONLY_ACE.0 as u8)) == 0
+                            {
+                                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                                let ace_sid =
+                                    PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                                if EqualSid(ace_sid, sid).is_ok() {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+            if !sid.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sid.0)));
+            }
+            found
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!child_has_all_apps);
     }
 
     #[test]
@@ -2747,5 +3156,40 @@ mod tests {
                 assert!(is_mono(abgr), "non-monochrome tint for {style}: 0x{abgr:08X}");
             }
         }
+    }
+
+    #[test]
+    fn conflicting_styler_classifier_matches_known_tools_and_ignores_windows_modules() {
+        assert_eq!(classify_conflicting_process_name("Windhawk.exe"), Some("Windhawk"));
+        assert_eq!(classify_conflicting_process_name("translucenttb.exe"), Some("TranslucentTB"));
+        assert_eq!(classify_conflicting_process_name("RoundedTB.exe"), Some("RoundedTB"));
+        assert_eq!(classify_conflicting_process_name("taskbarx.exe"), Some("TaskbarX"));
+        assert_eq!(classify_conflicting_process_name("explorer.exe"), None);
+        assert_eq!(classify_conflicting_process_name("LiteWallpaper.Runtime.exe"), None);
+
+        assert_eq!(classify_conflicting_module_name("windhawk.dll"), Some("Windhawk"));
+        assert_eq!(classify_conflicting_module_name("wh-taskbar-styler.dll"), Some("Windhawk"));
+        assert_eq!(classify_conflicting_module_name("StartAllBackX64.dll"), Some("StartAllBack"));
+        assert_eq!(classify_conflicting_module_name("ep_taskbar.5.dll"), Some("ExplorerPatcher"));
+        assert_eq!(classify_conflicting_module_name("ExplorerPatcher.IA.dll"), Some("ExplorerPatcher"));
+        assert_eq!(classify_conflicting_module_name("TranslucentTB.dll"), Some("TranslucentTB"));
+        assert_eq!(classify_conflicting_module_name("ExplorerHooks.dll"), Some("TranslucentTB"));
+        assert_eq!(classify_conflicting_module_name("Taskbar.View.dll"), None);
+        assert_eq!(classify_conflicting_module_name("LiteWallpaper.TaskbarTap.dll"), None);
+    }
+
+    #[test]
+    fn tap_terminal_status_uses_fallback_unless_real_styler_detected() {
+        let e_fail = HRESULT(-2147467259);
+        let not_found = HRESULT(-2147023728);
+        let policy = HRESULT(0x8007_11C7u32 as i32);
+
+        assert_eq!(classify_tap_terminal_status(policy, false, Some("Windhawk")), TapStatus::PolicyBlocked);
+        assert_eq!(classify_tap_terminal_status(e_fail, false, Some("Windhawk")), TapStatus::SlotBusy);
+        assert_eq!(classify_tap_terminal_status(e_fail, false, None), TapStatus::Failed(e_fail.0));
+        assert_eq!(classify_tap_terminal_status(not_found, false, None), TapStatus::Failed(not_found.0));
+        assert_eq!(classify_tap_terminal_status(HRESULT(0), true, None), TapStatus::Failed(e_fail.0));
+        assert_eq!(classify_tap_terminal_status(HRESULT(0), true, Some("TranslucentTB")), TapStatus::SlotBusy);
+        assert_eq!(classify_tap_terminal_status(HRESULT(0), false, None), TapStatus::Pending);
     }
 }

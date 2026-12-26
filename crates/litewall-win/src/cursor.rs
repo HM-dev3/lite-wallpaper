@@ -409,10 +409,11 @@ fn apply_pack_from_pak(pack_id: &str, size_px: u16) -> Result<usize> {
     let files = extract_pack_files_streaming(&pak_path, pack_id)?;
     let sz = i32::from(size_px.clamp(24, 64));
 
-    // Reset OS cursors first so roles absent from the new pack revert cleanly to defaults
-    // instead of leaving stale roles mixed in from a previous pack.
-    unsafe {
-        let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, Default::default());
+    // Reset OS cursors only for partial packs; full 17-role packs overwrite every role directly.
+    if files.len() < 17 {
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, Default::default());
+        }
     }
 
     let mut applied = 0usize;
@@ -659,11 +660,20 @@ impl CursorController {
 
     /// Cleans up OS cursors on startup if a previous run crashed while custom cursors were active.
     pub fn recover_if_dirty() {
+        Self::recover_if_dirty_unless_applying(false);
+    }
+
+    /// Variant that skips the redundant `SPI_SETCURSORS` call when `apply_pack_from_pak()`
+    /// is about to reset and reapply the cursor scheme immediately afterward.
+    pub fn recover_if_dirty_unless_applying(will_apply_pack: bool) {
         if let Ok(dir) = paths::data_directory() {
             let flag = dir.join("cursor-active.flag");
             if flag.is_file() {
-                unsafe {
-                    let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE);
+                if !will_apply_pack {
+                    unsafe {
+                        // Flag 0 resets cursors in kernel user32 without a blocking HWND_BROADCAST storm on boot.
+                        let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, Default::default());
+                    }
                 }
                 let _ = std::fs::remove_file(&flag);
             }

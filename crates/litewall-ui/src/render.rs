@@ -2777,6 +2777,19 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
         desktop_live_preview(c, s.desktop_preview, v);
         if v.inspector_tab == DESKTOP_TAB_LOCK_SCREEN {
             eyebrow(c, "LOCK SCREEN WALLPAPER", Rect::new(16.0, s.desktop_preview.bottom() + 14.0, card_w - 32.0, 12.0));
+            let gy = s.desktop_preview.bottom() + 126.0;
+            if gy + 32.0 <= panel_h {
+                whisper_divider(c, 16.0, gy - 6.0, card_w - 16.0);
+                c.label_rgba(
+                    "Use Ctrl+Alt+L or Auto-Idle for live animated lock video (locks Windows on wake). Windows OS restricts Win+L itself to a static picture only.",
+                    Rect::new(16.0, gy + 2.0, card_w - 32.0, 38.0),
+                    10.2,
+                    WHITE,
+                    0.48,
+                    false,
+                    false,
+                );
+            }
         } else {
             let guide = match v.inspector_tab {
                 DESKTOP_TAB_START_MENU => {

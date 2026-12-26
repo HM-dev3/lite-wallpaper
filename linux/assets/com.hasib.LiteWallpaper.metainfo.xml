@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.0.3" date="2026-12-26">
+      <description>
+        <p>Bug-fix and performance release fixing false-positive conflicting taskbar styler pauses on Windows 11 with multi-endpoint XAML scanning and automatic fallback (#45), dramatically reducing cold-boot startup time with non-blocking tray attach and early Dynamic Island launch, adding real-time Dynamic Island brightness sync and OSD, fixing Unified Taskbar anchoring and Start Menu footer/height clipping (TAP v34 / Start v29), and removing Live Stats HUD bleed over Lock Screen Live Standby.</p>
+      </description>
+    </release>
     <release version="4.0.2" date="2026-12-26">
       <description>
         <p>Bug-fix and usability release adding Dynamic Island hover delay, trigger modes, global hotkey, free positioning, and per-app rules (#39), Edge mode compact mascot peek animation (#43), Windows 10 taskbar overlay-pause, Clear tint, Transparency fallback, and diagnostics fixes (#42), script-free Windows packaging with native uninstall (#40), Sun and Moon Arc auto-location (#41), and improved Lock Screen live wallpaper standby and sync.</p>

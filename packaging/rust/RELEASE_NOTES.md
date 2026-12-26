@@ -1,3 +1,26 @@
+# Lite Wallpaper 4.0.3 — Release Notes
+
+Fast Boot, Dynamic Island Brightness Sync, Taskbar Attach & Start Menu Fixes!
+
+## Fixes & Improvements in 4.0.3
+
+- **Win11 Taskbar Attach Fix (#45):** Removed false Windhawk pause; scans all XAML slots (`VisualDiagConnection1..N`), checks for real conflicting stylers before pausing, self-heals `TapCache`, resets retries on Apply/Restore, and falls back to Win32 styling cleanly when XAML TAP is unavailable.
+- **Faster Boot & Instant Island:** Non-blocking tray + ACL fix cut boot to `~0.6s`; Dynamic Island starts right away.
+- **Dynamic Island Brightness Sync:** Real-time Windows/Fn-key sync, live OSD & `0-100%` slider control via Windows Power Manager (`powrprof.dll` loaded dynamically).
+- **Unified Taskbar & Start (v34/v29):** Fixed pill anchoring, missing power buttons & height clipping.
+- **Lock Screen Live Standby:** Fixed HUD bleed over live lock screen & clarified `Win+L` vs `Ctrl+Alt+L`.
+- **Script-Free Packaging:** Zero `.cmd`/`.ps1` scripts with verified Setup & native `--uninstall`.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v34 / Start v29).
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.3-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.0.2 — Release Notes
 
 Dynamic Island Controls & Peek, Windows 10 Taskbar Fix, Script-Free ZIP & Lock Screen!

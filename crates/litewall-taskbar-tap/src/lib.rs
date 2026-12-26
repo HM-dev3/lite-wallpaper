@@ -76,7 +76,7 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 33;
+pub const TAP_SHARED_VERSION: u32 = 34;
 pub const TAP_SHARED_SIZE: usize = 512;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -2984,6 +2984,8 @@ struct TrackedTarget {
     unified_base_apps_w: f64,
     unified_base_tray_l: f64,
     unified_base_tray_w: f64,
+    cached_rep_anchor: Option<(usize, f64)>,
+    cached_tray_right_margin: Option<(usize, f64)>,
     unified_active: bool,
     last_log_sig: Option<(bool, u32, u32)>,
     applied_sig: Option<TargetApplySig>,
@@ -4524,6 +4526,8 @@ unsafe fn register_target_on_ui_thread(
         unified_base_apps_w: 0.0,
         unified_base_tray_l: 0.0,
         unified_base_tray_w: 0.0,
+        cached_rep_anchor: None,
+        cached_tray_right_margin: None,
         unified_active: false,
         last_log_sig: None,
         applied_sig: None,
@@ -4835,6 +4839,63 @@ unsafe fn clear_unified_dock_transforms(target: &mut TrackedTarget, rt_dp: *mut 
     target.unified_base_tray_l = 0.0;
     target.unified_base_tray_w = 0.0;
     target.unified_active = false;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UnifiedDockLayout {
+    pub apps_base_l: f64,
+    pub tray_base_l: f64,
+    pub apps_dx: f64,
+    pub tray_dx: f64,
+    pub cap_l: f64,
+    pub cap_w: f64,
+    pub total_w: f64,
+}
+
+pub(crate) fn compute_unified_dock_layout(
+    parent_w: f64,
+    rep_untransformed_ox: f64,
+    apps_rel: (f64, f64),
+    tray_untransformed_ox: f64,
+    tray_rel: (f64, f64),
+    pad_x: f64,
+    gap: f64,
+) -> Option<UnifiedDockLayout> {
+    if !parent_w.is_finite()
+        || !rep_untransformed_ox.is_finite()
+        || !apps_rel.0.is_finite()
+        || !apps_rel.1.is_finite()
+        || !tray_untransformed_ox.is_finite()
+        || !tray_rel.0.is_finite()
+        || !tray_rel.1.is_finite()
+        || !pad_x.is_finite()
+        || !gap.is_finite()
+        || parent_w < 240.0
+    {
+        return None;
+    }
+    let apps_w = (apps_rel.1 - apps_rel.0).max(0.0);
+    let tray_w = (tray_rel.1 - tray_rel.0).max(0.0);
+    let total_w = apps_w + gap + tray_w;
+    if apps_w < 24.0 || tray_w < 24.0 || total_w + pad_x * 2.0 > parent_w - 8.0 {
+        return None;
+    }
+    let apps_base_l = rep_untransformed_ox + apps_rel.0;
+    let tray_base_l = tray_untransformed_ox + tray_rel.0;
+    let group_l = ((parent_w - total_w) * 0.5).max(pad_x + 4.0);
+    let apps_dx = group_l - apps_base_l;
+    let tray_dx = (group_l + apps_w + gap) - tray_base_l;
+    let cap_l = (group_l - pad_x).max(0.0);
+    let cap_w = (total_w + pad_x * 2.0).min(parent_w - cap_l);
+    Some(UnifiedDockLayout {
+        apps_base_l,
+        tray_base_l,
+        apps_dx,
+        tray_dx,
+        cap_l,
+        cap_w,
+        total_w,
+    })
 }
 
 unsafe fn measure_visible_tray_span(
@@ -5200,6 +5261,8 @@ unsafe fn apply_island_or_shelf_geometry(
 
     let mut bounds = compute_island_bounds_for_bg_fill(vth_statics, target.do_iface, pad_x);
     let mut unified_override: Option<(f64, f64, f64, f64)> = None;
+    let mut unified_dx_updated = false;
+    let mut unified_transient_miss = false;
     if is_unified_dock && !props.ui_render_transform.is_null() {
         let (bg_parent, root_grid) = find_root_grid_for_bg_fill(vth_statics, target.do_iface);
         if !bg_parent.is_null() && !root_grid.is_null() {
@@ -5223,49 +5286,90 @@ unsafe fn apply_island_or_shelf_geometry(
                 {
                     let apps_w = (apps_rel_r - apps_rel_l).max(0.0);
                     let tray_w = (tray_rel_r - tray_rel_l).max(0.0);
-                    let needs_rebase = !target.unified_active
-                        || (parent_w - target.unified_base_parent_w).abs() >= 1.0
-                        || (apps_w - target.unified_base_apps_w).abs() >= 1.0
-                        || (tray_w - target.unified_base_tray_w).abs() >= 1.0;
+                    let rep_key = canonical_iunknown_key(repeater);
+                    let tray_key = canonical_iunknown_key(tray_frame);
+                    let rep_changed = rep_key != canonical_iunknown_key(target.unified_repeater);
+                    let tray_changed =
+                        tray_key != canonical_iunknown_key(target.unified_tray_frame);
+                    let (rep_aw, _) = fe_get_actual_size(repeater);
+                    let (tr_aw, _) = fe_get_actual_size(tray_frame);
 
-                    if needs_rebase && target.unified_active {
-                        clear_unified_dock_transforms(target, props.ui_render_transform);
-                        com_release(repeater);
-                        com_release(tray_frame);
-                        com_release(root_grid);
-                        com_release(bg_parent);
-                        ctx.request_island_geom_refresh();
-                        return false;
+                    if !target.unified_active || rep_changed {
+                        if target.unified_active && !target.unified_repeater.is_null() {
+                            let _guard = ModifyingGuard::enter();
+                            target.orig_repeater_xform.restore(
+                                target.unified_repeater,
+                                props.ui_render_transform,
+                                false,
+                            );
+                        }
+                        if !target.unified_repeater.is_null() {
+                            com_release(target.unified_repeater);
+                            target.unified_repeater = std::ptr::null_mut();
+                            target.orig_repeater_xform = PropSnapshot::default();
+                        }
+                        if (rep_aw - parent_w).abs() < 2.0 {
+                            target.cached_rep_anchor = Some((rep_key, 0.0));
+                        } else if target.cached_rep_anchor.is_none_or(|(k, _)| k != rep_key) {
+                            let rep_ox = ui_origin_in_visual(repeater, bg_parent)
+                                .map(|(x, _)| x)
+                                .unwrap_or(0.0);
+                            target.cached_rep_anchor = Some((rep_key, rep_ox));
+                        }
+                    }
+                    if !target.unified_active || tray_changed {
+                        if target.unified_active && !target.unified_tray_frame.is_null() {
+                            let _guard = ModifyingGuard::enter();
+                            target.orig_tray_xform.restore(
+                                target.unified_tray_frame,
+                                props.ui_render_transform,
+                                false,
+                            );
+                        }
+                        if !target.unified_tray_frame.is_null() {
+                            com_release(target.unified_tray_frame);
+                            target.unified_tray_frame = std::ptr::null_mut();
+                            target.orig_tray_xform = PropSnapshot::default();
+                        }
+                        if target
+                            .cached_tray_right_margin
+                            .is_none_or(|(k, _)| k != tray_key)
+                        {
+                            let tr_ox = ui_origin_in_visual(tray_frame, bg_parent)
+                                .map(|(x, _)| x)
+                                .unwrap_or(parent_w);
+                            target.cached_tray_right_margin =
+                                Some((tray_key, (parent_w - (tr_ox + tr_aw)).clamp(-16.0, 96.0)));
+                        }
                     }
 
-                    let (apps_base_l, tray_base_l) = if !target.unified_active {
-                        let rep_ox = ui_origin_in_visual(repeater, bg_parent)
-                            .map(|(x, _)| x)
-                            .unwrap_or(0.0);
-                        let tr_ox = ui_origin_in_visual(tray_frame, bg_parent)
-                            .map(|(x, _)| x)
-                            .unwrap_or(parent_w);
-                        (rep_ox + apps_rel_l, tr_ox + tray_rel_l)
+                    // Compute untransformed origins strictly from local actual sizes + cached
+                    // anchors so we never clear transforms or read stale TransformToVisual values.
+                    let rep_untransformed_ox = if (rep_aw - parent_w).abs() < 2.0 {
+                        0.0
                     } else {
-                        (target.unified_base_apps_l, target.unified_base_tray_l)
+                        target.cached_rep_anchor.map(|(_, x)| x).unwrap_or(0.0)
                     };
-
-                    let gap = 12.0;
-                    let total_w = apps_w + gap + tray_w;
-                    if apps_w >= 24.0
-                        && tray_w >= 24.0
-                        && total_w + pad_x * 2.0 <= parent_w - 8.0
-                    {
-                        let group_l = ((parent_w - total_w) * 0.5).max(pad_x + 4.0);
-                        let target_apps_dx = group_l - apps_base_l;
-                        let target_tray_dx = (group_l + apps_w + gap) - tray_base_l;
-
-                        if !target.unified_active {
-                            let rep_key = canonical_iunknown_key(repeater);
-                            if rep_key != canonical_iunknown_key(target.unified_repeater) {
-                                if !target.unified_repeater.is_null() {
-                                    com_release(target.unified_repeater);
-                                }
+                    let tray_right_margin = target
+                        .cached_tray_right_margin
+                        .map(|(_, m)| m)
+                        .unwrap_or(0.0);
+                    let tray_untransformed_ox = (parent_w - tray_right_margin) - tr_aw;
+                    if let Some(layout) = compute_unified_dock_layout(
+                        parent_w,
+                        rep_untransformed_ox,
+                        (apps_rel_l, apps_rel_r),
+                        tray_untransformed_ox,
+                        (tray_rel_l, tray_rel_r),
+                        pad_x,
+                        12.0,
+                    ) {
+                        let need_capture = !target.unified_active || rep_changed || tray_changed;
+                        let dx_changed = need_capture
+                            || (layout.apps_dx - target.unified_apps_dx).abs() >= 0.5
+                            || (layout.tray_dx - target.unified_tray_dx).abs() >= 0.5;
+                        if need_capture {
+                            if target.unified_repeater.is_null() {
                                 com_add_ref(repeater);
                                 target.unified_repeater = repeater;
                                 target.orig_repeater_xform = PropSnapshot::capture(
@@ -5274,11 +5378,7 @@ unsafe fn apply_island_or_shelf_geometry(
                                     props.unset_key,
                                 );
                             }
-                            let tray_key = canonical_iunknown_key(tray_frame);
-                            if tray_key != canonical_iunknown_key(target.unified_tray_frame) {
-                                if !target.unified_tray_frame.is_null() {
-                                    com_release(target.unified_tray_frame);
-                                }
+                            if target.unified_tray_frame.is_null() {
                                 com_add_ref(tray_frame);
                                 target.unified_tray_frame = tray_frame;
                                 target.orig_tray_xform = PropSnapshot::capture(
@@ -5287,41 +5387,56 @@ unsafe fn apply_island_or_shelf_geometry(
                                     props.unset_key,
                                 );
                             }
+                        }
+                        if dx_changed {
                             let _guard = ModifyingGuard::enter();
                             let ok_a = set_translate_x_transform(
                                 repeater,
                                 props.ui_render_transform,
-                                target_apps_dx,
+                                layout.apps_dx,
                             );
                             let ok_t = set_translate_x_transform(
                                 tray_frame,
                                 props.ui_render_transform,
-                                target_tray_dx,
+                                layout.tray_dx,
                             );
                             if ok_a && ok_t {
-                                target.unified_apps_dx = target_apps_dx;
-                                target.unified_tray_dx = target_tray_dx;
+                                target.unified_apps_dx = layout.apps_dx;
+                                target.unified_tray_dx = layout.tray_dx;
                                 target.unified_base_parent_w = parent_w;
-                                target.unified_base_apps_l = apps_base_l;
+                                target.unified_base_apps_l = layout.apps_base_l;
                                 target.unified_base_apps_w = apps_w;
-                                target.unified_base_tray_l = tray_base_l;
+                                target.unified_base_tray_l = layout.tray_base_l;
                                 target.unified_base_tray_w = tray_w;
                                 target.unified_active = true;
+                                unified_dx_updated = true;
                                 diag_log(&format!(
-                                    "UnifiedDock key=0x{:X} apps=({apps_base_l:.1},w={apps_w:.1},dx={target_apps_dx:.1}) tray=({tray_base_l:.1},w={tray_w:.1},dx={target_tray_dx:.1}) total_w={total_w:.1}",
-                                    target.key
+                                    "UnifiedDock key=0x{:X} apps=({:.1},w={apps_w:.1},dx={:.1}) tray=({:.1},w={tray_w:.1},dx={:.1}) tr_aw={tr_aw:.1} tray_rel_l={tray_rel_l:.1} margin={tray_right_margin:.1} total_w={:.1}",
+                                    target.key,
+                                    layout.apps_base_l,
+                                    layout.apps_dx,
+                                    layout.tray_base_l,
+                                    layout.tray_dx,
+                                    layout.total_w
                                 ));
+                                if need_capture {
+                                    // Follow up once after entering dock so any 1-frame SystemTrayGrid
+                                    // margin/padding restore from islands mode settles cleanly.
+                                    ctx.request_island_geom_refresh();
+                                }
                             }
                         }
 
-                        let cap_l = (group_l - pad_x).max(0.0);
-                        let cap_w = (total_w + pad_x * 2.0).min(parent_w - cap_l);
-                        unified_override = Some((cap_l, cap_w, parent_w, parent_h));
-                        bounds.content_left = cap_l;
-                        bounds.content_right = cap_l + cap_w;
+                        unified_override = Some((layout.cap_l, layout.cap_w, parent_w, parent_h));
+                        bounds.content_left = layout.cap_l;
+                        bounds.content_right = layout.cap_l + layout.cap_w;
                         bounds.tray_left = 0.0;
                     }
+                } else if target.unified_active {
+                    unified_transient_miss = true;
                 }
+            } else if target.unified_active {
+                unified_transient_miss = true;
             }
             if !repeater.is_null() {
                 com_release(repeater);
@@ -5329,12 +5444,18 @@ unsafe fn apply_island_or_shelf_geometry(
             if !tray_frame.is_null() {
                 com_release(tray_frame);
             }
+        } else if target.unified_active {
+            unified_transient_miss = true;
         }
         if !root_grid.is_null() {
             com_release(root_grid);
         }
         if !bg_parent.is_null() {
             com_release(bg_parent);
+        }
+        if unified_transient_miss {
+            ctx.request_island_geom_refresh();
+            return false;
         }
         if unified_override.is_none() && target.unified_active {
             clear_unified_dock_transforms(target, props.ui_render_transform);
@@ -5434,7 +5555,7 @@ unsafe fn apply_island_or_shelf_geometry(
                         })
                 });
             if !reset_xaml_chrome && geom_unchanged {
-                return metrics_changed;
+                return metrics_changed || unified_dx_updated;
             }
             let _guard = ModifyingGuard::enter();
             if target.frame_modified {
@@ -9173,7 +9294,7 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 33);
+        assert_eq!(TAP_SHARED_VERSION, 34);
         assert_eq!(TAP_SHARED_SIZE, 512);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
@@ -9182,7 +9303,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TapSharedState, adaptive_frost), 112);
         assert_eq!(std::mem::offset_of!(TapSharedState, compact_height), 116);
         assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
-        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 28);
+        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 29);
         assert_eq!(blend_adaptive_tint(0x000000, 0xFFFFFF, 0.78), 0xC7C7C7);
         assert!(is_legacy_taskbar_child_class("ReBarWindow32"));
         assert!(is_legacy_taskbar_child_class("mstaskswwclass"));
@@ -9373,5 +9494,132 @@ mod tests {
             assert!(target_kind_is_styled(TargetKind::SearchPillBg, &cfg));
             assert!(!target_kind_is_styled(TargetKind::TaskButtonBg, &cfg));
         }
+    }
+
+    #[test]
+    fn unified_dock_layout_updates_in_place_without_oscillation() {
+        let parent_w = 1706.7;
+        let tray_right_margin = 0.0;
+        let pad_x = 18.0;
+        let gap = 12.0;
+
+        // Initial centered taskbar (3 apps, 304.7 tray)
+        let tray_w1 = 304.7;
+        let tr_ox1 = (parent_w - tray_right_margin) - tray_w1;
+        let l1 = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (711.3, 994.6),
+            tr_ox1,
+            (0.0, tray_w1),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        let expected_total1 = 283.3 + gap + tray_w1;
+        assert!((l1.total_w - expected_total1).abs() < 0.01);
+        assert!((l1.apps_base_l + l1.apps_dx + 283.3 + gap - (l1.tray_base_l + l1.tray_dx)).abs() < 0.01);
+        assert!((l1.cap_l * 2.0 + l1.cap_w - parent_w).abs() < 0.01);
+
+        // Open a 4th app (44 DIP wider, shifted left by 22 DIP in untransformed repeater space)
+        let l2 = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (689.3, 1016.6),
+            tr_ox1,
+            (0.0, tray_w1),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        // Repeat call with identical untransformed inputs converges to identical deltas (zero feedback loop)
+        let l2_repeat = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (689.3, 1016.6),
+            tr_ox1,
+            (0.0, tray_w1),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(l2, l2_repeat);
+        assert!(l2.cap_w > l1.cap_w);
+        assert!((l2.apps_base_l + l2.apps_dx + 327.3 + gap - (l2.tray_base_l + l2.tray_dx)).abs() < 0.01);
+
+        // Tray shrinks by 32 DIP with right margin anchored
+        let tray_w2 = 272.7;
+        let tr_ox2 = (parent_w - tray_right_margin) - tray_w2;
+        let l3 = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (711.3, 994.6),
+            tr_ox2,
+            (0.0, tray_w2),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        assert!((l3.cap_w - (283.3 + gap + tray_w2 + pad_x * 2.0)).abs() < 0.01);
+        assert!((l3.tray_base_l + l3.tray_dx + tray_w2 - (l3.cap_l + l3.cap_w - pad_x)).abs() < 0.01);
+
+        // Left-aligned taskbar produces positive apps_dx to center both groups
+        let left = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (12.0, 295.3),
+            tr_ox1,
+            (0.0, tray_w1),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        assert!(left.apps_dx > 400.0);
+        assert!(left.tray_dx < -400.0);
+
+        // islands -> dock SystemTrayGrid padding settle: tray shrinks from padded
+        // (11.3..316.0, tr_aw=353.3) to settled (0.0..304.7, tr_aw=316.7) while
+        // keeping capsule geometry identical and updating tray_dx cleanly.
+        let settle_before = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (711.3, 994.6),
+            parent_w - 353.3,
+            (11.3, 316.0),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        let settle_after = compute_unified_dock_layout(
+            parent_w,
+            0.0,
+            (711.3, 994.6),
+            parent_w - 316.7,
+            (0.0, 304.7),
+            pad_x,
+            gap,
+        )
+        .unwrap();
+        assert!((settle_before.cap_l - settle_after.cap_l).abs() < 0.01);
+        assert!((settle_before.cap_w - settle_after.cap_w).abs() < 0.01);
+        assert!((settle_before.tray_dx - settle_after.tray_dx - 25.3).abs() < 0.1);
+        assert!(
+            (settle_after.tray_base_l + settle_after.tray_dx
+                - (settle_after.cap_l + settle_after.cap_w - pad_x - 304.7))
+                .abs()
+                < 0.01
+        );
+
+        // Overflow returns None so caller falls back cleanly
+        assert!(compute_unified_dock_layout(
+            600.0,
+            0.0,
+            (10.0, 410.0),
+            350.0,
+            (0.0, 220.0),
+            pad_x,
+            gap,
+        )
+        .is_none());
     }
 }

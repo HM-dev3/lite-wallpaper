@@ -1,5 +1,7 @@
 //! Runtime-owned notification-area icon and context menu.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD,
@@ -26,6 +28,7 @@ pub enum Action {
     OpenUpdate = 41008,
     OpenWheel = 41009,
     ToggleTaskbar = 41010,
+    LockScreen = 41011,
 }
 
 pub struct RuntimeTray {
@@ -33,6 +36,9 @@ pub struct RuntimeTray {
     instance: Option<HINSTANCE>,
     registered: bool,
     registrations: u32,
+    attach_in_flight: Arc<AtomicBool>,
+    attach_ok: Arc<AtomicBool>,
+    attach_done: Arc<AtomicBool>,
 }
 
 impl Default for RuntimeTray {
@@ -59,6 +65,9 @@ impl RuntimeTray {
             instance: None,
             registered: false,
             registrations: 0,
+            attach_in_flight: Arc::new(AtomicBool::new(false)),
+            attach_ok: Arc::new(AtomicBool::new(false)),
+            attach_done: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -103,6 +112,92 @@ impl RuntimeTray {
         }
     }
 
+    pub fn attach_async(&mut self, window: HWND, instance: HINSTANCE) {
+        if self.registered
+            || self.attach_ok.load(Ordering::Acquire)
+            || self.attach_in_flight.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.instance = Some(instance);
+        self.icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        self.icon.hWnd = window;
+        self.icon.uID = 1;
+        self.icon.uFlags = windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(
+            NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0 | NIF_SHOWTIP.0,
+        );
+        self.icon.uCallbackMessage = TRAY_CALLBACK;
+        self.icon.hIcon = crate::icon::load_app_icons(instance).1;
+        set_tip(&mut self.icon, "Lite Wallpaper \u{00b7} Open controls");
+
+        let hwnd_raw = window.0 as isize;
+        let icon_raw = self.icon.hIcon.0 as isize;
+        let in_flight = Arc::clone(&self.attach_in_flight);
+        let ok_flag = Arc::clone(&self.attach_ok);
+        let done_flag = Arc::clone(&self.attach_done);
+        in_flight.store(true, Ordering::Release);
+        done_flag.store(false, Ordering::Release);
+
+        let spawned = std::thread::Builder::new()
+            .name("litewall-tray-attach".into())
+            .spawn(move || {
+                struct ClearInFlight(Arc<AtomicBool>);
+                impl Drop for ClearInFlight {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ClearInFlight(in_flight);
+                let mut data = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: HWND(hwnd_raw as *mut _),
+                    uID: 1,
+                    uFlags: windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS(
+                        NIF_MESSAGE.0 | NIF_ICON.0 | NIF_TIP.0 | NIF_SHOWTIP.0,
+                    ),
+                    uCallbackMessage: TRAY_CALLBACK,
+                    hIcon: windows::Win32::UI::WindowsAndMessaging::HICON(icon_raw as *mut _),
+                    ..Default::default()
+                };
+                set_tip(&mut data, "Lite Wallpaper \u{00b7} Open controls");
+                let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+                if ok {
+                    data.Anonymous = NOTIFYICONDATAW_0 {
+                        uVersion: NOTIFYICON_VERSION_4,
+                    };
+                    unsafe {
+                        let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+                    }
+                }
+                ok_flag.store(ok, Ordering::Release);
+                done_flag.store(true, Ordering::Release);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            self.attach_in_flight.store(false, Ordering::Release);
+            self.recreate();
+        }
+    }
+
+    pub fn poll_async_attach(&mut self) -> bool {
+        if self.attach_done.swap(false, Ordering::AcqRel)
+            && self.attach_ok.load(Ordering::Acquire)
+            && !self.registered
+        {
+            self.registered = true;
+            self.registrations += 1;
+            return true;
+        }
+        false
+    }
+
     pub fn remove(&mut self) {
         if !self.icon.hWnd.0.is_null() {
             unsafe {
@@ -110,6 +205,8 @@ impl RuntimeTray {
             }
         }
         self.registered = false;
+        self.attach_ok.store(false, Ordering::Release);
+        self.attach_done.store(false, Ordering::Release);
         self.icon.hWnd = HWND::default();
     }
 
@@ -206,6 +303,15 @@ impl RuntimeTray {
         };
         add("Open Lite Wallpaper", Action::Open, true);
         add("Open App Wheel", Action::OpenWheel, true);
+        add(
+            if hotkeys {
+                "Live Lock Screen\tCtrl+Alt+L"
+            } else {
+                "Live Lock Screen"
+            },
+            Action::LockScreen,
+            true,
+        );
         if let Some(version) = update_version {
             add(
                 &format!("Update available (v{version}) — What's new..."),
@@ -280,7 +386,7 @@ impl RuntimeTray {
     }
 
     pub fn registered(&self) -> bool {
-        self.registered
+        self.registered || self.attach_ok.load(Ordering::Acquire)
     }
 
     pub fn registrations(&self) -> u32 {
@@ -442,6 +548,29 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v403_fits_budget_and_mentions_key_fixes() {
+        let msg = format_update_balloon(
+            "Fast Boot, Dynamic Island Brightness Sync, Taskbar Attach & Start Menu Fixes!",
+            &[
+                "Win11 Taskbar Attach Fix (#45): Removed false Windhawk pause; scans all XAML slots & falls back.".into(),
+                "Faster Boot & Instant Island: Non-blocking tray + ACL fix cut boot to ~0.6s; Island starts right away.".into(),
+                "Dynamic Island Brightness Sync: Real-time Windows/Fn-key sync, live OSD & 0-100% slider control.".into(),
+                "Unified Taskbar & Start (v34/v29): Fixed pill anchoring, missing power buttons & height clipping.".into(),
+                "Lock Screen Live Standby: Fixed HUD bleed over live lock screen & clarified Win+L vs Ctrl+Alt+L.".into(),
+                "Script-Free Packaging: Zero .cmd/.ps1 scripts with verified Setup & native --uninstall.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("#45"));
+        assert!(msg.contains("Brightness Sync"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize
@@ -453,5 +582,26 @@ mod tests {
         assert!(is_menu_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU as isize
         )));
+    }
+
+    #[test]
+    fn poll_async_attach_promotes_registered_and_count() {
+        let mut tray = RuntimeTray::new();
+        assert!(!tray.registered());
+        assert_eq!(tray.registrations(), 0);
+        assert!(!tray.poll_async_attach());
+
+        tray.attach_ok.store(true, Ordering::Release);
+        tray.attach_done.store(true, Ordering::Release);
+        assert!(tray.registered());
+        assert!(tray.poll_async_attach());
+        assert_eq!(tray.registrations(), 1);
+        assert!(!tray.poll_async_attach());
+        assert_eq!(tray.registrations(), 1);
+
+        tray.remove();
+        assert!(!tray.registered());
+        assert!(!tray.attach_ok.load(Ordering::Acquire));
+        assert!(!tray.attach_done.load(Ordering::Acquire));
     }
 }

@@ -1793,7 +1793,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Pinned only", CHK_SM_HIDE_REC),
         (Kind::Button, "[x] Hide All Apps", CHK_SM_HIDE_ALL),
         (Kind::Button, "[ ] Hide search bar", CHK_SM_HIDE_SEARCH),
-        (Kind::Button, "[ ] Hide footer", CHK_SM_HIDE_FOOTER),
+        (Kind::Button, "[ ] Hide power & account", CHK_SM_HIDE_FOOTER),
         (Kind::Label, "Corner roundness · 28 px", LBL_SM_RADIUS),
         (Kind::Slider, "", SLD_SM_RADIUS),
         (Kind::Label, "Float gap · 0 px", LBL_SM_FLOAT_GAP),
@@ -2328,11 +2328,11 @@ impl App {
             (BTN_SM_SIZE_BASE, "Compact Start Menu panel width"),
             (BTN_SM_SIZE_BASE + 1, "Standard Start Menu panel width"),
             (BTN_SM_SIZE_BASE + 2, "Wide Start Menu panel width"),
-            (BTN_SM_MINIMAL_PRESET, "Apply clean minimal layout preset (Compact, Pinned only, no footer)"),
+            (BTN_SM_MINIMAL_PRESET, "Apply clean minimal layout (Compact, Pinned only, keeps Power & Account)"),
             (CHK_SM_HIDE_REC, "Hide Recommended / Recent files section in Start Menu"),
             (CHK_SM_HIDE_ALL, "Hide All Apps navigation button"),
             (CHK_SM_HIDE_SEARCH, "Hide Start Menu top search box"),
-            (CHK_SM_HIDE_FOOTER, "Hide Start Menu bottom account and power footer"),
+            (CHK_SM_HIDE_FOOTER, "Hide Start Menu bottom bar (Account, Places, and Power button)"),
             (SLD_SM_RADIUS, "Start Menu frame corner roundness in pixels"),
             (SLD_SM_FLOAT_GAP, "Vertical lift gap above taskbar in pixels"),
             (TAB_WIDGETS, "Desktop Widgets catalog and live widget customization"),
@@ -4886,7 +4886,7 @@ impl App {
             widget.text = check_text(sm.hide_search, "Hide search bar");
         }
         if let Some(widget) = self.control_mut(CHK_SM_HIDE_FOOTER) {
-            widget.text = check_text(sm.hide_footer, "Hide footer");
+            widget.text = check_text(sm.hide_footer, "Hide power & account");
         }
         if let Some(widget) = self.control_mut(SLD_SM_RADIUS) {
             widget.value = i32::from(sm.corner_radius);
@@ -9824,7 +9824,7 @@ impl App {
             self.start_menu.hide_recommended = true;
             self.start_menu.hide_all_apps = true;
             self.start_menu.hide_search = false;
-            self.start_menu.hide_footer = true;
+            self.start_menu.hide_footer = false;
             self.save_start_menu();
             self.set_controls();
             self.enabled();

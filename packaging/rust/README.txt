@@ -1,11 +1,11 @@
-LITE WALLPAPER 4.0.2
+LITE WALLPAPER 4.0.3
 
 A lightweight native Windows live-wallpaper engine powered by pure Rust,
 Direct3D 11, Media Foundation, WASAPI, and Direct2D. Zero C++ runtime DLLs,
 zero WebView or Electron overhead.
 
 QUICK START
-1. Run LiteWallpaper-4.0.2-Setup.exe (or extract the script-free portable ZIP
+1. Run LiteWallpaper-4.0.3-Setup.exe (or extract the script-free portable ZIP
    and run LiteWallpaper.exe directly) for a per-user installation. You can
    choose any writable install folder, Desktop/Start Menu shortcuts, and Windows
    startup behavior. Zero .cmd/.ps1 scripts, administrator permission, or VC++
@@ -20,15 +20,17 @@ QUICK START
    hardware color controls, startup, playlists, and offline optimization are
    inside the app.
 
-WHAT 4.0.2 INCLUDES
-- Dynamic Island Controls (#39): Hover delay, click/hotkey triggers, 6 presets
-  + Alt+Drag free positioning, per-app hide/reposition & 2-tab Studio UI.
-- Edge Mode Kitten Peek (#43) & Lock Screen Live Wallpaper overhaul.
-- Windows 10 Taskbar Fix (#42): Overlay-pause fix, Clear tint, Transparency
-  fallback, faster Explorer recovery & explicit status diagnostics.
-- Script-Free ZIP & Native Uninstall (#40): Zero .cmd/.ps1 scripts; native
-  LiteWallpaper.exe --uninstall & zero-script package verification.
-- Sun & Moon Auto-Location (#41): Auto geolocation & custom cities.
+WHAT 4.0.3 INCLUDES
+- Win11 Taskbar Attach Fix (#45): Multi-endpoint XAML scan, real conflict
+  detection (no false Windhawk pause), auto Win32 fallback & retry reset.
+- Faster Boot & Instant Island: Non-blocking tray + ACL fix cut cold boot
+  to ~0.6s and launch Dynamic Island immediately.
+- Dynamic Island Brightness Sync: Real-time Windows/Fn-key sync, live OSD
+  and 0-100% slider control.
+- Unified Taskbar & Start (v34/v29): Fixed pill anchoring, missing power
+  buttons & height clipping.
+- Lock Screen Live Standby: Fixed HUD bleed & clarified Win+L vs Ctrl+Alt+L.
+- Script-Free ZIP & Native Uninstall: Zero .cmd/.ps1 scripts; verified Setup.
 
 START WITH WINDOWS
 On by default for fresh installs; existing user choices are preserved. Creates
@@ -46,4 +48,4 @@ your original media files.
 INTEGRITY
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 against SHA256SUMS.txt or package.json. Verify Setup payload integrity anytime
-with: LiteWallpaper-4.0.2-Setup.exe --verify-payload.
+with: LiteWallpaper-4.0.3-Setup.exe --verify-payload.

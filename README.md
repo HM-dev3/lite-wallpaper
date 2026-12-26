@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v4.0.2-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.0.2" />
+    <img src="https://img.shields.io/badge/Release-v4.0.3-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.0.3" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
@@ -25,7 +25,7 @@
 </p>
 
 <p>
-  <a href="#download-v402">Download</a> ·
+  <a href="#download-v403">Download</a> ·
   <a href="#real-live-footage-showcase-v400">Live Footage</a> ·
   <a href="#visual-showcase">Showcase</a> ·
   <a href="#core-engineering-capabilities">Capabilities</a> ·
@@ -104,33 +104,33 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 - **Browser / URL & YouTube Wallpapers:** Paste HTTPS pages, YouTube links (chromeless `youtube-nocookie.com/embed`), or local `.html` files via dynamic Edge WebView2 COM hosting (zero `WebView2Loader.dll` bundled), with automatic fullscreen/occlusion mute and suspend.
 - **Lock Screen Sync & Live Standby:** Native Windows `Win+L` poster sync via WinRT `LockScreen::SetImageFileAsync` plus an optional monochrome Live Standby overlay (`Ctrl+Alt+L`, idle timer, or `/s` screensaver mode) with clock, date, weather, battery, and Now Playing controls.
 - **Up to 85% Lower Hibernated RAM & Shared D3D11 GPU:** Shares one hardware `ID3D11Device` between video decode and Dynamic Island `glass` (`+2.26 MB` dedicated VRAM overhead), drops idle D2D/media/cursor caches, adds disk-cached Studio thumbnails, and tightens hibernation — reducing hibernated Private Bytes by **84.9%** (`156.7 -> 23.59 MB`), Peak WS by **61.2%**, Handles by **65.3%**, and Threads by **44–50%**.
-- **All Reported Fixes (#25, #32, #34, #35, #37) & Winter Snowfall Studio:** Upgrades Taskbar/Start Menu to TAP v33 / Start v28, adds Winter Snowfall Studio ambiance, curated fresh-install defaults (Radial Wheel unchanged), playlist rotation modes (#25), taskbar leak/watchdog fixes (#35), Win10 widget z-order (#37), stable Live Stats HUD (#32) & video loop crossfade (#34, thanks `@amanjangrawork-lab` PR #36), maximized stale-poster protection, and Studio exit crash fix (`0xc000000d`).
+- **All Reported Fixes (#25, #32, #34, #35, #37) & Winter Snowfall Studio:** Upgrades Taskbar/Start Menu to TAP v34 / Start v29, adds Winter Snowfall Studio ambiance, curated fresh-install defaults (Radial Wheel unchanged), playlist rotation modes (#25), taskbar leak/watchdog fixes (#35), Win10 widget z-order (#37), stable Live Stats HUD (#32) & video loop crossfade (#34, thanks `@amanjangrawork-lab` PR #36), maximized stale-poster protection, and Studio exit crash fix (`0xc000000d`).
 
 Full details: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Download v4.0.2
+## Download v4.0.3
 
 Get the latest official release directly from [GitHub Releases](https://github.com/HM-dev3/lite-wallpaper/releases/latest) (see [CHANGELOG.md](CHANGELOG.md)):
 
 | Artifact | Purpose | Details |
 | --- | --- | --- |
-| **`LiteWallpaper-4.0.2-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
-| **`LiteWallpaper-4.0.2-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
-| **`lite-wallpaper_4.0.2_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.0.2_amd64.deb` |
-| **`LiteWallpaper-4.0.2-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
+| **`LiteWallpaper-4.0.3-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
+| **`LiteWallpaper-4.0.3-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
+| **`lite-wallpaper_4.0.3_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.0.3_amd64.deb` |
+| **`LiteWallpaper-4.0.3-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
 | **`SHA256SUMS.txt`** | **Integrity Verification** | SHA-256 checksums for all release downloads |
 
 Verify downloaded binaries before installation:
 
 ```powershell
 # Check SHA-256 digests against SHA256SUMS.txt
-Get-FileHash .\LiteWallpaper-4.0.2-Setup.exe -Algorithm SHA256
-Get-FileHash .\LiteWallpaper-4.0.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.0.3-Setup.exe -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.0.3-windows-x64.zip -Algorithm SHA256
 
 # Verify the Setup Wizard's embedded payload & release commit offline
-.\LiteWallpaper-4.0.2-Setup.exe --verify-payload
+.\LiteWallpaper-4.0.3-Setup.exe --verify-payload
 ```
 
 > **Unsigned binary & Smart App Control notice:** Release executables do not carry a paid Authenticode signature yet. Compare SHA-256 checksums, build logs from GitHub Actions CI, and commit provenance from `HM-dev3/lite-wallpaper`. Note that Windows 11 Smart App Control in strict *On* mode may block unsigned binaries even when clean in VirusTotal/Defender. See [SECURITY.md](SECURITY.md).
@@ -289,7 +289,7 @@ Every screen inside **Lite Wallpaper 4.0.0** is crafted in a restrained **Pure M
 - **Live Hardware Visual Controls & Motion Precision:** Real-time **Brightness**, **Contrast**, **Saturation**, **Hue**, and **Sharpness**, playback speed (`0.10×` – `4.00×`), and per-output frame rate caps (**Native**, **30**, **60**, **120 FPS**).
 
 ### Desktop Customization, Widgets, Displays & Audio
-- **Dynamic Island, Taskbar, Start Menu, Cursors, Lock Screen & Radial Wheel:** Native DWM + Windows 11 Explorer XAML tap styling (`LiteWallpaper.TaskbarTap.dll`, TAP v33 / Start v28), **Dynamic Island & Top Control Bar** sharing the primary hardware `ID3D11Device`, **8 animated custom cursor packs** (`LiteWallpaper.Cursors.pak`, streaming 64 KB extractor + `.pak-stamp` disk cache), **Lock Screen Sync + Live Standby**, stable Live CPU/RAM/GPU/NET/SSD HUD, and spring-animated Radial App Wheel.
+- **Dynamic Island, Taskbar, Start Menu, Cursors, Lock Screen & Radial Wheel:** Native DWM + Windows 11 Explorer XAML tap styling (`LiteWallpaper.TaskbarTap.dll`, TAP v34 / Start v29), **Dynamic Island & Top Control Bar** sharing the primary hardware `ID3D11Device`, **8 animated custom cursor packs** (`LiteWallpaper.Cursors.pak`, streaming 64 KB extractor + `.pak-stamp` disk cache), **Lock Screen Sync + Live Standby**, stable Live CPU/RAM/GPU/NET/SSD HUD, and spring-animated Radial App Wheel.
 - **54 Native Direct2D Widgets:** Shared GPU Direct2D/WIC surface cache rendering editorial clocks, Nothing dot-matrix dials, liquid-glass cards, audio spectrum/controls, productivity/focus modules, and system telemetry meters cleanly behind desktop icons with wallpaper-linked presets (#24).
 - **Multi-Display & Intelligent WASAPI Audio:** Up to two unambiguous SDR displays (**Per-Monitor**, **Duplicate**, **Span** + **Fill / Fit / Stretch / Center**), stereo-safe WASAPI playback with `AUTOCONVERTPCM`, `audio_domain` sync, endpoint hot-switch recovery, **Auto-mute in fullscreen**, and **Auto-mute on other audio**.
 - **Global Hotkeys, App Rules, Auto-Switch & Tier-Aware Optimizer:** System-wide `RegisterHotKey` shortcuts (`Ctrl+Alt+P/M/Left/Right`), **Per-App Smart Pause Rules**, **Smart Auto-Switch** (Light/Dark or Day/Night schedule), and tier-aware offline H.264 optimization.
@@ -327,7 +327,7 @@ flowchart LR
 | [`litewall-win`](crates/litewall-win) | Win32 & Desktop Surfaces | `Progman`/`WorkerW` self-healing, 54 Direct2D widget renderers & telemetry providers, Dynamic Island, 8 animated cursor packs, Lock Screen sync/Standby, dynamic Edge WebView2 host, shared `ID3D11Device`, Radial Wheel, Taskbar styler & HUD, IPC |
 | [`litewall-media`](crates/litewall-media) | GPU Media & Crossfade Pipeline | Direct3D 11 device & VideoProcessor, 3-tier `HW NV12` / `SW NV12` / `SW RGB32` decode, precompiled HLSL crossfade & loop fade shaders, bounded `8 MB` `WallpaperPreloader`, DXGI flip swapchains, WASAPI audio |
 | [`litewall-runtime`](crates/litewall-runtime) | Headless Background Engine | Controller message loop (`WNDCLASSEXW`), closed-loop adaptive governor, pre-unlock priming, bounded recovery ladder, tray menu & rich update toast, playlist rotation |
-| [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Start Menu & Taskbar visual tree styling inside Explorer / `StartMenuExperienceHost` with hot-swap contract versioning (Taskbar `v33` / Start `v28`) |
+| [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Start Menu & Taskbar visual tree styling inside Explorer / `StartMenuExperienceHost` with hot-swap contract versioning (Taskbar `v34` / Start `v29`) |
 | [`litewall-ui`](crates/litewall-ui) | Control Studio App | Custom Direct2D / DirectWrite monochrome renderer across 5 pages (**Wallpaper**, **Playlists**, **Preferences**, **Desktop**, **Widgets**), update changelog modal, background jobs, `--capture` mode |
 
 ---
@@ -349,8 +349,8 @@ flowchart LR
 
 ### Interactive Setup vs Portable Mode
 
-1. **Setup Wizard:** Double-click `LiteWallpaper-4.0.2-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
-2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.0.2-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
+1. **Setup Wizard:** Double-click `LiteWallpaper-4.0.3-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
+2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.0.3-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
 3. **Uninstall:** Remove natively via **Settings > Apps > Lite Wallpaper** or run `LiteWallpaper.exe --uninstall`. Your library, playlists, widgets, and settings in `%LOCALAPPDATA%\LiteWallpaper` stay intact.
 
 ### Command-Line Interfaces
@@ -360,7 +360,7 @@ flowchart LR
 | `LiteWallpaper.exe` | `--capture <out.png> --page <0..4> --tab <0..2> --size <WxH>` | Render deterministic UI page screenshot to PNG |
 | `LiteWallpaper.exe` | `--preview <media> <poster.png> <meta.json>` | Inspect media streams & generate WIC/MF poster frame |
 | `LiteWallpaper.Runtime.exe` | `--start` / `--autostart` / `--status` / `--pause` / `--resume` / `--restore` | Direct headless runtime control and JSON status inspection |
-| `LiteWallpaper-4.0.2-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
+| `LiteWallpaper-4.0.3-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
 
 ---
 
@@ -386,9 +386,9 @@ cargo build --release --workspace
 
 # 4. Package portable ZIP, compile Setup Wizard, and verify bit-for-bit integrity
 $commit = (git rev-parse HEAD).Trim()
-./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.0.2 -Version '4.0.2'
-./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.0.2-windows-x64.zip -OutputExe dist\LiteWallpaper-4.0.2-Setup.exe
-./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.0.2-windows-x64.zip -SetupExe dist\LiteWallpaper-4.0.2-Setup.exe -ExpectCommit $commit -ExpectVersion '4.0.2'
+./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.0.3 -Version '4.0.3'
+./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.0.3-windows-x64.zip -OutputExe dist\LiteWallpaper-4.0.3-Setup.exe
+./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.0.3-windows-x64.zip -SetupExe dist\LiteWallpaper-4.0.3-Setup.exe -ExpectCommit $commit -ExpectVersion '4.0.3'
 ```
 
 ---

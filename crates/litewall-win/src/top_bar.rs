@@ -1851,6 +1851,11 @@ pub struct TopBarController {
     telemetry: TelemetrySample,
     cpu_history: VecDeque<f32>,
     brightness: BrightnessController,
+    brightness_pct: u8,
+    brightness_fill_p: SpringVal,
+    brightness_initialized: bool,
+    last_brightness_seq: u64,
+    last_local_brightness_set: Option<Instant>,
     media_worker: MediaSessionWorker,
     media_info: MediaSessionInfo,
     last_media_gen: u64,
@@ -1979,6 +1984,11 @@ impl TopBarController {
             telemetry: TelemetrySample::default(),
             cpu_history: VecDeque::with_capacity(16),
             brightness: BrightnessController::new(),
+            brightness_pct: 80,
+            brightness_fill_p: SpringVal::new(80.0),
+            brightness_initialized: false,
+            last_brightness_seq: 0,
+            last_local_brightness_set: None,
             media_worker,
             media_info: MediaSessionInfo::default(),
             last_media_gen: 0,
@@ -2062,6 +2072,51 @@ impl TopBarController {
             s.notify_msg = msg;
         });
         self.vol_watcher.set_wake_target(hwnd, msg);
+        self.brightness.set_wake_target(hwnd, msg);
+    }
+
+    /// Updates the Dynamic Island immediately when Windows broadcasts a display brightness change.
+    pub fn on_system_brightness_changed(&mut self, pct: u8) {
+        let clamped = pct.min(100);
+        self.brightness.sync_observed_pct(clamped);
+        self.apply_observed_brightness(clamped, Instant::now());
+    }
+
+    fn apply_observed_brightness(&mut self, pct: u8, now: Instant) {
+        let clamped = pct.min(100);
+        if !self.brightness_initialized {
+            self.brightness_pct = clamped;
+            self.brightness_fill_p.snap(f32::from(clamped));
+            self.brightness_initialized = true;
+            if self.settings.enabled && (self.settings.mode == "full" || self.expanded) {
+                self.dirty = true;
+            }
+            return;
+        }
+        if matches!(self.dragging, Some((_, DragTarget::Brightness(_, _)))) {
+            return;
+        }
+        if self
+            .last_local_brightness_set
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(350))
+        {
+            return;
+        }
+        if clamped == self.brightness_pct {
+            return;
+        }
+        self.brightness_pct = clamped;
+        self.brightness_fill_p.set_target(f32::from(clamped));
+        if self.settings.enabled && self.settings.show_brightness && !self.effectively_hidden() {
+            if self.settings.mode != "full" && !self.expanded && self.dragging.is_none() {
+                self.trigger_osd(OsdKind::Brightness, clamped, false, now);
+            } else {
+                if self.last_anim_step.is_none() {
+                    self.last_anim_step = Some(now);
+                }
+                self.dirty = true;
+            }
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -2571,6 +2626,7 @@ impl TopBarController {
             || self.osd_p.is_moving()
             || self.osd_fill_p.is_moving()
             || self.vol_fill_p.is_moving()
+            || self.brightness_fill_p.is_moving()
             || self.dots_p.is_moving()
             || self.hover_lift.is_moving()
             || self.page_slide.is_moving()
@@ -2618,6 +2674,7 @@ impl TopBarController {
 
     fn trigger_osd(&mut self, kind: OsdKind, pct: u8, muted: bool, now: Instant) {
         let switching_kind = self.last_osd.is_some_and(|o| o.kind != kind);
+        let was_hidden = self.osd.is_none();
         let notice = OsdNotice {
             kind,
             pct,
@@ -2627,7 +2684,7 @@ impl TopBarController {
         self.osd = Some(notice);
         self.last_osd = Some(notice);
         self.osd_p.set_target(1.0);
-        if switching_kind || kind == OsdKind::Brightness {
+        if switching_kind || was_hidden {
             self.osd_fill_p.snap(f32::from(pct));
         } else {
             self.osd_fill_p.set_target(f32::from(pct));
@@ -2841,6 +2898,11 @@ impl TopBarController {
                 self.media_worker.request_refresh();
                 self.sync_media_from_worker(now, false);
             }
+            if self.settings.show_brightness
+                && !matches!(self.dragging, Some((_, DragTarget::Brightness(_, _))))
+            {
+                self.brightness.refresh_if_stale(Duration::from_millis(600));
+            }
             self.choose_default_page();
             self.auto_reveal_peek_until = None;
             self.expanded = true;
@@ -2860,6 +2922,11 @@ impl TopBarController {
             };
             self.page = next;
             self.user_picked_page = true;
+            if self.settings.show_brightness
+                && !matches!(self.dragging, Some((_, DragTarget::Brightness(_, _))))
+            {
+                self.brightness.refresh_if_stale(Duration::from_millis(600));
+            }
             self.page_slide.snap(dir * 22.0);
             self.page_slide.set_target(0.0);
             if self.last_anim_step.is_none() {
@@ -3270,6 +3337,9 @@ impl TopBarController {
                 }
             }
         }
+        if let Some(bp) = self.brightness.poll_change(&mut self.last_brightness_seq) {
+            self.apply_observed_brightness(bp, now);
+        }
         if active_poll
             && self
                 .last_sys_poll
@@ -3308,6 +3378,7 @@ impl TopBarController {
                 moved |= self.osd_p.step_unit(dt, 440.0, 40.0);
                 moved |= self.osd_fill_p.step(dt, 480.0, 43.0);
                 moved |= self.vol_fill_p.step(dt, 480.0, 43.0);
+                moved |= self.brightness_fill_p.step(dt, 480.0, 43.0);
                 moved |= self.dots_p.step_unit(dt, 440.0, 38.0);
                 moved |= self.hover_lift.step_unit(dt, 380.0, 35.0);
                 moved |= self.page_slide.step(dt, 410.0, 38.0);
@@ -3405,6 +3476,7 @@ impl TopBarController {
             .set("media_progress", f64::from(media_progress))
             .set("beat_live", self.beat_env.using_live_audio())
             .set("beat_energy", f64::from(self.beat_env.beat_energy()))
+            .set("brightness_pct", f64::from(self.brightness_pct))
             .set("visible", self.spring_alpha.val > 0.02 && !self.effectively_hidden())
             .set("expanded", self.expanded || self.pinned)
             .set("monitors", self.bars.len() as f64)
@@ -3623,8 +3695,12 @@ impl TopBarController {
                         if dmon == mon {
                             match drag {
                                 DragTarget::Brightness(x0, x1) => {
-                                    let pct = slider_pct_from_x(px, x0, x1, 10);
-                                    if pct != self.brightness.current_pct() {
+                                    let pct = slider_pct_from_x(px, x0, x1, 0);
+                                    if pct != self.brightness_pct {
+                                        self.brightness_pct = pct;
+                                        self.brightness_initialized = true;
+                                        self.brightness_fill_p.snap(f32::from(pct));
+                                        self.last_local_brightness_set = Some(now);
                                         self.brightness.set_pct(pct);
                                         self.dirty = true;
                                     }
@@ -3973,7 +4049,11 @@ impl TopBarController {
                             }
                         }
                         HitZone::BrightnessSlider(x0, x1) => {
-                            let pct = slider_pct_from_x(px, x0, x1, 10);
+                            let pct = slider_pct_from_x(px, x0, x1, 0);
+                            self.brightness_pct = pct;
+                            self.brightness_initialized = true;
+                            self.brightness_fill_p.snap(f32::from(pct));
+                            self.last_local_brightness_set = Some(now);
                             self.brightness.set_pct(pct);
                             self.dragging = Some((mon, DragTarget::Brightness(x0, x1)));
                             if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
@@ -4076,12 +4156,19 @@ impl TopBarController {
                 BarEvent::MouseWheel(_mon, delta, shift) => {
                     let step_sign = if delta > 0 { 1i32 } else { -1i32 };
                     if shift {
-                        let next = (i32::from(self.brightness.current_pct()) + step_sign * 5)
-                            .clamp(10, 100) as u8;
+                        let next = (i32::from(self.brightness_pct) + step_sign * 5)
+                            .clamp(0, 100) as u8;
+                        self.brightness_pct = next;
+                        self.brightness_initialized = true;
+                        self.brightness_fill_p.set_target(f32::from(next));
+                        self.last_local_brightness_set = Some(now);
                         self.brightness.set_pct(next);
                         if self.settings.mode != "full" && !self.expanded {
                             self.trigger_osd(OsdKind::Brightness, next, false, now);
                         } else {
+                            if self.last_anim_step.is_none() {
+                                self.last_anim_step = Some(now);
+                            }
                             self.dirty = true;
                         }
                     } else {
@@ -4598,7 +4685,7 @@ impl TopBarController {
                     &self.settings,
                     &live_media,
                     timer_rem,
-                    self.brightness.current_pct(),
+                    self.brightness_pct,
                     self.volume_pct,
                     self.volume_muted,
                     self.battery_pct,
@@ -4810,7 +4897,8 @@ impl TopBarController {
                         date_label: &date_label,
                         clock_text: &clock_text,
                         battery_pct: self.battery_pct,
-                        brightness_pct: self.brightness.current_pct(),
+                        brightness_pct: self.brightness_pct,
+                        brightness_fill_p: self.brightness_fill_p.val.clamp(0.0, 100.0),
                         volume_pct: self.volume_pct,
                         volume_muted: self.volume_muted,
                         wallpaper_playing: self.wallpaper_playing,
@@ -4922,7 +5010,8 @@ impl TopBarController {
                     date_label: &date_label,
                     clock_text: &clock_text,
                     battery_pct: self.battery_pct,
-                    brightness_pct: self.brightness.current_pct(),
+                    brightness_pct: self.brightness_pct,
+                    brightness_fill_p: self.brightness_fill_p.val.clamp(0.0, 100.0),
                     volume_pct: self.volume_pct,
                     volume_muted: self.volume_muted,
                     wallpaper_playing: self.wallpaper_playing,
@@ -5110,6 +5199,7 @@ struct NotchDrawCtx<'a> {
     clock_text: &'a str,
     battery_pct: Option<u8>,
     brightness_pct: u8,
+    brightness_fill_p: f32,
     volume_pct: u8,
     volume_muted: bool,
     wallpaper_playing: bool,
@@ -7381,7 +7471,7 @@ fn paint_living_notch_rt(
                 };
                 let mut cur_y = by + 6.0;
                 if ctx.settings.show_brightness {
-                    capsule_slider(cur_y, ctx.brightness_pct, f32::from(ctx.brightness_pct), false, false);
+                    capsule_slider(cur_y, ctx.brightness_pct, ctx.brightness_fill_p, false, false);
                     cur_y += 38.0;
                 }
                 if ctx.settings.show_volume {
@@ -8009,6 +8099,7 @@ mod tests {
             clock_text: "16:10",
             battery_pct: Some(80),
             brightness_pct: 80,
+            brightness_fill_p: 80.0,
             volume_pct: 50,
             volume_muted: false,
             wallpaper_playing: false,
@@ -8286,6 +8377,7 @@ mod tests {
                 clock_text: "16:10",
                 battery_pct: Some(76),
                 brightness_pct: 84,
+                brightness_fill_p: 84.0,
                 volume_pct: 62,
                 volume_muted: false,
                 wallpaper_playing: true,
@@ -8470,6 +8562,7 @@ mod tests {
                 clock_text: "05:00",
                 battery_pct: Some(80),
                 brightness_pct: 80,
+                brightness_fill_p: 80.0,
                 volume_pct: 62,
                 volume_muted: false,
                 wallpaper_playing: true,
@@ -8634,5 +8727,44 @@ mod tests {
         let expected_y = CANVAS_H_DIP - 26.0 / 1.3;
         assert!((bx - (CANVAS_W_DIP * 0.5 + 30.0 / 1.3)).abs() < 0.01);
         assert!((by_inv - expected_y).abs() < 0.01);
+    }
+
+    #[test]
+    fn system_brightness_updates_init_osd_and_echo_suppression() {
+        let mut ctl = TopBarController::new();
+        ctl.settings.enabled = true;
+        ctl.settings.show_brightness = true;
+        ctl.settings.mode = "island".into();
+
+        // First OS brightness report initializes without popping OSD.
+        ctl.on_system_brightness_changed(62);
+        assert_eq!(ctl.brightness_pct, 62);
+        assert!((ctl.brightness_fill_p.val - 62.0).abs() < 0.01);
+        assert!(ctl.brightness_initialized);
+        assert!(ctl.osd.is_none());
+
+        // Subsequent external change updates target and pops brightness OSD when collapsed.
+        ctl.on_system_brightness_changed(45);
+        assert_eq!(ctl.brightness_pct, 45);
+        assert!((ctl.brightness_fill_p.target - 45.0).abs() < 0.01);
+        let osd = ctl.osd.expect("expected brightness OSD on external change");
+        assert_eq!(osd.kind, OsdKind::Brightness);
+        assert_eq!(osd.pct, 45);
+
+        // When expanded, external change updates slider target silently without popping OSD.
+        ctl.osd = None;
+        ctl.expanded = true;
+        ctl.on_system_brightness_changed(73);
+        assert_eq!(ctl.brightness_pct, 73);
+        assert!((ctl.brightness_fill_p.target - 73.0).abs() < 0.01);
+        assert!(ctl.osd.is_none());
+
+        // Echo within 350ms of a local slider change is ignored.
+        ctl.expanded = false;
+        ctl.osd = None;
+        ctl.last_local_brightness_set = Some(Instant::now());
+        ctl.on_system_brightness_changed(20);
+        assert_eq!(ctl.brightness_pct, 73);
+        assert!(ctl.osd.is_none());
     }
 }

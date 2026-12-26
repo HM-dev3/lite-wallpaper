@@ -54,7 +54,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 28;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 29;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -151,27 +151,25 @@ pub(crate) fn compute_safe_start_dims(
     };
     let base_h: f64 = if is_floating {
         match size {
-            SIZE_WIDE => 580.0,
-            SIZE_STANDARD => 520.0,
-            _ => {
-                if hide_search && hide_footer {
-                    415.0
-                } else {
-                    450.0
-                }
-            }
+            SIZE_WIDE => 600.0,
+            SIZE_STANDARD => 540.0,
+            _ => match (hide_search, hide_footer) {
+                (true, true) => 415.0,
+                (false, true) => 455.0,
+                (true, false) => 475.0,
+                (false, false) => 520.0,
+            },
         }
     } else {
         match size {
-            SIZE_WIDE => 580.0,
-            SIZE_STANDARD => 520.0,
-            _ => {
-                if hide_search && hide_footer {
-                    410.0
-                } else {
-                    435.0
-                }
-            }
+            SIZE_WIDE => 600.0,
+            SIZE_STANDARD => 540.0,
+            _ => match (hide_search, hide_footer) {
+                (true, true) => 410.0,
+                (false, true) => 440.0,
+                (true, false) => 460.0,
+                (false, false) => 505.0,
+            },
         }
     };
     let extra_h: f64 = if is_floating { 24.0 } else { 0.0 };
@@ -1068,21 +1066,24 @@ pub(crate) fn classify_start_node_for(
     if elem_name == "AllListHeading" && elem_type.ends_with("Grid") {
         return Some(StartTargetKind::AllAppsHeader);
     }
-    if is_recommended_name(elem_name, elem_type) {
+    if is_recommended_name(elem_name, elem_type) && !under_footer {
         return Some(StartTargetKind::RecommendedSection);
     }
-    if matches!(
-        elem_name,
-        "ViewSelectionButton"
-            | "ShowAllAppsButton"
-            | "CloseAllAppsButton"
-            | "AllAppsRoot"
-            | "AllAppsPane"
-            | "AllAppsList"
-            | "AllAppsCategoryGrid"
-            | "ZoomOutButton"
-            | "ZoomedOutHeading"
-    ) {
+    if !under_footer
+        && !under_pinned
+        && matches!(
+            elem_name,
+            "ViewSelectionButton"
+                | "ShowAllAppsButton"
+                | "CloseAllAppsButton"
+                | "AllAppsRoot"
+                | "AllAppsPane"
+                | "AllAppsList"
+                | "AllAppsCategoryGrid"
+                | "ZoomOutButton"
+                | "ZoomedOutHeading"
+        )
+    {
         return Some(StartTargetKind::AllAppsSection);
     }
     let under_all_apps_grid = parent_chain.iter().any(|&(_, pn)| pn == "AllAppsGrid");
@@ -1094,12 +1095,14 @@ pub(crate) fn classify_start_node_for(
         && !under_top_level_header
         && !under_pinned
         && !under_recommended
+        && !under_footer
     {
         return Some(StartTargetKind::AllAppsSection);
     }
     if (under_apps_list || under_all_apps_grid)
         && !under_pinned
         && !under_recommended
+        && !under_footer
         && !is_pinned_container_name(elem_name)
         && (elem_type.ends_with("GridViewHeaderItem") || elem_type.ends_with("ListViewHeaderItem"))
     {
@@ -1108,6 +1111,7 @@ pub(crate) fn classify_start_node_for(
     if under_apps_list
         && !under_pinned
         && !under_recommended
+        && !under_footer
         && !is_pinned_container_name(elem_name)
         && (elem_type.ends_with("GridViewItem") || elem_type.ends_with("CategoryView"))
     {
@@ -4943,7 +4947,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 28);
+        assert_eq!(START_TAP_SHARED_VERSION, 29);
     }
 
     #[test]
@@ -5369,5 +5373,45 @@ mod tests {
             ..StartConfigSnapshot::default()
         });
         assert!(css.contains("transparent"));
+    }
+
+    #[test]
+    fn compact_dims_preserve_room_for_footer_and_power_button() {
+        let with_both =
+            compute_safe_start_dims(STYLE_CLEAR, 0, false, false, Some((1707.0, 912.0)), None);
+        let no_footer =
+            compute_safe_start_dims(STYLE_CLEAR, 0, false, true, Some((1707.0, 912.0)), None);
+        let no_search =
+            compute_safe_start_dims(STYLE_CLEAR, 0, true, false, Some((1707.0, 912.0)), None);
+        let neither =
+            compute_safe_start_dims(STYLE_CLEAR, 0, true, true, Some((1707.0, 912.0)), None);
+        assert_eq!(with_both.menu_h, 505.0);
+        assert_eq!(no_search.menu_h, 460.0);
+        assert_eq!(no_footer.menu_h, 440.0);
+        assert_eq!(neither.menu_h, 410.0);
+
+        let bento_both =
+            compute_safe_start_dims(STYLE_BENTO, 0, false, false, Some((1707.0, 912.0)), None);
+        assert_eq!(bento_both.menu_h, 520.0);
+        assert!(bento_both.menu_h > with_both.menu_h);
+
+        // Build 26300 footer children inside NavigationPaneView are never collapsed as AllApps/Recommended
+        let mut reg = StartTreeRegistry::default();
+        assert_eq!(
+            reg.record_add(0, 1, "StartDocked.NavigationPaneView", "UserControl"),
+            Some(StartTargetKind::FooterSection)
+        );
+        assert_eq!(
+            reg.record_add(1, 2, "StartDocked.PowerOptionsView", "PowerButton"),
+            None
+        );
+        assert_eq!(
+            reg.record_add(1, 3, "StartDocked.UserTileView", "UserTile"),
+            None
+        );
+        assert_eq!(
+            reg.record_add(1, 4, "StartDocked.AppListView", "NavigationPanePlacesListView"),
+            None
+        );
     }
 }
