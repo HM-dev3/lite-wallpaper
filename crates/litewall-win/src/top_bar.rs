@@ -32,7 +32,8 @@ use crate::widget_render::WidgetDib;
 use litewall_core::json::Json;
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::top_bar::{
-    glow_theme_rgb, normalize_top_bar_scale, spring_step, TopBarSettings, TOP_BAR_GLOW_THEMES,
+    glow_theme_rgb, normalize_top_bar_scale, spring_step, spring_step_eps, TopBarSettings,
+    TOP_BAR_GLOW_THEMES,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -102,7 +103,7 @@ use windows::Win32::System::WinRT::Composition::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, ReleaseCapture, SetCapture, TrackMouseEvent, LASTINPUTINFO,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_SHIFT,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, SHAppBarMessage, ShellExecuteW, ABE_TOP, ABM_NEW,
@@ -134,7 +135,7 @@ const EXP_W: f32 = 468.0;
 const EXP_H: f32 = 186.0;
 const SPLIT_GAP_IDLE_DIP: f32 = 18.0;
 
-const HOVER_DWELL: Duration = Duration::from_millis(95);
+const HOVER_DWELL: Duration = Duration::from_millis(180);
 const AUTO_REVEAL_DWELL: Duration = Duration::from_millis(160);
 const LEAVE_DWELL: Duration = Duration::from_millis(150);
 const OSD_DURATION: Duration = Duration::from_millis(2200);
@@ -1180,6 +1181,14 @@ impl SpringVal {
         self.vel = nvel;
         changed
     }
+    fn step_unit(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
+        let (nv, nvel) =
+            spring_step_eps(self.val, self.vel, self.target, dt, stiffness, damping, 0.002, 0.01);
+        let changed = (nv - self.val).abs() > 0.0005 || (nvel - self.vel).abs() > 0.001;
+        self.val = nv;
+        self.vel = nvel;
+        changed
+    }
     fn is_moving(&self) -> bool {
         (self.val - self.target).abs() > 0.004 || self.vel.abs() > 0.02
     }
@@ -1270,6 +1279,7 @@ struct BarMonitor {
     win_left: i32,
     win_top: i32,
     shown: bool,
+    hidden_for_fs: bool,
     appbar_registered: bool,
     last_appbar_h: i32,
     has_painted: bool,
@@ -1461,7 +1471,11 @@ fn point_hits_island_shape(x_dip: f32, y_dip: f32, shape: HitShape) -> bool {
         return false;
     }
     let (bx, by) = scale_to_base_dip(x_dip, y_dip, shape.canvas_w_dip, shape.scale_factor);
-    let pad = if shape.expanded_or_hovered { 16.0 } else { 6.0 } + shape.extra_ear_dip;
+    let pad = if shape.expanded_or_hovered {
+        12.0 + shape.extra_ear_dip
+    } else {
+        2.0 + shape.extra_ear_dip * 0.5
+    };
     let r = shape.rect_dip;
     // In floating `island` mode, extend top edge hit-testing all the way to y = 0 so
     // sliding the cursor up to the monitor bezel never drops WM_NCHITTEST.
@@ -1898,13 +1912,24 @@ impl TopBarController {
         }
     }
 
-    /// Drops GPU Composition surfaces and bitmaps during sustained fullscreen or session lock.
+    pub fn monitor_handles(&self) -> Vec<isize> {
+        self.bars.iter().map(|b| b.monitor).collect()
+    }
+
+    fn all_comp_mode(&self) -> bool {
+        self.settings.mode != "full"
+            && !self.bars.is_empty()
+            && self.bars.iter().all(|b| b.comp.is_some())
+    }
+
+    /// Drops GPU Composition surfaces, software DIBs, and bitmaps during sustained fullscreen or session lock.
     pub fn suspend_gpu_surfaces(&mut self) {
-        if self.comp_rt.is_none() && self.bars.iter().all(|b| b.comp.is_none()) {
+        if self.comp_rt.is_none() && self.bars.iter().all(|b| b.comp.is_none() && b.dib.is_none()) {
             return;
         }
         for bar in &mut self.bars {
             bar.comp = None;
+            bar.dib = None;
             bar.has_painted = false;
             if bar.shown && !bar.bar_hwnd.0.is_null() {
                 unsafe {
@@ -1916,6 +1941,7 @@ impl TopBarController {
         self.comp_rt = None;
         self.cached_art_bmp = None;
         self.cached_shelf_bmps.clear();
+        d2d_shared::release_target();
         self.comp_suspended = true;
     }
 
@@ -2429,7 +2455,7 @@ impl TopBarController {
                 return Some(Duration::from_millis(160));
             }
         }
-        if matches!(self.current_mood, MascotMood::Love | MascotMood::Sleepy)
+        if self.current_mood == MascotMood::Love
             && self.spring_expand.val <= 0.08
             && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
         {
@@ -2578,22 +2604,25 @@ impl TopBarController {
             due = Some(due.map_or(t, |cur| cur.min(t)));
         };
         if self.is_animating() {
-            take(self.last_anim_step.map_or(now, |t| t + Duration::from_millis(8)));
+            let step_ms = if self.all_comp_mode() { 12 } else { 16 };
+            take(self.last_anim_step.map_or(now, |t| t + Duration::from_millis(step_ms)));
         }
         if let Some(iv) = self.wave_interval() {
             take(self.last_wave_step.map_or(now, |t| t + iv));
         }
         if !self.hidden_for_fs
-            && matches!(self.settings.mascot.as_str(), "eyes" | "cat" | "pulse")
+            && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
             && self.spring_expand.val < 0.05
             && self.last_island_state == IslandState::Idle
         {
-            if let Some(bu) = self.blink_until {
-                take(bu);
-            } else {
-                take(self.blink_next_at);
+            if self.current_mood == MascotMood::Calm {
+                if let Some(bu) = self.blink_until {
+                    take(bu);
+                } else {
+                    take(self.blink_next_at.max(now));
+                }
             }
-            take(self.mood_cycle_next_at);
+            take(self.mood_cycle_next_at.max(now));
         }
         if let Some((_, until)) = self.transient_mood {
             take(until);
@@ -2621,7 +2650,10 @@ impl TopBarController {
         }
         if self.should_poll_media() && !self.is_busy_animating() {
             if self.settings.show_volume {
-                take(now + Duration::from_millis(3500));
+                take(
+                    self.last_sys_poll
+                        .map_or(now, |t| t + Duration::from_millis(3500)),
+                );
             }
             if self.settings.show_media {
                 take(
@@ -2644,22 +2676,26 @@ impl TopBarController {
         self.process_events();
 
         let now = Instant::now();
+        let can_blink = matches!(self.settings.mascot.as_str(), "eyes" | "cat")
+            && self.spring_expand.val < 0.05
+            && self.last_island_state == IslandState::Idle
+            && self.current_mood == MascotMood::Calm;
         if let Some(until) = self.blink_until {
-            if now >= until {
+            if !can_blink || now >= until {
                 self.blink_until = None;
                 self.blink_seq = self.blink_seq.wrapping_add(1);
                 let delay_ms = 3600 + (self.blink_seq % 5) as u64 * 520;
                 self.blink_next_at = now + Duration::from_millis(delay_ms);
                 self.dirty = true;
             }
-        } else if now >= self.blink_next_at
-            && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
-            && self.spring_expand.val < 0.05
-            && self.last_island_state == IslandState::Idle
-            && self.current_mood == MascotMood::Calm
-        {
-            self.blink_until = Some(now + Duration::from_millis(135));
-            self.dirty = true;
+        } else if now >= self.blink_next_at {
+            if can_blink {
+                self.blink_until = Some(now + Duration::from_millis(135));
+                self.dirty = true;
+            } else {
+                // Keep blink_next_at in the future so Starry/Sleepy/Pulse never busy-spin.
+                self.blink_next_at = now + Duration::from_secs(4);
+            }
         }
 
         if let Some((_, until)) = self.transient_mood {
@@ -2686,26 +2722,29 @@ impl TopBarController {
                 self.cached_idle_secs = idle_s;
             }
         }
-        if now >= self.mood_cycle_next_at
-            && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
-            && self.spring_expand.val < 0.05
-            && self.last_island_state == IslandState::Idle
-        {
-            let next_idx = (self.idle_variety_idx + 1) % 5;
-            self.idle_variety_idx = match next_idx {
-                1 => 1, // Curious glance
-                3 => 2, // Playful wink
-                _ => 0, // Calm
-            };
-            let hold_secs = if self.idle_variety_idx == 2 {
-                2
-            } else if self.idle_variety_idx == 1 {
-                4
+        if now >= self.mood_cycle_next_at {
+            if matches!(self.settings.mascot.as_str(), "eyes" | "cat")
+                && self.spring_expand.val < 0.05
+                && self.last_island_state == IslandState::Idle
+            {
+                let next_idx = (self.idle_variety_idx + 1) % 5;
+                self.idle_variety_idx = match next_idx {
+                    1 => 1, // Curious glance
+                    3 => 2, // Playful wink
+                    _ => 0, // Calm
+                };
+                let hold_secs = if self.idle_variety_idx == 2 {
+                    2
+                } else if self.idle_variety_idx == 1 {
+                    4
+                } else {
+                    9
+                };
+                self.mood_cycle_next_at = now + Duration::from_secs(hold_secs);
+                self.dirty = true;
             } else {
-                9
-            };
-            self.mood_cycle_next_at = now + Duration::from_secs(hold_secs);
-            self.dirty = true;
+                self.mood_cycle_next_at = now + Duration::from_secs(9);
+            }
         }
         let next_mood = self.compute_mood(now);
         if next_mood != self.current_mood {
@@ -2786,13 +2825,55 @@ impl TopBarController {
             }
         }
 
-        let all_fs = self.settings.hide_in_fullscreen
-            && !self.bars.is_empty()
-            && !fullscreen_monitors.is_empty()
-            && self
-                .bars
-                .iter()
-                .all(|b| fullscreen_monitors.contains(&b.monitor));
+        let mut any_bar_fs_changed = false;
+        let mut hidden_monitors: Vec<isize> = Vec::new();
+        for bar in &mut self.bars {
+            let bar_fs =
+                self.settings.hide_in_fullscreen && fullscreen_monitors.contains(&bar.monitor);
+            if bar_fs != bar.hidden_for_fs {
+                bar.hidden_for_fs = bar_fs;
+                any_bar_fs_changed = true;
+                self.dirty = true;
+            }
+            if bar_fs {
+                hidden_monitors.push(bar.monitor);
+                if bar.shown && !bar.bar_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = ShowWindow(bar.bar_hwnd, SW_HIDE);
+                    }
+                    bar.shown = false;
+                }
+            }
+        }
+        if !hidden_monitors.is_empty() {
+            TOP_BAR_INPUT.with(|cell| {
+                cell.borrow_mut()
+                    .hit_shapes
+                    .retain(|(m, _)| !hidden_monitors.contains(m));
+            });
+        }
+        let all_fs = !self.bars.is_empty() && self.bars.iter().all(|b| b.hidden_for_fs);
+        let hovered_fs = self
+            .hovered_monitor
+            .is_some_and(|m| self.settings.hide_in_fullscreen && fullscreen_monitors.contains(&m));
+        if any_bar_fs_changed && (all_fs || hovered_fs) {
+            self.expanded = false;
+            self.pinned = false;
+            self.pointer_inside = false;
+            self.collapsed_by_click = false;
+            self.dots_expanded = false;
+            self.vol_slider_open = false;
+            self.hover_expand_at = None;
+            self.leave_deadline = None;
+            self.dragging = None;
+            self.osd = None;
+            self.last_osd = None;
+            self.toast = None;
+            self.hover_zone = HitZone::None;
+            self.set_hi_res_timer(false);
+            self.sync_island_targets(true);
+            self.last_anim_step = None;
+        }
         if all_fs != self.hidden_for_fs {
             self.hidden_for_fs = all_fs;
             self.dirty = true;
@@ -2871,12 +2952,12 @@ impl TopBarController {
             if desired != self.last_island_state {
                 self.sync_island_targets(false);
             }
-            if self.is_animating() {
-                self.set_hi_res_timer(true);
+            if self.is_animating() && !self.hidden_for_fs {
+                self.set_hi_res_timer(self.all_comp_mode());
                 let dt = self
                     .last_anim_step
-                    .map_or(1.0 / 120.0, |p| now.saturating_duration_since(p).as_secs_f32())
-                    .clamp(0.002, 0.022);
+                    .map_or(1.0 / 60.0, |p| now.saturating_duration_since(p).as_secs_f32())
+                    .clamp(0.002, 0.025);
                 self.last_anim_step = Some(now);
                 let collapsing = !self.expanded && self.spring_expand.target < 0.5;
                 let (k_main, d_main) = if collapsing {
@@ -2889,17 +2970,17 @@ impl TopBarController {
                 moved |= self.spring_h.step(dt, k_main, d_main);
                 moved |= self.spring_r.step(dt, k_main, d_main);
                 moved |= self.spring_y.step(dt, k_main, d_main);
-                moved |= self.spring_alpha.step(dt, 360.0, 38.0);
-                moved |= self.spring_expand.step(dt, k_main, d_main);
+                moved |= self.spring_alpha.step_unit(dt, 360.0, 38.0);
+                moved |= self.spring_expand.step_unit(dt, k_main, d_main);
                 moved |= self.spring_split_gap.step(dt, k_main, d_main);
-                moved |= self.vol_slider_p.step(dt, 440.0, 38.0);
-                moved |= self.osd_p.step(dt, 440.0, 40.0);
+                moved |= self.vol_slider_p.step_unit(dt, 440.0, 38.0);
+                moved |= self.osd_p.step_unit(dt, 440.0, 40.0);
                 moved |= self.osd_fill_p.step(dt, 480.0, 43.0);
                 moved |= self.vol_fill_p.step(dt, 480.0, 43.0);
-                moved |= self.dots_p.step(dt, 440.0, 38.0);
-                moved |= self.hover_lift.step(dt, 380.0, 35.0);
+                moved |= self.dots_p.step_unit(dt, 440.0, 38.0);
+                moved |= self.hover_lift.step_unit(dt, 380.0, 35.0);
                 moved |= self.page_slide.step(dt, 410.0, 38.0);
-                moved |= self.squiggle_amp.step(dt, 240.0, 26.0);
+                moved |= self.squiggle_amp.step_unit(dt, 240.0, 26.0);
                 if self.osd.is_none() && self.osd_p.val < 0.02 {
                     self.last_osd = None;
                 }
@@ -3201,9 +3282,14 @@ impl TopBarController {
                         }
                         continue;
                     }
+                    let mouse_btn_held = unsafe {
+                        GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                            || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+                    };
                     if self.settings.mode != "full"
                         && !self.expanded
                         && !self.collapsed_by_click
+                        && !mouse_btn_held
                         && self.hover_expand_at.is_none()
                     {
                         let dwell = if self.settings.mode == "auto-reveal"
@@ -3714,6 +3800,7 @@ impl TopBarController {
                 win_left,
                 win_top,
                 shown: false,
+                hidden_for_fs: false,
                 appbar_registered: false,
                 last_appbar_h: 0,
                 has_painted: false,
@@ -3881,6 +3968,25 @@ impl TopBarController {
 
         for bar in &mut self.bars {
             let scale = bar.dpi as f32 / 96.0;
+            if bar.hidden_for_fs {
+                if bar.shown && !bar.bar_hwnd.0.is_null() {
+                    unsafe {
+                        let _ = ShowWindow(bar.bar_hwnd, SW_HIDE);
+                    }
+                    bar.shown = false;
+                }
+                continue;
+            }
+            if bar.comp.is_none() && bar.dib.is_none() {
+                let px_w = (bar.canvas_w_dip * scale).round().max(1.0) as i32;
+                let px_h = if is_full {
+                    (f32::from(self.settings.height_px) * scale).round().max(1.0) as i32
+                } else {
+                    (CANVAS_H_DIP * scale).round().max(1.0) as i32
+                };
+                bar.dib = WidgetDib::new(px_w, px_h);
+                bar.has_painted = false;
+            }
             let (px_w, px_h) = if let Some(ref dib) = bar.dib {
                 (dib.width, dib.height)
             } else if bar.comp.is_some() {
@@ -3891,15 +3997,7 @@ impl TopBarController {
             } else {
                 continue;
             };
-            if self.hidden_for_fs {
-                if bar.shown {
-                    unsafe {
-                        let _ = ShowWindow(bar.bar_hwnd, SW_HIDE);
-                    }
-                    bar.shown = false;
-                }
-                continue;
-            } else if !bar.shown {
+            if !bar.shown {
                 unsafe {
                     let _ = ShowWindow(bar.bar_hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -3917,15 +4015,15 @@ impl TopBarController {
                 right: px_w,
                 bottom: px_h,
             };
-            let mut cur_dirty_px = if is_full || !bar.has_painted {
+            let mut cur_dirty_px = if is_full || !bar.has_painted || !is_anim {
                 full_px
             } else {
                 let cx = CANVAS_W_DIP * 0.5;
-                let pad_x = ear + 46.0;
-                let pad_b = 46.0;
+                let pad_x = ear + 56.0;
+                let pad_b = 56.0;
                 let sx0 = cx + (island_rect.x - pad_x - cx) * sc;
                 let sx1 = cx + (island_rect.x + island_rect.w + pad_x - cx) * sc;
-                let sy0 = (island_rect.y - 8.0) * sc;
+                let sy0 = 0.0;
                 let sy1 = (island_rect.y + island_rect.h + pad_b) * sc;
                 let left = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
                 let top = (sy0 * scale).floor().clamp(0.0, px_h as f32) as i32;
@@ -7836,5 +7934,61 @@ mod tests {
             let (bx, by) = scale_to_base_dip(raw_x, raw_y, CANVAS_W_DIP, sc);
             assert!(next.contains(bx, by), "scale={pct} inverse-scaled center misses next");
         }
+    }
+
+    #[test]
+    fn next_deadline_never_spins_in_past_when_starry_sleepy_or_pulse() {
+        let mut ctrl = TopBarController::new();
+        ctrl.settings.enabled = true;
+        ctrl.bars.push(BarMonitor {
+            monitor: 1,
+            mon_left: 0,
+            mon_top: 0,
+            mon_right: 1920,
+            bar_hwnd: HWND::default(),
+            dpi: 96,
+            width_dip: 1920.0,
+            canvas_w_dip: CANVAS_W_DIP,
+            win_left: 0,
+            win_top: 0,
+            shown: false,
+            hidden_for_fs: false,
+            appbar_registered: false,
+            last_appbar_h: 0,
+            has_painted: false,
+            last_dirty_px: RECT::default(),
+            last_rgn_px: RECT::default(),
+            dib: None,
+            comp: None,
+        });
+        let past = Instant::now() - Duration::from_secs(10);
+        ctrl.last_sys_poll = Some(Instant::now());
+        ctrl.last_media_poll = Some(Instant::now());
+        ctrl.last_idle_check = Some(Instant::now());
+        ctrl.blink_next_at = past;
+        ctrl.mood_cycle_next_at = past;
+        for mood in [MascotMood::Starry, MascotMood::Sleepy, MascotMood::Calm] {
+            ctrl.current_mood = mood;
+            ctrl.settings.mascot = "eyes".into();
+            let due = ctrl.next_deadline().expect("deadline");
+            assert!(
+                due + Duration::from_millis(5) >= Instant::now(),
+                "mood={mood:?} returned past deadline"
+            );
+        }
+        ctrl.settings.mascot = "pulse".into();
+        ctrl.current_mood = MascotMood::Calm;
+        let due_pulse = ctrl.next_deadline().expect("pulse deadline");
+        assert!(due_pulse + Duration::from_millis(5) >= Instant::now());
+    }
+
+    #[test]
+    fn sleepy_mood_uses_zero_wave_animation_interval() {
+        let mut ctrl = TopBarController::new();
+        ctrl.current_mood = MascotMood::Sleepy;
+        ctrl.settings.mascot = "eyes".into();
+        assert!(ctrl.wave_interval().is_none());
+        ctrl.current_mood = MascotMood::Love;
+        assert!(ctrl.wave_interval().is_some());
     }
 }

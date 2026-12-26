@@ -262,6 +262,33 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+/// Critically/lightly-underdamped spring integrator with configurable convergence epsilons.
+/// Clamps `dt_sec` to `<= 0.05` so frame hitches never explode velocity.
+#[allow(clippy::too_many_arguments)]
+pub fn spring_step_eps(
+    value: f32,
+    velocity: f32,
+    target: f32,
+    dt_sec: f32,
+    stiffness: f32,
+    damping: f32,
+    pos_eps: f32,
+    vel_eps: f32,
+) -> (f32, f32) {
+    let dt = dt_sec.clamp(0.0, 0.05);
+    if dt <= 0.0 || !value.is_finite() || !velocity.is_finite() || !target.is_finite() {
+        return (target, 0.0);
+    }
+    let accel = stiffness * (target - value) - damping * velocity;
+    let mut next_vel = velocity + accel * dt;
+    let mut next_val = value + next_vel * dt;
+    if (next_val - target).abs() < pos_eps && next_vel.abs() < vel_eps {
+        next_val = target;
+        next_vel = 0.0;
+    }
+    (next_val, next_vel)
+}
+
 /// Critically/lightly-underdamped spring integrator for silky Dynamic Island / Notch morphs.
 /// Clamps `dt_sec` to `<= 0.05` so frame hitches never explode velocity.
 pub fn spring_step(
@@ -272,18 +299,7 @@ pub fn spring_step(
     stiffness: f32,
     damping: f32,
 ) -> (f32, f32) {
-    let dt = dt_sec.clamp(0.0, 0.05);
-    if dt <= 0.0 || !value.is_finite() || !velocity.is_finite() || !target.is_finite() {
-        return (target, 0.0);
-    }
-    let accel = stiffness * (target - value) - damping * velocity;
-    let mut next_vel = velocity + accel * dt;
-    let mut next_val = value + next_vel * dt;
-    if (next_val - target).abs() < 0.05 && next_vel.abs() < 0.15 {
-        next_val = target;
-        next_vel = 0.0;
-    }
-    (next_val, next_vel)
+    spring_step_eps(value, velocity, target, dt_sec, stiffness, damping, 0.05, 0.15)
 }
 
 #[cfg(test)]

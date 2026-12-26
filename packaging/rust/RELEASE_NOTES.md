@@ -1,3 +1,26 @@
+# Lite Wallpaper 4.0.1 — Release Notes
+
+Focused bug-fix, performance, and usability update fixing Dynamic Island fullscreen detection & idle CPU usage, adding direct inline typing for Focus Sticky Note & Minimal Quote widgets, and opening the one-click update modal directly from Windows tray notifications.
+
+## Fixes & Improvements in 4.0.1
+
+- **Dynamic Island Fullscreen Fix:** Detects borderless/no-chrome zoomed fullscreen apps even when Windows Taskbar Auto-Hide is active (`rcWork == rcMonitor`), scans top-level windows top-to-bottom via `GetTopWindow(None)` so non-topmost fullscreen windows and null-`bar_hwnd` widget checks are caught reliably, checks fullscreen per monitor (including secondary monitors without taskbars), cancels hover/drag/expanded state immediately when fullscreen begins, and drops both GPU Composition surfaces and software DIBs while hidden.
+- **Idle CPU Spin Eliminated:** Fixed the Dynamic Island 1,000 Hz busy-spin when `blink_next_at` / `mood_cycle_next_at` fell in the past during `Starry`, `Sleepy`, or `Pulse` moods, removed the perpetual 5.5 FPS `Sleepy` animation loop so `d2d_shared` targets release cleanly at idle, restricted 1 ms `timeBeginPeriod(1)` strictly to active GPU Composition animations, and paced software layered animations to 16 ms (~60 FPS).
+- **Glitch-Free Dynamic Island Morphs:** Uses tighter normalized `0..1` spring convergence (`spring_step_eps`), raises accidental hover dwell (`95ms -> 180ms`), ignores hover triggers while dragging browser tabs or window titlebars (`VK_LBUTTON`/`VK_RBUTTON` held), tightens idle hit padding, and paints full rects on settle so `UpdateLayeredWindowIndirect` leaves zero ghost trails.
+- **Direct Inline Note & Quote Writing:** Click **Sticky Note** (or **EDIT**) to type multi-line notes or quotes directly on the desktop (`Enter` newline, `Ctrl+V` paste, `Backspace` delete, `Ctrl+Backspace` clear, `ESC` or clicking outside saves). **Minimal Quote** supports **EDIT** plus multiple `|`-separated `"Quote — Author"` entries. Raises Studio option limit to 320 chars and syncs per-widget via `inst.param`.
+- **HUD, Studio & Adaptive Governor Optimization:** Skips DXGI/network/power telemetry when the taskbar HUD is hidden in fullscreen/auto-hide, pauses Studio UI 30 FPS Winter Snowfall and update glow timers when the Studio window is unfocused, and escalates `AdaptiveGovernor` immediately on `20%+` / `35%+` CPU spikes.
+- **One-Click Tray Update Modal:** Clicking the Windows tray update balloon or **Open Update** launches `LiteWallpaper.exe --open-update` directly into the **Go to Release ↗** / **Download & Install** modal.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v33 / Start v28).
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.1-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified portable package.
+
+---
+
 # Lite Wallpaper 4.0.0 — Release Notes
 
 Major v4.0 release built 100% in pure Rust with strict monochrome (`R == G == B`) Direct2D UI, zero unnecessary idle polling timers, static CRT linking, and zero extra bundled DLLs.

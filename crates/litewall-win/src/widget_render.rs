@@ -13,9 +13,9 @@ use crate::widget_providers_v4::{AppAudioEntry, AudioOutputDevice, FolderItem, P
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::widgets::{
     active_lrc_window, bcd_clock_columns, days_until_date, dot_glyph_5x7, kanji_weekday,
-    month_calendar_grid, parse_countdown_param, parse_dock_entries, parse_world_cities,
-    solar_lunar_snapshot, word_clock_state, year_month_day_progress, WeatherGlyphKind,
-    WidgetInstance, CURATED_MINIMAL_QUOTES, WORD_CLOCK_ROWS,
+    month_calendar_grid, parse_countdown_param, parse_dock_entries, parse_quote_entry,
+    parse_world_cities, solar_lunar_snapshot, word_clock_state, year_month_day_progress,
+    WeatherGlyphKind, WidgetInstance, CURATED_MINIMAL_QUOTES, WORD_CLOCK_ROWS,
 };
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -177,6 +177,8 @@ pub enum WidgetAction {
     PingRefresh,
     TodoToggle(usize),
     TodoClearDone,
+    StickyEditFocus,
+    StickyEditDone,
     StickyPasteClipboard,
     PomoToggle,
     PomoReset,
@@ -186,6 +188,8 @@ pub enum WidgetAction {
     AppMixerToggleMute(u32),
     AudioSwitchOutput(String),
     QuoteCycle,
+    QuoteEditFocus,
+    QuoteEditDone,
     ClipCopy(usize),
     ProcToggleSort,
     GithubRefresh,
@@ -262,6 +266,8 @@ pub struct WidgetRenderData<'a> {
     pub hover_pt: Option<(f32, f32)>,
     pub todo_items: &'a [(bool, String)],
     pub sticky_text: &'a str,
+    pub note_editing: bool,
+    pub note_draft: &'a str,
     pub habit_masks: &'a [(String, u8)],
     pub pomo_remaining_s: u32,
     pub pomo_running: bool,
@@ -4191,7 +4197,17 @@ fn render_display_fps_badge(
 fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let max_c = max_chars.max(8);
-    for para in text.lines() {
+    let preserve_empty = text.contains('\n');
+    for para in text.split('\n') {
+        if para.trim().is_empty() {
+            if preserve_empty {
+                lines.push(String::new());
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+            continue;
+        }
         let mut cur = String::new();
         for word in para.split_whitespace() {
             if cur.is_empty() {
@@ -4213,6 +4229,9 @@ fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
                 return lines;
             }
         }
+    }
+    if lines.is_empty() && preserve_empty {
+        lines.push(String::new());
     }
     lines
 }
@@ -4381,22 +4400,64 @@ fn render_sticky_note(
     hits: &mut Vec<HitZone>,
 ) {
     draw_surface(c, inst, w, h, 14.0, data);
-    let paste_hover = pt_in_rect(data.hover_pt, w - 72.0, 4.0, 64.0, 26.0);
-    draw_widget_header(c, w, "NOTE", "PASTE", pal, paste_hover);
-    hits.push(HitZone::new(w - 72.0, 4.0, 64.0, 26.0, WidgetAction::StickyPasteClipboard));
-
-    let text = if !data.sticky_text.trim().is_empty() {
-        data.sticky_text.trim()
-    } else if !inst.param.trim().is_empty() {
-        inst.param.trim()
+    if data.note_editing {
+        let done_hov = pt_in_rect(data.hover_pt, w - 64.0, 4.0, 56.0, 26.0);
+        draw_widget_header(c, w, "NOTE", "DONE", pal, done_hov);
+        hits.push(HitZone::new(
+            w - 64.0,
+            4.0,
+            56.0,
+            26.0,
+            WidgetAction::StickyEditDone,
+        ));
     } else {
-        "Click PASTE to add clipboard text."
+        draw_widget_header(c, w, "NOTE", "", pal, false);
+        let edit_hov = pt_in_rect(data.hover_pt, w - 108.0, 6.0, 44.0, 20.0);
+        let paste_hov = pt_in_rect(data.hover_pt, w - 60.0, 6.0, 50.0, 20.0);
+        c.fill_rr(w - 108.0, 6.0, 44.0, 20.0, 6.0, pal.ink, if edit_hov { 0.22 } else { 0.08 });
+        c.draw_text("EDIT", w - 108.0, 6.0, 44.0, 20.0, FontFamilyKind::Mono, 7.2, 1, AlignKind::Center, pal.ink, if edit_hov { 1.0 } else { 0.78 }, pal.halo);
+        c.fill_rr(w - 60.0, 6.0, 50.0, 20.0, 6.0, pal.ink, if paste_hov { 0.22 } else { 0.08 });
+        c.draw_text("PASTE", w - 60.0, 6.0, 50.0, 20.0, FontFamilyKind::Mono, 7.2, 1, AlignKind::Center, pal.ink, if paste_hov { 1.0 } else { 0.78 }, pal.halo);
+        hits.push(HitZone::new(
+            w - 108.0,
+            4.0,
+            44.0,
+            24.0,
+            WidgetAction::StickyEditFocus,
+        ));
+        hits.push(HitZone::new(
+            w - 60.0,
+            4.0,
+            50.0,
+            24.0,
+            WidgetAction::StickyPasteClipboard,
+        ));
+    }
+    hits.push(HitZone::new(
+        0.0,
+        32.0,
+        w,
+        (h - 32.0).max(20.0),
+        WidgetAction::StickyEditFocus,
+    ));
+
+    let owned_draft;
+    let legacy_placeholder = "Notes · Double-click to paste from clipboard";
+    let text = if data.note_editing {
+        owned_draft = format!("{}|", data.note_draft);
+        owned_draft.as_str()
+    } else if !inst.param.trim().is_empty() && inst.param.trim() != legacy_placeholder {
+        inst.param.trim()
+    } else if !data.sticky_text.trim().is_empty() {
+        data.sticky_text.trim()
+    } else {
+        "Click to write a note or quote..."
     };
     let max_chars = (((w - 32.0) / 6.1).floor() as usize).clamp(16, 44);
     let lines = wrap_lines(text, max_chars, 7);
     let mut y = 40.0;
     for line in lines {
-        if y + 18.0 > h - 18.0 {
+        if y + 18.0 > h - 22.0 {
             break;
         }
         c.draw_text(
@@ -4410,23 +4471,28 @@ fn render_sticky_note(
             1,
             AlignKind::Left,
             pal.ink,
-            0.88,
+            0.90,
             pal.halo,
         );
         y += 19.5;
     }
+    let footer = if data.note_editing {
+        "TYPING · ENTER NEWLINE · ESC DONE"
+    } else {
+        "CLICK TO WRITE · PASTE"
+    };
     c.draw_text(
-        "SCRATCHPAD",
+        footer,
         16.0,
         h - 20.0,
         w - 32.0,
         12.0,
         FontFamilyKind::Mono,
-        7.5,
+        7.0,
         1,
         AlignKind::Left,
         pal.sub_ink,
-        0.38,
+        if data.note_editing { 0.72 } else { 0.42 },
         false,
     );
 }
@@ -5307,13 +5373,55 @@ fn render_quote_banner(
     hits: &mut Vec<HitZone>,
 ) {
     draw_surface(c, inst, w, h, 14.0, data);
-    let (quote, author) = if !inst.param.trim().is_empty() {
-        (inst.param.trim(), "NOTE")
+    let edit_hov = pt_in_rect(data.hover_pt, w - 58.0, 6.0, 50.0, 22.0);
+    let btn_lbl = if data.note_editing { "DONE" } else { "EDIT" };
+    c.fill_rr(
+        w - 58.0,
+        6.0,
+        50.0,
+        20.0,
+        6.0,
+        pal.ink,
+        if edit_hov || data.note_editing { 0.22 } else { 0.08 },
+    );
+    c.draw_text(
+        btn_lbl,
+        w - 58.0,
+        6.0,
+        50.0,
+        20.0,
+        FontFamilyKind::Mono,
+        7.2,
+        1,
+        AlignKind::Center,
+        pal.ink,
+        if edit_hov || data.note_editing { 1.0 } else { 0.72 },
+        pal.halo,
+    );
+
+    let (quote_owned, author_owned);
+    let (quote, author) = if data.note_editing {
+        quote_owned = format!("{}|", data.note_draft);
+        author_owned = "TYPING QUOTE · ENTER TO SAVE · ESC DONE".to_string();
+        (quote_owned.as_str(), author_owned.as_str())
+    } else if !inst.param.trim().is_empty() {
+        let (q, a) = parse_quote_entry(&inst.param, data.quote_index);
+        quote_owned = q;
+        author_owned = a;
+        (quote_owned.as_str(), author_owned.as_str())
     } else {
         CURATED_MINIMAL_QUOTES[data.quote_index % CURATED_MINIMAL_QUOTES.len()]
     };
     let hov = pt_in_rect(data.hover_pt, 0.0, 0.0, w, h);
-    c.line(18.0, 18.0, 42.0, 18.0, pal.ink, if hov { 0.88 } else { 0.42 }, 1.2);
+    c.line(
+        18.0,
+        18.0,
+        42.0,
+        18.0,
+        pal.ink,
+        if hov || data.note_editing { 0.88 } else { 0.42 },
+        1.2,
+    );
     let max_chars = (((w - 36.0) / 6.8).floor() as usize).clamp(20, 46);
     let lines = wrap_lines(quote, max_chars, 3);
     let mut y = 26.0;
@@ -5329,26 +5437,49 @@ fn render_quote_banner(
             1,
             AlignKind::Left,
             pal.ink,
-            if hov { 1.0 } else { 0.94 },
+            if hov || data.note_editing { 1.0 } else { 0.94 },
             pal.halo,
         );
         y += 19.0;
     }
+    let foot = if data.note_editing {
+        author.to_string()
+    } else {
+        format!("— {}", author.to_ascii_uppercase())
+    };
     c.draw_text(
-        &format!("— {}", author.to_ascii_uppercase()),
+        &foot,
         18.0,
         h - 24.0,
         w - 36.0,
         14.0,
         FontFamilyKind::Mono,
-        7.5,
+        7.0,
         1,
         AlignKind::Left,
         pal.sub_ink,
-        0.60,
+        if data.note_editing { 0.72 } else { 0.60 },
         pal.halo,
     );
-    hits.push(HitZone::new(0.0, 0.0, w, h, WidgetAction::QuoteCycle));
+    if data.note_editing {
+        hits.push(HitZone::new(0.0, 0.0, w, h, WidgetAction::QuoteEditFocus));
+        hits.push(HitZone::new(
+            w - 58.0,
+            6.0,
+            50.0,
+            22.0,
+            WidgetAction::QuoteEditDone,
+        ));
+    } else {
+        hits.push(HitZone::new(0.0, 0.0, w, h, WidgetAction::QuoteCycle));
+        hits.push(HitZone::new(
+            w - 58.0,
+            6.0,
+            50.0,
+            22.0,
+            WidgetAction::QuoteEditFocus,
+        ));
+    }
 }
 
 fn render_clipboard_vault(

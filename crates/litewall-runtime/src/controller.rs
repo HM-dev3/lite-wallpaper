@@ -6155,24 +6155,32 @@ impl Controller {
                 self.top_bar.set_wallpaper_playing(playing);
                 self.top_bar.set_telemetry(&self.taskbar_hud.last_sample());
                 if self.top_bar_settings.hide_in_fullscreen {
-                    let due_fs = !self.top_bar.is_busy_animating()
-                        && (self.visibility_dirty
-                            || self
-                                .top_bar_fs_checked
-                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(450)));
+                    let due_fs = self.visibility_dirty
+                        || self
+                            .top_bar_fs_checked
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
                     if due_fs {
                         let own_pid =
                             unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
-                        self.top_bar_fs_mons = litewall_win::taskbar::enum_taskbars(true)
+                        let mut mons = self.top_bar.monitor_handles();
+                        if mons.is_empty() {
+                            mons = litewall_win::taskbar::enum_taskbars(true)
+                                .into_iter()
+                                .map(|bar| bar.monitor.0 as isize)
+                                .collect();
+                        }
+                        self.top_bar_fs_mons = mons
                             .into_iter()
-                            .filter(|bar| {
+                            .filter(|&m| {
+                                let hmon = windows::Win32::Graphics::Gdi::HMONITOR(
+                                    m as *mut core::ffi::c_void,
+                                );
                                 litewall_win::taskbar::monitor_has_fullscreen(
-                                    bar.hwnd,
-                                    bar.monitor,
+                                    HWND::default(),
+                                    hmon,
                                     own_pid,
                                 )
                             })
-                            .map(|bar| bar.monitor.0 as isize)
                             .collect();
                         self.top_bar_fs_checked = Some(Instant::now());
                     }
@@ -6501,6 +6509,15 @@ impl Controller {
             } else {
                 if let Some(tb_bar_due) = self.top_bar.next_deadline() {
                     deadline = Some(deadline.map_or(tb_bar_due, |value| value.min(tb_bar_due)));
+                }
+                if self.top_bar_settings.enabled
+                    && self.top_bar_settings.hide_in_fullscreen
+                    && (!self.top_bar_fs_mons.is_empty() || !self.foreground_is_desktop())
+                {
+                    let fs_due = self
+                        .top_bar_fs_checked
+                        .map_or_else(Instant::now, |t| t + Duration::from_millis(500));
+                    deadline = Some(deadline.map_or(fs_due, |value| value.min(fs_due)));
                 }
                 if let Some(cur_due) = self.cursor.next_deadline() {
                     deadline = Some(deadline.map_or(cur_due, |value| value.min(cur_due)));
@@ -7197,6 +7214,29 @@ impl Controller {
 
     fn open_update_url(&self) {
         if let Some(ref info) = self.available_update {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let ui = dir.join("LiteWallpaper.exe");
+                    if ui.is_file() {
+                        let args = strings::to_wide("--open-update");
+                        let file = strings::to_wide(&ui.to_string_lossy());
+                        let work = strings::to_wide(&dir.to_string_lossy());
+                        let res = unsafe {
+                            windows::Win32::UI::Shell::ShellExecuteW(
+                                Some(self.window),
+                                PCWSTR::null(),
+                                PCWSTR(file.as_ptr()),
+                                PCWSTR(args.as_ptr()),
+                                PCWSTR(work.as_ptr()),
+                                SW_SHOWNOACTIVATE,
+                            )
+                        };
+                        if res.0 as isize > 32 {
+                            return;
+                        }
+                    }
+                }
+            }
             let page = litewall_core::updates::release_page_url(&info.url, &info.version);
             let _ = litewall_win::updates::open_https_url(Some(self.window), &page);
         }
@@ -7551,12 +7591,21 @@ impl Controller {
         if event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND {
             self.visibility_dirty = true;
             self.visibility_dirty_at = None;
+            self.top_bar_fs_checked = None;
         } else if !own_ui_hwnd
             && object == 0
             && (hwnd == self.foreground || hwnd == unsafe { GetForegroundWindow() })
         {
             self.visibility_dirty_at
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(60));
+            if matches!(
+                event,
+                litewall_win::event_hooks::EVENT_OBJECT_LOCATIONCHANGE
+                    | litewall_win::event_hooks::EVENT_OBJECT_STATECHANGE
+                    | litewall_win::event_hooks::EVENT_OBJECT_REORDER
+            ) {
+                self.top_bar_fs_checked = None;
+            }
         }
         if self.radial_settings.enabled
             && (self.radial_settings.hide_on_overlap || self.radial_settings.hide_in_fullscreen)

@@ -56,7 +56,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClassNameW,
@@ -142,6 +143,10 @@ struct WidgetWindow {
     spotlight_query: String,
     spotlight_results: Vec<SpotlightResult>,
     spotlight_sel: usize,
+
+    note_editing: bool,
+    note_kind_is_quote: bool,
+    note_draft: String,
 }
 
 #[derive(Clone, Copy)]
@@ -439,7 +444,10 @@ impl DesktopWidgetsController {
         // Fullscreen gate check on primary monitor
         let own_pid = unsafe { GetCurrentProcessId() };
         let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-        let any_spotlight_active = self.windows.values().any(|w| w.spotlight_active);
+        let any_spotlight_active = self
+            .windows
+            .values()
+            .any(|w| w.spotlight_active || w.note_editing);
         let is_fs = !any_spotlight_active && monitor_has_fullscreen(HWND::default(), mon, own_pid);
         if is_fs {
             for win in self.windows.values_mut() {
@@ -836,7 +844,7 @@ impl DesktopWidgetsController {
             apply_window_ex_style(
                 win.hwnd,
                 effective_locked && !entry.interactive,
-                win.spotlight_active,
+                win.spotlight_active || win.note_editing,
             );
 
             // Flip clock animation check
@@ -954,6 +962,8 @@ impl DesktopWidgetsController {
                 hover_pt: win.hover_pt,
                 todo_items: &self.v4_state.todo_items,
                 sticky_text: &self.v4_state.sticky_text,
+                note_editing: win.note_editing,
+                note_draft: &win.note_draft,
                 habit_masks: &self.v4_state.habit_masks,
                 pomo_remaining_s: self.v4_state.pomo_remaining_s,
                 pomo_running: self.v4_state.pomo_running,
@@ -1243,12 +1253,21 @@ impl DesktopWidgetsController {
                     self.handle_char(&uid, ch);
                 }
                 WidgetWinInput::Deactivated { uid } => {
+                    let was_note = self
+                        .windows
+                        .get(&uid)
+                        .is_some_and(|w| w.note_editing);
+                    if was_note {
+                        self.commit_note_edit(&uid);
+                    }
                     if let Some(win) = self.windows.get_mut(&uid) {
                         if win.spotlight_active {
                             win.spotlight_active = false;
                             if !win.payload.is_null() {
                                 unsafe {
-                                    (*win.payload).spotlight_active.store(false, Ordering::Release);
+                                    (*win.payload)
+                                        .spotlight_active
+                                        .store(false, Ordering::Release);
                                 }
                             }
                             apply_window_ex_style(win.hwnd, false, false);
@@ -1686,12 +1705,26 @@ impl DesktopWidgetsController {
                 self.v4_state.todo_items.retain(|(d, _)| !*d);
                 self.v4_state.save();
             }
+            WidgetAction::StickyEditFocus => {
+                self.begin_note_edit(settings, uid, false);
+            }
+            WidgetAction::StickyEditDone => {
+                self.commit_note_edit(uid);
+            }
             WidgetAction::StickyPasteClipboard => {
                 if let Some(txt) = read_clipboard_unicode() {
-                    let trimmed = txt.trim();
+                    let trimmed: String = txt.trim().chars().take(320).collect();
                     if !trimmed.is_empty() {
-                        self.v4_state.sticky_text = trimmed.chars().take(280).collect();
-                        self.v4_state.save();
+                        self.pending_params.insert(uid.to_string(), trimmed.clone());
+                        if !self.v4_state.sticky_text.is_empty() {
+                            self.v4_state.sticky_text.clear();
+                            self.v4_state.save();
+                        }
+                        if let Some(win) = self.windows.get_mut(uid) {
+                            if win.note_editing {
+                                win.note_draft = trimmed;
+                            }
+                        }
                     }
                 }
             }
@@ -1752,6 +1785,12 @@ impl DesktopWidgetsController {
                     (self.v4_state.quote_index + 1) % CURATED_MINIMAL_QUOTES.len();
                 self.v4_state.save();
             }
+            WidgetAction::QuoteEditFocus => {
+                self.begin_note_edit(settings, uid, true);
+            }
+            WidgetAction::QuoteEditDone => {
+                self.commit_note_edit(uid);
+            }
             WidgetAction::ClipCopy(idx) => {
                 let _ = self.v4_clipboard.copy_back(idx);
             }
@@ -1802,7 +1841,134 @@ impl DesktopWidgetsController {
         }
     }
 
+    fn begin_note_edit(&mut self, settings: &WidgetsSettings, uid: &str, is_quote: bool) {
+        let cur_param = self
+            .pending_params
+            .get(uid)
+            .map(String::as_str)
+            .or_else(|| {
+                settings
+                    .widgets
+                    .iter()
+                    .find(|w| w.uid == uid)
+                    .map(|w| w.param.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let legacy_placeholder = "Notes · Double-click to paste from clipboard";
+        let new_placeholder = "Click to write a note or quote...";
+        let initial = if is_quote
+            || (!cur_param.is_empty()
+                && cur_param != legacy_placeholder
+                && cur_param != new_placeholder)
+        {
+            cur_param
+        } else {
+            let legacy = self.v4_state.sticky_text.trim();
+            if !legacy.is_empty()
+                && legacy != legacy_placeholder
+                && legacy != new_placeholder
+            {
+                legacy.to_string()
+            } else {
+                String::new()
+            }
+        };
+        let Some(win) = self.windows.get_mut(uid) else {
+            return;
+        };
+        if !win.note_editing {
+            win.note_draft = initial.chars().take(320).collect();
+        }
+        win.note_editing = true;
+        win.note_kind_is_quote = is_quote;
+        if !win.payload.is_null() {
+            unsafe {
+                (*win.payload).spotlight_active.store(true, Ordering::Release);
+            }
+        }
+        apply_window_ex_style(win.hwnd, false, true);
+        unsafe {
+            let _ = SetForegroundWindow(win.hwnd);
+            let _ = SetFocus(Some(win.hwnd));
+        }
+    }
+
+    fn commit_note_edit(&mut self, uid: &str) {
+        let (is_quote, draft) = {
+            let Some(win) = self.windows.get_mut(uid) else {
+                return;
+            };
+            if !win.note_editing {
+                return;
+            }
+            win.note_editing = false;
+            let keep_kbd = win.spotlight_active;
+            if !win.payload.is_null() {
+                unsafe {
+                    (*win.payload)
+                        .spotlight_active
+                        .store(keep_kbd, Ordering::Release);
+                }
+            }
+            apply_window_ex_style(win.hwnd, false, keep_kbd);
+            (
+                win.note_kind_is_quote,
+                std::mem::take(&mut win.note_draft),
+            )
+        };
+        let cleaned: String = draft.trim().chars().take(320).collect();
+        self.pending_params.insert(uid.to_string(), cleaned);
+        if !is_quote && !self.v4_state.sticky_text.is_empty() {
+            self.v4_state.sticky_text.clear();
+            self.v4_state.save();
+        }
+    }
+
     fn handle_key_down(&mut self, uid: &str, vk: u32) {
+        let note_state = self
+            .windows
+            .get(uid)
+            .map(|w| (w.note_editing, w.note_kind_is_quote));
+        if let Some((true, is_quote)) = note_state {
+            match vk as u16 {
+                0x1B => {
+                    // VK_ESCAPE commits note/quote cleanly.
+                    self.commit_note_edit(uid);
+                }
+                0x0D => {
+                    // VK_RETURN saves quote immediately, or inserts newline in sticky note.
+                    if is_quote {
+                        self.commit_note_edit(uid);
+                    } else if let Some(win) = self.windows.get_mut(uid) {
+                        if win.note_draft.chars().count() < 320
+                            && win.note_draft.split('\n').count() < 7
+                        {
+                            win.note_draft.push('\n');
+                        }
+                    }
+                }
+                0x56 if unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+                    if let Some(txt) = read_clipboard_unicode() {
+                        if let Some(win) = self.windows.get_mut(uid) {
+                            let rem = 320usize.saturating_sub(win.note_draft.chars().count());
+                            if rem > 0 {
+                                let clean: String = txt
+                                    .replace("\r\n", "\n")
+                                    .replace('\r', "\n")
+                                    .chars()
+                                    .take(rem)
+                                    .collect();
+                                win.note_draft.push_str(&clean);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(win) = self.windows.get_mut(uid) else {
             return;
         };
@@ -1863,6 +2029,24 @@ impl DesktopWidgetsController {
         let Some(win) = self.windows.get_mut(uid) else {
             return;
         };
+        if win.note_editing {
+            if ch == 0x08 {
+                if unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0 {
+                    win.note_draft.clear();
+                } else {
+                    win.note_draft.pop();
+                }
+            } else if ch == 0x16 {
+                // Ctrl+V handled in handle_key_down to avoid double paste.
+            } else if ch >= 0x20 && ch != 0x7F {
+                if let Some(c) = char::from_u32(u32::from(ch)) {
+                    if win.note_draft.chars().count() < 320 {
+                        win.note_draft.push(c);
+                    }
+                }
+            }
+            return;
+        }
         if !win.spotlight_active {
             return;
         }
@@ -2073,6 +2257,8 @@ impl DesktopWidgetsController {
                 hover_pt: None,
                 todo_items: &sample_todos,
                 sticky_text: "Notes · Pure monochrome workspace.",
+                note_editing: false,
+                note_draft: "",
                 habit_masks: &sample_habits,
                 pomo_remaining_s: 25 * 60,
                 pomo_running: false,
@@ -2441,6 +2627,8 @@ pub fn render_widget_preview_still(
         hover_pt: None,
         todo_items: &sample_todos,
         sticky_text: "Notes · Pure monochrome workspace.",
+        note_editing: false,
+        note_draft: "",
         habit_masks: &sample_habits,
         pomo_remaining_s: 25 * 60,
         pomo_running: false,
@@ -2712,7 +2900,11 @@ fn compute_widget_sig(
                 t.hash(&mut h);
             }
         }
-        "sticky_note" => data.sticky_text.hash(&mut h),
+        "sticky_note" => {
+            data.sticky_text.hash(&mut h);
+            data.note_editing.hash(&mut h);
+            data.note_draft.hash(&mut h);
+        }
         "pomodoro_studio" => {
             data.pomo_remaining_s.hash(&mut h);
             data.pomo_running.hash(&mut h);
@@ -2744,7 +2936,11 @@ fn compute_widget_sig(
             }
         }
         "binary_clock" => data.second.hash(&mut h),
-        "quote_banner" => data.quote_index.hash(&mut h),
+        "quote_banner" => {
+            data.quote_index.hash(&mut h);
+            data.note_editing.hash(&mut h);
+            data.note_draft.hash(&mut h);
+        }
         "clipboard_vault" => {
             data.clip_copied_flash.hash(&mut h);
             for cl in data.clips {
@@ -3098,6 +3294,9 @@ fn create_widget_window(
         spotlight_query: String::new(),
         spotlight_results: Vec::new(),
         spotlight_sel: 0,
+        note_editing: false,
+        note_kind_is_quote: false,
+        note_draft: String::new(),
     })
 }
 

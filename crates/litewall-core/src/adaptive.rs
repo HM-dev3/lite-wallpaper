@@ -298,7 +298,15 @@ impl AdaptiveGovernor {
             return 0;
         }
         let budget = Self::cpu_budget_pct(tier, is_sw_decode);
-        if process_cpu_pct > budget || late_or_stale_delta >= 8 {
+        if process_cpu_pct >= 35.0 {
+            self.calm_streak = 0;
+            self.over_streak = 0;
+            self.level = self.level.clamp(2, 3);
+        } else if process_cpu_pct >= 20.0 {
+            self.calm_streak = 0;
+            self.over_streak = 0;
+            self.level = (self.level + 1).min(3);
+        } else if process_cpu_pct > budget || late_or_stale_delta >= 8 {
             self.calm_streak = 0;
             if late_or_stale_delta >= 8 {
                 self.level = (self.level + 1).min(3);
@@ -503,6 +511,17 @@ mod tests {
             0
         );
         assert_eq!(gov.last_cpu_pct(), 25.0);
+
+        // Severe CPU spikes (>= 20% and >= 35%) escalate immediately without streak delay.
+        let mut spike = AdaptiveGovernor::new();
+        assert_eq!(
+            spike.observe(22.0, 0, false, HardwareTier::Modern, AdaptiveMode::Auto),
+            1
+        );
+        assert_eq!(
+            spike.observe(40.0, 0, false, HardwareTier::Modern, AdaptiveMode::Auto),
+            2
+        );
     }
 
     #[test]

@@ -968,7 +968,10 @@ impl TaskbarHudController {
         if !settings.enabled || !settings.any_metric_enabled() || session_blocked {
             return None;
         }
-        let interval = Duration::from_millis(u64::from(settings.refresh_ms));
+        let mut interval = Duration::from_millis(u64::from(settings.refresh_ms));
+        if self.visible_monitors == 0 && self.last_sample_at.is_some() {
+            interval = interval.max(Duration::from_millis(3000));
+        }
         Some(match self.last_sample_at {
             Some(prev) => prev + interval,
             None => Instant::now(),
@@ -1040,6 +1043,42 @@ impl TaskbarHudController {
         }
         self.last_enabled = settings.enabled;
 
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let bars = enum_taskbars(ctx.all_monitors);
+        let keep_keys: HashSet<isize> = bars.iter().map(|b| b.hwnd.0 as isize).collect();
+        self.windows.retain(|k, _| keep_keys.contains(k));
+
+        // Pre-filter visible bars so we skip DXGI/network/power telemetry when hidden in fullscreen/auto-hide.
+        let mut active_bars = Vec::with_capacity(bars.len());
+        for bar in bars {
+            let key = bar.hwnd.0 as isize;
+            let bar_w = bar.rect.right - bar.rect.left;
+            let bar_h = bar.rect.bottom - bar.rect.top;
+            let is_horizontal = bar_w >= bar_h && bar_h >= 24;
+            let auto_hidden = taskbar_is_auto_hidden(bar.monitor, &bar.rect);
+            let is_fs = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
+            if !is_horizontal || auto_hidden || is_fs {
+                if let Some(win) = self.windows.get_mut(&key) {
+                    if win.visible && !win.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = ShowWindow(win.hwnd, SW_HIDE);
+                        }
+                        win.visible = false;
+                        win.dib = None;
+                        win.last_sig = None;
+                    }
+                }
+                continue;
+            }
+            active_bars.push((bar, key, bar_w, bar_h));
+        }
+        if active_bars.is_empty() {
+            self.visible_monitors = 0;
+            self.canvas.release_surface_caches();
+            self.last_sample_at = Some(Instant::now());
+            return;
+        }
+
         let need_sample = force_poll
             || self.last_sample_at.is_none_or(|prev| {
                 prev.elapsed() >= Duration::from_millis(u64::from(settings.refresh_ms))
@@ -1077,11 +1116,6 @@ impl TaskbarHudController {
         let left_aligned = self.cached_left_aligned;
         let light_theme = self.cached_light_theme;
         let search_mode = self.cached_search_mode;
-        let own_pid = unsafe { GetCurrentProcessId() };
-        let bars = enum_taskbars(ctx.all_monitors);
-
-        let keep_keys: HashSet<isize> = bars.iter().map(|b| b.hwnd.0 as isize).collect();
-        self.windows.retain(|k, _| keep_keys.contains(k));
 
         let (normal_col_widths, tight_col_widths) =
             measure_hud_columns(&mut self.canvas, &cells, settings);
@@ -1107,27 +1141,7 @@ impl TaskbarHudController {
         let extra_w_dip = extra_clock_w + extra_bat_w;
         let mut visible_now = 0u32;
 
-        for bar in bars {
-            let key = bar.hwnd.0 as isize;
-            let bar_w = bar.rect.right - bar.rect.left;
-            let bar_h = bar.rect.bottom - bar.rect.top;
-            let is_horizontal = bar_w >= bar_h && bar_h >= 24;
-            let auto_hidden = taskbar_is_auto_hidden(bar.monitor, &bar.rect);
-            let is_fs = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
-
-            if !is_horizontal || auto_hidden || is_fs {
-                if let Some(win) = self.windows.get_mut(&key) {
-                    if win.visible && !win.hwnd.0.is_null() {
-                        unsafe {
-                            let _ = ShowWindow(win.hwnd, SW_HIDE);
-                        }
-                        win.visible = false;
-                        win.dib = None;
-                        win.last_sig = None;
-                    }
-                }
-                continue;
-            }
+        for (bar, key, bar_w, bar_h) in active_bars {
 
             let dpi = dpi_for_window(bar.hwnd);
             let scale = dpi as f32 / 96.0;

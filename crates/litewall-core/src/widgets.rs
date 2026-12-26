@@ -526,9 +526,9 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         default_h: 204,
         default_surface: "glass",
         default_accent: 0xF5F5F7,
-        default_param: "Notes · Double-click to paste from clipboard",
-        param_label: "Note Text",
-        summary: "Clean scratchpad note",
+        default_param: "Click to write a note or quote...",
+        param_label: "Note / Quote Text",
+        summary: "Editable desktop note & quote card",
         interactive: true,
     },
     WidgetCatalogEntry {
@@ -681,8 +681,8 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         default_surface: "clear",
         default_accent: 0xF5F5F7,
         default_param: "",
-        param_label: "Custom Quote",
-        summary: "Typography quote — click to cycle",
+        param_label: "Custom Quote (Quote — Author | ...)",
+        summary: "Typography quote — click to cycle or edit",
         interactive: true,
     },
     WidgetCatalogEntry {
@@ -2079,6 +2079,28 @@ pub fn parse_fx_rates(json_text: &str, pairs: &[&str]) -> Vec<(String, f64)> {
     out
 }
 
+/// Splits a custom quote parameter (`"Quote — Author | Quote 2 - Author 2"`) into `(quote, author)`.
+/// Falls back to author `"CUSTOM"` when omitted.
+pub fn parse_quote_entry(raw: &str, index: usize) -> (String, String) {
+    let entries: Vec<&str> = raw
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return (String::new(), "CUSTOM".into());
+    }
+    let chosen = entries[index % entries.len()];
+    if let Some((q, a)) = chosen.rsplit_once(" — ").or_else(|| chosen.rsplit_once(" - ")) {
+        let q = q.trim();
+        let a = a.trim();
+        if !q.is_empty() && !a.is_empty() {
+            return (q.to_string(), a.to_string());
+        }
+    }
+    (chosen.to_string(), "CUSTOM".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,5 +2264,27 @@ mod tests {
         assert_eq!(store_p.find("minimal").unwrap().widgets.len(), 5);
         assert!(store.remove("Minimal"));
         assert!(store.presets.is_empty());
+    }
+
+    #[test]
+    fn parse_quote_entry_splits_multiple_quotes_and_authors() {
+        let raw = "Stay focused — Seneca | Ship small things - Maker | Just breathe";
+        assert_eq!(
+            parse_quote_entry(raw, 0),
+            ("Stay focused".into(), "Seneca".into())
+        );
+        assert_eq!(
+            parse_quote_entry(raw, 1),
+            ("Ship small things".into(), "Maker".into())
+        );
+        assert_eq!(
+            parse_quote_entry(raw, 2),
+            ("Just breathe".into(), "CUSTOM".into())
+        );
+        assert_eq!(
+            parse_quote_entry(raw, 3),
+            ("Stay focused".into(), "Seneca".into())
+        );
+        assert_eq!(parse_quote_entry("   ", 0), ("".into(), "CUSTOM".into()));
     }
 }

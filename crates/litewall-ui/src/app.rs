@@ -827,6 +827,7 @@ struct App {
     capture_mode: bool,
     static_capture_glow: bool,
     minimized: bool,
+    window_active: bool,
     paint_retries: u8,
     snow: SnowField,
     snow_enabled: bool,
@@ -1247,6 +1248,7 @@ impl App {
             capture_mode,
             static_capture_glow: false,
             minimized: false,
+            window_active: true,
             paint_retries: 0,
             snow: SnowField::new(),
             snow_enabled: !capture_mode,
@@ -2107,7 +2109,7 @@ impl App {
             widget.value = 85;
         }
         if let Some(widget) = self.control_mut(EDT_WGT_PARAM) {
-            widget.limit = 260;
+            widget.limit = 320;
             widget.hint = "Widget option…".into();
         }
         for (id, name) in [
@@ -2330,7 +2332,7 @@ impl App {
             (CMB_WGT_SNAP, "Snap selected widget to preset screen position"),
             (SLD_WGT_SCALE, "Selected widget scale from 70% to 180%"),
             (SLD_WGT_OPACITY, "Selected widget surface opacity from 0% to 100%"),
-            (EDT_WGT_PARAM, "Widget-specific option (cities, ticker, image path, or apps)"),
+            (EDT_WGT_PARAM, "Widget-specific option (note/quote text, cities, ticker, image path, or apps)"),
             (BTN_WGT_PARAM_SAVE, "Save widget option"),
             (BTN_WGT_PARAM_BROWSE, "Browse image file or application for selected widget"),
             (BTN_WGT_PARAM_RESET, "Reset widget option to default"),
@@ -2534,7 +2536,7 @@ impl App {
         }
         if !self.window.0.is_null() {
             unsafe {
-                if visible && !self.static_capture_glow {
+                if visible && !self.static_capture_glow && self.window_active {
                     let _ = SetTimer(Some(self.window), TIMER_UPDATE_GLOW, 180, None);
                 } else {
                     let _ = KillTimer(Some(self.window), TIMER_UPDATE_GLOW);
@@ -2715,7 +2717,10 @@ impl App {
 
     fn sync_anim_timer(&self) {
         unsafe {
-            if (self.snow_enabled || self.guide_modal_open) && !self.capture_mode && !self.minimized
+            if (self.snow_enabled || self.guide_modal_open)
+                && !self.capture_mode
+                && !self.minimized
+                && self.window_active
             {
                 let _ = SetTimer(Some(self.window), TIMER_SNOW, 33, None);
             } else {
@@ -6592,6 +6597,13 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         return Ok(0);
     }
+    let open_update = args.iter().any(|value| value == "--open-update");
+    if open_update && app.available_update.is_some() {
+        app.update_modal_open = true;
+        app.update_modal_hover = 0;
+        app.update_modal_pressed = 0;
+        app.repaint();
+    }
     let hwnd = app.window;
     unsafe {
         let _ = SetFocus(Some(hwnd));
@@ -6868,14 +6880,22 @@ impl App {
             }
             WM_ACTIVATE => {
                 if (w.0 as u32) & 0xFFFF == WA_INACTIVE {
+                    self.window_active = false;
+                    self.sync_anim_timer();
+                    self.sync_update_badge();
                     if self.recording_radial_trigger {
                         self.stop_radial_recording(true);
                     }
-                } else if self.initialized {
-                    if self.welcome_modal_open && self.welcome_unlock_ready() {
-                        self.dismiss_welcome_modal();
+                } else {
+                    self.window_active = true;
+                    self.sync_anim_timer();
+                    self.sync_update_badge();
+                    if self.initialized {
+                        if self.welcome_modal_open && self.welcome_unlock_ready() {
+                            self.dismiss_welcome_modal();
+                        }
+                        self.job("status", false);
                     }
-                    self.job("status", false);
                 }
                 LRESULT(0)
             }

@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.0.1 — Dynamic Island Fullscreen & CPU Fix, Editable Notes/Quotes & One-Click Updates
+
+- **Dynamic Island Fullscreen Detection & Glitch Fixes:**
+  - Updated `hwnd_is_fullscreen_on_monitor` / `is_fullscreen_rect_and_style` to prefer `DWMWA_EXTENDED_FRAME_BOUNDS` and detect borderless/no-chrome zoomed fullscreen windows even when Windows Taskbar Auto-Hide sets `rcWork == rcMonitor`.
+  - Updated `monitor_has_fullscreen` to scan visible top-level windows top-to-bottom via `GetTopWindow(None)` so normal non-topmost fullscreen windows and widget checks (`bar_hwnd == null`) never slip through.
+  - Switched Dynamic Island fullscreen checks to per-monitor `bar.hidden_for_fs` (covering secondary monitors without taskbars), removed `!is_busy_animating()` gating so fullscreen immediately preempts animations, cancelled expanded/hover/drag state on fullscreen entry, and dropped both GPU surfaces and software DIBs while hidden.
+  - Added `spring_step_eps` / `SpringVal::step_unit()` for clean normalized `0..1` animations, raised `HOVER_DWELL` (`95ms -> 180ms`), ignored hover while mouse buttons are held (tab/titlebar drags), tightened idle hit padding, and repainted full rects on settle to eliminate ghost trails.
+- **Idle CPU Spin Eliminated:** Fixed `TopBarController` `blink_next_at` / `mood_cycle_next_at` staying in the past during `Starry`, `Sleepy`, or `Pulse` moods (causing a live 1,000 Hz wake loop), removed perpetual 5.5 FPS `Sleepy` animation so idle software D2D targets release cleanly, restricted `timeBeginPeriod(1)` strictly to GPU Composition animations, and paced software layered animations to 16 ms (~60 FPS).
+- **HUD, Studio & Adaptive Governor Optimization:** Skips DXGI/network/power telemetry when the taskbar HUD is hidden in fullscreen/auto-hide, pauses Studio UI 30 FPS Winter Snowfall and update glow timers when unfocused, and immediately escalates `AdaptiveGovernor` on `20%+` / `35%+` CPU spikes.
+- **Direct Inline Note & Quote Writing (Focus Widgets):** Click **Sticky Note** (or **EDIT**) to type multi-line notes or quotes directly on the desktop (`Enter` newline, `Ctrl+V` paste, `ESC` / click-outside saves). Added **EDIT** and `|`-separated `"Quote — Author"` parsing (`parse_quote_entry`) to **Minimal Quote**, raised `EDT_WGT_PARAM` to 320 chars, and synced edits directly via per-widget `inst.param`.
+- **Tray One-Click Update Modal Launch:** Added `--open-update` CLI support in Studio so clicking the Windows tray update notification balloon or tray **Open Update** opens straight to the **Go to Release ↗** / **Download & Install** modal.
+
 ## 4.0.0 — Dynamic Island, 54 Widgets, 8 Animated Cursors, Web Wallpapers & Ultra-Low RAM
 
 - **Dynamic Island & Top Control Bar:** Pure-monochrome concave Notch, Dynamic Island, Twin, Orb, Edge, and full Menu Bar modes with interactive GSMTC Now Playing controls, animated mascots (`Eyes`, `Cat`, `Pulse`), ambient aura themes, brightness/volume sliders, battery, clock, and notifications. Also fixed the **Next** track transport button (rejected `Ok(false)` SMTC replies so multi-session retry and extended `VK_MEDIA_NEXT_TRACK` fallback fire reliably, and expanded prev/next hit zones above the dot-indicator corridor).

@@ -21,7 +21,10 @@ use windows::Win32::Foundation::{
     CloseHandle, LocalFree, COLORREF, ERROR_SUCCESS, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE,
     LPARAM, RECT,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWINDOWATTRIBUTE,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow,
     RedrawWindow, ReleaseDC, SetWindowRgn, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO,
@@ -48,10 +51,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT,
+    GW_HWNDPREV, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -426,12 +430,35 @@ fn monitor_has_maximized(target_mon: HMONITOR, own_pid: u32) -> bool {
     ctx.found
 }
 
+pub(crate) fn is_fullscreen_rect_and_style(
+    rect: RECT,
+    mon_rect: RECT,
+    work_rect: RECT,
+    zoomed: bool,
+    style: u32,
+) -> bool {
+    let covers_monitor = rect.left <= mon_rect.left + 2
+        && rect.top <= mon_rect.top + 2
+        && rect.right >= mon_rect.right - 2
+        && rect.bottom >= mon_rect.bottom - 2;
+    if !covers_monitor {
+        return false;
+    }
+    let work_differs = work_rect.left != mon_rect.left
+        || work_rect.top != mon_rect.top
+        || work_rect.right != mon_rect.right
+        || work_rect.bottom != mon_rect.bottom;
+    let borderless_or_no_chrome =
+        (style & WS_CAPTION.0) != WS_CAPTION.0 || (style & WS_THICKFRAME.0) == 0;
+    work_differs || !zoomed || borderless_or_no_chrome
+}
+
 unsafe fn hwnd_is_fullscreen_on_monitor(
     hwnd: HWND,
     target_mon: HMONITOR,
     own_pid: u32,
 ) -> bool {
-    let Some((mon, rect)) = window_taskbar_target(hwnd, own_pid, false) else {
+    let Some((mon, fallback_rect)) = window_taskbar_target(hwnd, own_pid, false) else {
         return false;
     };
     if mon != target_mon {
@@ -444,18 +471,24 @@ unsafe fn hwnd_is_fullscreen_on_monitor(
     if !GetMonitorInfoW(mon, &mut mi).as_bool() {
         return false;
     }
-    let covers_monitor = rect.left <= mi.rcMonitor.left + 2
-        && rect.top <= mi.rcMonitor.top + 2
-        && rect.right >= mi.rcMonitor.right - 2
-        && rect.bottom >= mi.rcMonitor.bottom - 2;
-    if !covers_monitor {
-        return false;
-    }
-    let work_differs = mi.rcWork.left != mi.rcMonitor.left
-        || mi.rcWork.top != mi.rcMonitor.top
-        || mi.rcWork.right != mi.rcMonitor.right
-        || mi.rcWork.bottom != mi.rcMonitor.bottom;
-    work_differs || !IsZoomed(hwnd).as_bool()
+    let mut frame = RECT::default();
+    let rect = if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut frame as *mut RECT as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && frame.right > frame.left
+        && frame.bottom > frame.top
+    {
+        frame
+    } else {
+        fallback_rect
+    };
+    let zoomed = IsZoomed(hwnd).as_bool();
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    is_fullscreen_rect_and_style(rect, mi.rcMonitor, mi.rcWork, zoomed, style)
 }
 
 pub fn monitor_has_fullscreen(bar_hwnd: HWND, target_mon: HMONITOR, own_pid: u32) -> bool {
@@ -468,6 +501,27 @@ pub fn monitor_has_fullscreen(bar_hwnd: HWND, target_mon: HMONITOR, own_pid: u32
         }
         if !fg.0.is_null() && hwnd_is_fullscreen_on_monitor(fg, target_mon, own_pid) {
             return true;
+        }
+        if let Ok(top) = GetTopWindow(None) {
+            let mut cur = Some(top);
+            let mut seen_visible = 0u32;
+            while let Some(w) = cur.filter(|h| !h.0.is_null()) {
+                if seen_visible >= 64 {
+                    break;
+                }
+                if IsWindowVisible(w).as_bool() {
+                    let cls = hwnd_class(w);
+                    if cls == "Progman" || cls == "WorkerW" {
+                        break;
+                    }
+                    seen_visible += 1;
+                    if hwnd_is_fullscreen_on_monitor(w, target_mon, own_pid) {
+                        return true;
+                    }
+                }
+                cur = GetWindow(w, GW_HWNDNEXT).ok();
+            }
+            return false;
         }
         let mut cur = GetWindow(bar_hwnd, GW_HWNDPREV).ok();
         for _ in 0..64 {
@@ -2518,5 +2572,26 @@ mod tests {
         bridge.init_active.store(false, Ordering::Release);
         bridge.reset_retries();
         assert!(!bridge.init_in_flight);
+    }
+
+    #[test]
+    fn fullscreen_predicate_catches_zoomed_borderless_with_autohide_taskbar() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work_normal = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        // Auto-hide taskbar makes rcWork == rcMonitor.
+        let work_autohide = mon;
+        let normal_chrome = WS_CAPTION.0 | WS_THICKFRAME.0;
+        let borderless = 0x9000_0000u32; // WS_POPUP | WS_VISIBLE
+
+        // Normal maximized window with visible taskbar is NOT fullscreen.
+        assert!(!is_fullscreen_rect_and_style(work_normal, mon, work_normal, true, normal_chrome));
+        // Maximized window with chrome + auto-hide taskbar is NOT fullscreen.
+        assert!(!is_fullscreen_rect_and_style(mon, mon, work_autohide, true, normal_chrome));
+        // Zoomed borderless/F11/YouTube fullscreen WITH auto-hide taskbar IS fullscreen.
+        assert!(is_fullscreen_rect_and_style(mon, mon, work_autohide, true, borderless));
+        // Non-zoomed borderless window covering monitor IS fullscreen.
+        assert!(is_fullscreen_rect_and_style(mon, mon, work_normal, false, borderless));
+        // Maximized window covering full monitor when taskbar is visible IS fullscreen.
+        assert!(is_fullscreen_rect_and_style(mon, mon, work_normal, true, normal_chrome));
     }
 }
