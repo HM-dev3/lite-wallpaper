@@ -1896,6 +1896,8 @@ pub struct TopBarController {
     beat_env: AudioBeatEnvelope,
     gaze_x: f32,
     gaze_y: f32,
+    eye_cursor: EyeCursorTracker,
+    last_cursor_poll: Option<Instant>,
     blink_next_at: Instant,
     blink_until: Option<Instant>,
     blink_seq: u32,
@@ -2029,6 +2031,8 @@ impl TopBarController {
             beat_env: AudioBeatEnvelope::new(),
             gaze_x: 0.0,
             gaze_y: 0.0,
+            eye_cursor: EyeCursorTracker::default(),
+            last_cursor_poll: None,
             blink_next_at: now + Duration::from_secs(4),
             blink_until: None,
             blink_seq: 0,
@@ -2608,6 +2612,10 @@ impl TopBarController {
         self.last_wave_step = None;
         self.last_telemetry_push = None;
         self.last_gaze_redraw = None;
+        self.eye_cursor.reset();
+        self.last_cursor_poll = None;
+        self.gaze_x = 0.0;
+        self.gaze_y = 0.0;
         self.expanded_at = None;
         self.auto_reveal_peek_until = None;
         self.collapsed_by_click = false;
@@ -2740,9 +2748,104 @@ impl TopBarController {
             return MascotMood::Hush;
         }
         match self.idle_variety_idx {
-            1 => MascotMood::Curious,
-            2 => MascotMood::Wink,
+            1 if !self.eye_cursor.tracking => MascotMood::Curious,
+            2 if !self.eye_cursor.tracking => MascotMood::Wink,
             _ => MascotMood::Calm,
+        }
+    }
+
+    fn wants_cursor_eyes(&self) -> bool {
+        self.settings.enabled
+            && !self.bars.is_empty()
+            && self.settings.mode != "full"
+            && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
+            && !self.effectively_hidden()
+            && self.last_island_state == IslandState::Idle
+            && self.spring_expand.val < 0.05
+            && !self.expanded
+            && !self.pinned
+            && self.dragging.is_none()
+    }
+
+    fn cursor_poll_interval(&self) -> Duration {
+        if self.eye_cursor.tracking {
+            CURSOR_TRACK_INTERVAL
+        } else {
+            CURSOR_IDLE_POLL_INTERVAL
+        }
+    }
+
+    fn eye_island_center_screen(&self, cursor: (i32, i32)) -> Option<(f32, f32)> {
+        let bar = self
+            .bars
+            .iter()
+            .find(|b| {
+                cursor.0 >= b.mon_left
+                    && cursor.0 < b.mon_right
+                    && cursor.1 >= b.mon_top
+                    && cursor.1 < b.mon_bottom
+            })
+            .or_else(|| {
+                self.bars.iter().min_by_key(|b| {
+                    let cx = (i64::from(b.mon_left) + i64::from(b.mon_right)) / 2;
+                    let cy = (i64::from(b.mon_top) + i64::from(b.mon_bottom)) / 2;
+                    let dx = i64::from(cursor.0) - cx;
+                    let dy = i64::from(cursor.1) - cy;
+                    dx * dx + dy * dy
+                })
+            })?;
+        let scale = bar.dpi as f32 / 96.0;
+        let scale_pct = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        let win_w = bar.canvas_w_dip * scale;
+        let center_x = bar.win_left as f32 + win_w * 0.5;
+        let center_y = bar.win_top as f32
+            + (self.spring_y.val + self.spring_h.val * 0.5) * scale_pct * scale;
+        Some((center_x, center_y))
+    }
+
+    fn poll_eye_cursor(&mut self, now: Instant) {
+        self.last_cursor_poll = Some(now);
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let pos = (pt.x, pt.y);
+        let event = self.eye_cursor.observe(pos, now);
+        match event {
+            EyeCursorEvent::Started | EyeCursorEvent::Moved => {
+                if self.idle_variety_idx != 0 {
+                    self.idle_variety_idx = 0;
+                    self.dirty = true;
+                }
+                // Keep the random idle loop paused while the cursor is moving.
+                self.mood_cycle_next_at = now + Duration::from_secs(9);
+            }
+            EyeCursorEvent::Idle => {
+                self.idle_variety_idx = 0;
+                // Resume random idle glances as soon as the 5-second stillness ends.
+                self.mood_cycle_next_at = now;
+                if self.gaze_x != 0.0 || self.gaze_y != 0.0 {
+                    self.gaze_x = 0.0;
+                    self.gaze_y = 0.0;
+                    self.dirty = true;
+                }
+            }
+            EyeCursorEvent::None => {}
+        }
+        if self.eye_cursor.tracking {
+            if let Some(center) = self.eye_island_center_screen(pos) {
+                let (gx, gy) = cursor_eye_gaze(center, (pos.0 as f32, pos.1 as f32));
+                if ((gx - self.gaze_x).abs() > 0.05 || (gy - self.gaze_y).abs() > 0.05)
+                    && self
+                        .last_gaze_redraw
+                        .is_none_or(|t| now.saturating_duration_since(t) >= CURSOR_TRACK_INTERVAL)
+                {
+                    self.gaze_x = gx;
+                    self.gaze_y = gy;
+                    self.last_gaze_redraw = Some(now);
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -3039,7 +3142,17 @@ impl TopBarController {
                     take(self.blink_next_at.max(now));
                 }
             }
-            take(self.mood_cycle_next_at.max(now));
+            if !self.eye_cursor.tracking {
+                take(self.mood_cycle_next_at.max(now));
+            }
+        }
+        if self.wants_cursor_eyes() {
+            let interval = self.cursor_poll_interval();
+            take(
+                self.last_cursor_poll
+                    .map_or(now, |t| t + interval)
+                    .max(now),
+            );
         }
         if let Some((_, until)) = self.transient_mood {
             take(until);
@@ -3106,6 +3219,26 @@ impl TopBarController {
         self.process_events();
 
         let now = Instant::now();
+        if self.wants_cursor_eyes() {
+            let interval = self.cursor_poll_interval();
+            if self
+                .last_cursor_poll
+                .is_none_or(|t| now.saturating_duration_since(t) >= interval)
+            {
+                self.poll_eye_cursor(now);
+            }
+        } else if self.eye_cursor.tracking
+            || self.eye_cursor.last_pos.is_some()
+            || self.last_cursor_poll.is_some()
+            || self.gaze_x != 0.0
+            || self.gaze_y != 0.0
+        {
+            self.eye_cursor.reset();
+            self.last_cursor_poll = None;
+            self.gaze_x = 0.0;
+            self.gaze_y = 0.0;
+            self.last_gaze_redraw = None;
+        }
         let can_blink = matches!(self.settings.mascot.as_str(), "eyes" | "cat")
             && self.spring_expand.val < 0.05
             && self.last_island_state == IslandState::Idle
@@ -3153,7 +3286,10 @@ impl TopBarController {
             }
         }
         if now >= self.mood_cycle_next_at {
-            if matches!(self.settings.mascot.as_str(), "eyes" | "cat")
+            if self.eye_cursor.tracking {
+                self.idle_variety_idx = 0;
+                self.mood_cycle_next_at = now + Duration::from_secs(9);
+            } else if matches!(self.settings.mascot.as_str(), "eyes" | "cat")
                 && self.spring_expand.val < 0.05
                 && self.last_island_state == IslandState::Idle
             {
@@ -3261,8 +3397,6 @@ impl TopBarController {
                     self.dots_expanded = false;
                     self.vol_slider_open = false;
                     self.hover_zone = HitZone::None;
-                    self.gaze_x = 0.0;
-                    self.gaze_y = 0.0;
                     self.pet_wiggle_count = 0;
                     self.pet_last_dir = 0;
                     self.hover_lift.set_target(0.0);
@@ -3753,23 +3887,6 @@ impl TopBarController {
                                     Some((MascotMood::Love, now + Duration::from_millis(3500)));
                                 self.dirty = true;
                             }
-                        }
-                    }
-                    let cx = canvas_w * 0.5;
-                    let ngx = ((px - cx) / 55.0).clamp(-1.0, 1.0) * 4.2;
-                    let ngy = ((py - (self.spring_y.val + 16.0)) / 36.0).clamp(-1.0, 1.0) * 2.2;
-                    if (ngx - self.gaze_x).abs() > 0.25 || (ngy - self.gaze_y).abs() > 0.25 {
-                        self.gaze_x = ngx;
-                        self.gaze_y = ngy;
-                        if matches!(self.settings.mascot.as_str(), "eyes" | "cat")
-                            && self.spring_expand.val < 0.05
-                            && self.last_island_state == IslandState::Idle
-                            && self
-                                .last_gaze_redraw
-                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(50))
-                        {
-                            self.last_gaze_redraw = Some(now);
-                            self.dirty = true;
                         }
                     }
                     if let Some((dmon, drag)) = self.dragging {
