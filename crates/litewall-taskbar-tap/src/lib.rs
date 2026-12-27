@@ -1453,12 +1453,14 @@ pub(crate) struct IslandChildSpan {
     pub opacity: f64,
     pub is_start: bool,
     pub is_task_btn: bool,
+    pub is_system_tray: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TaskbarClusterAnalysis {
     pub primary: (f64, f64),
     pub left_widget_right: f64,
+    pub tray_left: f64,
 }
 
 pub(crate) fn analyze_taskbar_clusters(
@@ -1477,7 +1479,8 @@ pub(crate) fn analyze_taskbar_clusters(
     let mut valid: Vec<&IslandChildSpan> = spans
         .iter()
         .filter(|s| {
-            if !s.x0.is_finite()
+            if s.is_system_tray
+                || !s.x0.is_finite()
                 || !s.x1.is_finite()
                 || !s.y0.is_finite()
                 || !s.y1.is_finite()
@@ -1564,9 +1567,28 @@ pub(crate) fn analyze_taskbar_clusters(
             left_widget_right = left_widget_right.max(c.x1);
         }
     }
+    let mut tray_left = 0.0f64;
+    for s in spans {
+        if s.is_system_tray
+            && s.x0.is_finite()
+            && s.x1.is_finite()
+            && s.opacity.is_finite()
+            && s.opacity > 0.05
+            && (s.x1 - s.x0) >= 16.0
+            && s.x0 > primary.1
+            && s.x0 < parent_w
+        {
+            tray_left = if tray_left > 0.0 {
+                tray_left.min(s.x0)
+            } else {
+                s.x0
+            };
+        }
+    }
     Some(TaskbarClusterAnalysis {
         primary,
         left_widget_right,
+        tray_left,
     })
 }
 
@@ -1649,6 +1671,58 @@ unsafe fn find_taskbar_repeater(vth_statics: *mut c_void, root_grid: *mut c_void
         com_release(node);
     }
     while let Some((rem, _)) = queue.pop_front() {
+        com_release(rem);
+    }
+    found
+}
+
+/// Returns `true` when a `TaskbarFrameRepeater` child is `SystemTray.SystemTrayFrame`
+/// directly or a `Taskbar.TaskbarExtensionElement` wrapping one (e.g. via
+/// `ContentPresenter -> SystemTray.SystemTrayFrame` on Windows 11).
+unsafe fn is_repeater_system_tray_child(
+    vth_statics: *mut c_void,
+    child: *mut c_void,
+    elem_type: &str,
+    elem_name: &str,
+) -> bool {
+    if is_system_tray_frame_node(elem_type, elem_name) {
+        return true;
+    }
+    if !elem_type.eq_ignore_ascii_case("Taskbar.TaskbarExtensionElement")
+        || vth_statics.is_null()
+        || child.is_null()
+    {
+        return false;
+    }
+    com_add_ref(child);
+    let mut stack = vec![(child, 0u32)];
+    let mut visited = 0u32;
+    let mut found = false;
+    while let Some((node, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 24 || depth > 4 {
+            com_release(node);
+            continue;
+        }
+        if depth > 0 {
+            let t = insp_get_class_name(node);
+            let n = fe_get_name(node);
+            if is_system_tray_frame_node(&t, &n) || n.eq_ignore_ascii_case("SystemTrayFrameGrid") {
+                com_release(node);
+                found = true;
+                break;
+            }
+        }
+        let count = vth_get_children_count(vth_statics, node).min(8);
+        for i in 0..count {
+            let sub = vth_get_child(vth_statics, node, i);
+            if !sub.is_null() {
+                stack.push((sub, depth + 1));
+            }
+        }
+        com_release(node);
+    }
+    while let Some((rem, _)) = stack.pop() {
         com_release(rem);
     }
     found
@@ -1783,6 +1857,7 @@ unsafe fn compute_island_bounds_for_bg_fill(
                     || n.eq_ignore_ascii_case("StartButton")
                     || t.eq_ignore_ascii_case("Taskbar.StartButton");
                 let is_task_btn = t.eq_ignore_ascii_case("Taskbar.TaskListButton");
+                let is_system_tray = is_repeater_system_tray_child(vth_statics, child, &t, &n);
                 if is_task_btn
                     && opacity <= 0.05
                     && ox >= -4.0
@@ -1797,8 +1872,13 @@ unsafe fn compute_island_bounds_for_bg_fill(
                         summary.push_str(", ");
                     }
                     let short_t = t.rsplit('.').next().unwrap_or(&t);
+                    let disp_n = if is_system_tray && n.is_empty() {
+                        "tray"
+                    } else {
+                        &n
+                    };
                     summary.push_str(&format!(
-                        "{i}:{short_t}#{n}@({ox:.0},{oy:.0},{cw:.0}x{ch:.0},op={opacity:.2})"
+                        "{i}:{short_t}#{disp_n}@({ox:.0},{oy:.0},{cw:.0}x{ch:.0},op={opacity:.2})"
                     ));
                     summary_count += 1;
                 }
@@ -1810,6 +1890,7 @@ unsafe fn compute_island_bounds_for_bg_fill(
                     opacity,
                     is_start,
                     is_task_btn,
+                    is_system_tray,
                 });
             }
         }
@@ -1848,7 +1929,10 @@ unsafe fn compute_island_bounds_for_bg_fill(
     }
 
     // Probe direct children of RootGrid for SystemTrayFrame and any left-edge Widgets button outside repeater.
-    let mut tray_left = 0.0f64;
+    let mut tray_left = analysis
+        .map(|a| a.tray_left)
+        .filter(|&x| x > content_right && x < parent_w)
+        .unwrap_or(0.0);
     let rg_children = vth_get_children_count(vth_statics, root_grid).min(24);
     for i in 0..rg_children {
         let child = vth_get_child(vth_statics, root_grid, i);
@@ -5010,6 +5094,7 @@ unsafe fn measure_visible_repeater_rel_span(
                 let n = fe_get_name(child);
                 let is_start = is_start_button_owner(&t, &n);
                 let is_task_btn = t.eq_ignore_ascii_case("Taskbar.TaskListButton");
+                let is_system_tray = is_repeater_system_tray_child(vth_statics, child, &t, &n);
                 spans.push(IslandChildSpan {
                     x0: ox,
                     x1: ox + cw,
@@ -5018,6 +5103,7 @@ unsafe fn measure_visible_repeater_rel_span(
                     opacity,
                     is_start,
                     is_task_btn,
+                    is_system_tray,
                 });
             }
         }
@@ -9353,6 +9439,7 @@ mod tests {
                 opacity,
                 is_start,
                 is_task_btn,
+                is_system_tray: false,
             }
         }
 
@@ -9424,6 +9511,28 @@ mod tests {
         // Direct span = 733..951 = 218, sum_w = 45+106+44+44 = 239 -> expanded around mid 842
         let pinched = select_primary_island_cluster(&overlapping, 1706.0, 48.0).unwrap();
         assert!((pinched.1 - pinched.0 - 239.0).abs() < 0.01);
+
+        // 7. Repeater-hosted SystemTray extension within 64px of the last TaskListButton (issue #48)
+        let mut tray_span = span(971.0, 309.0, 0.0, 48.0, 1.0, false, false);
+        tray_span.is_system_tray = true;
+        let with_repeater_tray = vec![
+            span(0.0, 216.0, 0.0, 48.0, 1.0, false, false), // Widgets
+            span(291.0, 45.0, 0.0, 48.0, 1.0, true, false), // Start
+            span(337.0, 224.0, 0.0, 48.0, 1.0, false, false), // Search extension
+            span(561.0, 44.0, 0.0, 48.0, 1.0, false, false), // Task View
+            span(605.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            span(649.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            span(693.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            span(737.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            span(781.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            span(825.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            span(869.0, 44.0, 0.0, 48.0, 1.0, false, true),
+            tray_span,
+        ];
+        let tray_analysis = analyze_taskbar_clusters(&with_repeater_tray, 1280.0, 48.0).unwrap();
+        assert_eq!(tray_analysis.primary, (291.0, 913.0));
+        assert_eq!(tray_analysis.left_widget_right, 216.0);
+        assert_eq!(tray_analysis.tray_left, 971.0);
     }
 
     #[test]
