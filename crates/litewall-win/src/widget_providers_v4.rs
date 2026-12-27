@@ -489,10 +489,24 @@ pub fn set_default_audio_output(device_id: &str) -> bool {
 const CF_UNICODETEXT_ID: u32 = 13;
 const GMEM_MOVEABLE_FLAG: u32 = 0x0002;
 
-#[derive(Default)]
+pub const CLIP_MASK: &str = "••••••••";
+
 pub struct ClipboardVault {
     pub clips: VecDeque<String>,
     pub copied_flash_until: Option<Instant>,
+    pub masked: bool,
+    pub paused: bool,
+}
+
+impl Default for ClipboardVault {
+    fn default() -> Self {
+        Self {
+            clips: VecDeque::new(),
+            copied_flash_until: None,
+            masked: true,
+            paused: false,
+        }
+    }
 }
 
 impl ClipboardVault {
@@ -514,9 +528,26 @@ impl ClipboardVault {
     }
 
     pub fn capture_from_os(&mut self) {
+        if self.paused {
+            return;
+        }
         if let Some(txt) = read_clipboard_unicode() {
             self.push_text(&txt);
         }
+    }
+
+    pub fn toggle_mask(&mut self) {
+        self.masked = !self.masked;
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+    }
+
+    pub fn clear_and_mask(&mut self) {
+        self.clips.clear();
+        self.copied_flash_until = None;
+        self.masked = true;
     }
 
     pub fn copy_back(&mut self, idx: usize) -> bool {
@@ -1439,4 +1470,28 @@ fn ext_net_loop(shared: Arc<(Mutex<ExtNetShared>, Condvar)>) {
 
 pub fn today_day_key(year: i32, month: u32, day: u32) -> u32 {
     (year.max(0) as u32) * 10000 + month * 100 + day
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_vault_masked_by_default_pauses_and_clears_on_lock() {
+        let mut vault = ClipboardVault::default();
+        assert!(vault.masked);
+        assert!(!vault.paused);
+        vault.push_text("  secret otp 123456 \n ");
+        assert_eq!(vault.clips.len(), 1);
+        assert_eq!(vault.clips[0], "secret otp 123456");
+        vault.toggle_mask();
+        assert!(!vault.masked);
+        vault.toggle_pause();
+        assert!(vault.paused);
+        vault.capture_from_os();
+        assert_eq!(vault.clips.len(), 1);
+        vault.clear_and_mask();
+        assert!(vault.clips.is_empty());
+        assert!(vault.masked);
+    }
 }

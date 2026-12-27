@@ -857,6 +857,7 @@ pub(crate) enum StartTargetKind {
     SearchPageRoot,
     SearchHostBoxBg,
     SearchWebView,
+    Tooltip,
 }
 
 fn is_pinned_container_name(name: &str) -> bool {
@@ -944,6 +945,11 @@ pub(crate) fn classify_start_node_for(
     parent_chain: &[(&str, &str)],
     is_search_host: bool,
 ) -> Option<StartTargetKind> {
+    // Hide Start/Search hover tooltips (issue #55). They are separate XAML
+    // popups and render as unstyled white-bordered boxes on hover.
+    if elem_type.ends_with(".ToolTip") || elem_type == "ToolTip" {
+        return Some(StartTargetKind::Tooltip);
+    }
     if is_search_host {
         return classify_search_node(elem_type, elem_name, parent_chain);
     }
@@ -2300,10 +2306,11 @@ fn search_webview_css(cfg: &StartConfigSnapshot) -> String {
         ),
     };
     format!(
-        "html, body, #root, #qfContainer, .qfContainer, .searchHome, .rootContainer, [data-theme], [class*='background'], [class*='container'], [class*='Container'], [class*='surface'], [class*='Surface'] {{ background: {shell_bg} !important; background-color: {shell_bg} !important; box-shadow: none !important; }} \
+        "html, body, #root, #qfContainer, .qfContainer, .searchHome, .rootContainer, [data-theme], [class*='background'], [class*='container']:not([role='tooltip']):not([class*='tooltip']):not([class*='Tooltip']), [class*='Container']:not([role='tooltip']):not([class*='tooltip']):not([class*='Tooltip']), [class*='surface'], [class*='Surface'] {{ background: {shell_bg} !important; background-color: {shell_bg} !important; box-shadow: none !important; }} \
          body {{ color: {text_col} !important; }} \
-         [class*='card'], [class*='Card'], [class*='preview'], [class*='Preview'], .previewPane, .suggGrp, .leftColumn, .rightColumn {{ background: {card_bg} !important; border: 1px solid {border_col} !important; border-radius: {radius_px} !important; box-shadow: none !important; }} \
+         [class*='card']:not([role='tooltip']):not([class*='tooltip']):not([class*='Tooltip']), [class*='Card']:not([role='tooltip']):not([class*='tooltip']):not([class*='Tooltip']), [class*='preview'], [class*='Preview'], .previewPane, .suggGrp, .leftColumn, .rightColumn {{ background: {card_bg} !important; border: 1px solid {border_col} !important; border-radius: {radius_px} !important; box-shadow: none !important; }} \
          [class*='sugg']:hover, [class*='result']:hover, [role='option']:hover, [role='option'][aria-selected='true'] {{ background: {hover_bg} !important; border-radius: 10px !important; }} \
+         [role='tooltip'], [class*='tooltip'], [class*='Tooltip'] {{ display: none !important; opacity: 0 !important; pointer-events: none !important; }} \
          [class*='secondary'], [class*='subtitle'], [class*='Subtitle'], .meta {{ color: {muted_col} !important; }} \
          ::-webkit-scrollbar {{ width: 6px; }} ::-webkit-scrollbar-thumb {{ background: rgba(255,255,255,0.18); border-radius: 3px; }} ::-webkit-scrollbar-track {{ background: transparent; }}"
     )
@@ -2377,7 +2384,7 @@ unsafe fn inject_search_webview_css(wv: *mut c_void, cfg: &StartConfigSnapshot, 
         return;
     }
     let js = if remove {
-        "(() => { const el = document.getElementById('litewall-search-theme'); if (el) el.remove(); })()"
+        "(() => { const el = document.getElementById('litewall-search-theme'); if (el) el.remove(); if (window.__lwTipSuppress) { document.removeEventListener('mouseover', window.__lwTipSuppress, true); delete window.__lwTipSuppress; } document.querySelectorAll('[data-lw-title]').forEach((n) => { n.setAttribute('title', n.getAttribute('data-lw-title') || ''); n.removeAttribute('data-lw-title'); }); })()"
             .to_string()
     } else {
         let css = search_webview_css(cfg);
@@ -2386,7 +2393,7 @@ unsafe fn inject_search_webview_css(wv: *mut c_void, cfg: &StartConfigSnapshot, 
             .replace('`', "\\`")
             .replace("${", "\\${");
         format!(
-            "(() => {{ const id='litewall-search-theme'; let el=document.getElementById(id); if(!el){{ el=document.createElement('style'); el.id=id; (document.head||document.documentElement).appendChild(el); }} el.textContent=`{escaped}`; return 'ok'; }})()"
+            "(() => {{ const id='litewall-search-theme'; let el=document.getElementById(id); if(!el){{ el=document.createElement('style'); el.id=id; (document.head||document.documentElement).appendChild(el); }} el.textContent=`{escaped}`; if(!window.__lwTipSuppress){{ window.__lwTipSuppress=(ev)=>{{ const t=ev.target&&ev.target.closest?ev.target.closest(\"[role='option'][title],li[title],.sugg[title],[class*='sugg'][title],[class*='result'][title]\"):null; if(t){{ t.setAttribute('data-lw-title',t.getAttribute('title')||''); t.removeAttribute('title'); }} }}; document.addEventListener('mouseover',window.__lwTipSuppress,true); }} return 'ok'; }})()"
         )
     };
     let exec_fn: ExecScriptFn = crate::vtable_slot(wv, 9);
@@ -2769,7 +2776,9 @@ unsafe fn apply_target_on_ui_thread(
                 );
             }
             StartTargetKind::SearchWebView => {}
-            StartTargetKind::RecommendedSection | StartTargetKind::AllAppsSection => {
+            StartTargetKind::RecommendedSection
+            | StartTargetKind::AllAppsSection
+            | StartTargetKind::Tooltip => {
                 target
                     .orig_visibility
                     .ensure_captured(target.do_iface, props.ui_visibility, unset);
@@ -2851,7 +2860,8 @@ unsafe fn apply_target_on_ui_thread(
                 StartTargetKind::RecommendedSection
                 | StartTargetKind::AllAppsSection
                 | StartTargetKind::FooterSection
-                | StartTargetKind::PinnedHeader => watch(props.ui_visibility, PROP_VISIBILITY),
+                | StartTargetKind::PinnedHeader
+                | StartTargetKind::Tooltip => watch(props.ui_visibility, PROP_VISIBILITY),
                 StartTargetKind::FooterFrame
                 | StartTargetKind::PinnedCard
                 | StartTargetKind::RecentPill
@@ -3924,6 +3934,20 @@ unsafe fn apply_target_on_ui_thread(
                         let _ = set_webview_default_bg(target.wv_iface, orig, None);
                     }
                     inject_search_webview_css(target.wv_iface, cfg, !active);
+                }
+            }
+            StartTargetKind::Tooltip => {
+                if active {
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else if target.vis_modified {
+                    target
+                        .orig_visibility
+                        .restore(target.do_iface, props.ui_visibility, false);
+                    target.vis_modified = false;
                 }
             }
             StartTargetKind::RecommendedSection => {
@@ -5413,5 +5437,23 @@ mod tests {
             reg.record_add(1, 4, "StartDocked.AppListView", "NavigationPanePlacesListView"),
             None
         );
+    }
+
+    #[test]
+    fn start_and_search_tooltips_are_classified_for_hiding() {
+        assert_eq!(
+            classify_start_node_for("Windows.UI.Xaml.Controls.ToolTip", "", &[], false),
+            Some(StartTargetKind::Tooltip)
+        );
+        assert_eq!(
+            classify_start_node_for("Microsoft.UI.Xaml.Controls.ToolTip", "", &[], true),
+            Some(StartTargetKind::Tooltip)
+        );
+        assert_eq!(
+            classify_start_node_for("Windows.UI.Xaml.Controls.Border", "ToolTip", &[], true),
+            None
+        );
+        let css = search_webview_css(&StartConfigSnapshot::default());
+        assert!(css.contains("[role='tooltip']"));
     }
 }

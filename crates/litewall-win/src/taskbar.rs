@@ -2159,7 +2159,6 @@ pub struct TaskbarController {
     monitor_count: u32,
     active: bool,
     tap_wanted: bool,
-    was_fullscreen: bool,
     force_reapply: bool,
     checked_resident_restore: bool,
     adaptive_tint_rgb: u32,
@@ -2186,7 +2185,6 @@ impl TaskbarController {
             monitor_count: 0,
             active: false,
             tap_wanted: false,
-            was_fullscreen: false,
             force_reapply: false,
             checked_resident_restore: false,
             adaptive_tint_rgb: 0,
@@ -2219,10 +2217,6 @@ impl TaskbarController {
         self.tap.telemetry(self.tap_wanted).status == TapStatus::Attached
     }
 
-    pub fn is_fullscreen_paused(&self) -> bool {
-        self.was_fullscreen
-    }
-
     pub fn effective_style(&self) -> &str {
         &self.last_effective
     }
@@ -2238,7 +2232,6 @@ impl TaskbarController {
             self.last_effective = "normal".into();
             self.last_opacity = 0;
             self.tap_wanted = false;
-            self.was_fullscreen = false;
             self.force_reapply = false;
             return;
         }
@@ -2267,22 +2260,12 @@ impl TaskbarController {
             self.applied.remove(&raw);
         }
 
-        let bar_fullscreen: Vec<bool> = bars
-            .iter()
-            .map(|bar| monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid))
-            .collect();
-        let any_fullscreen = bar_fullscreen.iter().any(|&fs| fs);
-        let exited_fullscreen = self.was_fullscreen && !any_fullscreen;
-        self.was_fullscreen = any_fullscreen;
-
         let mut primary_style = "normal".to_string();
         if build >= 22000 {
             let any_maximized = if settings.maximized_style == "same" {
                 false
             } else {
-                bars.iter()
-                    .enumerate()
-                    .any(|(i, bar)| !bar_fullscreen[i] && monitor_has_maximized(bar.monitor, own_pid))
+                bars.iter().any(|bar| monitor_has_maximized(bar.monitor, own_pid))
             };
             primary_style = effective_style(settings, any_maximized, false, build).to_string();
 
@@ -2324,13 +2307,12 @@ impl TaskbarController {
                 compact_height: settings.compact_height,
                 adaptive_tint_rgb: self.adaptive_tint_rgb,
                 wallpaper_is_light: self.wallpaper_is_light,
-                paused_for_fullscreen: any_fullscreen,
+                // Keep custom taskbar styling active in fullscreen (issue #56).
+                paused_for_fullscreen: false,
             };
             self.tap_wanted = settings.win11_xaml_tap;
-            let tap_pushed = self
-                .tap
-                .sync(settings.win11_xaml_tap, &cfg, force || exited_fullscreen);
-            let force_win32 = force || exited_fullscreen || tap_pushed;
+            let tap_pushed = self.tap.sync(settings.win11_xaml_tap, &cfg, force);
+            let force_win32 = force || tap_pushed;
 
             let telem = self.tap.telemetry(settings.win11_xaml_tap);
             let tap_status = telem.status;
@@ -2340,16 +2322,8 @@ impl TaskbarController {
                 TapStatus::DllMissing | TapStatus::PolicyBlocked | TapStatus::Failed(_)
             ) || !settings.win11_xaml_tap;
 
-            for (bar, &is_fs) in bars.iter().zip(&bar_fullscreen) {
+            for bar in &bars {
                 let key = bar.hwnd.0 as isize;
-                if is_fs {
-                    if self.applied.remove(&key).is_some()
-                        && unsafe { IsWindow(Some(bar.hwnd)) }.as_bool()
-                    {
-                        Self::reset_window(bar.hwnd, build);
-                    }
-                    continue;
-                }
                 let light_theme = read_system_uses_light_theme();
                 let dpi = dpi_for_window(bar.hwnd);
                 let w = bar.rect.right - bar.rect.left;
@@ -2428,16 +2402,8 @@ impl TaskbarController {
         let mut swca_all_ok = true;
         let mut swca_err = 0u32;
         let mut swca_missing = false;
-        for (index, (bar, &is_fs)) in bars.iter().zip(&bar_fullscreen).enumerate() {
+        for (index, bar) in bars.iter().enumerate() {
             let key = bar.hwnd.0 as isize;
-            if is_fs {
-                if self.applied.remove(&key).is_some()
-                    && unsafe { IsWindow(Some(bar.hwnd)) }.as_bool()
-                {
-                    Self::reset_window(bar.hwnd, build);
-                }
-                continue;
-            }
             let maximized = if settings.maximized_style == "same" {
                 false
             } else {
@@ -2473,7 +2439,6 @@ impl TaskbarController {
             };
             let prev = self.applied.get(&key);
             let policy_changed = force
-                || exited_fullscreen
                 || prev.is_none_or(|p| {
                     p.accent_state != desired.accent_state
                         || p.accent_flags != desired.accent_flags
@@ -2500,7 +2465,7 @@ impl TaskbarController {
                     );
                 }
             }
-            if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
+            if force || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
                 Self::apply_region_floating(bar, bar_floating, rgn_mx, rgn_my, rgn_radius, dpi);
             }
             self.applied.insert(key, desired);
@@ -2539,7 +2504,6 @@ impl TaskbarController {
         self.applied.clear();
         self.active = false;
         self.tap_wanted = false;
-        self.was_fullscreen = false;
         self.force_reapply = false;
         self.last_effective = "normal".into();
         self.last_opacity = 0;
@@ -2714,9 +2678,6 @@ impl TaskbarController {
         if self.swca_missing {
             style_tag |= 0x10;
         }
-        if self.was_fullscreen {
-            style_tag |= 0x20;
-        }
         if !self.last_swca_ok {
             style_tag |= 0x40;
         }
@@ -2751,8 +2712,6 @@ impl TaskbarController {
         } else if windows_build() < 22000 {
             if self.monitor_count == 0 {
                 "Waiting for Windows taskbar...".to_string()
-            } else if self.was_fullscreen {
-                "Paused · Fullscreen app active (Windows 10)".to_string()
             } else if self.swca_missing {
                 "Taskbar composition API unavailable (Windows 10)".to_string()
             } else if !self.last_swca_ok {
@@ -2814,7 +2773,7 @@ impl TaskbarController {
             .set("diag_advise_hr", f64::from(telem.diag_advise_hr))
             .set("status_note", note)
             .set("windows_build", f64::from(windows_build()))
-            .set("fullscreen_paused", self.was_fullscreen)
+            .set("fullscreen_paused", false)
             .set("transparency_enabled", self.last_transparency_enabled)
             .set("swca_ok", self.last_swca_ok)
             .set("swca_error", f64::from(self.last_swca_err))

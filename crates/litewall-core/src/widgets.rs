@@ -1041,7 +1041,7 @@ impl Default for WidgetsSettings {
             w.opacity_pct = 0;
             w.text_mode = "auto".into();
             w.param = "24h".into();
-            w.locked = true;
+            w.locked = false;
             w.enabled = true;
             w.monitor.clear();
             w.visibility = "always".into();
@@ -1056,6 +1056,17 @@ impl Default for WidgetsSettings {
 }
 
 impl WidgetsSettings {
+    /// Builds default settings with the clock centered horizontally on `work_w`.
+    pub fn default_centered(work_w: i32) -> Self {
+        let mut out = Self::default();
+        let ww = work_w.max(640);
+        if let Some(w) = out.widgets.first_mut() {
+            let (cw, _) = w.scaled_size();
+            w.x = ((ww - i32::from(cw)) / 2).max(24);
+        }
+        out
+    }
+
     pub fn starter_pack(work_w: i32, work_h: i32) -> Self {
         let mut out = Self {
             enabled: true,
@@ -2217,7 +2228,7 @@ mod tests {
         assert_eq!(w.accent_rgb, 0x00F5_F5F7);
         assert_eq!(w.opacity_pct, 0);
         assert_eq!(w.param, "24h");
-        assert!(w.locked && w.enabled);
+        assert!(!w.locked && w.enabled);
 
         let empty = Json::parse(r#"{"schema":1,"enabled":false,"widgets":[]}"#).unwrap();
         let parsed = WidgetsSettings::parse(&empty).unwrap();
@@ -2368,5 +2379,19 @@ mod tests {
             parse_sun_moon_param("Kabul"),
             SunMoonParam::City("Kabul".into())
         );
+    }
+
+    #[test]
+    fn default_centered_centers_mond_clock_and_leaves_unlocked() {
+        for ww in [1280, 1366, 1707, 1920, 2560, 3440] {
+            let s = WidgetsSettings::default_centered(ww);
+            assert!(s.enabled);
+            let w = &s.widgets[0];
+            assert_eq!(w.kind, "mond_clock");
+            assert!(!w.locked);
+            let cw = i32::from(w.scaled_size().0);
+            let expected = ((ww - cw) / 2).max(24);
+            assert_eq!(w.x, expected);
+        }
     }
 }

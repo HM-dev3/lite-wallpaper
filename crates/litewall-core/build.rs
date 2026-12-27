@@ -29,6 +29,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LITEWALL_SUPPORT");
     println!("cargo:rerun-if-env-changed=LITEWALL_UPDATE_URL");
     println!("cargo:rerun-if-changed=../../release/identity.json");
+    let git_head = root.join(".git").join("HEAD");
+    if git_head.is_file() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+        if let Ok(head_text) = fs::read_to_string(&git_head) {
+            if let Some(rel_ref) = head_text.trim().strip_prefix("ref: ") {
+                let ref_file = root.join(".git").join(rel_ref.trim());
+                if ref_file.is_file() {
+                    println!("cargo:rerun-if-changed={}", ref_file.display());
+                }
+            }
+        }
+    }
 
     let version = std::env::var("LITEWALL_VERSION")
         .or_else(|_| std::env::var("CARGO_PKG_VERSION"))

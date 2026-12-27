@@ -49,6 +49,9 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear,
 };
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -114,18 +117,26 @@ static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CONFIG: OnceLock<LockConfig> = OnceLock::new();
 static FRAME_BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 static VIDEO_META: OnceLock<(u64, u64)> = OnceLock::new();
-static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static ROOT_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
 
-fn data_dir() -> &'static Path {
-    DATA_DIR_CACHE
+fn lock_live_root() -> &'static Path {
+    ROOT_DIR_CACHE
         .get_or_init(|| {
             let base = std::env::var_os("PROGRAMDATA")
                 .map(PathBuf::from)
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-            base.join("LiteWallpaper").join("lock-live").join("data")
+            base.join("LiteWallpaper").join("lock-live")
         })
         .as_path()
+}
+
+fn data_dir() -> PathBuf {
+    lock_live_root().join("data")
+}
+
+fn sys_dir() -> PathBuf {
+    lock_live_root().join("sys")
 }
 
 fn config_file() -> PathBuf {
@@ -133,7 +144,7 @@ fn config_file() -> PathBuf {
 }
 
 fn state_file() -> PathBuf {
-    data_dir().join("state.json")
+    sys_dir().join("state.json")
 }
 
 fn cache_file() -> PathBuf {
@@ -141,7 +152,103 @@ fn cache_file() -> PathBuf {
 }
 
 fn log_file() -> PathBuf {
-    data_dir().join("lock-tap.log")
+    sys_dir().join("lock-tap.log")
+}
+
+const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+const MAX_FRAME0_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+fn is_reparse_point(path: &Path) -> bool {
+    let wide = to_wide_null(&path.to_string_lossy());
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn path_or_ancestors_reparse(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn is_safe_video_path_syntax(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 1024 {
+        return false;
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return false;
+    }
+    if raw.starts_with(r"\\") || raw.contains("://") {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 7
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "mp4" | "m4v" | "mov" | "mkv" | "webm" | "wmv" | "avi"
+            )
+        })
+        .unwrap_or(false);
+    if !ext_ok {
+        return false;
+    }
+    let low = raw.to_ascii_lowercase();
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| r"c:\windows".to_string());
+    let sys_prefix = format!("{}\\", sys_root.trim_end_matches('\\'));
+    if low.starts_with(&sys_prefix) {
+        return false;
+    }
+    let locked_bin = lock_live_root()
+        .join("bin")
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let locked_sys = lock_live_root()
+        .join("sys")
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    !(low.starts_with(&locked_bin) || low.starts_with(&locked_sys))
+}
+
+fn is_safe_local_video_path(raw: &str) -> bool {
+    if !is_safe_video_path_syntax(raw) {
+        return false;
+    }
+    let path = Path::new(raw);
+    if path_or_ancestors_reparse(path) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_file() && meta.len() > 0 && meta.len() <= MAX_VIDEO_BYTES
 }
 
 #[derive(Clone, Debug)]
@@ -167,8 +274,15 @@ fn log_line(msg: &str) {
     let Ok(_g) = lock.lock() else {
         return;
     };
-    let _ = fs::create_dir_all(data_dir());
+    let sdir = sys_dir();
+    if path_or_ancestors_reparse(&sdir) {
+        return;
+    }
+    let _ = fs::create_dir_all(&sdir);
     let path = log_file();
+    if is_reparse_point(&path) {
+        return;
+    }
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() > MAX_LOG_BYTES {
             let _ = OpenOptions::new()
@@ -254,7 +368,19 @@ fn json_get_string(text: &str, key: &str) -> Option<String> {
 }
 
 fn read_config() -> Option<LockConfig> {
-    let text = fs::read_to_string(config_file()).ok()?;
+    let ddir = data_dir();
+    if path_or_ancestors_reparse(&ddir) {
+        return None;
+    }
+    let cfg_path = config_file();
+    if is_reparse_point(&cfg_path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&cfg_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(&cfg_path).ok()?;
     let video_path = json_get_string(&text, "video_path")?;
     Some(LockConfig {
         enabled: json_get_bool(&text, "enabled").unwrap_or(false),
@@ -268,16 +394,33 @@ fn read_config() -> Option<LockConfig> {
 }
 
 fn read_pending_starts() -> u64 {
-    fs::read_to_string(state_file())
+    let st_path = state_file();
+    if path_or_ancestors_reparse(&st_path) {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(&st_path) else {
+        return 0;
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return 0;
+    }
+    fs::read_to_string(&st_path)
         .ok()
         .and_then(|s| json_get_u64(&s, "pending_starts"))
         .unwrap_or(0)
 }
 
 fn write_pending_starts(val: u64) {
-    let _ = fs::create_dir_all(data_dir());
+    let sdir = sys_dir();
+    if path_or_ancestors_reparse(&sdir) {
+        return;
+    }
+    let _ = fs::create_dir_all(&sdir);
     let dest = state_file();
     let tmp = dest.with_extension("json.tmp");
+    if is_reparse_point(&dest) || is_reparse_point(&tmp) {
+        return;
+    }
     let content = format!("{{\"pending_starts\":{val},\"last_inject_blocked\":false}}\n");
     if fs::write(&tmp, content.as_bytes()).is_ok() {
         let _ = fs::rename(&tmp, &dest);
@@ -309,45 +452,36 @@ fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
 }
 
 fn load_cached_frame0(w: u32, h: u32, file_size: u64, mtime: u64) -> Option<Vec<u8>> {
-    let data = fs::read(cache_file()).ok()?;
+    let ddir = data_dir();
+    if path_or_ancestors_reparse(&ddir) {
+        return None;
+    }
+    let path = cache_file();
+    if is_reparse_point(&path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
     let expected_px = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let expected_len = expected_px.checked_add(28)?;
+    if !meta.file_type().is_file()
+        || meta.len() > MAX_FRAME0_BYTES
+        || meta.len() != expected_len as u64
+    {
+        return None;
+    }
+    let data = fs::read(&path).ok()?;
     if data.len() != expected_len {
         return None;
     }
     let magic = read_u32_le(&data, 0)?;
     let cw = read_u32_le(&data, 4)?;
     let ch = read_u32_le(&data, 8)?;
-    let csize = read_u64_le(&data, 12)?;
+    let csize = u64::from_le_bytes(data.get(12..20)?.try_into().ok()?);
     let cmtime = read_u64_le(&data, 20)?;
     if magic != CACHE_MAGIC || cw != w || ch != h || csize != file_size || cmtime != mtime {
         return None;
     }
     Some(data.get(28..)?.to_vec())
-}
-
-fn save_cached_frame0(w: u32, h: u32, file_size: u64, mtime: u64, pixels: &[u8]) {
-    let Some(expected_px) = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return;
-    };
-    if pixels.len() != expected_px {
-        return;
-    }
-    let mut out = Vec::with_capacity(28usize.saturating_add(expected_px));
-    out.extend_from_slice(&CACHE_MAGIC.to_le_bytes());
-    out.extend_from_slice(&w.to_le_bytes());
-    out.extend_from_slice(&h.to_le_bytes());
-    out.extend_from_slice(&file_size.to_le_bytes());
-    out.extend_from_slice(&mtime.to_le_bytes());
-    out.extend_from_slice(pixels);
-    let dest = cache_file();
-    let tmp = dest.with_extension("bgra.tmp");
-    if fs::write(&tmp, &out).is_ok() {
-        let _ = fs::rename(&tmp, &dest);
-    }
 }
 
 fn compute_canvas_size(screen_w: i32, screen_h: i32, max_width: u32) -> (u32, u32) {
@@ -1278,9 +1412,6 @@ fn decode_run(video_path: &str, use_gpu: bool) -> bool {
                     "First live frame decoded (gpu={active_gpu}, {sw}x{sh} -> {cw}x{ch}) at +{}ms",
                     t_init.elapsed().as_millis()
                 ));
-                if let Some(&(fsize, mtime)) = VIDEO_META.get() {
-                    save_cached_frame0(cw as u32, ch as u32, fsize, mtime, &tmp);
-                }
             }
         }
 
@@ -2030,8 +2161,11 @@ unsafe extern "system" fn bootstrap_thread(_param: *mut c_void) -> u32 {
     if !cfg.enabled {
         return 0;
     }
-    if !PathBuf::from(&cfg.video_path).is_file() {
-        log_line(&format!("Video file missing: {}", cfg.video_path));
+    if !is_safe_local_video_path(&cfg.video_path) {
+        log_line(&format!(
+            "Rejected unsafe or missing video path: {}",
+            cfg.video_path
+        ));
         return 0;
     }
 
@@ -2098,4 +2232,27 @@ pub unsafe extern "system" fn DllMain(
         }
     }
     TRUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_path_syntax_allows_local_media_and_blocks_remote_or_system_paths() {
+        assert!(is_safe_video_path_syntax(
+            r"C:\Users\alice\Videos\wallpaper.mp4"
+        ));
+        assert!(is_safe_video_path_syntax(r"D:\Media\clip.webm"));
+        assert!(!is_safe_video_path_syntax("http://example.com/v.mp4"));
+        assert!(!is_safe_video_path_syntax("https://example.com/v.mp4"));
+        assert!(!is_safe_video_path_syntax("file:///C:/v.mp4"));
+        assert!(!is_safe_video_path_syntax(r"\\server\share\v.mp4"));
+        assert!(!is_safe_video_path_syntax(r"\\?\UNC\server\share\v.mp4"));
+        assert!(!is_safe_video_path_syntax(r"C:\Users\alice\..\v.mp4"));
+        assert!(!is_safe_video_path_syntax(r"C:\Windows\System32\v.mp4"));
+        assert!(!is_safe_video_path_syntax(r"C:\Users\alice\evil.exe"));
+        assert!(!is_safe_video_path_syntax(r"C:\Users\alice\evil.dll"));
+        assert!(!is_safe_video_path_syntax(""));
+    }
 }

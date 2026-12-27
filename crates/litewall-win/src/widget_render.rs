@@ -192,6 +192,8 @@ pub enum WidgetAction {
     QuoteEditFocus,
     QuoteEditDone,
     ClipCopy(usize),
+    ClipToggleMask,
+    ClipTogglePause,
     ProcToggleSort,
     GithubRefresh,
     DrawerOpenHeader,
@@ -279,6 +281,8 @@ pub struct WidgetRenderData<'a> {
     pub audio_outputs: &'a [AudioOutputDevice],
     pub clips: &'a [String],
     pub clip_copied_flash: bool,
+    pub clip_masked: bool,
+    pub clip_paused: bool,
     pub processes: &'a [ProcessEntry],
     pub github_cells: &'a [u8],
     pub cpu_cores: &'a [f32],
@@ -5519,15 +5523,67 @@ fn render_clipboard_vault(
 ) {
     draw_surface(c, inst, w, h, 14.0, data);
     let max_clips = inst.param.trim().parse::<usize>().unwrap_or(5).clamp(1, 6);
+    let show_mask_btn = !data.clips.is_empty();
     let right_lbl = if data.clip_copied_flash {
         "COPIED".into()
+    } else if show_mask_btn {
+        if data.clip_masked {
+            "SHOW".into()
+        } else {
+            "HIDE".into()
+        }
     } else {
         format!("{}", data.clips.len().min(max_clips))
     };
-    draw_widget_header(c, w, "CLIPBOARD", &right_lbl, pal, data.clip_copied_flash);
+    let mask_hov = show_mask_btn && pt_in_rect(data.hover_pt, w - 64.0, 4.0, 50.0, 26.0);
+    let pause_lbl = if data.clip_paused { "PAUSED" } else { "PAUSE" };
+    let pause_x = w - if show_mask_btn { 118.0 } else { 64.0 };
+    let pause_hov = pt_in_rect(data.hover_pt, pause_x, 4.0, 52.0, 26.0);
+    draw_widget_header(
+        c,
+        w,
+        "CLIPBOARD",
+        &right_lbl,
+        pal,
+        data.clip_copied_flash || mask_hov,
+    );
+    if show_mask_btn {
+        hits.push(HitZone::new(
+            w - 64.0,
+            4.0,
+            50.0,
+            26.0,
+            WidgetAction::ClipToggleMask,
+        ));
+    }
+    c.draw_text(
+        pause_lbl,
+        pause_x,
+        10.0,
+        52.0,
+        14.0,
+        FontFamilyKind::Mono,
+        7.5,
+        1,
+        AlignKind::Right,
+        pal.sub_ink,
+        if data.clip_paused || pause_hov { 0.92 } else { 0.45 },
+        false,
+    );
+    hits.push(HitZone::new(
+        pause_x,
+        4.0,
+        52.0,
+        26.0,
+        WidgetAction::ClipTogglePause,
+    ));
     if data.clips.is_empty() {
         c.draw_text(
-            "Copy text to populate vault",
+            if data.clip_paused {
+                "Clipboard capture paused"
+            } else {
+                "Copy text to populate vault"
+            },
             16.0,
             40.0,
             w - 32.0,
@@ -5564,8 +5620,13 @@ fn render_clipboard_vault(
             if hov { 0.90 } else { 0.48 },
             false,
         );
+        let shown_clip = if data.clip_masked {
+            crate::widget_providers_v4::CLIP_MASK
+        } else {
+            clip.as_str()
+        };
         c.draw_text(
-            clip,
+            shown_clip,
             40.0,
             ry,
             w - 56.0,

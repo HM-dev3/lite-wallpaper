@@ -379,6 +379,10 @@ impl DesktopWidgetsController {
         }
     }
 
+    pub fn on_session_locked(&mut self) {
+        self.v4_clipboard.clear_and_mask();
+    }
+
     pub fn restore(&mut self) {
         self.windows.clear();
         self.canvas.release_surface_caches();
@@ -438,6 +442,9 @@ impl DesktopWidgetsController {
         self.drain_inputs(settings);
 
         if !settings.any_active() || session_blocked {
+            if session_blocked {
+                self.v4_clipboard.clear_and_mask();
+            }
             self.restore();
             return;
         }
@@ -1016,6 +1023,8 @@ impl DesktopWidgetsController {
                 audio_outputs: &self.v4_audio_outputs,
                 clips: &clips_vec,
                 clip_copied_flash: clip_flash,
+                clip_masked: self.v4_clipboard.masked,
+                clip_paused: self.v4_clipboard.paused,
                 processes: &self.v4_proc_mon.entries,
                 github_cells: &github_cells,
                 cpu_cores: &self.v4_cpu_cores.cores_pct,
@@ -1836,6 +1845,12 @@ impl DesktopWidgetsController {
             WidgetAction::ClipCopy(idx) => {
                 let _ = self.v4_clipboard.copy_back(idx);
             }
+            WidgetAction::ClipToggleMask => {
+                self.v4_clipboard.toggle_mask();
+            }
+            WidgetAction::ClipTogglePause => {
+                self.v4_clipboard.toggle_pause();
+            }
             WidgetAction::ProcToggleSort => {
                 if let Some(inst) = settings.widgets.iter().find(|w| w.uid == uid) {
                     let cur = self
@@ -2311,6 +2326,8 @@ impl DesktopWidgetsController {
                 audio_outputs: &sample_outputs,
                 clips: &sample_clips,
                 clip_copied_flash: false,
+                clip_masked: false,
+                clip_paused: false,
                 processes: &sample_procs,
                 github_cells: &sample_gh,
                 cpu_cores: &sample_cores,
@@ -2683,6 +2700,8 @@ pub fn render_widget_preview_still(
         audio_outputs: &sample_outputs,
         clips: &sample_clips,
         clip_copied_flash: false,
+        clip_masked: false,
+        clip_paused: false,
         processes: &sample_procs,
         github_cells: &sample_gh,
         cpu_cores: &sample_cores,
@@ -2987,6 +3006,8 @@ fn compute_widget_sig(
         }
         "clipboard_vault" => {
             data.clip_copied_flash.hash(&mut h);
+            data.clip_masked.hash(&mut h);
+            data.clip_paused.hash(&mut h);
             for cl in data.clips {
                 cl.hash(&mut h);
             }

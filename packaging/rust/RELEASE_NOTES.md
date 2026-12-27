@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.0.5 — Release Notes
+
+Lock Service Security, Smooth 60 FPS Island, Fullscreen & Search Fixes!
+
+## Fixes & Improvements in 4.0.5
+
+- **Lock Service Hardening (#52):** Admin-only `sys` dir, owner ACL, LogonUI & local video checks.
+- **Islands Tray Fix (#48):** Excludes repeater-hosted `SystemTray` extension from center pill.
+- **Clipboard Privacy (#51):** Masked by default with `SHOW`/`HIDE`, `PAUSE` toggle & lock clear.
+- **Smooth 60 FPS Island (#54):** Upgrades media wave & progress bar from 12 FPS to 60 FPS.
+- **Start Search & Fullscreen (#55, #56):** Hides hover boxes; keeps taskbar styled in fullscreen.
+- **Widgets & Build Fixes (#50, #53):** Centered unlocked clock, clean remove & clean build metadata.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v34 / Start v29).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.5-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.0.4 — Release Notes
 
 True Win+L Live Lock Screen Video, Instant Boot Launch & Playlist Fix!

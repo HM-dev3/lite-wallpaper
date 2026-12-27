@@ -26,7 +26,10 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
     TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_DELAY_UNTIL_REBOOT,
+};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
@@ -58,9 +61,10 @@ use windows::Win32::System::Services::{
 use windows::Win32::System::Threading::{
     CreateEventW, CreateProcessAsUserW, CreateRemoteThread, GetCurrentProcess,
     GetCurrentProcessId, GetExitCodeThread, GetProcessMitigationPolicy, OpenProcess,
-    OpenProcessToken, ProcessDynamicCodePolicy, ProcessSignaturePolicy, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
-    HIGH_PRIORITY_CLASS, PROCESS_CREATE_THREAD, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+    OpenProcessToken, ProcessDynamicCodePolicy, ProcessSignaturePolicy,
+    QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, HIGH_PRIORITY_CLASS, PROCESS_CREATE_THREAD, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, STARTUPINFOW,
 };
 
@@ -87,22 +91,28 @@ fn program_data_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
+fn litewall_program_data() -> PathBuf {
+    program_data_root().join("LiteWallpaper")
+}
+
+fn lock_live_root() -> PathBuf {
+    litewall_program_data().join("lock-live")
+}
+
 fn bin_dir() -> PathBuf {
-    program_data_root()
-        .join("LiteWallpaper")
-        .join("lock-live")
-        .join("bin")
+    lock_live_root().join("bin")
+}
+
+fn sys_dir() -> PathBuf {
+    lock_live_root().join("sys")
 }
 
 fn data_dir() -> PathBuf {
-    program_data_root()
-        .join("LiteWallpaper")
-        .join("lock-live")
-        .join("data")
+    lock_live_root().join("data")
 }
 
 fn legacy_poc_dir() -> PathBuf {
-    program_data_root().join("LiteWallpaper").join("lock-poc")
+    litewall_program_data().join("lock-poc")
 }
 
 fn dll_dest() -> PathBuf {
@@ -117,19 +127,82 @@ fn config_file() -> PathBuf {
     data_dir().join("config.json")
 }
 
+fn policy_file() -> PathBuf {
+    sys_dir().join("policy.json")
+}
+
 fn state_file() -> PathBuf {
-    data_dir().join("state.json")
+    sys_dir().join("state.json")
 }
 
 fn log_file() -> PathBuf {
-    data_dir().join("lock-svc.log")
+    sys_dir().join("lock-svc.log")
 }
 
 // DACLs:
-// BIN_DIR: SYSTEM Full, Administrators Full, Users Read+Execute only (tamper-proof DLL).
-const SDDL_BIN_DIR: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
-// DATA_DIR: SYSTEM Full, Administrators Full, Users Modify (non-admin config & frame0 sync).
-const SDDL_DATA_DIR: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
+// ADMIN_RX: SYSTEM Full, Administrators Full, Users Read+Execute only (tamper-proof bin/sys/root).
+const SDDL_ADMIN_RX: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+const MAX_JSON_BYTES: u64 = 16 * 1024;
+const SYSTEM_SID: &str = "S-1-5-18";
+
+fn is_valid_user_sid(sid: &str) -> bool {
+    if sid.is_empty() || sid.len() > 96 || !sid.starts_with("S-1-5-21-") {
+        return false;
+    }
+    let parts: Vec<&str> = sid["S-1-5-21-".len()..].split('-').collect();
+    parts.len() >= 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn sddl_owner_data_dir(owner_sid: &str) -> Option<String> {
+    if !is_valid_user_sid(owner_sid) {
+        return None;
+    }
+    Some(format!(
+        "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;{owner_sid})"
+    ))
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let wide = to_wide_null(&path.to_string_lossy());
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn path_or_ancestors_reparse(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn read_safe_text(path: &Path, max_bytes: u64) -> Option<String> {
+    if path_or_ancestors_reparse(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn is_expected_logonui_path(image_path: &str, system_root: &str) -> bool {
+    let expected = format!(
+        "{}\\System32\\LogonUI.exe",
+        system_root.trim_end_matches('\\')
+    );
+    image_path.eq_ignore_ascii_case(&expected)
+}
 
 const WTS_CONSOLE_CONNECT: u32 = 0x1;
 const WTS_SESSION_LOGON: u32 = 0x5;
@@ -199,8 +272,15 @@ fn log_line(msg: &str) {
     let Ok(_g) = lock.lock() else {
         return;
     };
-    let _ = fs::create_dir_all(data_dir());
+    let dir = sys_dir();
+    if path_or_ancestors_reparse(&dir) {
+        return;
+    }
+    let _ = fs::create_dir_all(&dir);
     let path = log_file();
+    if is_reparse_point(&path) {
+        return;
+    }
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() > MAX_LOG_BYTES {
             let _ = OpenOptions::new()
@@ -304,57 +384,63 @@ fn json_escape(s: &str) -> String {
 }
 
 #[derive(Default, Clone)]
-struct SvcConfig {
-    enabled: bool,
-    video_path: String,
-    max_width: u32,
-    pause_on_password: bool,
-    fast_boot_launch: bool,
+struct SvcPolicy {
     runtime_exe: String,
     user_sid: String,
-    debug_dump: bool,
 }
 
-fn read_config() -> SvcConfig {
-    let Ok(text) = fs::read_to_string(config_file()) else {
-        return SvcConfig::default();
+fn read_policy() -> SvcPolicy {
+    let Some(text) = read_safe_text(&policy_file(), MAX_JSON_BYTES) else {
+        return SvcPolicy::default();
     };
-    SvcConfig {
-        enabled: json_get_bool(&text, "enabled").unwrap_or(false),
-        video_path: json_get_string(&text, "video_path").unwrap_or_default(),
-        max_width: json_get_u64(&text, "max_width")
-            .unwrap_or(1920)
-            .clamp(320, 3840) as u32,
-        pause_on_password: json_get_bool(&text, "pause_on_password").unwrap_or(false),
-        fast_boot_launch: json_get_bool(&text, "fast_boot_launch").unwrap_or(true),
+    let user_sid = json_get_string(&text, "user_sid")
+        .filter(|s| is_valid_user_sid(s))
+        .unwrap_or_default();
+    SvcPolicy {
         runtime_exe: json_get_string(&text, "runtime_exe").unwrap_or_default(),
-        user_sid: json_get_string(&text, "user_sid").unwrap_or_default(),
-        debug_dump: json_get_bool(&text, "debug_dump").unwrap_or(false),
+        user_sid,
     }
 }
 
-fn write_config(cfg: &SvcConfig) {
-    let _ = fs::create_dir_all(data_dir());
-    let body = format!(
-        "{{\n  \"enabled\": {},\n  \"video_path\": \"{}\",\n  \"max_width\": {},\n  \"pause_on_password\": {},\n  \"fast_boot_launch\": {},\n  \"runtime_exe\": \"{}\",\n  \"user_sid\": \"{}\",\n  \"debug_dump\": {}\n}}\n",
-        cfg.enabled,
-        json_escape(&cfg.video_path),
-        cfg.max_width.clamp(320, 3840),
-        cfg.pause_on_password,
-        cfg.fast_boot_launch,
-        json_escape(&cfg.runtime_exe),
-        json_escape(&cfg.user_sid),
-        cfg.debug_dump
-    );
-    let dest = config_file();
-    let tmp = dest.with_extension("json.tmp");
-    if fs::write(&tmp, body.as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp, &dest);
+fn write_policy(pol: &SvcPolicy) -> Result<(), String> {
+    if !is_valid_user_sid(&pol.user_sid) {
+        return Err("Invalid user SID for lock service policy".to_string());
     }
+    let dir = sys_dir();
+    if path_or_ancestors_reparse(&dir) {
+        return Err("Refusing to write policy under a reparse point".to_string());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir sys_dir: {e}"))?;
+    let body = format!(
+        "{{\n  \"runtime_exe\": \"{}\",\n  \"user_sid\": \"{}\"\n}}\n",
+        json_escape(&pol.runtime_exe),
+        json_escape(&pol.user_sid)
+    );
+    let dest = policy_file();
+    let tmp = dest.with_extension("json.tmp");
+    if is_reparse_point(&dest) || is_reparse_point(&tmp) {
+        return Err("Refusing to overwrite policy reparse point".to_string());
+    }
+    fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write policy tmp: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("rename policy: {e}"))
+}
+
+fn read_fast_boot_enabled() -> bool {
+    let Some(text) = read_safe_text(&config_file(), MAX_JSON_BYTES) else {
+        return true;
+    };
+    json_get_bool(&text, "fast_boot_launch").unwrap_or(true)
+}
+
+fn read_lock_enabled() -> bool {
+    let Some(text) = read_safe_text(&config_file(), MAX_JSON_BYTES) else {
+        return false;
+    };
+    json_get_bool(&text, "enabled").unwrap_or(false)
 }
 
 fn read_state_fields() -> (u64, bool) {
-    let Ok(text) = fs::read_to_string(state_file()) else {
+    let Some(text) = read_safe_text(&state_file(), MAX_JSON_BYTES) else {
         return (0, false);
     };
     let pend = json_get_u64(&text, "pending_starts").unwrap_or(0);
@@ -367,10 +453,17 @@ fn pending_starts() -> u64 {
 }
 
 fn set_last_inject_blocked(blocked: bool) {
-    let _ = fs::create_dir_all(data_dir());
+    let dir = sys_dir();
+    if path_or_ancestors_reparse(&dir) {
+        return;
+    }
+    let _ = fs::create_dir_all(&dir);
     let pend = pending_starts();
     let dest = state_file();
     let tmp = dest.with_extension("json.tmp");
+    if is_reparse_point(&dest) || is_reparse_point(&tmp) {
+        return;
+    }
     let body = format!("{{\"pending_starts\":{pend},\"last_inject_blocked\":{blocked}}}\n");
     if fs::write(&tmp, body.as_bytes()).is_ok() {
         let _ = fs::rename(&tmp, &dest);
@@ -378,11 +471,31 @@ fn set_last_inject_blocked(blocked: bool) {
 }
 
 fn ensure_state_file() {
+    let dir = sys_dir();
+    if path_or_ancestors_reparse(&dir) {
+        return;
+    }
     let dest = state_file();
-    if !dest.is_file() {
-        let _ = fs::create_dir_all(data_dir());
+    if !dest.is_file() && !is_reparse_point(&dest) {
+        let _ = fs::create_dir_all(&dir);
         let _ = fs::write(dest, "{\"pending_starts\":0,\"last_inject_blocked\":false}\n");
     }
+}
+
+fn reset_crash_guard_privileged() -> Result<(), String> {
+    let dir = sys_dir();
+    if path_or_ancestors_reparse(&dir) {
+        return Err("Refusing to reset state under a reparse point".to_string());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir sys_dir: {e}"))?;
+    let dest = state_file();
+    let tmp = dest.with_extension("json.tmp");
+    if is_reparse_point(&dest) || is_reparse_point(&tmp) {
+        return Err("Refusing to overwrite state reparse point".to_string());
+    }
+    fs::write(&tmp, "{\"pending_starts\":0,\"last_inject_blocked\":false}\n")
+        .map_err(|e| format!("write state tmp: {e}"))?;
+    fs::rename(&tmp, &dest).map_err(|e| format!("rename state: {e}"))
 }
 
 // ---------- Privileges & ACLs ----------
@@ -578,9 +691,40 @@ fn log_mitigation_policies(hproc: HANDLE, pid: u32) {
     }
 }
 
+fn verify_real_logonui(pid: u32) -> bool {
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = vec![0u16; 512];
+        let mut len = buf.len() as u32;
+        let path_ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok();
+        let img = if path_ok {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let mut tok = HANDLE::default();
+        let is_system = if OpenProcessToken(h, TOKEN_QUERY, &mut tok).is_ok() {
+            let sid = token_user_sid(tok);
+            let _ = CloseHandle(tok);
+            sid.as_deref() == Some(SYSTEM_SID)
+        } else {
+            false
+        };
+        let _ = CloseHandle(h);
+        path_ok && is_system && is_expected_logonui_path(&img, &system_root)
+    }
+}
+
 fn inject_dll(pid: u32, dll_path: &Path) {
-    if !dll_path.is_file() {
-        log_line(&format!("LockTap DLL missing: {}", dll_path.display()));
+    if path_or_ancestors_reparse(&bin_dir()) || is_reparse_point(dll_path) || !dll_path.is_file() {
+        log_line(&format!("LockTap DLL missing or unsafe: {}", dll_path.display()));
         set_last_inject_blocked(true);
         return;
     }
@@ -591,8 +735,14 @@ fn inject_dll(pid: u32, dll_path: &Path) {
         ));
         return;
     }
-    let cfg = read_config();
-    if !cfg.enabled {
+    if !read_lock_enabled() {
+        return;
+    }
+
+    if !verify_real_logonui(pid) {
+        log_line(&format!(
+            "Skipping non-SYSTEM or unexpected LogonUI image PID={pid}"
+        ));
         return;
     }
 
@@ -724,20 +874,32 @@ fn token_user_sid(token: HANDLE) -> Option<String> {
     }
 }
 
-fn non_elevated_token(token: HANDLE) -> (HANDLE, bool) {
+fn current_process_user_sid() -> Option<String> {
+    unsafe {
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        let sid = token_user_sid(tok);
+        let _ = CloseHandle(tok);
+        sid
+    }
+}
+
+fn non_elevated_token(token: HANDLE) -> Option<(HANDLE, bool)> {
     unsafe {
         let mut elev_type = 0u32;
         let mut ret = 0u32;
-        if GetTokenInformation(
+        let got_elev = GetTokenInformation(
             token,
             TokenElevationType,
             Some((&mut elev_type as *mut u32) as *mut c_void),
             std::mem::size_of::<u32>() as u32,
             &mut ret,
         )
-        .is_ok()
-            && elev_type == TOKEN_ELEVATION_TYPE_FULL
-        {
+        .is_ok();
+        if !got_elev {
+            return None;
+        }
+        if elev_type == TOKEN_ELEVATION_TYPE_FULL {
             let mut linked = HANDLE::default();
             if GetTokenInformation(
                 token,
@@ -762,12 +924,14 @@ fn non_elevated_token(token: HANDLE) -> (HANDLE, bool) {
                 .is_ok();
                 let _ = CloseHandle(linked);
                 if dup_ok && !primary.is_invalid() && !primary.0.is_null() {
-                    return (primary, true);
+                    return Some((primary, true));
                 }
             }
+            // Fail closed: never launch the user runtime with an elevated admin token.
+            return None;
         }
     }
-    (token, false)
+    Some((token, false))
 }
 
 struct InFlightGuard(u32);
@@ -811,12 +975,15 @@ fn try_launch_runtime_in_session(session_id: u32) {
         .name("lw-fast-launch".to_string())
         .spawn(move || {
             let _guard = InFlightGuard(session_id);
-            let cfg = read_config();
-            if !cfg.fast_boot_launch || cfg.runtime_exe.is_empty() || cfg.user_sid.is_empty() {
+            let pol = read_policy();
+            if !read_fast_boot_enabled() || pol.runtime_exe.is_empty() || pol.user_sid.is_empty() {
                 return;
             }
-            let rt_path = PathBuf::from(&cfg.runtime_exe);
-            if !rt_path.is_file() || runtime_running_in_session(session_id) {
+            let rt_path = PathBuf::from(&pol.runtime_exe);
+            if path_or_ancestors_reparse(&rt_path)
+                || !rt_path.is_file()
+                || runtime_running_in_session(session_id)
+            {
                 return;
             }
             // Wait up to 15s for Explorer in this session (exits <200ms on SSDs; safe on slow HDDs).
@@ -861,12 +1028,18 @@ fn try_launch_runtime_in_session(session_id: u32) {
                     let _ = CloseHandle(user_token);
                     return;
                 };
-                if !sid.eq_ignore_ascii_case(&cfg.user_sid) {
+                if !sid.eq_ignore_ascii_case(&pol.user_sid) {
                     let _ = CloseHandle(user_token);
                     return;
                 }
 
-                let (launch_tok, close_linked) = non_elevated_token(user_token);
+                let Some((launch_tok, close_linked)) = non_elevated_token(user_token) else {
+                    log_line(&format!(
+                        "Aborting fast-boot launch in session {session_id}: could not obtain non-elevated linked token"
+                    ));
+                    let _ = CloseHandle(user_token);
+                    return;
+                };
                 let _ = TOKEN_ASSIGN_PRIMARY;
                 let _ = TOKEN_DUPLICATE;
                 let _ = TOKEN_IMPERSONATE;
@@ -874,8 +1047,8 @@ fn try_launch_runtime_in_session(session_id: u32) {
                 let mut env_block: *mut c_void = std::ptr::null_mut();
                 let env_ok = CreateEnvironmentBlock(&mut env_block, Some(launch_tok), false).is_ok();
                 let mut desktop_w = to_wide_null(r"winsta0\default");
-                let app_w = to_wide_null(&cfg.runtime_exe);
-                let mut cmd_w = to_wide_null(&format!("\"{}\" --autostart", cfg.runtime_exe));
+                let app_w = to_wide_null(&pol.runtime_exe);
+                let mut cmd_w = to_wide_null(&format!("\"{}\" --autostart", pol.runtime_exe));
                 let cwd_str = rt_path
                     .parent()
                     .map(|p| p.to_string_lossy().to_string())
@@ -938,8 +1111,8 @@ fn try_launch_runtime_in_session(session_id: u32) {
 }
 
 fn check_active_sessions_on_boot() {
-    let cfg = read_config();
-    if !cfg.fast_boot_launch || cfg.runtime_exe.is_empty() || cfg.user_sid.is_empty() {
+    let pol = read_policy();
+    if !read_fast_boot_enabled() || pol.runtime_exe.is_empty() || pol.user_sid.is_empty() {
         return;
     }
     unsafe {
@@ -1185,12 +1358,19 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn install_service(args: &[String]) -> Result<(), String> {
-    let install_dir = arg_value(args, "--install-dir")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
-        .ok_or_else(|| "Missing --install-dir".to_string())?;
-    let runtime_arg = arg_value(args, "--runtime").unwrap_or("");
-    let user_sid_arg = arg_value(args, "--user-sid").unwrap_or("");
+    // Derive install_dir strictly from our own elevated executable location; never trust --install-dir / --runtime overrides.
+    let self_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let install_dir = self_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "Missing executable parent directory".to_string())?;
+    let user_sid = arg_value(args, "--user-sid")
+        .filter(|s| is_valid_user_sid(s))
+        .map(str::to_string)
+        .or_else(|| current_process_user_sid().filter(|s| is_valid_user_sid(s)))
+        .ok_or_else(|| "A valid Windows user SID is required to install LockSvc".to_string())?;
+    let data_sddl = sddl_owner_data_dir(&user_sid)
+        .ok_or_else(|| "Failed to build owner DACL for lock data directory".to_string())?;
 
     let src_svc = if install_dir.join("LiteWallpaper.LockSvc.exe").is_file() {
         install_dir.join("LiteWallpaper.LockSvc.exe")
@@ -1202,26 +1382,60 @@ fn install_service(args: &[String]) -> Result<(), String> {
     } else {
         install_dir.join("litewall_lock_tap.dll")
     };
+    let src_runtime = if install_dir.join("LiteWallpaper.Runtime.exe").is_file() {
+        install_dir.join("LiteWallpaper.Runtime.exe")
+    } else {
+        install_dir.join("LiteWallpaperRuntime.exe")
+    };
     if !src_svc.is_file() || !src_tap.is_file() {
         return Err(format!(
             "Service binaries missing in {}",
             install_dir.display()
         ));
     }
+    if path_or_ancestors_reparse(&src_svc) || path_or_ancestors_reparse(&src_tap) {
+        return Err("Refusing to install service binaries from a reparse point".to_string());
+    }
+    let runtime_exe = if src_runtime.is_file() && !path_or_ancestors_reparse(&src_runtime) {
+        fs::canonicalize(&src_runtime)
+            .map(|p| {
+                let s = p.to_string_lossy().to_string();
+                s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+            })
+            .unwrap_or_else(|_| src_runtime.to_string_lossy().to_string())
+    } else {
+        String::new()
+    };
 
+    let lw_root = litewall_program_data();
+    let root = lock_live_root();
     let bin = bin_dir();
+    let sys = sys_dir();
     let data = data_dir();
+    for p in [&lw_root, &root, &bin, &sys, &data] {
+        if path_or_ancestors_reparse(p) {
+            return Err(format!(
+                "Refusing to use reparse point path: {}",
+                p.display()
+            ));
+        }
+    }
     let svc_dst = svc_dest();
     let dll_dst = dll_dest();
+    let root_str = root.to_string_lossy().to_string();
     let bin_str = bin.to_string_lossy().to_string();
+    let sys_str = sys.to_string_lossy().to_string();
     let data_str = data.to_string_lossy().to_string();
     let svc_dst_str = svc_dst.to_string_lossy().to_string();
     let dll_dst_str = dll_dst.to_string_lossy().to_string();
 
     fs::create_dir_all(&bin).map_err(|e| format!("mkdir bin_dir: {e}"))?;
+    fs::create_dir_all(&sys).map_err(|e| format!("mkdir sys_dir: {e}"))?;
     fs::create_dir_all(&data).map_err(|e| format!("mkdir data_dir: {e}"))?;
-    apply_protected_dacl(&bin_str, SDDL_BIN_DIR)?;
-    apply_protected_dacl(&data_str, SDDL_DATA_DIR)?;
+    apply_protected_dacl(&root_str, SDDL_ADMIN_RX)?;
+    apply_protected_dacl(&bin_str, SDDL_ADMIN_RX)?;
+    apply_protected_dacl(&sys_str, SDDL_ADMIN_RX)?;
+    apply_protected_dacl(&data_str, &data_sddl)?;
     ensure_state_file();
 
     unsafe {
@@ -1261,8 +1475,8 @@ fn install_service(args: &[String]) -> Result<(), String> {
             let _ = CloseServiceHandle(scm);
             return Err(e);
         }
-        let _ = apply_protected_dacl(&svc_dst_str, SDDL_BIN_DIR);
-        let _ = apply_protected_dacl(&dll_dst_str, SDDL_BIN_DIR);
+        let _ = apply_protected_dacl(&svc_dst_str, SDDL_ADMIN_RX);
+        let _ = apply_protected_dacl(&dll_dst_str, SDDL_ADMIN_RX);
 
         let bin_cmd_w = to_wide_null(&format!("\"{svc_dst_str}\""));
         let disp_w = to_wide_null(DISPLAY_NAME);
@@ -1346,18 +1560,11 @@ fn install_service(args: &[String]) -> Result<(), String> {
             Some((&fa as *const SERVICE_FAILURE_ACTIONSW) as *const c_void),
         );
 
-        // Seed runtime_exe / user_sid while preserving any existing user config.
-        let mut cfg = read_config();
-        if !runtime_arg.is_empty() {
-            cfg.runtime_exe = runtime_arg.to_string();
-        }
-        if !user_sid_arg.is_empty() {
-            cfg.user_sid = user_sid_arg.to_string();
-        }
-        if cfg.max_width == 0 {
-            cfg.max_width = 1920;
-        }
-        write_config(&cfg);
+        // Persist trusted runtime_exe / user_sid exclusively in admin-only sys\policy.json.
+        write_policy(&SvcPolicy {
+            runtime_exe,
+            user_sid,
+        })?;
 
         // Start service and wait briefly for SERVICE_RUNNING.
         let _ = StartServiceW(svc, None);
@@ -1406,6 +1613,11 @@ fn uninstall_service() -> Result<(), String> {
         }
     }
     let _ = fs::remove_dir(bin_dir());
+    let sys = sys_dir();
+    for f in ["state.json", "policy.json", "lock-svc.log", "lock-tap.log"] {
+        let _ = fs::remove_file(sys.join(f));
+    }
+    let _ = fs::remove_dir(&sys);
     let poc = legacy_poc_dir();
     if poc.is_dir() {
         let _ = fs::remove_dir_all(&poc);
@@ -1480,6 +1692,15 @@ fn main() {
             }
         }
     }
+    if args.iter().any(|a| a == "--reset-guard") {
+        match reset_crash_guard_privileged() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                log_line(&format!("reset-guard failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--status") {
         print_status_json();
         std::process::exit(0);
@@ -1504,6 +1725,45 @@ fn main() {
         log_line(&format!(
             "StartServiceCtrlDispatcherW failed hr=0x{:08X}",
             e.code().0 as u32
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_user_sid_and_owner_sddl_reject_injection_and_broad_groups() {
+        let ok_sid = "S-1-5-21-123456789-234567890-345678901-1001";
+        assert!(is_valid_user_sid(ok_sid));
+        let sddl = sddl_owner_data_dir(ok_sid).unwrap();
+        assert!(sddl.contains(ok_sid));
+        assert!(!sddl.contains(";;;BU)"));
+        assert!(!is_valid_user_sid(""));
+        assert!(!is_valid_user_sid("S-1-5-18"));
+        assert!(!is_valid_user_sid("BU"));
+        assert!(!is_valid_user_sid("S-1-5-21-1-2-3-4)(A;;FA;;;WD"));
+        assert!(sddl_owner_data_dir("S-1-5-21-1-2-3").is_none());
+    }
+
+    #[test]
+    fn expected_logonui_path_matches_exact_system32_binary() {
+        assert!(is_expected_logonui_path(
+            r"C:\Windows\System32\LogonUI.exe",
+            r"C:\Windows"
+        ));
+        assert!(is_expected_logonui_path(
+            r"c:\windows\system32\logonui.exe",
+            r"C:\WINDOWS\"
+        ));
+        assert!(!is_expected_logonui_path(
+            r"C:\Users\alice\LogonUI.exe",
+            r"C:\Windows"
+        ));
+        assert!(!is_expected_logonui_path(
+            r"C:\Windows\Temp\LogonUI.exe",
+            r"C:\Windows"
         ));
     }
 }

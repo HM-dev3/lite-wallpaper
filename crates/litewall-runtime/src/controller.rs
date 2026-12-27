@@ -800,6 +800,8 @@ impl Controller {
             {
                 self.widgets_settings = parsed;
             }
+        } else {
+            self.widgets_settings = WidgetsSettings::default_centered(primary_logical_work_width());
         }
         if !self.top_bar_loaded {
             let tb_bar_path = self.directory.join("top-bar.json");
@@ -5561,11 +5563,20 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "widgets-restore" => {
+                let wgt_path = self.directory.join("widgets.json");
+                if command.payload.get("widgets").is_some() {
+                    if let Ok(parsed) = WidgetsSettings::parse(&command.payload) {
+                        self.widgets_settings = parsed;
+                    }
+                } else if wgt_path.is_file() {
+                    if let Ok(parsed) = fileio::read_json(&wgt_path, fileio::MESSAGE_LIMIT)
+                        .and_then(|v| WidgetsSettings::parse(&v))
+                    {
+                        self.widgets_settings = parsed;
+                    }
+                }
                 self.widgets_settings.enabled = false;
-                let _ = fileio::write_json(
-                    &self.directory.join("widgets.json"),
-                    &self.widgets_settings.json(),
-                );
+                let _ = fileio::write_json(&wgt_path, &self.widgets_settings.json());
                 self.widgets.restore();
                 self.widgets_dirty = false;
                 self.persist_status();
@@ -6941,18 +6952,9 @@ impl Controller {
                     } else {
                         deadline = Some(deadline.map_or(tap_poll, |value| value.min(tap_poll)));
                     }
-                } else if !circuit_paused && self.taskbar.is_fullscreen_paused() {
-                    let fs_poll = self
-                        .taskbar_last_eval
-                        .unwrap_or_else(Instant::now)
-                        + Duration::from_millis(250);
-                    if Instant::now() >= fs_poll {
-                        self.taskbar_dirty = true;
-                    } else {
-                        deadline = Some(deadline.map_or(fs_poll, |value| value.min(fs_poll)));
-                    }
                 } else if !circuit_paused
                     && !session_blocked
+                    && !self.policy.has(FULLSCREEN)
                     && litewall_win::session::windows_build() < 22000
                 {
                     // Explorer on Windows 10 periodically resets taskbar composition on hover/flyouts.
@@ -7648,6 +7650,9 @@ impl Controller {
                 let was_locked = self.policy.has(LOCKED);
                 self.session_snapshot(true);
                 let now_locked = self.policy.has(LOCKED);
+                if now_locked {
+                    self.widgets.on_session_locked();
+                }
                 if now_locked && self.lock_screen.is_active() {
                     self.dismiss_lock_screen_with_os(false);
                 }
@@ -8412,6 +8417,38 @@ impl BoundsRect for OutputMapping {
             right: self.bounds.right,
             bottom: self.bounds.bottom,
         }
+    }
+}
+
+fn primary_logical_work_width() -> i32 {
+    unsafe {
+        let mut wa = windows::Win32::Foundation::RECT::default();
+        let ok = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
+            0,
+            Some(&mut wa as *mut _ as *mut std::ffi::c_void),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        let px_w = if ok && wa.right > wa.left {
+            wa.right - wa.left
+        } else {
+            windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
+            )
+        };
+        let dc = windows::Win32::Graphics::Gdi::GetDC(None);
+        let dpi = if !dc.0.is_null() {
+            let d = windows::Win32::Graphics::Gdi::GetDeviceCaps(
+                Some(dc),
+                windows::Win32::Graphics::Gdi::LOGPIXELSX,
+            );
+            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, dc);
+            d.max(96)
+        } else {
+            96
+        };
+        ((i64::from(px_w.max(640)) * 96) / i64::from(dpi)) as i32
     }
 }
 

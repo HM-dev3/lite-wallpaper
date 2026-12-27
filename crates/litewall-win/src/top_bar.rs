@@ -2776,14 +2776,15 @@ impl TopBarController {
             return None;
         }
         if self.settings.show_media && self.media_info.playing {
+            let comp = self.all_comp_mode();
             if self.spring_expand.val > 0.5 && self.page == NotchPage::Media {
-                return Some(Duration::from_millis(85));
+                return Some(Duration::from_millis(if comp { 16 } else { 20 }));
             }
             if (self.last_island_state == IslandState::Media
                 || (self.last_island_state == IslandState::Idle && self.settings.mode == "split"))
                 && self.spring_expand.val <= 0.1
             {
-                return Some(Duration::from_millis(160));
+                return Some(Duration::from_millis(if comp { 33 } else { 40 }));
             }
         }
         if self.current_mood == MascotMood::Love
@@ -3353,6 +3354,10 @@ impl TopBarController {
             if desired != self.last_island_state {
                 self.sync_island_targets(false);
             }
+            let media_wave_hi_res = self.settings.show_media
+                && self.media_info.playing
+                && self.spring_expand.val > 0.5
+                && self.page == NotchPage::Media;
             if self.is_animating() && !self.effectively_hidden() {
                 self.set_hi_res_timer(self.all_comp_mode());
                 let dt = self
@@ -3391,18 +3396,20 @@ impl TopBarController {
                 }
                 if !self.is_animating() {
                     self.last_anim_step = None;
-                    self.set_hi_res_timer(false);
+                    self.set_hi_res_timer(self.all_comp_mode() && media_wave_hi_res);
                     self.trim_gpu_throttled();
                 }
             } else {
-                self.set_hi_res_timer(false);
+                self.set_hi_res_timer(
+                    self.all_comp_mode() && !self.effectively_hidden() && media_wave_hi_res,
+                );
             }
             if let Some(iv) = self.wave_interval() {
                 let elapsed = self.last_wave_step.map(|t| now.saturating_duration_since(t));
                 if elapsed.is_none_or(|d| d >= iv) {
                     let dt_sec = elapsed
                         .map_or(iv.as_secs_f64(), |d| d.as_secs_f64())
-                        .clamp(0.01, 0.25);
+                        .clamp(0.004, 0.25);
                     self.last_wave_step = Some(now);
                     self.eq_time_sec += dt_sec;
                     if self.settings.show_media && self.media_info.playing {
@@ -8421,12 +8428,14 @@ mod tests {
         assert_eq!(ctrl.wave_interval(), None);
 
         ctrl.last_island_state = IslandState::Media;
-        assert_eq!(ctrl.wave_interval(), Some(Duration::from_millis(160)));
+        let collapsed_iv = ctrl.wave_interval().expect("collapsed media wave");
+        assert!(collapsed_iv <= Duration::from_millis(40));
 
         ctrl.spring_expand.snap(1.0);
         ctrl.last_island_state = IslandState::Expanded;
         ctrl.page = NotchPage::Media;
-        assert_eq!(ctrl.wave_interval(), Some(Duration::from_millis(85)));
+        let expanded_iv = ctrl.wave_interval().expect("expanded media wave");
+        assert!(expanded_iv <= Duration::from_millis(20));
 
         for pg in [
             NotchPage::Shelf,

@@ -3636,6 +3636,9 @@ impl App {
             {
                 self.widgets = parsed;
             }
+        } else {
+            let work_w = self.primary_work_area_dip().2;
+            self.widgets = WidgetsSettings::default_centered(work_w);
         }
         if selection_broken || lib_err || pl_err {
             self.selection_error =
@@ -10294,14 +10297,7 @@ impl App {
             self.save_widgets();
             self.set_controls();
             self.enabled();
-            self.job(
-                if self.widgets.any_active() {
-                    "widgets-config"
-                } else {
-                    "widgets-restore"
-                },
-                false,
-            );
+            self.job("widgets-config", false);
             return true;
         }
         if id == BTN_WGT_LOCK_ALL {
@@ -10393,14 +10389,7 @@ impl App {
                 self.save_widgets();
                 self.set_controls();
                 self.enabled();
-                self.job(
-                    if self.widgets.any_active() {
-                        "widgets-config"
-                    } else {
-                        "widgets-restore"
-                    },
-                    false,
-                );
+                self.job("widgets-config", false);
             }
             return true;
         }
@@ -10415,7 +10404,7 @@ impl App {
             self.save_widgets();
             self.set_controls();
             self.enabled();
-            self.job("widgets-restore", false);
+            self.job("widgets-config", false);
             return true;
         }
         if id == CHK_WGT_LOCK_ONE {

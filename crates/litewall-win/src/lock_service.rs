@@ -61,6 +61,13 @@ pub fn lock_live_bin_dir() -> PathBuf {
         .join("bin")
 }
 
+pub fn lock_live_sys_dir() -> PathBuf {
+    program_data_root()
+        .join("LiteWallpaper")
+        .join("lock-live")
+        .join("sys")
+}
+
 pub fn lock_live_data_dir() -> PathBuf {
     program_data_root()
         .join("LiteWallpaper")
@@ -81,7 +88,12 @@ pub fn find_lock_service_binaries(install_dir: &Path) -> Option<(PathBuf, PathBu
 }
 
 fn read_state_fields() -> (u64, bool) {
-    let state_path = lock_live_data_dir().join("state.json");
+    let sys_state = lock_live_sys_dir().join("state.json");
+    let state_path = if sys_state.is_file() {
+        sys_state
+    } else {
+        lock_live_data_dir().join("state.json")
+    };
     let Ok(val) = fileio::read_json(&state_path, 4096) else {
         return (0, false);
     };
@@ -194,7 +206,7 @@ fn run_elevated_and_wait(exe: &Path, args: &str, timeout: Duration) -> Result<u3
 
 pub fn install_service_elevated(
     install_dir: &Path,
-    runtime_exe: &Path,
+    _runtime_exe: &Path,
 ) -> Result<NativeLockServiceStatus> {
     let Some((svc_exe, _tap_dll)) = find_lock_service_binaries(install_dir) else {
         return Err(Error::new(
@@ -202,15 +214,11 @@ pub fn install_service_elevated(
         ));
     };
     let user_sid = crate::ipc::task_user_sid().unwrap_or_default();
-    let dir_s = install_dir.to_string_lossy();
-    let rt_s = runtime_exe.to_string_lossy();
-    let args = format!(
-        "--install-service --install-dir \"{dir_s}\" --runtime \"{rt_s}\" --user-sid \"{user_sid}\""
-    );
+    let args = format!("--install-service --user-sid \"{user_sid}\"");
     let exit_code = run_elevated_and_wait(&svc_exe, &args, Duration::from_secs(25))?;
     if exit_code != 0 {
         return Err(Error::new(format!(
-            "Lock service install failed (code {exit_code}). Check ProgramData\\LiteWallpaper\\lock-live\\data\\lock-svc.log."
+            "Lock service install failed (code {exit_code}). Check ProgramData\\LiteWallpaper\\lock-live\\sys\\lock-svc.log."
         )));
     }
     Ok(query_service_status())
@@ -236,15 +244,17 @@ pub fn uninstall_service_elevated(install_dir: &Path) -> Result<NativeLockServic
 }
 
 pub fn reset_crash_guard() -> Result<()> {
-    let dir = lock_live_data_dir();
-    if !dir.is_dir() {
+    let bin_svc = lock_live_bin_dir().join("LiteWallpaper.LockSvc.exe");
+    if !bin_svc.is_file() {
         return Ok(());
     }
-    let mut state = Json::object();
-    state
-        .set("pending_starts", 0)
-        .set("last_inject_blocked", false);
-    fileio::write_json(&dir.join("state.json"), &state)
+    let exit_code = run_elevated_and_wait(&bin_svc, "--reset-guard", Duration::from_secs(15))?;
+    if exit_code != 0 {
+        return Err(Error::new(format!(
+            "Crash guard reset failed (code {exit_code})."
+        )));
+    }
+    Ok(())
 }
 
 fn file_size_and_mtime(path: &Path) -> Option<(u64, u64)> {
@@ -474,7 +484,7 @@ pub fn sync_native_lock_config(
     settings: &LockScreenSettings,
     video_path: Option<&Path>,
     poster_path: Option<&Path>,
-    runtime_exe: &Path,
+    _runtime_exe: &Path,
 ) -> Result<()> {
     let data_dir = lock_live_data_dir();
     if !data_dir.is_dir() {
@@ -488,7 +498,6 @@ pub fn sync_native_lock_config(
         video_path.map(Path::to_path_buf)
     };
     let enabled = settings.native_live_lock_enabled && effective_video.is_some();
-    let user_sid = crate::ipc::task_user_sid().unwrap_or_default();
 
     let mut cfg = Json::object();
     cfg.set("enabled", enabled)
@@ -502,8 +511,6 @@ pub fn sync_native_lock_config(
         .set("max_width", 1920)
         .set("pause_on_password", settings.native_pause_on_pin)
         .set("fast_boot_launch", settings.fast_boot_launch)
-        .set("runtime_exe", runtime_exe.to_string_lossy().to_string())
-        .set("user_sid", user_sid)
         .set("debug_dump", false);
     fileio::write_json(&data_dir.join("config.json"), &cfg)?;
 

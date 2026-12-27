@@ -2,7 +2,7 @@ param(
     [string]$BinaryDirectory='target\release',
     [string]$SignedDirectory='',
     [Parameter(Mandatory=$true)][string]$Destination,
-    [string]$Version='4.0.4',
+    [string]$Version='4.0.5',
     [string]$ScreenshotDirectory='',
     [string]$ReportFile=''
 )
@@ -15,7 +15,7 @@ if($base -notmatch '^[A-Za-z0-9._-]+$'){throw 'Destination must end in a safe pa
 $archiveName="$base-windows-x64.zip"
 $commit=(git rev-parse HEAD).Trim()
 if($commit -notmatch '^[a-f0-9]{40}$'){throw 'A full git commit is required'}
-$dirty=(git status --porcelain | Measure-Object).Count -gt 0
+$dirty=(git status --porcelain --untracked-files=no | Measure-Object).Count -gt 0
 $rustc=(rustc --version)
 $cargo=(cargo --version)
 
