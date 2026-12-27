@@ -192,6 +192,7 @@ pub enum WidgetAction {
     QuoteEditFocus,
     QuoteEditDone,
     ClipCopy(usize),
+    ClipToggleMask,
     ProcToggleSort,
     GithubRefresh,
     DrawerOpenHeader,
@@ -279,6 +280,7 @@ pub struct WidgetRenderData<'a> {
     pub audio_outputs: &'a [AudioOutputDevice],
     pub clips: &'a [String],
     pub clip_copied_flash: bool,
+    pub clip_masked: bool,
     pub processes: &'a [ProcessEntry],
     pub github_cells: &'a [u8],
     pub cpu_cores: &'a [f32],
@@ -5519,12 +5521,36 @@ fn render_clipboard_vault(
 ) {
     draw_surface(c, inst, w, h, 14.0, data);
     let max_clips = inst.param.trim().parse::<usize>().unwrap_or(5).clamp(1, 6);
+    let show_toggle = !data.clips.is_empty();
     let right_lbl = if data.clip_copied_flash {
         "COPIED".into()
+    } else if show_toggle {
+        if data.clip_masked {
+            "SHOW".into()
+        } else {
+            "HIDE".into()
+        }
     } else {
         format!("{}", data.clips.len().min(max_clips))
     };
-    draw_widget_header(c, w, "CLIPBOARD", &right_lbl, pal, data.clip_copied_flash);
+    let hdr_hov = pt_in_rect(data.hover_pt, w - 74.0, 4.0, 58.0, 26.0);
+    draw_widget_header(
+        c,
+        w,
+        "CLIPBOARD",
+        &right_lbl,
+        pal,
+        data.clip_copied_flash || hdr_hov,
+    );
+    if show_toggle {
+        hits.push(HitZone::new(
+            w - 74.0,
+            4.0,
+            58.0,
+            26.0,
+            WidgetAction::ClipToggleMask,
+        ));
+    }
     if data.clips.is_empty() {
         c.draw_text(
             "Copy text to populate vault",
@@ -5564,8 +5590,13 @@ fn render_clipboard_vault(
             if hov { 0.90 } else { 0.48 },
             false,
         );
+        let shown_clip = if data.clip_masked {
+            crate::widget_providers_v4::CLIP_MASK
+        } else {
+            clip.as_str()
+        };
         c.draw_text(
-            clip,
+            shown_clip,
             40.0,
             ry,
             w - 56.0,

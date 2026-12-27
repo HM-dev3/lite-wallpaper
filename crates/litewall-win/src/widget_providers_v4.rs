@@ -489,13 +489,31 @@ pub fn set_default_audio_output(device_id: &str) -> bool {
 const CF_UNICODETEXT_ID: u32 = 13;
 const GMEM_MOVEABLE_FLAG: u32 = 0x0002;
 
-#[derive(Default)]
+/// Text shown instead of a clip while the vault is masked (default).
+/// The mask hides both the content and the length of copied text.
+pub const CLIP_MASK: &str = "••••••••";
+
 pub struct ClipboardVault {
     pub clips: VecDeque<String>,
     pub copied_flash_until: Option<Instant>,
+    pub masked: bool,
+}
+
+impl Default for ClipboardVault {
+    fn default() -> Self {
+        Self {
+            clips: VecDeque::new(),
+            copied_flash_until: None,
+            masked: true,
+        }
+    }
 }
 
 impl ClipboardVault {
+    pub fn toggle_mask(&mut self) {
+        self.masked = !self.masked;
+    }
+
     pub fn push_text(&mut self, raw: &str) {
         let clean: String = raw
             .replace(['\r', '\n', '\t'], " ")
@@ -1439,4 +1457,23 @@ fn ext_net_loop(shared: Arc<(Mutex<ExtNetShared>, Condvar)>) {
 
 pub fn today_day_key(year: i32, month: u32, day: u32) -> u32 {
     (year.max(0) as u32) * 10000 + month * 100 + day
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_vault_is_masked_by_default_and_toggles() {
+        let mut vault = ClipboardVault::default();
+        assert!(vault.masked);
+        vault.push_text("  secret token \n value  ");
+        assert_eq!(vault.clips.len(), 1);
+        assert_eq!(vault.clips[0], "secret token value");
+        vault.toggle_mask();
+        assert!(!vault.masked);
+        vault.toggle_mask();
+        assert!(vault.masked);
+    }
+
 }

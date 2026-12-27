@@ -857,6 +857,7 @@ pub(crate) enum StartTargetKind {
     SearchPageRoot,
     SearchHostBoxBg,
     SearchWebView,
+    Tooltip,
 }
 
 fn is_pinned_container_name(name: &str) -> bool {
@@ -944,6 +945,11 @@ pub(crate) fn classify_start_node_for(
     parent_chain: &[(&str, &str)],
     is_search_host: bool,
 ) -> Option<StartTargetKind> {
+    // Hide Start/Search hover tooltips (issue #55). They are separate XAML
+    // popups and show as unstyled white-bordered boxes on hover.
+    if elem_type.ends_with(".ToolTip") || elem_type == "ToolTip" {
+        return Some(StartTargetKind::Tooltip);
+    }
     if is_search_host {
         return classify_search_node(elem_type, elem_name, parent_chain);
     }
@@ -2769,7 +2775,9 @@ unsafe fn apply_target_on_ui_thread(
                 );
             }
             StartTargetKind::SearchWebView => {}
-            StartTargetKind::RecommendedSection | StartTargetKind::AllAppsSection => {
+            StartTargetKind::RecommendedSection
+            | StartTargetKind::AllAppsSection
+            | StartTargetKind::Tooltip => {
                 target
                     .orig_visibility
                     .ensure_captured(target.do_iface, props.ui_visibility, unset);
@@ -2851,7 +2859,8 @@ unsafe fn apply_target_on_ui_thread(
                 StartTargetKind::RecommendedSection
                 | StartTargetKind::AllAppsSection
                 | StartTargetKind::FooterSection
-                | StartTargetKind::PinnedHeader => watch(props.ui_visibility, PROP_VISIBILITY),
+                | StartTargetKind::PinnedHeader
+                | StartTargetKind::Tooltip => watch(props.ui_visibility, PROP_VISIBILITY),
                 StartTargetKind::FooterFrame
                 | StartTargetKind::PinnedCard
                 | StartTargetKind::RecentPill
@@ -3924,6 +3933,20 @@ unsafe fn apply_target_on_ui_thread(
                         let _ = set_webview_default_bg(target.wv_iface, orig, None);
                     }
                     inject_search_webview_css(target.wv_iface, cfg, !active);
+                }
+            }
+            StartTargetKind::Tooltip => {
+                if active {
+                    if !props.collapsed_box.is_null() {
+                        let _ =
+                            do_set_value(target.do_iface, props.ui_visibility, props.collapsed_box);
+                        target.vis_modified = true;
+                    }
+                } else if target.vis_modified {
+                    target
+                        .orig_visibility
+                        .restore(target.do_iface, props.ui_visibility, false);
+                    target.vis_modified = false;
                 }
             }
             StartTargetKind::RecommendedSection => {
@@ -5411,6 +5434,22 @@ mod tests {
         );
         assert_eq!(
             reg.record_add(1, 4, "StartDocked.AppListView", "NavigationPanePlacesListView"),
+            None
+        );
+    }
+
+    #[test]
+    fn start_and_search_tooltips_are_classified_for_hiding() {
+        assert_eq!(
+            classify_start_node_for("Windows.UI.Xaml.Controls.ToolTip", "", &[], false),
+            Some(StartTargetKind::Tooltip)
+        );
+        assert_eq!(
+            classify_start_node_for("Microsoft.UI.Xaml.Controls.ToolTip", "", &[], true),
+            Some(StartTargetKind::Tooltip)
+        );
+        assert_eq!(
+            classify_start_node_for("Windows.UI.Xaml.Controls.Border", "ToolTip", &[], true),
             None
         );
     }

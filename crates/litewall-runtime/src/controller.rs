@@ -6941,16 +6941,6 @@ impl Controller {
                     } else {
                         deadline = Some(deadline.map_or(tap_poll, |value| value.min(tap_poll)));
                     }
-                } else if !circuit_paused && self.taskbar.is_fullscreen_paused() {
-                    let fs_poll = self
-                        .taskbar_last_eval
-                        .unwrap_or_else(Instant::now)
-                        + Duration::from_millis(250);
-                    if Instant::now() >= fs_poll {
-                        self.taskbar_dirty = true;
-                    } else {
-                        deadline = Some(deadline.map_or(fs_poll, |value| value.min(fs_poll)));
-                    }
                 } else if !circuit_paused
                     && !session_blocked
                     && litewall_win::session::windows_build() < 22000
