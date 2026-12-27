@@ -2721,6 +2721,11 @@ impl TopBarController {
                 return tm;
             }
         }
+        // Moving the cursor must keep the open eyes so they can follow it,
+        // ahead of idle, battery, and CPU moods that draw different eyes.
+        if self.eye_cursor.tracking && !self.pointer_inside && !self.expanded {
+            return MascotMood::Calm;
+        }
         if self.cached_idle_secs >= 45 && !self.pointer_inside && !self.expanded {
             return MascotMood::Sleepy;
         }
