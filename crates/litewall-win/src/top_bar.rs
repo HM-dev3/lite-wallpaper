@@ -226,6 +226,10 @@ impl EyeCursorTracker {
     }
 }
 
+fn next_idle_variety(idx: u8) -> u8 {
+    (idx + 1) % 3
+}
+
 fn cursor_eye_gaze(center: (f32, f32), cursor: (f32, f32)) -> (f32, f32) {
     let dx = cursor.0 - center.0;
     let dy = cursor.1 - center.1;
@@ -3298,12 +3302,7 @@ impl TopBarController {
                 && self.spring_expand.val < 0.05
                 && self.last_island_state == IslandState::Idle
             {
-                let next_idx = (self.idle_variety_idx + 1) % 5;
-                self.idle_variety_idx = match next_idx {
-                    1 => 1, // Curious glance
-                    3 => 2, // Playful wink
-                    _ => 0, // Calm
-                };
+                self.idle_variety_idx = next_idle_variety(self.idle_variety_idx);
                 let hold_secs = if self.idle_variety_idx == 2 {
                     2
                 } else if self.idle_variety_idx == 1 {
@@ -9041,5 +9040,33 @@ mod tests {
             EyeCursorEvent::Started
         );
         assert!(tracker.tracking);
+    }
+
+    #[test]
+    fn idle_moods_rotate_through_calm_curious_and_wink_after_tracking_stops() {
+        let mut ctrl = TopBarController::new();
+        ctrl.settings.mascot = "eyes".into();
+        ctrl.battery_pct = Some(76);
+        ctrl.battery_charging = false;
+        ctrl.cached_idle_secs = 0;
+
+        let mut tracker = EyeCursorTracker::default();
+        let start = Instant::now();
+        tracker.observe((100, 100), start);
+        let moved = start + Duration::from_millis(250);
+        assert_eq!(tracker.observe((140, 100), moved), EyeCursorEvent::Started);
+        assert_eq!(
+            tracker.observe((140, 100), moved + CURSOR_IDLE_TIMEOUT),
+            EyeCursorEvent::Idle
+        );
+        assert!(!tracker.tracking);
+        ctrl.eye_cursor = tracker;
+
+        assert_eq!(ctrl.compute_mood(moved), MascotMood::Calm);
+        let expected = [MascotMood::Curious, MascotMood::Wink, MascotMood::Calm];
+        for mood in expected {
+            ctrl.idle_variety_idx = next_idle_variety(ctrl.idle_variety_idx);
+            assert_eq!(ctrl.compute_mood(moved), mood);
+        }
     }
 }
