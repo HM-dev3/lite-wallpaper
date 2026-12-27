@@ -3157,11 +3157,7 @@ impl TopBarController {
         }
         if self.wants_cursor_eyes() {
             let interval = self.cursor_poll_interval();
-            take(
-                self.last_cursor_poll
-                    .map_or(now, |t| t + interval)
-                    .max(now),
-            );
+            take(self.last_cursor_poll.map_or(now, |t| t + interval).max(now));
         }
         if let Some((_, until)) = self.transient_mood {
             take(until);
