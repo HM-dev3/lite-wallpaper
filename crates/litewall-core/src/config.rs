@@ -586,7 +586,7 @@ impl Command {
         if command.verb == "assign" && command.assignments.is_empty() {
             return Err(Error::new("Assignments required"));
         }
-        const VERBS: [&str; 48] = [
+        const VERBS: [&str; 51] = [
             "assign",
             "autostart",
             "playlist",
@@ -635,6 +635,9 @@ impl Command {
             "lock-screen-activate",
             "lock-screen-dismiss",
             "lock-screen-sync-now",
+            "lock-screen-service-install",
+            "lock-screen-service-uninstall",
+            "lock-screen-guard-reset",
         ];
         if !VERBS.contains(&command.verb.as_str()) && command.verb != "fix-fit" {
             return Err(Error::new("unknown command"));

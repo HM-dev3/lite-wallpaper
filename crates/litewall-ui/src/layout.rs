@@ -557,24 +557,28 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             scene.right_height = 336.0;
         } else if inspector_tab == DESKTOP_TAB_LOCK_SCREEN {
             // Section 1: Live Lock Overlay
-            put(682, Pane::Right, pad, 24.0, riw, 28.0);
-            put(678, Pane::Right, pad, 60.0, rhalf, 26.0);
-            put(679, Pane::Right, pad + rhalf + 14.0, 60.0, rhalf, 26.0);
-            put(687, Pane::Right, pad, 90.0, rhalf, 26.0);
-            // Section 2: Windows Win+L Sync
-            put(673, Pane::Right, pad, 148.0, riw - 108.0, 28.0);
-            put(674, Pane::Right, pad + riw - 98.0, 148.0, 98.0, 28.0);
+            put(682, Pane::Right, pad, 22.0, riw, 26.0);
+            put(678, Pane::Right, pad, 54.0, rhalf, 24.0);
+            put(679, Pane::Right, pad + rhalf + 14.0, 54.0, rhalf, 24.0);
+            put(687, Pane::Right, pad, 82.0, rhalf, 24.0);
+            // Section 2: Windows Win+L Live Engine (Admin)
+            put(810, Pane::Right, pad, 134.0, riw - 118.0, 26.0);
+            put(811, Pane::Right, pad + riw - 110.0, 134.0, 110.0, 26.0);
+            put(812, Pane::Right, pad, 164.0, rhalf, 24.0);
+            put(813, Pane::Right, pad + rhalf + 14.0, 164.0, rhalf, 24.0);
+            put(673, Pane::Right, pad, 192.0, riw - 108.0, 26.0);
+            put(674, Pane::Right, pad + riw - 98.0, 192.0, 98.0, 26.0);
             // Section 3: Clock & Widgets
             let rows: [(i32, i32); 3] = [(680, 681), (686, 683), (684, 685)];
             for (r, (lid, rid)) in rows.into_iter().enumerate() {
-                let y = 212.0 + r as f32 * 30.0;
-                put(lid, Pane::Right, pad, y, rhalf, 26.0);
-                put(rid, Pane::Right, pad + rhalf + 14.0, y, rhalf, 26.0);
+                let y = 250.0 + r as f32 * 28.0;
+                put(lid, Pane::Right, pad, y, rhalf, 24.0);
+                put(rid, Pane::Right, pad + rhalf + 14.0, y, rhalf, 24.0);
             }
-            put(689, Pane::Right, pad, 326.0, rhalf, 28.0);
-            put(690, Pane::Right, pad + rhalf + 14.0, 326.0, rhalf, 28.0);
-            put(688, Pane::Right, pad + riw - 96.0, 370.0, 96.0, 28.0);
-            scene.right_height = 416.0;
+            put(689, Pane::Right, pad, 356.0, rhalf, 26.0);
+            put(690, Pane::Right, pad + rhalf + 14.0, 356.0, rhalf, 26.0);
+            put(688, Pane::Right, pad + riw - 96.0, 396.0, 96.0, 26.0);
+            scene.right_height = 436.0;
         } else if inspector_tab == DESKTOP_TAB_TOP_BAR {
             let sub_w = (riw - 6.0) / 2.0;
             put(BTN_TOPBAR_SUBTAB_STYLE, Pane::Right, pad, 4.0, sub_w, 24.0);

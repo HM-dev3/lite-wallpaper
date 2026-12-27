@@ -9,7 +9,7 @@ if(-not $cert.HasPrivateKey){throw 'Signing certificate needs its private key'}
 if(-not($cert.EnhancedKeyUsageList | Where-Object ObjectId -eq '1.3.6.1.5.5.7.3.3')){throw 'Code-signing EKU required'}
 $chain=[Security.Cryptography.X509Certificates.X509Chain]::new()
 try{if(-not $chain.Build($cert)){throw 'A trusted, valid signing chain is required; self-signed identity is not a release substitute'}}finally{$chain.Dispose()}
-foreach($name in @('LiteWallpaper.exe','LiteWallpaper.Runtime.exe','LiteWallpaper.TaskbarTap.dll')){
+foreach($name in @('LiteWallpaper.exe','LiteWallpaper.Runtime.exe','LiteWallpaper.TaskbarTap.dll','LiteWallpaper.LockTap.dll','LiteWallpaper.LockSvc.exe')){
  $file=Join-Path $PackageDirectory $name
  if(-not(Test-Path -LiteralPath $file)){continue}
  & $SignTool sign /sha1 $CertificateThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $file

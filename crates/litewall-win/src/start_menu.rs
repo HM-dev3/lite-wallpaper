@@ -5,8 +5,8 @@
 use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
-    invoke_initialize_xaml_diagnostics_wait, is_policy_block_hr, is_transient_xaml_attach_result,
-    resolve_tap_dll_path, TapStatus,
+    invoke_initialize_xaml_diagnostics_wait, is_live_other_runtime, is_policy_block_hr,
+    is_transient_xaml_attach_result, next_tap_seq, resolve_tap_dll_path, TapStatus,
 };
 use litewall_core::start_menu::{start_menu_size_code, start_menu_style_code, StartMenuSettings};
 use litewall_core::Json;
@@ -540,11 +540,17 @@ impl StartMenuTapBridge {
         let already_attached = self
             .shared()
             .is_some_and(|s| s.tap_attached.load(Ordering::Acquire) != 0);
-        if force || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
-            let next_seq = self.seq.wrapping_add(1).max(1);
-            self.seq = next_seq;
-            if let Some(s) = self.shared() {
-                s.shutdown.store(0, Ordering::Release);
+        let shm_drifted = self.shared().is_some_and(|s| {
+            s.enabled.load(Ordering::Acquire) != u32::from(cfg.enabled)
+                || s.runtime_pid.load(Ordering::Acquire) != rt_pid
+                || s.style.load(Ordering::Acquire) != cfg.style
+        });
+        if force || shm_drifted || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
+            if let Some(cur_seq) = self.shared().map(|s| s.seq.load(Ordering::Acquire)) {
+                let next_seq = next_tap_seq(cur_seq, self.seq);
+                self.seq = next_seq;
+                if let Some(s) = self.shared() {
+                    s.shutdown.store(0, Ordering::Release);
                 s.runtime_pid.store(rt_pid, Ordering::Release);
                 s.enabled.store(u32::from(cfg.enabled), Ordering::Release);
                 s.style.store(cfg.style, Ordering::Release);
@@ -571,6 +577,7 @@ impl StartMenuTapBridge {
                     }
                 }
                 self.last_pushed = Some(cfg.clone());
+                }
             }
         }
         if already_attached {
@@ -692,27 +699,29 @@ impl StartMenuTapBridge {
 
     fn restore_only(&mut self, wait_ms: u64) {
         self.last_pushed = None;
-        let next_seq = self.seq.wrapping_add(1).max(1);
-        self.seq = next_seq;
-        if let Some(s) = self.shared() {
-            s.enabled.store(0, Ordering::Release);
-            s.hide_recommended.store(0, Ordering::Release);
-            s.hide_all_apps.store(0, Ordering::Release);
-            s.hide_search.store(0, Ordering::Release);
-            s.hide_footer.store(0, Ordering::Release);
-            s.seq.store(next_seq, Ordering::Release);
-            if !self.config_event.0.is_null() {
-                unsafe {
-                    let _ = SetEvent(self.config_event);
+        if let Some(cur_seq) = self.shared().map(|s| s.seq.load(Ordering::Acquire)) {
+            let next_seq = next_tap_seq(cur_seq, self.seq);
+            self.seq = next_seq;
+            if let Some(s) = self.shared() {
+                s.enabled.store(0, Ordering::Release);
+                s.hide_recommended.store(0, Ordering::Release);
+                s.hide_all_apps.store(0, Ordering::Release);
+                s.hide_search.store(0, Ordering::Release);
+                s.hide_footer.store(0, Ordering::Release);
+                s.seq.store(next_seq, Ordering::Release);
+                if !self.config_event.0.is_null() {
+                    unsafe {
+                        let _ = SetEvent(self.config_event);
+                    }
                 }
-            }
-            if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
-                let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                while s.applied_seq.load(Ordering::Acquire) < next_seq
-                    && s.tap_attached.load(Ordering::Acquire) != 0
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(8));
+                if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                    while s.applied_seq.load(Ordering::Acquire) < next_seq
+                        && s.tap_attached.load(Ordering::Acquire) != 0
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
                 }
             }
             return;
@@ -736,6 +745,7 @@ impl StartMenuTapBridge {
         };
         let map_w = to_wide(&map_name);
         let evt_w = to_wide(&evt_name);
+        let mut owned_by_live_other = false;
         unsafe {
             if let Ok(map) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr())) {
                 let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 128);
@@ -744,28 +754,34 @@ impl StartMenuTapBridge {
                     if s.magic == START_TAP_SHARED_MAGIC
                         && s.version.load(Ordering::Acquire) == START_TAP_SHARED_VERSION
                     {
-                        let seq = s.seq.load(Ordering::Acquire).wrapping_add(1).max(1);
-                        s.enabled.store(0, Ordering::Release);
-                        s.hide_recommended.store(0, Ordering::Release);
-                        s.hide_all_apps.store(0, Ordering::Release);
-                        s.hide_search.store(0, Ordering::Release);
-                        s.hide_footer.store(0, Ordering::Release);
-                        s.seq.store(seq, Ordering::Release);
-                        if let Ok(ev) = OpenEventW(
-                            EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
-                            false,
-                            PCWSTR(evt_w.as_ptr()),
-                        ) {
-                            let _ = SetEvent(ev);
-                            let _ = CloseHandle(ev);
-                        }
-                        if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
-                            let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                            while s.applied_seq.load(Ordering::Acquire) < seq
-                                && s.tap_attached.load(Ordering::Acquire) != 0
-                                && Instant::now() < deadline
-                            {
-                                std::thread::sleep(Duration::from_millis(8));
+                        let owner_pid = s.runtime_pid.load(Ordering::Acquire);
+                        if is_live_other_runtime(owner_pid) {
+                            owned_by_live_other = true;
+                        } else {
+                            let seq = next_tap_seq(s.seq.load(Ordering::Acquire), self.seq);
+                            self.seq = seq;
+                            s.enabled.store(0, Ordering::Release);
+                            s.hide_recommended.store(0, Ordering::Release);
+                            s.hide_all_apps.store(0, Ordering::Release);
+                            s.hide_search.store(0, Ordering::Release);
+                            s.hide_footer.store(0, Ordering::Release);
+                            s.seq.store(seq, Ordering::Release);
+                            if let Ok(ev) = OpenEventW(
+                                EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                                false,
+                                PCWSTR(evt_w.as_ptr()),
+                            ) {
+                                let _ = SetEvent(ev);
+                                let _ = CloseHandle(ev);
+                            }
+                            if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                                while s.applied_seq.load(Ordering::Acquire) < seq
+                                    && s.tap_attached.load(Ordering::Acquire) != 0
+                                    && Instant::now() < deadline
+                                {
+                                    std::thread::sleep(Duration::from_millis(8));
+                                }
                             }
                         }
                     }
@@ -774,7 +790,9 @@ impl StartMenuTapBridge {
                 let _ = CloseHandle(map);
             }
         }
-        shutdown_legacy_taps_for(self.target, host_pid);
+        if !owned_by_live_other {
+            shutdown_legacy_taps_for(self.target, host_pid);
+        }
     }
 
     fn cleanup_ipc(&mut self) {
@@ -878,7 +896,9 @@ impl StartMenuTapBridge {
 
 impl Drop for StartMenuTapBridge {
     fn drop(&mut self) {
-        self.restore_only(200);
+        if !self.view.Value.is_null() {
+            self.restore_only(200);
+        }
         self.cleanup_ipc();
     }
 }
@@ -1196,5 +1216,14 @@ mod tests {
         bridge.init_active.store(false, Ordering::Release);
         bridge.reset_retries();
         assert!(!bridge.init_in_flight);
+    }
+
+    #[test]
+    fn start_bridge_unattached_drop_is_noop_and_seq_advances() {
+        let bridge = StartMenuTapBridge::new(TapHostTarget::StartMenu);
+        assert!(bridge.view.Value.is_null());
+        drop(bridge);
+        assert_eq!(next_tap_seq(7, 2), 8);
+        assert_eq!(next_tap_seq(u32::MAX, 0), 1);
     }
 }

@@ -1,0 +1,1509 @@
+#![windows_subsystem = "windows"]
+#![allow(non_snake_case)]
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, HANDLE, HLOCAL, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    SetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, DuplicateTokenEx, GetSecurityDescriptorDacl, GetTokenInformation,
+    LookupPrivilegeValueW, SecurityIdentification, TokenElevationType, TokenLinkedToken,
+    TokenPrimary, TokenUser, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::{
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSQueryUserToken, WTSEnumerateSessionsW, WTSActive, WTS_SESSION_INFOW,
+};
+use windows::Win32::System::Services::{
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, QUERY_SERVICE_CONFIGW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+    SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateProcessAsUserW, CreateRemoteThread, GetCurrentProcess,
+    GetCurrentProcessId, GetExitCodeThread, GetProcessMitigationPolicy, OpenProcess,
+    OpenProcessToken, ProcessDynamicCodePolicy, ProcessSignaturePolicy, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
+    HIGH_PRIORITY_CLASS, PROCESS_CREATE_THREAD, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, STARTUPINFOW,
+};
+
+#[repr(C)]
+#[derive(Default)]
+struct MitigationPolicyFlags {
+    flags: u32,
+}
+
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+const SERVICE_NAME: &str = "LiteWallpaperLockSvc";
+const DISPLAY_NAME: &str = "Lite Wallpaper Lock & Fast-Boot Service";
+const SERVICE_DESC: &str =
+    "Runs native Windows Win+L live lock screen video and accelerates desktop startup for Lite Wallpaper.";
+const LEGACY_POC_SERVICE: &str = "LiteWallLockPocSvc";
+
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+fn program_data_root() -> PathBuf {
+    std::env::var_os("PROGRAMDATA")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+fn bin_dir() -> PathBuf {
+    program_data_root()
+        .join("LiteWallpaper")
+        .join("lock-live")
+        .join("bin")
+}
+
+fn data_dir() -> PathBuf {
+    program_data_root()
+        .join("LiteWallpaper")
+        .join("lock-live")
+        .join("data")
+}
+
+fn legacy_poc_dir() -> PathBuf {
+    program_data_root().join("LiteWallpaper").join("lock-poc")
+}
+
+fn dll_dest() -> PathBuf {
+    bin_dir().join("LiteWallpaper.LockTap.dll")
+}
+
+fn svc_dest() -> PathBuf {
+    bin_dir().join("LiteWallpaper.LockSvc.exe")
+}
+
+fn config_file() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+fn state_file() -> PathBuf {
+    data_dir().join("state.json")
+}
+
+fn log_file() -> PathBuf {
+    data_dir().join("lock-svc.log")
+}
+
+// DACLs:
+// BIN_DIR: SYSTEM Full, Administrators Full, Users Read+Execute only (tamper-proof DLL).
+const SDDL_BIN_DIR: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+// DATA_DIR: SYSTEM Full, Administrators Full, Users Modify (non-admin config & frame0 sync).
+const SDDL_DATA_DIR: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
+
+const WTS_CONSOLE_CONNECT: u32 = 0x1;
+const WTS_SESSION_LOGON: u32 = 0x5;
+const WTS_SESSION_LOCK: u32 = 0x7;
+const WTS_SESSION_UNLOCK: u32 = 0x8;
+const TOKEN_ELEVATION_TYPE_FULL: u32 = 2;
+const NO_SESSION: u32 = u32::MAX;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+    fn GetTickCount64() -> u64;
+}
+
+#[repr(C)]
+struct WTSSESSION_NOTIFICATION {
+    cbSize: u32,
+    dwSessionId: u32,
+}
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_EVENT: AtomicUsize = AtomicUsize::new(0);
+static WAKE_EVENT: AtomicUsize = AtomicUsize::new(0);
+static SVC_STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static BURST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_LAUNCH_SESSION: AtomicU32 = AtomicU32::new(NO_SESSION);
+static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LAUNCH_DEBOUNCE: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
+static LAUNCH_IN_FLIGHT: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_slice_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn now_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+fn extend_burst(duration_ms: u64) {
+    let target = now_ms().saturating_add(duration_ms);
+    let mut cur = BURST_UNTIL_MS.load(Ordering::Acquire);
+    while target > cur {
+        match BURST_UNTIL_MS.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+fn signal_wake() {
+    let ev = WAKE_EVENT.load(Ordering::Acquire);
+    if ev != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(ev as *mut c_void));
+        }
+    }
+}
+
+fn log_line(msg: &str) {
+    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
+    let Ok(_g) = lock.lock() else {
+        return;
+    };
+    let _ = fs::create_dir_all(data_dir());
+    let path = log_file();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pid = unsafe { GetCurrentProcessId() };
+        let _ = writeln!(f, "[{secs} pid={pid}] {msg}");
+        let _ = f.flush();
+    }
+}
+
+// ---------- Minimal JSON Helpers ----------
+
+fn json_find_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\"");
+    let mut search = text;
+    while let Some(pos) = search.find(&pat) {
+        let after = search.get(pos + pat.len()..)?;
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            return Some(rest.trim_start());
+        }
+        search = after;
+    }
+    None
+}
+
+fn json_get_bool(text: &str, key: &str) -> Option<bool> {
+    let v = json_find_value(text, key)?;
+    if v.starts_with("true") {
+        Some(true)
+    } else if v.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_get_u64(text: &str, key: &str) -> Option<u64> {
+    let v = json_find_value(text, key)?;
+    let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_get_string(text: &str, key: &str) -> Option<String> {
+    let v = json_find_value(text, key)?;
+    let rest = v.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Default, Clone)]
+struct SvcConfig {
+    enabled: bool,
+    video_path: String,
+    max_width: u32,
+    pause_on_password: bool,
+    fast_boot_launch: bool,
+    runtime_exe: String,
+    user_sid: String,
+    debug_dump: bool,
+}
+
+fn read_config() -> SvcConfig {
+    let Ok(text) = fs::read_to_string(config_file()) else {
+        return SvcConfig::default();
+    };
+    SvcConfig {
+        enabled: json_get_bool(&text, "enabled").unwrap_or(false),
+        video_path: json_get_string(&text, "video_path").unwrap_or_default(),
+        max_width: json_get_u64(&text, "max_width")
+            .unwrap_or(1920)
+            .clamp(320, 3840) as u32,
+        pause_on_password: json_get_bool(&text, "pause_on_password").unwrap_or(false),
+        fast_boot_launch: json_get_bool(&text, "fast_boot_launch").unwrap_or(true),
+        runtime_exe: json_get_string(&text, "runtime_exe").unwrap_or_default(),
+        user_sid: json_get_string(&text, "user_sid").unwrap_or_default(),
+        debug_dump: json_get_bool(&text, "debug_dump").unwrap_or(false),
+    }
+}
+
+fn write_config(cfg: &SvcConfig) {
+    let _ = fs::create_dir_all(data_dir());
+    let body = format!(
+        "{{\n  \"enabled\": {},\n  \"video_path\": \"{}\",\n  \"max_width\": {},\n  \"pause_on_password\": {},\n  \"fast_boot_launch\": {},\n  \"runtime_exe\": \"{}\",\n  \"user_sid\": \"{}\",\n  \"debug_dump\": {}\n}}\n",
+        cfg.enabled,
+        json_escape(&cfg.video_path),
+        cfg.max_width.clamp(320, 3840),
+        cfg.pause_on_password,
+        cfg.fast_boot_launch,
+        json_escape(&cfg.runtime_exe),
+        json_escape(&cfg.user_sid),
+        cfg.debug_dump
+    );
+    let dest = config_file();
+    let tmp = dest.with_extension("json.tmp");
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, &dest);
+    }
+}
+
+fn read_state_fields() -> (u64, bool) {
+    let Ok(text) = fs::read_to_string(state_file()) else {
+        return (0, false);
+    };
+    let pend = json_get_u64(&text, "pending_starts").unwrap_or(0);
+    let blocked = json_get_bool(&text, "last_inject_blocked").unwrap_or(false);
+    (pend, blocked)
+}
+
+fn pending_starts() -> u64 {
+    read_state_fields().0
+}
+
+fn set_last_inject_blocked(blocked: bool) {
+    let _ = fs::create_dir_all(data_dir());
+    let pend = pending_starts();
+    let dest = state_file();
+    let tmp = dest.with_extension("json.tmp");
+    let body = format!("{{\"pending_starts\":{pend},\"last_inject_blocked\":{blocked}}}\n");
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, &dest);
+    }
+}
+
+fn ensure_state_file() {
+    let dest = state_file();
+    if !dest.is_file() {
+        let _ = fs::create_dir_all(data_dir());
+        let _ = fs::write(dest, "{\"pending_starts\":0,\"last_inject_blocked\":false}\n");
+    }
+}
+
+// ---------- Privileges & ACLs ----------
+
+fn enable_privilege(name: PCWSTR, label: &str) {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(None, name, &mut luid).is_ok() {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let ok = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+            let gle = GetLastError();
+            if ok.is_ok() && gle.0 == 0 {
+                log_line(&format!("{label} enabled"));
+            }
+        }
+        let _ = CloseHandle(token);
+    }
+}
+
+fn apply_protected_dacl(path: &str, sddl: &str) -> Result<(), String> {
+    let sddl_w = to_wide_null(sddl);
+    let mut path_w = to_wide_null(path);
+    unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| format!("ConvertSD failed for {path}: 0x{:08X}", e.code().0 as u32))?;
+        let mut present = false.into();
+        let mut defaulted = false.into();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let get_res = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+        if get_res.is_err() || !present.as_bool() {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            return Err(format!("GetSecurityDescriptorDacl failed for {path}"));
+        }
+        let res = SetNamedSecurityInfoW(
+            PWSTR(path_w.as_mut_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl),
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        if res.0 != 0 {
+            return Err(format!("SetNamedSecurityInfoW failed for {path}: err={}", res.0));
+        }
+    }
+    Ok(())
+}
+
+// ---------- Process Enumeration & Injection ----------
+
+fn list_processes() -> (HashSet<u32>, Vec<u32>) {
+    let mut all_pids = HashSet::new();
+    let mut logon_pids = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (all_pids, logon_pids);
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                all_pids.insert(pe.th32ProcessID);
+                if wide_slice_to_string(&pe.szExeFile).eq_ignore_ascii_case("LogonUI.exe") {
+                    logon_pids.push(pe.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    (all_pids, logon_pids)
+}
+
+fn process_exists_in_session(exe_name: &str, session_id: u32) -> bool {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                if wide_slice_to_string(&pe.szExeFile).eq_ignore_ascii_case(exe_name) {
+                    let mut sess = u32::MAX;
+                    if ProcessIdToSessionId(pe.th32ProcessID, &mut sess) != 0 && sess == session_id
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+fn process_has_ready_module(pid: u32) -> Option<bool> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid).ok()?;
+        let mut me = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if Module32FirstW(snap, &mut me).is_ok() {
+            loop {
+                let name = wide_slice_to_string(&me.szModule);
+                if name.eq_ignore_ascii_case("combase.dll")
+                    || name.eq_ignore_ascii_case("Windows.UI.Logon.dll")
+                {
+                    found = true;
+                    break;
+                }
+                if Module32NextW(snap, &mut me).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        Some(found)
+    }
+}
+
+fn wait_for_logon_early_init(pid: u32) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(80) && !STOP_REQUESTED.load(Ordering::Acquire) {
+        if matches!(process_has_ready_module(pid), Some(true)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn log_mitigation_policies(hproc: HANDLE, pid: u32) {
+    unsafe {
+        let mut sig = MitigationPolicyFlags::default();
+        if GetProcessMitigationPolicy(
+            hproc,
+            ProcessSignaturePolicy,
+            (&mut sig as *mut _) as *mut c_void,
+            std::mem::size_of::<MitigationPolicyFlags>(),
+        )
+        .is_ok()
+        {
+            log_line(&format!("PID {pid}: SignaturePolicy flags=0x{:X}", sig.flags));
+        }
+        let mut dyn_pol = MitigationPolicyFlags::default();
+        if GetProcessMitigationPolicy(
+            hproc,
+            ProcessDynamicCodePolicy,
+            (&mut dyn_pol as *mut _) as *mut c_void,
+            std::mem::size_of::<MitigationPolicyFlags>(),
+        )
+        .is_ok()
+        {
+            log_line(&format!("PID {pid}: DynamicCodePolicy flags=0x{:X}", dyn_pol.flags));
+        }
+    }
+}
+
+fn inject_dll(pid: u32, dll_path: &Path) {
+    if !dll_path.is_file() {
+        log_line(&format!("LockTap DLL missing: {}", dll_path.display()));
+        set_last_inject_blocked(true);
+        return;
+    }
+    let pend = pending_starts();
+    if pend >= 2 {
+        log_line(&format!(
+            "CRASH GUARD ACTIVE (pending_starts={pend} >= 2) - skipping LogonUI PID={pid}"
+        ));
+        return;
+    }
+    let cfg = read_config();
+    if !cfg.enabled {
+        return;
+    }
+
+    wait_for_logon_early_init(pid);
+
+    unsafe {
+        let access = PROCESS_CREATE_THREAD
+            | PROCESS_QUERY_INFORMATION
+            | PROCESS_VM_OPERATION
+            | PROCESS_VM_WRITE
+            | PROCESS_VM_READ;
+        let hproc = match OpenProcess(access, false, pid) {
+            Ok(h) => h,
+            Err(e) => {
+                log_line(&format!(
+                    "OpenProcess(PID={pid}) FAILED hr=0x{:08X}",
+                    e.code().0 as u32
+                ));
+                set_last_inject_blocked(true);
+                return;
+            }
+        };
+        let wide = to_wide_null(&dll_path.to_string_lossy());
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        let remote_mem =
+            VirtualAllocEx(hproc, None, byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if remote_mem.is_null() {
+            log_line(&format!(
+                "VirtualAllocEx(PID={pid}) FAILED gle={}",
+                GetLastError().0
+            ));
+            log_mitigation_policies(hproc, pid);
+            set_last_inject_blocked(true);
+            let _ = CloseHandle(hproc);
+            return;
+        }
+        let mut written = 0usize;
+        if WriteProcessMemory(
+            hproc,
+            remote_mem,
+            wide.as_ptr() as *const c_void,
+            byte_len,
+            Some(&mut written),
+        )
+        .is_err()
+        {
+            log_line(&format!(
+                "WriteProcessMemory(PID={pid}) FAILED gle={}",
+                GetLastError().0
+            ));
+            log_mitigation_policies(hproc, pid);
+            set_last_inject_blocked(true);
+            let _ = VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(hproc);
+            return;
+        }
+        if let Ok(k32) = GetModuleHandleW(windows::core::w!("kernel32.dll")) {
+            if let Some(load_lib) = GetProcAddress(k32, PCSTR(c"LoadLibraryW".as_ptr().cast())) {
+                let start_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(load_lib);
+                match CreateRemoteThread(hproc, None, 0, Some(start_fn), Some(remote_mem), 0, None)
+                {
+                    Ok(th) => {
+                        let wait = WaitForSingleObject(th, 5000);
+                        if wait == WAIT_OBJECT_0 {
+                            let mut exit_code = 0u32;
+                            let _ = GetExitCodeThread(th, &mut exit_code);
+                            log_line(&format!(
+                                "Injected LogonUI PID={pid}: HMODULE=0x{exit_code:08X}"
+                            ));
+                            if exit_code == 0 {
+                                log_mitigation_policies(hproc, pid);
+                                set_last_inject_blocked(true);
+                            } else {
+                                set_last_inject_blocked(false);
+                            }
+                        } else if wait == WAIT_TIMEOUT {
+                            log_line(&format!("Injected LogonUI PID={pid}: wait timeout"));
+                        }
+                        let _ = CloseHandle(th);
+                    }
+                    Err(e) => {
+                        log_line(&format!(
+                            "CreateRemoteThread(PID={pid}) FAILED hr=0x{:08X}",
+                            e.code().0 as u32
+                        ));
+                        log_mitigation_policies(hproc, pid);
+                        set_last_inject_blocked(true);
+                    }
+                }
+            }
+        }
+        let _ = VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
+        let _ = CloseHandle(hproc);
+    }
+}
+
+// ---------- Instant Pre-Desktop / Logon Runtime Launcher ----------
+
+fn token_user_sid(token: HANDLE) -> Option<String> {
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .ok()?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut str_sid = PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut str_sid).ok()?;
+        if str_sid.0.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *str_sid.0.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(str_sid.0, len));
+        let _ = LocalFree(Some(HLOCAL(str_sid.0 as *mut c_void)));
+        Some(s)
+    }
+}
+
+fn non_elevated_token(token: HANDLE) -> (HANDLE, bool) {
+    unsafe {
+        let mut elev_type = 0u32;
+        let mut ret = 0u32;
+        if GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some((&mut elev_type as *mut u32) as *mut c_void),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret,
+        )
+        .is_ok()
+            && elev_type == TOKEN_ELEVATION_TYPE_FULL
+        {
+            let mut linked = HANDLE::default();
+            if GetTokenInformation(
+                token,
+                TokenLinkedToken,
+                Some((&mut linked as *mut HANDLE) as *mut c_void),
+                std::mem::size_of::<HANDLE>() as u32,
+                &mut ret,
+            )
+            .is_ok()
+                && !linked.is_invalid()
+                && !linked.0.is_null()
+            {
+                let mut primary = HANDLE::default();
+                let dup_ok = DuplicateTokenEx(
+                    linked,
+                    windows::Win32::Security::TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+                    None,
+                    SecurityIdentification,
+                    TokenPrimary,
+                    &mut primary,
+                )
+                .is_ok();
+                let _ = CloseHandle(linked);
+                if dup_ok && !primary.is_invalid() && !primary.0.is_null() {
+                    return (primary, true);
+                }
+            }
+        }
+    }
+    (token, false)
+}
+
+struct InFlightGuard(u32);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(m) = LAUNCH_IN_FLIGHT.get() {
+            if let Ok(mut set) = m.lock() {
+                set.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn runtime_running_in_session(session_id: u32) -> bool {
+    process_exists_in_session("LiteWallpaper.Runtime.exe", session_id)
+        || process_exists_in_session("LiteWallpaperRuntime.exe", session_id)
+}
+
+fn try_launch_runtime_in_session(session_id: u32) {
+    if session_id == 0 || session_id == NO_SESSION {
+        return;
+    }
+    let map = LAUNCH_DEBOUNCE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(last) = guard.get(&session_id) {
+            if last.elapsed() < Duration::from_secs(30) {
+                return;
+            }
+        }
+    }
+    let in_flight = LAUNCH_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = in_flight.lock() {
+        if !set.insert(session_id) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("lw-fast-launch".to_string())
+        .spawn(move || {
+            let _guard = InFlightGuard(session_id);
+            let cfg = read_config();
+            if !cfg.fast_boot_launch || cfg.runtime_exe.is_empty() || cfg.user_sid.is_empty() {
+                return;
+            }
+            let rt_path = PathBuf::from(&cfg.runtime_exe);
+            if !rt_path.is_file() || runtime_running_in_session(session_id) {
+                return;
+            }
+            // Wait up to 15s for Explorer in this session (exits <200ms on SSDs; safe on slow HDDs).
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_millis(15_000)
+                && !STOP_REQUESTED.load(Ordering::Acquire)
+            {
+                if process_exists_in_session("explorer.exe", session_id) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if STOP_REQUESTED.load(Ordering::Acquire) || runtime_running_in_session(session_id) {
+                return;
+            }
+
+            unsafe {
+                let mut user_token = HANDLE::default();
+                let mut got_token = false;
+                for attempt in 0..5 {
+                    match WTSQueryUserToken(session_id, &mut user_token) {
+                        Ok(()) => {
+                            got_token = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt == 4 {
+                                log_line(&format!(
+                                    "WTSQueryUserToken(session={session_id}) failed hr=0x{:08X}",
+                                    e.code().0 as u32
+                                ));
+                            } else {
+                                std::thread::sleep(Duration::from_millis(200));
+                            }
+                        }
+                    }
+                }
+                if !got_token {
+                    return;
+                }
+                let Some(sid) = token_user_sid(user_token) else {
+                    let _ = CloseHandle(user_token);
+                    return;
+                };
+                if !sid.eq_ignore_ascii_case(&cfg.user_sid) {
+                    let _ = CloseHandle(user_token);
+                    return;
+                }
+
+                let (launch_tok, close_linked) = non_elevated_token(user_token);
+                let _ = TOKEN_ASSIGN_PRIMARY;
+                let _ = TOKEN_DUPLICATE;
+                let _ = TOKEN_IMPERSONATE;
+
+                let mut env_block: *mut c_void = std::ptr::null_mut();
+                let env_ok = CreateEnvironmentBlock(&mut env_block, Some(launch_tok), false).is_ok();
+                let mut desktop_w = to_wide_null(r"winsta0\default");
+                let app_w = to_wide_null(&cfg.runtime_exe);
+                let mut cmd_w = to_wide_null(&format!("\"{}\" --autostart", cfg.runtime_exe));
+                let cwd_str = rt_path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let cwd_w = to_wide_null(&cwd_str);
+                let si = STARTUPINFOW {
+                    cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                    lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+                    ..Default::default()
+                };
+                let mut pi = PROCESS_INFORMATION::default();
+                let flags = CREATE_UNICODE_ENVIRONMENT | HIGH_PRIORITY_CLASS;
+                let created = CreateProcessAsUserW(
+                    Some(launch_tok),
+                    PCWSTR(app_w.as_ptr()),
+                    Some(PWSTR(cmd_w.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    flags,
+                    if env_ok { Some(env_block) } else { None },
+                    if !cwd_str.is_empty() {
+                        PCWSTR(cwd_w.as_ptr())
+                    } else {
+                        PCWSTR::null()
+                    },
+                    &si,
+                    &mut pi,
+                );
+                if env_ok && !env_block.is_null() {
+                    let _ = DestroyEnvironmentBlock(env_block);
+                }
+                if close_linked {
+                    let _ = CloseHandle(launch_tok);
+                }
+                let _ = CloseHandle(user_token);
+                match created {
+                    Ok(()) => {
+                        if let Some(m) = LAUNCH_DEBOUNCE.get() {
+                            if let Ok(mut guard) = m.lock() {
+                                guard.insert(session_id, Instant::now());
+                            }
+                        }
+                        log_line(&format!(
+                            "Fast-boot launched LiteWallpaper.Runtime.exe (pid={}) in session {session_id}",
+                            pi.dwProcessId
+                        ));
+                        let _ = CloseHandle(pi.hThread);
+                        let _ = CloseHandle(pi.hProcess);
+                    }
+                    Err(e) => {
+                        log_line(&format!(
+                            "CreateProcessAsUserW failed in session {session_id}: hr=0x{:08X}",
+                            e.code().0 as u32
+                        ));
+                    }
+                }
+            }
+        });
+}
+
+fn check_active_sessions_on_boot() {
+    let cfg = read_config();
+    if !cfg.fast_boot_launch || cfg.runtime_exe.is_empty() || cfg.user_sid.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateSessionsW(None, 0, 1, &mut sessions_ptr, &mut count).is_ok()
+            && !sessions_ptr.is_null()
+        {
+            let slice = std::slice::from_raw_parts(sessions_ptr, count as usize);
+            for s in slice {
+                if s.State == WTSActive && s.SessionId != 0 && !runtime_running_in_session(s.SessionId) {
+                    try_launch_runtime_in_session(s.SessionId);
+                }
+            }
+            WTSFreeMemory(sessions_ptr as *mut c_void);
+        }
+    }
+}
+
+// ---------- Service Watch Loop ----------
+
+fn run_watch_loop() {
+    log_line("=== LiteWallpaperLockSvc started ===");
+    enable_privilege(
+        windows::Win32::Security::SE_DEBUG_NAME,
+        "SeDebugPrivilege",
+    );
+    enable_privilege(
+        windows::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME,
+        "SeAssignPrimaryTokenPrivilege",
+    );
+    enable_privilege(
+        windows::Win32::Security::SE_INCREASE_QUOTA_NAME,
+        "SeIncreaseQuotaPrivilege",
+    );
+
+    // Arm initial 45s cold-boot burst for instant LogonUI capture.
+    extend_burst(45_000);
+    check_active_sessions_on_boot();
+
+    let mut seen_pids: HashSet<u32> = HashSet::new();
+    let stop_raw = STOP_EVENT.load(Ordering::Acquire);
+    let wake_raw = WAKE_EVENT.load(Ordering::Acquire);
+
+    while !STOP_REQUESTED.load(Ordering::Acquire) {
+        let launch_sess = PENDING_LAUNCH_SESSION.swap(NO_SESSION, Ordering::AcqRel);
+        if launch_sess != NO_SESSION {
+            try_launch_runtime_in_session(launch_sess);
+        }
+
+        let (all_pids, logon_pids) = list_processes();
+        seen_pids.retain(|pid| all_pids.contains(pid));
+        for pid in logon_pids {
+            if seen_pids.insert(pid) {
+                log_line(&format!("Detected LogonUI.exe PID={pid}"));
+                let dll = dll_dest();
+                inject_dll(pid, &dll);
+            }
+        }
+
+        let in_burst = now_ms() < BURST_UNTIL_MS.load(Ordering::Acquire);
+        let timeout_ms = if in_burst { 10 } else { 250 };
+        if stop_raw != 0 && wake_raw != 0 {
+            let handles = [
+                HANDLE(stop_raw as *mut c_void),
+                HANDLE(wake_raw as *mut c_void),
+            ];
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+            if wait == WAIT_OBJECT_0 {
+                break;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+    }
+    log_line("Watch loop exiting cleanly");
+}
+
+// ---------- SCM Service Glue ----------
+
+fn set_status(state: u32, accept: u32, win32_exit: u32, wait_hint: u32) {
+    let raw = SVC_STATUS_HANDLE.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let st = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: SERVICE_STATUS_CURRENT_STATE(state),
+        dwControlsAccepted: accept,
+        dwWin32ExitCode: win32_exit,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: wait_hint,
+    };
+    unsafe {
+        let _ = SetServiceStatus(SERVICE_STATUS_HANDLE(raw as *mut c_void), &st);
+    }
+}
+
+unsafe extern "system" fn service_ctrl_handler_ex(
+    control: u32,
+    event_type: u32,
+    event_data: *mut c_void,
+    _context: *mut c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP_REQUESTED.store(true, Ordering::Release);
+            set_status(SERVICE_STOP_PENDING.0, 0, 0, 3000);
+            let ev = STOP_EVENT.load(Ordering::Acquire);
+            if ev != 0 {
+                let _ = SetEvent(HANDLE(ev as *mut c_void));
+            }
+            0
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            let sess = if !event_data.is_null() {
+                let notif = &*(event_data as *const WTSSESSION_NOTIFICATION);
+                notif.dwSessionId
+            } else {
+                NO_SESSION
+            };
+            match event_type {
+                WTS_SESSION_LOCK | WTS_CONSOLE_CONNECT => {
+                    extend_burst(4000);
+                    signal_wake();
+                }
+                WTS_SESSION_LOGON | WTS_SESSION_UNLOCK => {
+                    if sess != NO_SESSION && sess != 0 {
+                        PENDING_LAUNCH_SESSION.store(sess, Ordering::Release);
+                    }
+                    signal_wake();
+                }
+                _ => {}
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    let name_w = to_wide_null(SERVICE_NAME);
+    let Ok(handle) =
+        RegisterServiceCtrlHandlerExW(PCWSTR(name_w.as_ptr()), Some(service_ctrl_handler_ex), None)
+    else {
+        log_line("RegisterServiceCtrlHandlerExW failed");
+        return;
+    };
+    SVC_STATUS_HANDLE.store(handle.0 as usize, Ordering::Release);
+    set_status(SERVICE_START_PENDING.0, 0, 0, 3000);
+
+    if let Ok(ev) = CreateEventW(None, true, false, None) {
+        STOP_EVENT.store(ev.0 as usize, Ordering::Release);
+    }
+    if let Ok(ev) = CreateEventW(None, false, false, None) {
+        WAKE_EVENT.store(ev.0 as usize, Ordering::Release);
+    }
+
+    set_status(
+        SERVICE_RUNNING.0,
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE,
+        0,
+        0,
+    );
+    run_watch_loop();
+
+    let stop_ev = STOP_EVENT.swap(0, Ordering::AcqRel);
+    if stop_ev != 0 {
+        let _ = CloseHandle(HANDLE(stop_ev as *mut c_void));
+    }
+    let wake_ev = WAKE_EVENT.swap(0, Ordering::AcqRel);
+    if wake_ev != 0 {
+        let _ = CloseHandle(HANDLE(wake_ev as *mut c_void));
+    }
+    set_status(SERVICE_STOPPED.0, 0, 0, 0);
+}
+
+// ---------- Self-Installer / Uninstaller / Status ----------
+
+fn stop_and_delete_service(scm: SC_HANDLE, name: &str) {
+    let name_w = to_wide_null(name);
+    unsafe {
+        let Ok(svc) = OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS | 0x0001_0000, // DELETE
+        ) else {
+            return;
+        };
+        let mut st = SERVICE_STATUS::default();
+        if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED {
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let _ = DeleteService(svc);
+        let _ = CloseServiceHandle(svc);
+    }
+}
+
+fn copy_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    if src.eq_ignore_ascii_case_path(dst) {
+        return Ok(());
+    }
+    match fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(_) if dst.is_file() => {
+            let old = dst.with_extension(format!("old-{}", now_ms()));
+            let _ = fs::rename(dst, &old);
+            fs::copy(src, dst).map(|_| ()).map_err(|e| format!("copy failed: {e}"))?;
+            let old_w = to_wide_null(&old.to_string_lossy());
+            unsafe {
+                let _ = MoveFileExW(PCWSTR(old_w.as_ptr()), None, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("copy {} -> {} failed: {e}", src.display(), dst.display())),
+    }
+}
+
+trait PathCmp {
+    fn eq_ignore_ascii_case_path(&self, other: &Path) -> bool;
+}
+
+impl PathCmp for Path {
+    fn eq_ignore_ascii_case_path(&self, other: &Path) -> bool {
+        let a = self.to_string_lossy().to_ascii_lowercase();
+        let b = other.to_string_lossy().to_ascii_lowercase();
+        a == b
+    }
+}
+
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let idx = args.iter().position(|a| a == flag)?;
+    args.get(idx + 1).map(|s| s.as_str())
+}
+
+fn install_service(args: &[String]) -> Result<(), String> {
+    let install_dir = arg_value(args, "--install-dir")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+        .ok_or_else(|| "Missing --install-dir".to_string())?;
+    let runtime_arg = arg_value(args, "--runtime").unwrap_or("");
+    let user_sid_arg = arg_value(args, "--user-sid").unwrap_or("");
+
+    let src_svc = if install_dir.join("LiteWallpaper.LockSvc.exe").is_file() {
+        install_dir.join("LiteWallpaper.LockSvc.exe")
+    } else {
+        install_dir.join("litewall-lock-svc.exe")
+    };
+    let src_tap = if install_dir.join("LiteWallpaper.LockTap.dll").is_file() {
+        install_dir.join("LiteWallpaper.LockTap.dll")
+    } else {
+        install_dir.join("litewall_lock_tap.dll")
+    };
+    if !src_svc.is_file() || !src_tap.is_file() {
+        return Err(format!(
+            "Service binaries missing in {}",
+            install_dir.display()
+        ));
+    }
+
+    let bin = bin_dir();
+    let data = data_dir();
+    let svc_dst = svc_dest();
+    let dll_dst = dll_dest();
+    let bin_str = bin.to_string_lossy().to_string();
+    let data_str = data.to_string_lossy().to_string();
+    let svc_dst_str = svc_dst.to_string_lossy().to_string();
+    let dll_dst_str = dll_dst.to_string_lossy().to_string();
+
+    fs::create_dir_all(&bin).map_err(|e| format!("mkdir bin_dir: {e}"))?;
+    fs::create_dir_all(&data).map_err(|e| format!("mkdir data_dir: {e}"))?;
+    apply_protected_dacl(&bin_str, SDDL_BIN_DIR)?;
+    apply_protected_dacl(&data_str, SDDL_DATA_DIR)?;
+    ensure_state_file();
+
+    unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW failed hr=0x{:08X}", e.code().0 as u32))?;
+        stop_and_delete_service(scm, LEGACY_POC_SERVICE);
+
+        // Stop existing service before replacing binaries.
+        let svc_name_w = to_wide_null(SERVICE_NAME);
+        if let Ok(existing) = OpenServiceW(
+            scm,
+            PCWSTR(svc_name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ) {
+            let mut st = SERVICE_STATUS::default();
+            if QueryServiceStatus(existing, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED
+            {
+                let _ = ControlService(existing, SERVICE_CONTROL_STOP, &mut st);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if QueryServiceStatus(existing, &mut st).is_ok()
+                        && st.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let _ = CloseServiceHandle(existing);
+        }
+
+        if let Err(e) = copy_replace(&src_svc, &svc_dst) {
+            let _ = CloseServiceHandle(scm);
+            return Err(e);
+        }
+        if let Err(e) = copy_replace(&src_tap, &dll_dst) {
+            let _ = CloseServiceHandle(scm);
+            return Err(e);
+        }
+        let _ = apply_protected_dacl(&svc_dst_str, SDDL_BIN_DIR);
+        let _ = apply_protected_dacl(&dll_dst_str, SDDL_BIN_DIR);
+
+        let bin_cmd_w = to_wide_null(&format!("\"{svc_dst_str}\""));
+        let disp_w = to_wide_null(DISPLAY_NAME);
+        let svc = match OpenServiceW(scm, PCWSTR(svc_name_w.as_ptr()), SC_MANAGER_ALL_ACCESS) {
+            Ok(existing) => {
+                ChangeServiceConfigW(
+                    existing,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin_cmd_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR(disp_w.as_ptr()),
+                )
+                .map_err(|e| {
+                    let _ = CloseServiceHandle(existing);
+                    let _ = CloseServiceHandle(scm);
+                    format!("ChangeServiceConfigW failed hr=0x{:08X}", e.code().0 as u32)
+                })?;
+                existing
+            }
+            Err(_) => CreateServiceW(
+                scm,
+                PCWSTR(svc_name_w.as_ptr()),
+                PCWSTR(disp_w.as_ptr()),
+                SC_MANAGER_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(bin_cmd_w.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+            .map_err(|e| {
+                let _ = CloseServiceHandle(scm);
+                format!("CreateServiceW failed hr=0x{:08X}", e.code().0 as u32)
+            })?,
+        };
+
+        let mut desc_w = to_wide_null(SERVICE_DESC);
+        let desc = SERVICE_DESCRIPTIONW {
+            lpDescription: PWSTR(desc_w.as_mut_ptr()),
+        };
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some((&desc as *const SERVICE_DESCRIPTIONW) as *const c_void),
+        );
+
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 2000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 2000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 2000,
+            },
+        ];
+        let fa = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some((&fa as *const SERVICE_FAILURE_ACTIONSW) as *const c_void),
+        );
+
+        // Seed runtime_exe / user_sid while preserving any existing user config.
+        let mut cfg = read_config();
+        if !runtime_arg.is_empty() {
+            cfg.runtime_exe = runtime_arg.to_string();
+        }
+        if !user_sid_arg.is_empty() {
+            cfg.user_sid = user_sid_arg.to_string();
+        }
+        if cfg.max_width == 0 {
+            cfg.max_width = 1920;
+        }
+        write_config(&cfg);
+
+        // Start service and wait briefly for SERVICE_RUNNING.
+        let _ = StartServiceW(svc, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut running = false;
+        while Instant::now() < deadline {
+            let mut st = SERVICE_STATUS::default();
+            if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState == SERVICE_RUNNING {
+                running = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+
+        // Remove legacy PoC directory cleanly if present.
+        let poc = legacy_poc_dir();
+        if poc.is_dir() {
+            let _ = fs::remove_dir_all(&poc);
+        }
+
+        if running {
+            log_line("Service installed (AUTO_START) and running");
+            Ok(())
+        } else {
+            Err("Service created but did not reach SERVICE_RUNNING within 5s".to_string())
+        }
+    }
+}
+
+fn uninstall_service() -> Result<(), String> {
+    unsafe {
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
+            .map_err(|e| format!("OpenSCManagerW failed hr=0x{:08X}", e.code().0 as u32))?;
+        stop_and_delete_service(scm, SERVICE_NAME);
+        stop_and_delete_service(scm, LEGACY_POC_SERVICE);
+        let _ = CloseServiceHandle(scm);
+    }
+    let _ = fs::remove_file(dll_dest());
+    let svc_dst = svc_dest();
+    if fs::remove_file(&svc_dst).is_err() && svc_dst.is_file() {
+        let w = to_wide_null(&svc_dst.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(PCWSTR(w.as_ptr()), None, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    let _ = fs::remove_dir(bin_dir());
+    let poc = legacy_poc_dir();
+    if poc.is_dir() {
+        let _ = fs::remove_dir_all(&poc);
+    }
+    log_line("Service uninstalled cleanly");
+    Ok(())
+}
+
+fn print_status_json() {
+    let mut installed = false;
+    let mut running = false;
+    let mut auto_start = false;
+    unsafe {
+        if let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_CONNECT) {
+            let name_w = to_wide_null(SERVICE_NAME);
+            if let Ok(svc) = OpenServiceW(
+                scm,
+                PCWSTR(name_w.as_ptr()),
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            ) {
+                installed = true;
+                let mut st = SERVICE_STATUS::default();
+                if QueryServiceStatus(svc, &mut st).is_ok() {
+                    running = st.dwCurrentState == SERVICE_RUNNING;
+                }
+                let mut needed = 0u32;
+                let _ = QueryServiceConfigW(svc, None, 0, &mut needed);
+                if needed > 0 && needed <= 16_384 {
+                    let mut buf = vec![0u8; needed as usize];
+                    if QueryServiceConfigW(
+                        svc,
+                        Some(buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW),
+                        needed,
+                        &mut needed,
+                    )
+                    .is_ok()
+                    {
+                        let cfg = &*(buf.as_ptr() as *const QUERY_SERVICE_CONFIGW);
+                        auto_start = cfg.dwStartType == SERVICE_AUTO_START;
+                    }
+                }
+                let _ = CloseServiceHandle(svc);
+            }
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+    let (pend, blocked) = read_state_fields();
+    let tripped = pend >= 2;
+    let _ = SERVICE_START;
+    println!(
+        "{{\"installed\":{installed},\"running\":{running},\"auto_start\":{auto_start},\"pending_starts\":{pend},\"crash_guard_tripped\":{tripped},\"last_inject_blocked\":{blocked}}}"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--install-service") {
+        match install_service(&args) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                log_line(&format!("install-service failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--uninstall-service") {
+        match uninstall_service() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                log_line(&format!("uninstall-service failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--status") {
+        print_status_json();
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--console") {
+        run_watch_loop();
+        return;
+    }
+
+    let mut name_w = to_wide_null(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR(name_w.as_mut_ptr()),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR::null(),
+            lpServiceProc: None,
+        },
+    ];
+    if let Err(e) = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } {
+        log_line(&format!(
+            "StartServiceCtrlDispatcherW failed hr=0x{:08X}",
+            e.code().0 as u32
+        ));
+    }
+}

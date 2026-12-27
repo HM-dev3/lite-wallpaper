@@ -238,3 +238,46 @@ impl PlaylistCursor {
         self.position
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_playlist_auto_rotate_and_loop_at_30s() {
+        let items = vec![
+            r"C:\Walls\one.mp4".into(),
+            r"C:\Walls\two.mp4".into(),
+            r"C:\Walls\three.mp4".into(),
+        ];
+        for mode in ["interval", "both", ""] {
+            let pl = Playlist {
+                id: "p1".into(),
+                name: "Test".into(),
+                items: items.clone(),
+                seconds: 30,
+                shuffle: false,
+                looped: true,
+                rotation_mode: mode.into(),
+            };
+            assert!(pl.should_auto_rotate_interval(), "mode={mode:?}");
+            let mut rng = Rng::new(7);
+            let mut cursor = PlaylistCursor::default();
+            cursor.reset(&pl, 0, &mut rng);
+            assert_eq!(cursor.move_(&pl, 1), Some(1));
+            assert_eq!(cursor.move_(&pl, 1), Some(2));
+            assert_eq!(cursor.move_(&pl, 1), Some(0));
+        }
+
+        let manual = Playlist {
+            id: "p2".into(),
+            name: "Manual".into(),
+            items,
+            seconds: 30,
+            shuffle: false,
+            looped: true,
+            rotation_mode: "manual".into(),
+        };
+        assert!(!manual.should_auto_rotate_interval());
+    }
+}

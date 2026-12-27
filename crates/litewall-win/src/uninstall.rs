@@ -516,6 +516,10 @@ fn perform_uninstall(quiet: bool) -> Result<i32> {
     let runtime_exe = install_dir.join("LiteWallpaper.Runtime.exe");
     let _ = startup_task::configure_startup_task(false, &runtime_exe);
 
+    if crate::lock_service::query_service_status().installed {
+        let _ = crate::lock_service::uninstall_service_elevated(&install_dir);
+    }
+
     let welcome_state = data_dir.join("welcome-state.json");
     if welcome_state.is_file() {
         let _ = fs::remove_file(&welcome_state);

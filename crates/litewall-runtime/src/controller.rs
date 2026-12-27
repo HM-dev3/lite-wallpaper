@@ -243,6 +243,7 @@ struct Rotation {
     playlist: Playlist,
     cursor: PlaylistCursor,
     due: Option<Instant>,
+    remaining: Option<Duration>,
     eligible: bool,
 }
 
@@ -291,6 +292,8 @@ pub struct Controller {
     shutdown: bool,
     disposed: bool,
     rotations: BTreeMap<String, Rotation>,
+    playlists_mtime: Option<(u64, u64)>,
+    last_playlists_check: Option<Instant>,
     rng: Rng,
     started: Instant,
     run_deadline: Option<Instant>,
@@ -473,6 +476,8 @@ impl Controller {
             shutdown: false,
             disposed: false,
             rotations: BTreeMap::new(),
+            playlists_mtime: None,
+            last_playlists_check: None,
             rng: Rng::from_entropy(),
             started: Instant::now(),
             run_deadline: None,
@@ -842,6 +847,7 @@ impl Controller {
         }
         self.lock_screen.apply_settings(&self.lock_screen_settings);
         self.maybe_sync_lock_poster();
+        self.sync_native_lock_engine();
         let _ = self.radial.init(self.window, &self.radial_settings);
         self.sync_radial_visibility();
         if self.taskbar_hud_settings.enabled {
@@ -2979,6 +2985,27 @@ impl Controller {
                 self.lock_screen.sync_os_poster(&p);
             }
         }
+        self.sync_native_lock_engine();
+    }
+
+    fn sync_native_lock_engine(&self) {
+        let video_path = self.resolve_lock_media_source().and_then(|(path, kind, _)| {
+            if kind == "video" {
+                let pb = std::path::PathBuf::from(path);
+                pb.is_file().then_some(pb)
+            } else {
+                None
+            }
+        });
+        let poster_path = self.resolve_lock_poster_path();
+        if let Ok(rt_exe) = std::env::current_exe() {
+            let _ = litewall_win::lock_service::sync_native_lock_config(
+                &self.lock_screen_settings,
+                video_path.as_deref(),
+                poster_path.as_deref(),
+                &rt_exe,
+            );
+        }
     }
 
     fn resolve_lock_media_source(&self) -> Option<(String, String, String)> {
@@ -4302,9 +4329,58 @@ impl Controller {
                     playlist: playlist.clone(),
                     cursor,
                     due: None,
+                    remaining: None,
                     eligible: false,
                 },
             );
+        }
+    }
+
+    fn sync_rotations_from_disk(&mut self) {
+        if self.rotations.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_playlists_check
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_playlists_check = Some(now);
+        let path = self.directory.join("playlists.json");
+        let Ok(facts) = fileio::file_facts(&path) else {
+            return;
+        };
+        let stamp = (facts.size, facts.modified);
+        if self.playlists_mtime == Some(stamp) {
+            return;
+        }
+        self.playlists_mtime = Some(stamp);
+        let Ok(lists) = playlists::load_playlists() else {
+            return;
+        };
+        for (monitor, rotation) in &mut self.rotations {
+            let Some(fresh) = lists.iter().find(|p| p.id == rotation.playlist.id) else {
+                continue;
+            };
+            if fresh.json().dump() == rotation.playlist.json().dump() {
+                continue;
+            }
+            let cur_idx = self
+                .config
+                .assignments
+                .iter()
+                .find(|a| a.monitor == *monitor)
+                .map(|a| a.playlist_index)
+                .unwrap_or_else(|| rotation.cursor.position());
+            let mut cursor = PlaylistCursor::default();
+            cursor.reset(fresh, cur_idx, &mut self.rng);
+            rotation.playlist = fresh.clone();
+            rotation.cursor = cursor;
+            rotation.due = None;
+            rotation.remaining = None;
+            rotation.eligible = false;
         }
     }
 
@@ -4316,42 +4392,50 @@ impl Controller {
     }
 
     fn service_rotations(&mut self) {
+        self.sync_rotations_from_disk();
         if self.rotations.is_empty() || self.shutdown {
             return;
         }
-        let now_us_value = now_us();
         let now = Instant::now();
+        let hard_blocked = self.policy.has(
+            PAUSED | LOCKED | SAVER | SUSPENDING | REMOTE | policy::DISPLAY_OFF | FULLSCREEN,
+        ) || self.lock_screen.is_active()
+            || self.hibernated
+            || self.needs_rebuild;
+        let single_target = self.targets.len() == 1;
         let mut advance = Vec::new();
         for (monitor, rotation) in &mut self.rotations {
-            if self.media.is_none() {
+            if !rotation.playlist.should_auto_rotate_interval()
+                || rotation.playlist.items.len() < 2
+            {
                 rotation.eligible = false;
                 rotation.due = None;
+                rotation.remaining = None;
                 continue;
             }
-            let target = self
-                .targets
-                .iter()
-                .find(|target| &target.mapping.monitor == monitor);
-            let eligible = target.is_some_and(|target| {
-                target.dynamic
-                    && target.ready
-                    && target
-                        .media
-                        .admission
-                        .read(true, Some(now_us_value))
-                        .effective(now_us_value)
-                        == 0
-            });
-            if !eligible || !rotation.playlist.should_auto_rotate_interval() {
-                rotation.eligible = false;
-                rotation.due = None;
+            let has_target = self.targets.iter().any(|t| &t.mapping.monitor == monitor)
+                || (single_target && monitor.is_empty());
+            if !has_target || hard_blocked {
+                if rotation.eligible {
+                    rotation.remaining = rotation
+                        .due
+                        .map(|d| d.saturating_duration_since(now).max(Duration::from_secs(1)));
+                    rotation.eligible = false;
+                    rotation.due = None;
+                }
                 continue;
             }
             if !rotation.eligible {
                 rotation.eligible = true;
-                rotation.due =
-                    Some(now + Duration::from_secs(u64::from(rotation.playlist.seconds)));
+                let wait = rotation
+                    .remaining
+                    .take()
+                    .unwrap_or_else(|| Duration::from_secs(u64::from(rotation.playlist.seconds)));
+                rotation.due = Some(now + wait);
             } else if rotation.due.is_some_and(|due| now >= due) {
+                rotation.due = None;
+                rotation.remaining = None;
+                rotation.eligible = false;
                 advance.push(monitor.clone());
             }
         }
@@ -4362,11 +4446,12 @@ impl Controller {
             let result = self.execute(command, None);
             if result.bool_field("ok") == Some(false) {
                 if let Some(rotation) = self.rotations.get_mut(&monitor) {
-                    rotation.playlist.seconds = 0;
-                    rotation.due = None;
+                    rotation.eligible = true;
+                    rotation.remaining = None;
+                    rotation.due = Some(Instant::now() + Duration::from_secs(10));
                 }
                 eprintln!(
-                    "playlist stopped: {}",
+                    "playlist retry scheduled (10s): {}",
                     result.str_field("error").unwrap_or("unknown error")
                 );
             }
@@ -4404,28 +4489,33 @@ impl Controller {
             .items
             .get(index)
             .ok_or_else(|| Error::new("Playlist index"))?;
-        let library = playlists::read_library()?;
-        let items = library
-            .get("items")
+        let library = playlists::read_library().ok();
+        let found = library
+            .as_ref()
+            .and_then(|lib| lib.get("items"))
             .and_then(Json::as_array)
-            .ok_or_else(|| Error::new("Playlist wallpaper was removed from library"))?;
-        let found = items
-            .iter()
-            .find(|item| item.get("path").and_then(Json::as_str) == Some(source.as_str()));
-        let found =
-            found.ok_or_else(|| Error::new("Playlist wallpaper was removed from library"))?;
-        let file = std::path::Path::new(source);
-        let bytes = found.get("bytes").and_then(Json::as_f64).unwrap_or(0.0);
-        let revision = found.get("revision").and_then(Json::as_str).unwrap_or("");
-        let facts = fileio::file_facts(file)
-            .map_err(|_| Error::new("Playlist source changed; add the video again"))?;
-        if !file.is_file() || bytes as u64 != facts.size || revision != facts.modified.to_string() {
-            return Err(Error::new("Playlist source changed; add the video again"));
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item.get("path").and_then(Json::as_str) == Some(source.as_str()))
+            });
+        if infer_media_kind(source) == "web" {
+            assignment.path = source.clone();
+            assignment.poster = found
+                .and_then(|item| item.get("poster").and_then(Json::as_str))
+                .unwrap_or("")
+                .to_string();
+            assignment.playlist = playlist.id.clone();
+            assignment.playlist_index = index;
+            let validated = self.validate_assignment(assignment.clone())?;
+            *assignment = validated;
+            return Ok(());
         }
+        let file = std::path::Path::new(source);
+        require(file.is_file(), "Playlist source file is missing")?;
         assignment.path = source.clone();
         assignment.poster = found
-            .get("poster")
-            .and_then(Json::as_str)
+            .and_then(|item| item.get("poster").and_then(Json::as_str))
             .unwrap_or("")
             .to_string();
         assignment.playlist = playlist.id.clone();
@@ -5186,6 +5276,7 @@ impl Controller {
                     && !self.cursor_settings.enabled
                     && !self.lock_screen_settings.sync_os_lock_wallpaper
                     && !self.lock_screen_settings.live_standby_enabled
+                    && !self.lock_screen_settings.native_live_lock_enabled
                 {
                     self.config = candidate;
                     self.state = "stopped".into();
@@ -5365,6 +5456,7 @@ impl Controller {
                 self.lock_screen_settings = next;
                 self.lock_screen.apply_settings(&self.lock_screen_settings);
         self.maybe_sync_lock_poster();
+        self.sync_native_lock_engine();
                 self.sync_hotkeys();
                 self.persist_status_throttled();
                 Ok(self.snapshot(false))
@@ -5387,7 +5479,47 @@ impl Controller {
                     self.lock_screen
                         .set_sync_status("Choose a wallpaper first to sync to Windows Lock Screen");
                 }
+                self.sync_native_lock_engine();
                 self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-service-install" => {
+                let exe = std::env::current_exe()
+                    .map_err(|e| Error::new(format!("runtime executable path: {e}")))?;
+                let install_dir = exe
+                    .parent()
+                    .ok_or_else(|| Error::new("runtime directory unavailable"))?;
+                litewall_win::lock_service::install_service_elevated(install_dir, &exe)?;
+                self.lock_screen_settings.native_live_lock_enabled = true;
+                let _ = fileio::write_json(
+                    &self.directory.join("lock-screen.json"),
+                    &self.lock_screen_settings.json(),
+                );
+                self.sync_native_lock_engine();
+                self.top_bar
+                    .push_notification("Lock Screen", "Win+L Live Engine installed & active");
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-service-uninstall" => {
+                let exe = std::env::current_exe()
+                    .map_err(|e| Error::new(format!("runtime executable path: {e}")))?;
+                let install_dir = exe
+                    .parent()
+                    .ok_or_else(|| Error::new("runtime directory unavailable"))?;
+                litewall_win::lock_service::uninstall_service_elevated(install_dir)?;
+                self.lock_screen_settings.native_live_lock_enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("lock-screen.json"),
+                    &self.lock_screen_settings.json(),
+                );
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "lock-screen-guard-reset" => {
+                litewall_win::lock_service::reset_crash_guard()?;
+                self.sync_native_lock_engine();
+                self.persist_status();
                 Ok(self.snapshot(false))
             }
             "taskbar-hud-config" => {
@@ -5783,6 +5915,20 @@ impl Controller {
         let (resolved_monitor, _) =
             self.resolve_command_target(&outputs, &command.output, &command.identity);
         let mut assignments = self.active_assignments(&outputs);
+        if assignments.is_empty() && command.verb == "playlist" {
+            let target_out = outputs
+                .iter()
+                .find(|o| o.supported)
+                .or_else(|| outputs.first());
+            if let Some(out) = target_out {
+                let mut a = OutputAssignment::default();
+                a.monitor = out.monitor.clone();
+                a.identity = out.stable_identity.clone();
+                a.fit = self.config.fit.clone();
+                a.settings = self.config.settings.clone();
+                assignments.push(a);
+            }
+        }
         require(
             !assignments.is_empty(),
             "Apply a wallpaper before starting a playlist",
@@ -5802,15 +5948,30 @@ impl Controller {
                     .cloned()
                     .ok_or_else(|| Error::new("Choose a nonempty playlist"))?;
                 require(!playlist.items.is_empty(), "Choose a nonempty playlist")?;
-                self.select_playlist_item(assignment, &playlist, 0)?;
+                let mut start_idx = 0usize;
+                let mut last_err = None;
+                for idx in 0..playlist.items.len() {
+                    match self.select_playlist_item(assignment, &playlist, idx) {
+                        Ok(()) => {
+                            start_idx = idx;
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
                 let mut cursor = PlaylistCursor::default();
-                cursor.reset(&playlist, 0, &mut self.rng);
+                cursor.reset(&playlist, start_idx, &mut self.rng);
                 self.rotations.insert(
                     assignment.monitor.clone(),
                     Rotation {
                         playlist,
                         cursor,
                         due: None,
+                        remaining: None,
                         eligible: false,
                     },
                 );
@@ -5828,28 +5989,51 @@ impl Controller {
                         .ok_or_else(|| {
                             Error::new("Playlist was deleted; apply another wallpaper")
                         })?;
-                    let mut chosen = None;
-                    {
-                        let rotation = self.rotations.get_mut(&assignment.monitor).unwrap();
-                        if playlist.json().dump() != rotation.playlist.json().dump() {
-                            rotation.playlist = playlist.clone();
-                            let mut cursor = PlaylistCursor::default();
-                            cursor.reset(&playlist, assignment.playlist_index, &mut self.rng);
-                            rotation.cursor = cursor;
-                        }
-                        if let Some(index) = rotation.cursor.move_(&playlist, direction) {
-                            rotation.eligible = false;
-                            rotation.due = None;
-                            chosen = Some(index);
-                        } else {
-                            rotation.playlist.seconds = 0;
-                            rotation.due = None;
+                    let mut chosen_ok = false;
+                    let mut last_err: Option<Error> = None;
+                    for _ in 0..playlist.items.len().max(1) {
+                        let next_idx = {
+                            let rotation = self.rotations.get_mut(&assignment.monitor).unwrap();
+                            if playlist.json().dump() != rotation.playlist.json().dump() {
+                                rotation.playlist = playlist.clone();
+                                let mut cursor = PlaylistCursor::default();
+                                cursor.reset(&playlist, assignment.playlist_index, &mut self.rng);
+                                rotation.cursor = cursor;
+                            }
+                            match rotation.cursor.move_(&playlist, direction) {
+                                Some(index) => {
+                                    rotation.eligible = false;
+                                    rotation.due = None;
+                                    rotation.remaining = None;
+                                    Some(index)
+                                }
+                                None => {
+                                    rotation.due = None;
+                                    rotation.remaining = None;
+                                    rotation.eligible = false;
+                                    None
+                                }
+                            }
+                        };
+                        let Some(index) = next_idx else {
+                            break;
+                        };
+                        match self.select_playlist_item(assignment, &playlist, index) {
+                            Ok(()) => {
+                                chosen_ok = true;
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                            }
                         }
                     }
-                    let Some(index) = chosen else {
+                    if !chosen_ok {
+                        if let Some(err) = last_err {
+                            return Err(err);
+                        }
                         continue;
-                    };
-                    self.select_playlist_item(assignment, &playlist, index)?;
+                    }
                 } else {
                     let library = Self::library_media_entries();
                     let (next_path, next_poster) =
@@ -6333,7 +6517,16 @@ impl Controller {
         value.set("taskbar_hud", self.taskbar_hud.status_json());
         value.set("top_bar", self.top_bar.status_json());
         value.set("cursor", self.cursor.status_json());
-        value.set("lock_screen", self.lock_screen.status_json());
+        let mut ls_json = self.lock_screen.status_json();
+        let svc_st = litewall_win::lock_service::query_service_status();
+        ls_json
+            .set("native_service_installed", svc_st.installed)
+            .set("native_service_running", svc_st.running)
+            .set("native_service_auto_start", svc_st.auto_start)
+            .set("native_crash_guard_tripped", svc_st.crash_guard_tripped)
+            .set("native_last_inject_blocked", svc_st.last_inject_blocked)
+            .set("native_pending_starts", f64::from(svc_st.pending_starts as u32));
+        value.set("lock_screen", ls_json);
         value.set("widgets", self.widgets.status_json());
         value.set("start_menu", self.start_menu.status_json());
         value.set("radial", self.radial.status_json());

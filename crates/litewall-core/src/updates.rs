@@ -1196,6 +1196,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_v404_release_manifest_and_highlights_for_all_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.0.4","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1000000","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.4","body":"## True Win+L Live Lock Screen Video, Instant Boot Launch & Playlist Fix!\n\n### What's New & Fixed in 4.0.4\n- **True Win+L Live Video (Admin):** 60 FPS GPU video on real Windows Win+L & boot lock screens.\n- **Instant Boot Launch:** Auto-start service launches wallpaper, taskbar & island at logon.\n- **Instant Frame 0 & Any-Device Ready:** Pre-cached frame0, OneDrive staging, 2-session crash guard.\n- **Playlist 30s Timer Fix:** Auto-rotates cleanly with browsers/Studio open & live interval sync.\n- **Cross-Device Lock Safety:** Battery Saver & SW throttling, portrait/ultrawide & Win10/11 safe.\n- **Script-Free Native Packaging:** Verified Setup, portable ZIP & clean --uninstall cleanup.","assets":[{{"name":"LiteWallpaper-4.0.4-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.4/LiteWallpaper-4.0.4-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.4/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.0.4 manifest");
+        assert_eq!(info.version, "4.0.4");
+        assert_eq!(short_version(&info.version), "4.0.4");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.4"
+        );
+        for old in ["4.0.3", "4.0.2", "4.0.1", "4.0.0", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.1.0"] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert_eq!(
+            info.notes,
+            "True Win+L Live Lock Screen Video, Instant Boot Launch & Playlist Fix!"
+        );
+        assert!(info.notes.chars().count() <= 117);
+        assert!(!info.notes.contains("..."));
+        assert!(!info.notes.contains('#') && !info.notes.contains('*') && !info.notes.contains('`'));
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.0.4-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),

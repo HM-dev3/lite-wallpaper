@@ -16,6 +16,7 @@ pub mod icon;
 pub mod imaging;
 pub mod ipc;
 pub mod lock_screen;
+pub mod lock_service;
 pub mod mapping;
 pub mod paths;
 pub mod process;

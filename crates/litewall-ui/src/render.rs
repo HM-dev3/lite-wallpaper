@@ -2719,13 +2719,13 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 eyebrow(c, "CLICK RIPPLE & MOTION TRAIL", Rect::new(pad, 218.0, riw, 12.0));
             }
             DESKTOP_TAB_LOCK_SCREEN => {
-                eyebrow(c, "LIVE LOCK OVERLAY (SCREENSAVER & STANDBY)", Rect::new(pad, 6.0, riw, 12.0));
-                whisper_divider(c, pad, 124.0, pad + riw);
-                eyebrow(c, "WINDOWS WIN+L SYNC", Rect::new(pad, 132.0, riw, 12.0));
-                whisper_divider(c, pad, 186.0, pad + riw);
-                eyebrow(c, "CLOCK & WIDGETS", Rect::new(pad, 194.0, riw, 12.0));
-                eyebrow(c, "CLOCK STYLE", Rect::new(pad, 310.0, rhalf, 12.0));
-                eyebrow(c, "BACKDROP FINISH", Rect::new(pad + rhalf + 14.0, 310.0, rhalf, 12.0));
+                eyebrow(c, "LIVE LOCK OVERLAY (SCREENSAVER & STANDBY)", Rect::new(pad, 5.0, riw, 12.0));
+                whisper_divider(c, pad, 113.0, pad + riw);
+                eyebrow(c, "WINDOWS WIN+L LIVE ENGINE (ADMIN)", Rect::new(pad, 119.0, riw, 12.0));
+                whisper_divider(c, pad, 226.0, pad + riw);
+                eyebrow(c, "CLOCK & WIDGETS", Rect::new(pad, 233.0, riw, 12.0));
+                eyebrow(c, "CLOCK STYLE", Rect::new(pad, 340.0, rhalf, 12.0));
+                eyebrow(c, "BACKDROP FINISH", Rect::new(pad + rhalf + 14.0, 340.0, rhalf, 12.0));
             }
             DESKTOP_TAB_TOP_BAR => {
                 eyebrow(c, "MODE", Rect::new(pad, 33.0, riw, 11.0));
@@ -2781,8 +2781,8 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             if gy + 32.0 <= panel_h {
                 whisper_divider(c, 16.0, gy - 6.0, card_w - 16.0);
                 c.label_rgba(
-                    "Use Ctrl+Alt+L or Auto-Idle for live animated lock video (locks Windows on wake). Windows OS restricts Win+L itself to a static picture only.",
-                    Rect::new(16.0, gy + 2.0, card_w - 32.0, 38.0),
+                    "Enable True Win+L Live Video (Admin) for real animated video on Win+L, boot lock screen, and Instant Boot Launch. Protected by a 2-session crash guard.",
+                    Rect::new(16.0, gy + 2.0, card_w - 32.0, 42.0),
                     10.2,
                     WHITE,
                     0.48,

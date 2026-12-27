@@ -48,6 +48,9 @@ pub struct LockScreenSettings {
     pub weather_city: String,
     pub widget_surface: String,
     pub screensaver_mode: bool,
+    pub native_live_lock_enabled: bool,
+    pub native_pause_on_pin: bool,
+    pub fast_boot_launch: bool,
 }
 
 impl Default for LockScreenSettings {
@@ -72,6 +75,9 @@ impl Default for LockScreenSettings {
             weather_city: String::new(),
             widget_surface: "clear".into(),
             screensaver_mode: false,
+            native_live_lock_enabled: false,
+            native_pause_on_pin: false,
+            fast_boot_launch: true,
         }
     }
 }
@@ -120,7 +126,10 @@ impl LockScreenSettings {
             .set("clock_24h", self.clock_24h)
             .set("weather_city", self.weather_city.clone())
             .set("widget_surface", self.widget_surface.clone())
-            .set("screensaver_mode", self.screensaver_mode);
+            .set("screensaver_mode", self.screensaver_mode)
+            .set("native_live_lock_enabled", self.native_live_lock_enabled)
+            .set("native_pause_on_pin", self.native_pause_on_pin)
+            .set("fast_boot_launch", self.fast_boot_launch);
         v
     }
 
@@ -148,6 +157,9 @@ impl LockScreenSettings {
                 "weather_city",
                 "widget_surface",
                 "screensaver_mode",
+                "native_live_lock_enabled",
+                "native_pause_on_pin",
+                "fast_boot_launch",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -191,6 +203,13 @@ impl LockScreenSettings {
             return Err(Error::new("invalid lock_screen widget_surface"));
         }
         parse_bool(value, "screensaver_mode", &mut out.screensaver_mode)?;
+        parse_bool(
+            value,
+            "native_live_lock_enabled",
+            &mut out.native_live_lock_enabled,
+        )?;
+        parse_bool(value, "native_pause_on_pin", &mut out.native_pause_on_pin)?;
+        parse_bool(value, "fast_boot_launch", &mut out.fast_boot_launch)?;
         Ok(out)
     }
 }
@@ -209,6 +228,9 @@ mod tests {
         assert_eq!(s.hotkey, "Ctrl+Alt+L");
         assert_eq!(s.clock_style, "editorial");
         assert_eq!(s.widget_surface, "clear");
+        assert!(!s.native_live_lock_enabled);
+        assert!(!s.native_pause_on_pin);
+        assert!(s.fast_boot_launch);
 
         s.sync_source = "custom".into();
         s.custom_path = r"C:\Walls\night.mp4".into();
@@ -219,9 +241,21 @@ mod tests {
         s.clock_24h = true;
         s.widget_surface = "obsidian".into();
         s.weather_city = "Tokyo".into();
+        s.native_live_lock_enabled = true;
+        s.native_pause_on_pin = true;
+        s.fast_boot_launch = false;
 
         let parsed = LockScreenSettings::parse(&s.json()).unwrap();
         assert_eq!(parsed, s);
+
+        let legacy = Json::parse(
+            r#"{"schema":1,"sync_os_lock_wallpaper":true,"sync_source":"current","custom_path":"","custom_poster":"","live_standby_enabled":true,"idle_minutes":0,"hotkey":"Ctrl+Alt+L","lock_windows_on_wake":false,"all_monitors":true,"show_clock":true,"show_date":true,"show_weather":true,"show_media":true,"show_battery":true,"clock_style":"editorial","clock_24h":false,"weather_city":"","widget_surface":"clear","screensaver_mode":false}"#,
+        )
+        .unwrap();
+        let legacy_parsed = LockScreenSettings::parse(&legacy).unwrap();
+        assert!(!legacy_parsed.native_live_lock_enabled);
+        assert!(!legacy_parsed.native_pause_on_pin);
+        assert!(legacy_parsed.fast_boot_launch);
 
         let mut bad_style = s.json();
         bad_style.set("clock_style", "neon");

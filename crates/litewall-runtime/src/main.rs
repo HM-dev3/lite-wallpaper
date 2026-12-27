@@ -479,7 +479,11 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
             let lock_screen_on = if dir.join("lock-screen.json").is_file() {
                 read_json(&dir.join("lock-screen.json"), litewall_win::fileio::MESSAGE_LIMIT)
                     .and_then(|v| litewall_core::lock_screen::LockScreenSettings::parse(&v))
-                    .is_ok_and(|s| s.sync_os_lock_wallpaper || s.live_standby_enabled)
+                    .is_ok_and(|s| {
+                        s.sync_os_lock_wallpaper
+                            || s.live_standby_enabled
+                            || s.native_live_lock_enabled
+                    })
             } else {
                 let d = litewall_core::lock_screen::LockScreenSettings::default();
                 d.sync_os_lock_wallpaper || d.live_standby_enabled

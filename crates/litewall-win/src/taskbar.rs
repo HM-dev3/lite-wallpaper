@@ -1045,6 +1045,25 @@ pub(crate) fn resolve_tap_dll_path() -> Option<PathBuf> {
     Some(resolved)
 }
 
+pub(crate) fn next_tap_seq(cur_shm_seq: u32, local_seq: u32) -> u32 {
+    cur_shm_seq.max(local_seq).wrapping_add(1).max(1)
+}
+
+pub(crate) fn is_live_other_runtime(pid: u32) -> bool {
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    unsafe {
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut exit_code = 0u32;
+        let alive = GetExitCodeProcess(proc_h, &mut exit_code).is_ok() && exit_code == 259;
+        let _ = CloseHandle(proc_h);
+        alive
+    }
+}
+
 impl TapBridge {
     fn new() -> Self {
         Self {
@@ -1233,18 +1252,19 @@ impl TapBridge {
         Some((map_name, event_name, pid))
     }
 
-    fn sync(&mut self, enable_tap: bool, cfg: &TapConfigParams, force: bool) {
+    fn sync(&mut self, enable_tap: bool, cfg: &TapConfigParams, force: bool) -> bool {
         if windows_build() < 22000 {
-            return;
+            return false;
         }
         if !enable_tap {
             self.restore_only(0);
-            return;
+            return false;
         }
         let shell_pid = Self::current_shell_pid();
         if shell_pid == 0 {
-            return;
+            return false;
         }
+        let mut pushed = false;
         if has_canonical_tap_dll() {
             self.dll_missing = false;
             if self.explorer_pid != shell_pid {
@@ -1253,53 +1273,63 @@ impl TapBridge {
                 self.cleanup_ipc();
             }
             let Some((map_name, event_name, rt_pid)) = self.ensure_mapping(shell_pid) else {
-                return;
+                return false;
             };
             let already_attached = self
                 .shared()
                 .is_some_and(|s| s.tap_attached.load(Ordering::Acquire) != 0);
-            if force || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
-                let next_seq = self.seq.wrapping_add(1).max(1);
-                self.seq = next_seq;
-                if let Some(s) = self.shared() {
-                    s.shutdown.store(0, Ordering::Release);
-                    s.runtime_pid.store(rt_pid, Ordering::Release);
-                    s.enabled.store(u32::from(cfg.enabled), Ordering::Release);
-                    s.mode.store(cfg.mode, Ordering::Release);
-                    s.tint_argb.store(cfg.tint_argb, Ordering::Release);
-                    s.blur_amount_x10
-                        .store(cfg.blur_amount_x10, Ordering::Release);
-                    s.floating.store(u32::from(cfg.floating), Ordering::Release);
-                    s.corner_radius.store(cfg.corner_radius, Ordering::Release);
-                    s.hide_border
-                        .store(u32::from(cfg.hide_border), Ordering::Release);
-                    s.margin_x.store(cfg.margin_x, Ordering::Release);
-                    s.margin_y.store(cfg.margin_y, Ordering::Release);
-                    s.rim_intensity.store(cfg.rim_intensity, Ordering::Release);
-                    s.adaptive_frost
-                        .store(u32::from(cfg.adaptive_frost), Ordering::Release);
-                    s.compact_height
-                        .store(u32::from(cfg.compact_height), Ordering::Release);
-                    s.adaptive_tint_rgb
-                        .store(cfg.adaptive_tint_rgb & 0x00FF_FFFF, Ordering::Release);
-                    s.wallpaper_is_light
-                        .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
-                    s.paused_for_fullscreen
-                        .store(u32::from(cfg.paused_for_fullscreen), Ordering::Release);
-                    s.seq.store(next_seq, Ordering::Release);
-                    if !self.config_event.0.is_null() {
-                        unsafe {
-                            let _ = SetEvent(self.config_event);
+            let shm_drifted = self.shared().is_some_and(|s| {
+                s.enabled.load(Ordering::Acquire) != u32::from(cfg.enabled)
+                    || s.runtime_pid.load(Ordering::Acquire) != rt_pid
+                    || s.mode.load(Ordering::Acquire) != cfg.mode
+                    || s.paused_for_fullscreen.load(Ordering::Acquire)
+                        != u32::from(cfg.paused_for_fullscreen)
+            });
+            if force || shm_drifted || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
+                if let Some(cur_seq) = self.shared().map(|s| s.seq.load(Ordering::Acquire)) {
+                    let next_seq = next_tap_seq(cur_seq, self.seq);
+                    self.seq = next_seq;
+                    if let Some(s) = self.shared() {
+                        s.shutdown.store(0, Ordering::Release);
+                        s.runtime_pid.store(rt_pid, Ordering::Release);
+                        s.enabled.store(u32::from(cfg.enabled), Ordering::Release);
+                        s.mode.store(cfg.mode, Ordering::Release);
+                        s.tint_argb.store(cfg.tint_argb, Ordering::Release);
+                        s.blur_amount_x10
+                            .store(cfg.blur_amount_x10, Ordering::Release);
+                        s.floating.store(u32::from(cfg.floating), Ordering::Release);
+                        s.corner_radius.store(cfg.corner_radius, Ordering::Release);
+                        s.hide_border
+                            .store(u32::from(cfg.hide_border), Ordering::Release);
+                        s.margin_x.store(cfg.margin_x, Ordering::Release);
+                        s.margin_y.store(cfg.margin_y, Ordering::Release);
+                        s.rim_intensity.store(cfg.rim_intensity, Ordering::Release);
+                        s.adaptive_frost
+                            .store(u32::from(cfg.adaptive_frost), Ordering::Release);
+                        s.compact_height
+                            .store(u32::from(cfg.compact_height), Ordering::Release);
+                        s.adaptive_tint_rgb
+                            .store(cfg.adaptive_tint_rgb & 0x00FF_FFFF, Ordering::Release);
+                        s.wallpaper_is_light
+                            .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
+                        s.paused_for_fullscreen
+                            .store(u32::from(cfg.paused_for_fullscreen), Ordering::Release);
+                        s.seq.store(next_seq, Ordering::Release);
+                        if !self.config_event.0.is_null() {
+                            unsafe {
+                                let _ = SetEvent(self.config_event);
+                            }
                         }
+                        self.last_pushed = Some(cfg.clone());
+                        pushed = true;
                     }
-                    self.last_pushed = Some(cfg.clone());
                 }
             }
             if already_attached {
                 self.init_in_flight = false;
                 self.retry_count = 0;
                 self.next_retry_at = None;
-                return;
+                return pushed;
             }
             let vtc_active = self
                 .shared()
@@ -1325,14 +1355,14 @@ impl TapBridge {
                         self.next_retry_at = None;
                     }
                 } else {
-                    return;
+                    return pushed;
                 }
             }
             let pending_retry = *self.init_result.lock().unwrap();
             if let Some((hr, completed_at)) = pending_retry {
                 if hr.is_ok() && vtc_active {
                     self.next_retry_at = None;
-                    return;
+                    return pushed;
                 }
                 if !is_policy_block_hr(hr)
                     && Self::is_transient_attach_result(hr, completed_at)
@@ -1428,31 +1458,34 @@ impl TapBridge {
         } else {
             self.dll_missing = true;
         }
+        pushed
     }
 
     /// Restores the taskbar to default Windows appearance while keeping the resident TAP worker
     /// alive inside `explorer.exe` so re-enabling works immediately without an Explorer restart.
     fn restore_only(&mut self, wait_ms: u64) {
         self.last_pushed = None;
-        let next_seq = self.seq.wrapping_add(1).max(1);
-        self.seq = next_seq;
-        if let Some(s) = self.shared() {
-            s.enabled.store(0, Ordering::Release);
-            s.floating.store(0, Ordering::Release);
-            s.paused_for_fullscreen.store(0, Ordering::Release);
-            s.seq.store(next_seq, Ordering::Release);
-            if !self.config_event.0.is_null() {
-                unsafe {
-                    let _ = SetEvent(self.config_event);
+        if let Some(cur_seq) = self.shared().map(|s| s.seq.load(Ordering::Acquire)) {
+            let next_seq = next_tap_seq(cur_seq, self.seq);
+            self.seq = next_seq;
+            if let Some(s) = self.shared() {
+                s.enabled.store(0, Ordering::Release);
+                s.floating.store(0, Ordering::Release);
+                s.paused_for_fullscreen.store(0, Ordering::Release);
+                s.seq.store(next_seq, Ordering::Release);
+                if !self.config_event.0.is_null() {
+                    unsafe {
+                        let _ = SetEvent(self.config_event);
+                    }
                 }
-            }
-            if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
-                let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                while s.applied_seq.load(Ordering::Acquire) < next_seq
-                    && s.tap_attached.load(Ordering::Acquire) != 0
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(8));
+                if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                    while s.applied_seq.load(Ordering::Acquire) < next_seq
+                        && s.tap_attached.load(Ordering::Acquire) != 0
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
                 }
             }
             return;
@@ -1464,6 +1497,7 @@ impl TapBridge {
         }
         let map_w = to_wide(&format!("Local\\LiteWallTap-v{TAP_SHARED_VERSION}-{shell_pid}"));
         let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{TAP_SHARED_VERSION}-{shell_pid}"));
+        let mut owned_by_live_other = false;
         unsafe {
             if let Ok(map) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(map_w.as_ptr())) {
                 let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, TAP_SHARED_SIZE);
@@ -1472,26 +1506,32 @@ impl TapBridge {
                     if s.magic == TAP_SHARED_MAGIC
                         && s.version.load(Ordering::Acquire) == TAP_SHARED_VERSION
                     {
-                        let seq = s.seq.load(Ordering::Acquire).wrapping_add(1).max(1);
-                        s.enabled.store(0, Ordering::Release);
-                        s.floating.store(0, Ordering::Release);
-                        s.paused_for_fullscreen.store(0, Ordering::Release);
-                        s.seq.store(seq, Ordering::Release);
-                        if let Ok(ev) = OpenEventW(
-                            EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
-                            false,
-                            PCWSTR(evt_w.as_ptr()),
-                        ) {
-                            let _ = SetEvent(ev);
-                            let _ = CloseHandle(ev);
-                        }
-                        if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
-                            let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                            while s.applied_seq.load(Ordering::Acquire) < seq
-                                && s.tap_attached.load(Ordering::Acquire) != 0
-                                && Instant::now() < deadline
-                            {
-                                std::thread::sleep(Duration::from_millis(8));
+                        let owner_pid = s.runtime_pid.load(Ordering::Acquire);
+                        if is_live_other_runtime(owner_pid) {
+                            owned_by_live_other = true;
+                        } else {
+                            let seq = next_tap_seq(s.seq.load(Ordering::Acquire), self.seq);
+                            self.seq = seq;
+                            s.enabled.store(0, Ordering::Release);
+                            s.floating.store(0, Ordering::Release);
+                            s.paused_for_fullscreen.store(0, Ordering::Release);
+                            s.seq.store(seq, Ordering::Release);
+                            if let Ok(ev) = OpenEventW(
+                                EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                                false,
+                                PCWSTR(evt_w.as_ptr()),
+                            ) {
+                                let _ = SetEvent(ev);
+                                let _ = CloseHandle(ev);
+                            }
+                            if wait_ms > 0 && s.tap_attached.load(Ordering::Acquire) != 0 {
+                                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                                while s.applied_seq.load(Ordering::Acquire) < seq
+                                    && s.tap_attached.load(Ordering::Acquire) != 0
+                                    && Instant::now() < deadline
+                                {
+                                    std::thread::sleep(Duration::from_millis(8));
+                                }
                             }
                         }
                     }
@@ -1500,7 +1540,9 @@ impl TapBridge {
                 let _ = CloseHandle(map);
             }
         }
-        shutdown_legacy_taps(shell_pid);
+        if !owned_by_live_other {
+            shutdown_legacy_taps(shell_pid);
+        }
     }
 
     fn cleanup_ipc(&mut self) {
@@ -1599,7 +1641,9 @@ impl TapBridge {
 
 impl Drop for TapBridge {
     fn drop(&mut self) {
-        self.restore_only(200);
+        if !self.view.Value.is_null() {
+            self.restore_only(200);
+        }
         self.cleanup_ipc();
     }
 }
@@ -2283,8 +2327,10 @@ impl TaskbarController {
                 paused_for_fullscreen: any_fullscreen,
             };
             self.tap_wanted = settings.win11_xaml_tap;
-            self.tap
+            let tap_pushed = self
+                .tap
                 .sync(settings.win11_xaml_tap, &cfg, force || exited_fullscreen);
+            let force_win32 = force || exited_fullscreen || tap_pushed;
 
             let telem = self.tap.telemetry(settings.win11_xaml_tap);
             let tap_status = telem.status;
@@ -2341,8 +2387,7 @@ impl TaskbarController {
                     border_suppressed: want_border_suppressed,
                 };
                 let prev = self.applied.get(&key);
-                if force
-                    || exited_fullscreen
+                if force_win32
                     || prev.is_none_or(|p| {
                         p.accent_state != desired.accent_state
                             || p.accent_flags != desired.accent_flags
@@ -2356,7 +2401,7 @@ impl TaskbarController {
                         desired.abgr,
                     );
                 }
-                if force || exited_fullscreen || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
+                if force_win32 || prev.is_none_or(|p| p.rgn_sig != desired.rgn_sig) {
                     if use_floating_rgn {
                         Self::apply_region_floating(bar, true, rgn_mx, rgn_my, rgn_radius, dpi);
                     } else {
@@ -2365,8 +2410,7 @@ impl TaskbarController {
                         }
                     }
                 }
-                if force
-                    || exited_fullscreen
+                if force_win32
                     || prev.is_none_or(|p| p.border_suppressed != desired.border_suppressed)
                 {
                     Self::apply_dwm_border(bar.hwnd, desired.border_suppressed);
@@ -3191,5 +3235,21 @@ mod tests {
         assert_eq!(classify_tap_terminal_status(HRESULT(0), true, None), TapStatus::Failed(e_fail.0));
         assert_eq!(classify_tap_terminal_status(HRESULT(0), true, Some("TranslucentTB")), TapStatus::SlotBusy);
         assert_eq!(classify_tap_terminal_status(HRESULT(0), false, None), TapStatus::Pending);
+    }
+
+    #[test]
+    fn next_tap_seq_advances_past_external_bump_and_wraps_nonzero() {
+        assert_eq!(next_tap_seq(0, 0), 1);
+        assert_eq!(next_tap_seq(7, 3), 8);
+        assert_eq!(next_tap_seq(3, 9), 10);
+        assert_eq!(next_tap_seq(u32::MAX, 5), 1);
+        assert_eq!(next_tap_seq(5, u32::MAX), 1);
+    }
+
+    #[test]
+    fn is_live_other_runtime_ignores_zero_and_self() {
+        assert!(!is_live_other_runtime(0));
+        let me = unsafe { GetCurrentProcessId() };
+        assert!(!is_live_other_runtime(me));
     }
 }

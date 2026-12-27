@@ -290,6 +290,10 @@ const CHK_LS_SCREENSAVER: i32 = 687;
 const BTN_LS_RESET: i32 = 688;
 const CMB_LS_CLOCK_STYLE: i32 = 689;
 const CMB_LS_SURFACE: i32 = 690;
+const CHK_LS_NATIVE_LIVE: i32 = 810;
+const BTN_LS_SERVICE_ACTION: i32 = 811;
+const CHK_LS_FAST_BOOT: i32 = 812;
+const CHK_LS_PAUSE_ON_PIN: i32 = 813;
 
 const BTN_DESKTOP_TAB_CURSORS: i32 = 700;
 const CHK_CURSOR_ENABLED: i32 = 701;
@@ -745,6 +749,10 @@ struct App {
     top_bar_status_text: String,
     cursor_status_text: String,
     lock_screen_status_text: String,
+    native_lock_service_installed: bool,
+    native_lock_service_running: bool,
+    native_lock_crash_guard_tripped: bool,
+    native_lock_inject_blocked: bool,
     taskbar_hud_status_text: String,
     start_menu_status_text: String,
     radial_status_text: String,
@@ -1164,7 +1172,11 @@ impl App {
             taskbar_status_text: "Default Windows taskbar".into(),
             top_bar_status_text: "Dynamic Island off".into(),
             cursor_status_text: "Default Windows cursor".into(),
-            lock_screen_status_text: "Win+L shows synced poster · Live Standby runs live video + widgets".into(),
+            lock_screen_status_text: "Win+L static poster sync · Enable True Win+L Live Video (Admin) for real video".into(),
+            native_lock_service_installed: false,
+            native_lock_service_running: false,
+            native_lock_crash_guard_tripped: false,
+            native_lock_inject_blocked: false,
             taskbar_hud_status_text: "Taskbar Live Stats active".into(),
             start_menu_status_text: default_start_menu_status(),
             radial_status_text: "8 shortcuts · Ctrl+Alt+Space".into(),
@@ -1658,7 +1670,11 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Preview: Expanded", BTN_TOPBAR_PREVIEW_MODE),
         (Kind::Button, "[x] Sync static poster to Win+L", CHK_LS_SYNC_OS),
         (Kind::Button, "Sync Now", BTN_LS_SYNC_NOW),
-        (Kind::Label, "Win+L shows synced poster · Live Lock runs animated overlay + widgets", LBL_LS_STATUS),
+        (Kind::Button, "[ ] True Win+L Live Video (Admin)", CHK_LS_NATIVE_LIVE),
+        (Kind::Button, "Install (Admin)", BTN_LS_SERVICE_ACTION),
+        (Kind::Button, "[x] Instant Boot Launch", CHK_LS_FAST_BOOT),
+        (Kind::Button, "[ ] Pause on PIN screen", CHK_LS_PAUSE_ON_PIN),
+        (Kind::Label, "Win+L static poster sync · Enable True Win+L Live Video (Admin) for real video", LBL_LS_STATUS),
         (Kind::Button, "[ ] Live Lock Screen (Ctrl+Alt+L)", CHK_LS_LIVE_STANDBY),
         (Kind::Button, "Test Live Lock", BTN_LS_PREVIEW_NOW),
         (Kind::Button, "[ ] Lock Win on wake", CHK_LS_LOCK_ON_WAKE),
@@ -2267,6 +2283,10 @@ impl App {
             (BTN_DESKTOP_TAB_LOCK_SCREEN, "Lock Screen wallpaper picker, Win+L sync, and Live Lock overlay"),
             (CHK_LS_SYNC_OS, "Sync active wallpaper poster to the real Windows Win+L lock screen"),
             (BTN_LS_SYNC_NOW, "Push active poster to Windows Lock Screen now"),
+            (CHK_LS_NATIVE_LIVE, "Play live video directly on Windows Win+L & boot lock screen (requires one-time Admin service)"),
+            (BTN_LS_SERVICE_ACTION, "Install, remove, or reset the optional Win+L Live Engine service"),
+            (CHK_LS_FAST_BOOT, "Launch wallpaper, taskbar & island immediately at logon via the service"),
+            (CHK_LS_PAUSE_ON_PIN, "Pause lock screen video while the blurred PIN / password box is open"),
             (CHK_LS_LIVE_STANDBY, "Enable live animated Lock Screen standby overlay (Ctrl+Alt+L)"),
             (BTN_LS_PREVIEW_NOW, "Launch Live Standby Lock Screen overlay now"),
             (CMB_LS_IDLE, "Auto-activate Live Standby after idle duration"),
@@ -3035,6 +3055,23 @@ impl App {
         let _ = fileio::write_json(&self.directory.join("cursor.json"), &self.cursor.json());
     }
 
+    fn refresh_native_lock_status_text(&mut self) {
+        self.lock_screen_status_text = if self.native_lock_crash_guard_tripped {
+            "Win+L Live Video paused by 2-session crash guard · Click Reset Guard".into()
+        } else if self.native_lock_inject_blocked {
+            "Win+L Live Video blocked by Windows security policy · Click Reset Guard".into()
+        } else if self.native_lock_service_running && self.lock_screen.native_live_lock_enabled {
+            format!(
+                "Win+L Live Video active · Auto-start service · Instant boot {}",
+                if self.lock_screen.fast_boot_launch { "ON" } else { "OFF" }
+            )
+        } else if self.native_lock_service_installed {
+            "Win+L service ready (paused) · Toggle True Win+L Live Video to enable".into()
+        } else {
+            "Win+L static poster sync · Enable True Win+L Live Video (Admin) for real video".into()
+        };
+    }
+
     fn save_lock_screen(&self) {
         let _ = fileio::write_json(
             &self.directory.join("lock-screen.json"),
@@ -3556,6 +3593,12 @@ impl App {
                 self.lock_screen = parsed;
             }
         }
+        let svc_st = litewall_win::lock_service::query_service_status();
+        self.native_lock_service_installed = svc_st.installed;
+        self.native_lock_service_running = svc_st.running;
+        self.native_lock_crash_guard_tripped = svc_st.crash_guard_tripped;
+        self.native_lock_inject_blocked = svc_st.last_inject_blocked;
+        self.refresh_native_lock_status_text();
         if self.lock_screen.sync_source == "custom" && !self.lock_screen.custom_poster.is_empty() {
             let p = Path::new(&self.lock_screen.custom_poster);
             if p.is_file() {
@@ -3681,6 +3724,9 @@ impl App {
                     | "lock-screen-config"
                     | "lock-screen-activate"
                     | "lock-screen-sync-now"
+                    | "lock-screen-service-install"
+                    | "lock-screen-service-uninstall"
+                    | "lock-screen-guard-reset"
                     | "taskbar-hud-config"
                     | "taskbar-hud-restore"
                     | "start-menu-config"
@@ -3725,6 +3771,9 @@ impl App {
                     | "lock-screen-config"
                     | "lock-screen-activate"
                     | "lock-screen-sync-now"
+                    | "lock-screen-service-install"
+                    | "lock-screen-service-uninstall"
+                    | "lock-screen-guard-reset"
                     | "taskbar-hud-config"
                     | "taskbar-hud-restore"
                     | "start-menu-config"
@@ -3937,6 +3986,10 @@ impl App {
             BTN_CURSOR_RESTORE,
             CHK_LS_SYNC_OS,
             BTN_LS_SYNC_NOW,
+            CHK_LS_NATIVE_LIVE,
+            BTN_LS_SERVICE_ACTION,
+            CHK_LS_FAST_BOOT,
+            CHK_LS_PAUSE_ON_PIN,
             CHK_LS_LIVE_STANDBY,
             BTN_LS_PREVIEW_NOW,
             CHK_LS_LOCK_ON_WAKE,
@@ -4813,6 +4866,9 @@ impl App {
         let ls = self.lock_screen.clone();
         for (id, checked, label) in [
             (CHK_LS_SYNC_OS, ls.sync_os_lock_wallpaper, "Sync static poster to Win+L"),
+            (CHK_LS_NATIVE_LIVE, ls.native_live_lock_enabled && self.native_lock_service_installed, "True Win+L Live Video (Admin)"),
+            (CHK_LS_FAST_BOOT, ls.fast_boot_launch, "Instant Boot Launch"),
+            (CHK_LS_PAUSE_ON_PIN, ls.native_pause_on_pin, "Pause on PIN screen"),
             (CHK_LS_LIVE_STANDBY, ls.live_standby_enabled, "Live Lock Screen (Ctrl+Alt+L)"),
             (CHK_LS_LOCK_ON_WAKE, ls.lock_windows_on_wake, "Lock Win on wake"),
             (CHK_LS_ALL_MONITORS, ls.all_monitors, "All monitors"),
@@ -4845,6 +4901,16 @@ impl App {
                 .iter()
                 .position(|&(id, _)| id == ls.widget_surface)
                 .unwrap_or(0) as i32;
+        }
+        let svc_action_label = if self.native_lock_crash_guard_tripped || self.native_lock_inject_blocked {
+            "Reset Guard"
+        } else if self.native_lock_service_installed {
+            "Remove Service"
+        } else {
+            "Install (Admin)"
+        };
+        if let Some(widget) = self.control_mut(BTN_LS_SERVICE_ACTION) {
+            widget.text = svc_action_label.into();
         }
         let ls_status = self.lock_screen_status_text.clone();
         self.set(LBL_LS_STATUS, &ls_status);
@@ -7390,16 +7456,49 @@ impl App {
                 }
             }
             PLAYLIST_INTERVAL => {
-                if let Ok(seconds) = widget.text.parse::<u32>() {
+                let text = widget.text.trim().to_string();
+                if let Ok(seconds) = text.parse::<u32>() {
                     if seconds == 0 || (10..=86400).contains(&seconds) {
+                        let chosen_id = self
+                            .selected_playlist()
+                            .map(|p| p.id.clone())
+                            .unwrap_or_default();
                         if let Some(playlist) = self.selected_playlist_mut() {
                             playlist.seconds = seconds;
+                            if seconds > 0 {
+                                match playlist.rotation_mode.as_str() {
+                                    "" | "manual" | "logon" => {
+                                        playlist.rotation_mode = "interval".into();
+                                    }
+                                    "startup" => {
+                                        playlist.rotation_mode = "both".into();
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                match playlist.rotation_mode.as_str() {
+                                    "interval" => {
+                                        playlist.rotation_mode = "manual".into();
+                                    }
+                                    "both" => {
+                                        playlist.rotation_mode = "startup".into();
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
+                        self.selection_error.clear();
                         self.save_playlists();
+                        if !chosen_id.is_empty() {
+                            self.refresh_playlists(&chosen_id);
+                        }
                     } else {
                         self.selection_error =
                             "Rotation: 0 for manual, or 10..86400 seconds".into();
                     }
+                } else {
+                    self.selection_error =
+                        "Rotation: 0 for manual, or 10..86400 seconds".into();
                 }
             }
             PAUSE_APPS_EDIT => self.commit_pause_apps(),
@@ -9459,6 +9558,48 @@ impl App {
             self.repaint();
             return true;
         }
+        if id == CHK_LS_NATIVE_LIVE {
+            let turning_on = !(self.lock_screen.native_live_lock_enabled
+                && self.native_lock_service_installed);
+            if turning_on && !self.native_lock_service_running {
+                self.job("lock-screen-service-install", false);
+            } else {
+                self.lock_screen.native_live_lock_enabled = turning_on;
+                self.save_lock_screen();
+                self.refresh_native_lock_status_text();
+                self.set_controls();
+                self.enabled();
+                self.job("lock-screen-config", false);
+            }
+            return true;
+        }
+        if id == BTN_LS_SERVICE_ACTION {
+            if self.native_lock_crash_guard_tripped || self.native_lock_inject_blocked {
+                self.job("lock-screen-guard-reset", false);
+            } else if self.native_lock_service_installed {
+                self.job("lock-screen-service-uninstall", false);
+            } else {
+                self.job("lock-screen-service-install", false);
+            }
+            return true;
+        }
+        if id == CHK_LS_FAST_BOOT {
+            self.lock_screen.fast_boot_launch = !self.lock_screen.fast_boot_launch;
+            self.save_lock_screen();
+            self.refresh_native_lock_status_text();
+            self.set_controls();
+            self.enabled();
+            self.job("lock-screen-config", false);
+            return true;
+        }
+        if id == CHK_LS_PAUSE_ON_PIN {
+            self.lock_screen.native_pause_on_pin = !self.lock_screen.native_pause_on_pin;
+            self.save_lock_screen();
+            self.set_controls();
+            self.enabled();
+            self.job("lock-screen-config", false);
+            return true;
+        }
         if id == CHK_LS_SYNC_OS
             || id == CHK_LS_LIVE_STANDBY
             || id == CHK_LS_LOCK_ON_WAKE
@@ -10697,6 +10838,7 @@ impl App {
                     }
                 }
                 PLAYLIST_START | PLAYLIST_PREVIOUS | PLAYLIST_NEXT => {
+                    self.edit_commit(PLAYLIST_INTERVAL);
                     self.save_playlists();
                     if id == PLAYLIST_START {
                         if let Some(playlist) = self.selected_playlist().cloned() {
@@ -11511,6 +11653,15 @@ impl App {
                 "lock-screen-sync-now" => {
                     self.queued_lock_screen_action = Some("lock-screen-sync-now");
                 }
+                "lock-screen-service-install" => {
+                    self.queued_lock_screen_action = Some("lock-screen-service-install");
+                }
+                "lock-screen-service-uninstall" => {
+                    self.queued_lock_screen_action = Some("lock-screen-service-uninstall");
+                }
+                "lock-screen-guard-reset" => {
+                    self.queued_lock_screen_action = Some("lock-screen-guard-reset");
+                }
                 "taskbar-hud-config" => {
                     self.queued_hud_action = Some("taskbar-hud-config");
                 }
@@ -11653,6 +11804,9 @@ impl App {
                     | "lock-screen-config"
                     | "lock-screen-activate"
                     | "lock-screen-sync-now"
+                    | "lock-screen-service-install"
+                    | "lock-screen-service-uninstall"
+                    | "lock-screen-guard-reset"
                     | "taskbar-hud-config"
                     | "taskbar-hud-restore"
                     | "start-menu-config"
@@ -12371,10 +12525,24 @@ impl App {
             };
         }
         if let Some(ls_st) = status.get("lock_screen") {
+            if let Some(v) = ls_st.bool_field("native_service_installed") {
+                self.native_lock_service_installed = v;
+            }
+            if let Some(v) = ls_st.bool_field("native_service_running") {
+                self.native_lock_service_running = v;
+            }
+            if let Some(v) = ls_st.bool_field("native_crash_guard_tripped") {
+                self.native_lock_crash_guard_tripped = v;
+            }
+            if let Some(v) = ls_st.bool_field("native_last_inject_blocked") {
+                self.native_lock_inject_blocked = v;
+            }
             let vid_err = text(ls_st, "last_video_error", "");
             let note = text(ls_st, "status_note", "");
             if !vid_err.is_empty() {
                 self.lock_screen_status_text = format!("Live video fallback: {vid_err}");
+            } else if self.native_lock_crash_guard_tripped || self.native_lock_inject_blocked || self.native_lock_service_installed {
+                self.refresh_native_lock_status_text();
             } else if !note.is_empty() {
                 self.lock_screen_status_text = note;
             }
@@ -12584,6 +12752,9 @@ fn is_desktop_tool_action(action: &str) -> bool {
             | "lock-screen-config"
             | "lock-screen-activate"
             | "lock-screen-sync-now"
+            | "lock-screen-service-install"
+            | "lock-screen-service-uninstall"
+            | "lock-screen-guard-reset"
             | "taskbar-hud-config"
             | "taskbar-hud-restore"
             | "start-menu-config"
@@ -13417,7 +13588,11 @@ fn run_job(
                     result.reply = status_value(identity);
                 }
             }
-            "lock-screen-activate" | "lock-screen-sync-now" => {
+            "lock-screen-activate"
+            | "lock-screen-sync-now"
+            | "lock-screen-service-install"
+            | "lock-screen-service-uninstall"
+            | "lock-screen-guard-reset" => {
                 let mut command = Command::default();
                 command.verb = action.into();
                 if action == "lock-screen-activate" {
@@ -13982,6 +14157,10 @@ mod wiring_tests {
             BTN_ADD_WEB_URL,
             CHK_LS_SYNC_OS,
             BTN_LS_SYNC_NOW,
+            CHK_LS_NATIVE_LIVE,
+            BTN_LS_SERVICE_ACTION,
+            CHK_LS_FAST_BOOT,
+            CHK_LS_PAUSE_ON_PIN,
             CHK_LS_LIVE_STANDBY,
             BTN_LS_PREVIEW_NOW,
             CHK_LS_LOCK_ON_WAKE,

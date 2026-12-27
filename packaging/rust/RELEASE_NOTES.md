@@ -1,3 +1,29 @@
+# Lite Wallpaper 4.0.4 — Release Notes
+
+True Win+L Live Lock Screen Video, Instant Boot Launch & Playlist Fix!
+
+## Fixes & Improvements in 4.0.4
+
+- **True Win+L Live Video (Admin):** 60 FPS GPU video on real Windows `Win+L` & boot lock screens.
+- **Instant Boot Launch:** Auto-start service launches wallpaper, taskbar & island at logon.
+- **Instant Frame 0 & Any-Device Ready:** Pre-cached `frame0`, OneDrive staging, 2-session crash guard.
+- **Playlist 30s Timer Fix:** Auto-rotates cleanly with browsers/Studio open & live interval sync.
+- **Taskbar & Start TAP Fix:** Prevents unattached bridge drops from resetting active styles, self-heals drift & keeps IPC sequence monotonic.
+- **Cross-Device Lock Safety:** Battery Saver & SW throttling, portrait/ultrawide & Win10/11 safe.
+- **Script-Free Native Packaging:** Verified Setup, portable ZIP & clean `--uninstall` cleanup.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v34 / Start v29).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.4-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.0.3 — Release Notes
 
 Fast Boot, Dynamic Island Brightness Sync, Taskbar Attach & Start Menu Fixes!

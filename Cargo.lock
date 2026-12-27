@@ -82,14 +82,31 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "litewall-core"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "windows-core",
 ]
 
 [[package]]
+name = "litewall-lock-svc"
+version = "4.0.4"
+dependencies = [
+ "embed-resource 2.5.2",
+ "windows",
+]
+
+[[package]]
+name = "litewall-lock-tap"
+version = "4.0.4"
+dependencies = [
+ "embed-resource 2.5.2",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "litewall-media"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "litewall-core",
  "litewall-win",
@@ -99,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-runtime"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "embed-resource 3.0.12",
  "litewall-core",
@@ -110,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-taskbar-tap"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "embed-resource 2.5.2",
  "windows",
@@ -119,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-ui"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "embed-resource 3.0.12",
  "litewall-core",
@@ -132,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "litewall-win"
-version = "4.0.3"
+version = "4.0.4"
 dependencies = [
  "litewall-core",
  "windows",
