@@ -385,11 +385,9 @@ impl StartMenuTapBridge {
             return Some((self.map_name.clone(), self.event_name.clone(), rt_pid));
         }
         self.cleanup_ipc();
-        let ac_info = if self.target == TapHostTarget::SearchHost {
-            Self::current_app_container_info(host_pid)
-        } else {
-            None
-        };
+        // Both SearchHost and (on 22H2/23H2) StartMenuExperienceHost run as AppContainers;
+        // `current_app_container_info` returns `None` for non-AppContainer hosts.
+        let ac_info = Self::current_app_container_info(host_pid);
         let sddl_wide = if let Some((ref ac_sid, _)) = ac_info {
             crate::ipc::task_user_sid().ok().map(|user_sid| {
                 to_wide(&format!(
@@ -751,11 +749,7 @@ impl StartMenuTapBridge {
         let prefix = self.target.ipc_prefix();
         let base_map = format!("{prefix}-v{START_TAP_SHARED_VERSION}-{host_pid}");
         let base_evt = format!("{prefix}Evt-v{START_TAP_SHARED_VERSION}-{host_pid}");
-        let ac_path = if self.target == TapHostTarget::SearchHost {
-            Self::current_app_container_info(host_pid).map(|(_, p)| p)
-        } else {
-            None
-        };
+        let ac_path = Self::current_app_container_info(host_pid).map(|(_, p)| p);
         let (map_name, evt_name) = if let Some(ref p) = ac_path {
             (format!("{p}\\{base_map}"), format!("{p}\\{base_evt}"))
         } else {
@@ -933,11 +927,7 @@ impl Drop for StartMenuTapBridge {
 
 fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
     let prefix = target.ipc_prefix();
-    let ac_path = if target == TapHostTarget::SearchHost {
-        StartMenuTapBridge::current_app_container_info(host_pid).map(|(_, p)| p)
-    } else {
-        None
-    };
+    let ac_path = StartMenuTapBridge::current_app_container_info(host_pid).map(|(_, p)| p);
     let mut shut_any = false;
     for legacy_ver in 1u32..START_TAP_SHARED_VERSION {
         let base_map = format!("{prefix}-v{legacy_ver}-{host_pid}");
