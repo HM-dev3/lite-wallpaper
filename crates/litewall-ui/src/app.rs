@@ -262,6 +262,7 @@ const CHK_TOPBAR_MEDIA_PLAYING: i32 = 654;
 const CHK_TOPBAR_BRIGHTNESS: i32 = 655;
 const CHK_TOPBAR_VOLUME: i32 = 656;
 const CHK_TOPBAR_CLOCK: i32 = 657;
+const CHK_TOPBAR_CLOCK_24H: i32 = 815;
 const CHK_TOPBAR_BATTERY: i32 = 658;
 const CHK_TOPBAR_NOTIFS: i32 = 659;
 const CHK_TOPBAR_QUICK: i32 = 660;
@@ -1732,6 +1733,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Brightness slider", CHK_TOPBAR_BRIGHTNESS),
         (Kind::Button, "[x] Volume slider", CHK_TOPBAR_VOLUME),
         (Kind::Button, "[x] Clock", CHK_TOPBAR_CLOCK),
+        (Kind::Button, "24h", CHK_TOPBAR_CLOCK_24H),
         (Kind::Button, "[x] Battery", CHK_TOPBAR_BATTERY),
         (Kind::Button, "[x] Notifications", CHK_TOPBAR_NOTIFS),
         (Kind::Button, "[x] Quick actions", CHK_TOPBAR_QUICK),
@@ -2399,7 +2401,7 @@ impl App {
             (SLD_WGT_OPACITY, "Selected widget surface opacity from 0% to 100%"),
             (EDT_WGT_PARAM, "Widget-specific option (note/quote text, cities, ticker, image path, or apps)"),
             (BTN_WGT_PARAM_SAVE, "Save widget option"),
-            (BTN_WGT_PARAM_BROWSE, "Browse image file or application for selected widget"),
+            (BTN_WGT_PARAM_BROWSE, "Browse image/app or toggle 12h/24h clock format"),
             (BTN_WGT_PARAM_RESET, "Reset widget option to default"),
         ] {
             if let Some(widget) = self.control_mut(id) {
@@ -3631,9 +3633,13 @@ impl App {
         }
         let w_path = self.directory.join("widgets.json");
         if w_path.is_file() {
-            if let Ok(parsed) = fileio::read_json(&w_path, fileio::MESSAGE_LIMIT)
+            if let Ok(mut parsed) = fileio::read_json(&w_path, fileio::MESSAGE_LIMIT)
                 .and_then(|v| WidgetsSettings::parse(&v))
             {
+                let work_w = self.primary_work_area_dip().2;
+                if parsed.migrate_legacy_default_clock(work_w) {
+                    let _ = fileio::write_json(&w_path, &parsed.json());
+                }
                 self.widgets = parsed;
             }
         } else {
@@ -4030,6 +4036,7 @@ impl App {
                 CHK_TOPBAR_BRIGHTNESS,
                 CHK_TOPBAR_VOLUME,
                 CHK_TOPBAR_CLOCK,
+                CHK_TOPBAR_CLOCK_24H,
                 CHK_TOPBAR_BATTERY,
                 CHK_TOPBAR_NOTIFS,
                 CHK_TOPBAR_QUICK,
@@ -4177,7 +4184,11 @@ impl App {
         let has_wgt_sel = wgt_sel.is_some();
         let can_browse = wgt_sel
             .and_then(|i| self.widgets.widgets.get(i))
-            .is_some_and(|w| w.kind == "photo_frame" || w.kind == "app_dock");
+            .is_some_and(|w| {
+                w.kind == "photo_frame"
+                    || w.kind == "app_dock"
+                    || litewall_core::widgets::is_clock_format_widget(&w.kind)
+            });
         for id in [
             BTN_WGT_TOGGLE_VIS,
             BTN_WGT_REMOVE,
@@ -4796,6 +4807,9 @@ impl App {
                 widget.text = check_text(checked, label);
             }
         }
+        if let Some(widget) = self.control_mut(CHK_TOPBAR_CLOCK_24H) {
+            widget.text = if bar.clock_24h { "24h" } else { "12h" }.into();
+        }
         if let Some(widget) = self.control_mut(SLD_TOPBAR_OPACITY) {
             widget.value = i32::from(bar.opacity);
         }
@@ -5204,6 +5218,18 @@ impl App {
                 }
                 self.wgt_loaded_uid = w.uid.clone();
             }
+            if let Some(widget) = self.control_mut(BTN_WGT_PARAM_BROWSE) {
+                widget.text = if litewall_core::widgets::is_clock_format_widget(&w.kind) {
+                    if litewall_core::widgets::parse_is_12h_param(&w.param) {
+                        "Use 24h"
+                    } else {
+                        "Use 12h"
+                    }
+                } else {
+                    "Browse…"
+                }
+                .into();
+            }
         } else {
             if let Some(entry) = self.inspected_catalog_entry() {
                 self.set(
@@ -5237,6 +5263,9 @@ impl App {
             }
             self.set(LBL_WGT_OPACITY, "Surface Opacity · 85%");
             self.set(LBL_WGT_PARAM, "Widget Option");
+            if let Some(widget) = self.control_mut(BTN_WGT_PARAM_BROWSE) {
+                widget.text = "Browse…".into();
+            }
             if self.focused != EDT_WGT_PARAM {
                 if let Some(widget) = self.control_mut(EDT_WGT_PARAM) {
                     widget.text.clear();
@@ -9887,6 +9916,7 @@ impl App {
                 | CHK_TOPBAR_BRIGHTNESS
                 | CHK_TOPBAR_VOLUME
                 | CHK_TOPBAR_CLOCK
+                | CHK_TOPBAR_CLOCK_24H
                 | CHK_TOPBAR_BATTERY
                 | CHK_TOPBAR_NOTIFS
                 | CHK_TOPBAR_QUICK
@@ -9905,6 +9935,7 @@ impl App {
                 }
                 CHK_TOPBAR_VOLUME => self.top_bar.show_volume = !self.top_bar.show_volume,
                 CHK_TOPBAR_CLOCK => self.top_bar.show_clock = !self.top_bar.show_clock,
+                CHK_TOPBAR_CLOCK_24H => self.top_bar.clock_24h = !self.top_bar.clock_24h,
                 CHK_TOPBAR_BATTERY => self.top_bar.show_battery = !self.top_bar.show_battery,
                 CHK_TOPBAR_NOTIFS => {
                     self.top_bar.show_notifications = !self.top_bar.show_notifications;
@@ -10363,14 +10394,7 @@ impl App {
                 self.save_widgets();
                 self.set_controls();
                 self.enabled();
-                self.job(
-                    if self.widgets.any_active() {
-                        "widgets-config"
-                    } else {
-                        "widgets-restore"
-                    },
-                    false,
-                );
+                self.job("widgets-config", false);
             }
             return true;
         }
@@ -10488,6 +10512,20 @@ impl App {
             if let Some(idx) = self.selected_widget_index() {
                 self.wgt_inspect_catalog = false;
                 let kind = self.widgets.widgets[idx].kind.clone();
+                if litewall_core::widgets::is_clock_format_widget(&kind) {
+                    if let Some(w) = self.widgets.widgets.get_mut(idx) {
+                        let next_12h = !litewall_core::widgets::parse_is_12h_param(&w.param);
+                        w.param = if next_12h { "12h" } else { "24h" }.into();
+                        self.wgt_loaded_uid.clear();
+                        self.save_widgets();
+                        self.set_controls();
+                        self.enabled();
+                        if self.widgets.any_active() {
+                            self.job("widgets-config", false);
+                        }
+                    }
+                    return true;
+                }
                 let picked = if kind == "photo_frame" {
                     self.choose_widget_image()
                 } else if kind == "app_dock" {
@@ -14210,6 +14248,7 @@ mod wiring_tests {
             CHK_TOPBAR_BRIGHTNESS,
             CHK_TOPBAR_VOLUME,
             CHK_TOPBAR_CLOCK,
+            CHK_TOPBAR_CLOCK_24H,
             CHK_TOPBAR_BATTERY,
             CHK_TOPBAR_NOTIFS,
             CHK_TOPBAR_QUICK,

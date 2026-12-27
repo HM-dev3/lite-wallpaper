@@ -1067,6 +1067,22 @@ impl WidgetsSettings {
         out
     }
 
+    /// Migrates the untouched legacy `SetupWizard` default clock (`x=639, y=28, locked=true`)
+    /// from v4.0.0–v4.0.5 to centered and unlocked without re-adding removed/disabled clocks.
+    pub fn migrate_legacy_default_clock(&mut self, work_w: i32) -> bool {
+        if self.widgets.len() != 1 {
+            return false;
+        }
+        let w = &mut self.widgets[0];
+        if w.uid == "mond_clock_1" && w.kind == "mond_clock" && w.x == 639 && w.y == 28 && w.locked {
+            let (cw, _) = w.scaled_size();
+            w.x = ((work_w.max(640) - i32::from(cw)) / 2).max(24);
+            w.locked = false;
+            return true;
+        }
+        false
+    }
+
     pub fn starter_pack(work_w: i32, work_h: i32) -> Self {
         let mut out = Self {
             enabled: true,
@@ -1584,6 +1600,28 @@ pub fn parse_world_cities(param: &str) -> Vec<(String, i32)> {
 }
 
 /// 5x7 monochrome dot-matrix bitmap (`[u8; 7]`, low 5 bits `0b10000` = leftmost pixel).
+/// Returns true if the given widget slug accepts a `12h` / `24h` time-format parameter.
+pub fn is_clock_format_widget(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mond_clock"
+            | "valli_clock"
+            | "glass_pill_clock"
+            | "flip_clock"
+            | "nothing_clock"
+            | "binary_clock"
+            | "liquid_glass_hero_clock"
+    )
+}
+
+/// Parses common user strings requesting 12-hour AM/PM clock display.
+pub fn parse_is_12h_param(param: &str) -> bool {
+    matches!(
+        param.trim().to_ascii_lowercase().as_str(),
+        "12h" | "12" | "12hr" | "12-hour" | "ampm" | "am/pm"
+    )
+}
+
 pub fn dot_glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
@@ -1628,6 +1666,8 @@ pub fn dot_glyph_5x7(ch: char) -> [u8; 7] {
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
         '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '↑' => [0x04, 0x0E, 0x15, 0x04, 0x04, 0x04, 0x04],
+        '↓' => [0x04, 0x04, 0x04, 0x04, 0x15, 0x0E, 0x04],
         '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
         '°' => [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
@@ -2393,5 +2433,53 @@ mod tests {
             let expected = ((ww - cw) / 2).max(24);
             assert_eq!(w.x, expected);
         }
+    }
+
+    #[test]
+    fn migrate_legacy_default_clock_only_updates_untouched_legacy_clock() {
+        let mut legacy = WidgetsSettings::default();
+        legacy.widgets[0].x = 639;
+        legacy.widgets[0].y = 28;
+        legacy.widgets[0].locked = true;
+        assert!(legacy.migrate_legacy_default_clock(1920));
+        assert!(!legacy.widgets[0].locked);
+        let (cw, _) = legacy.widgets[0].scaled_size();
+        assert_eq!(legacy.widgets[0].x, (1920 - i32::from(cw)) / 2);
+        // Second call is a no-op.
+        assert!(!legacy.migrate_legacy_default_clock(1920));
+
+        // Never re-adds a clock when user removed all widgets or disabled widgets.
+        let mut empty = WidgetsSettings {
+            enabled: false,
+            global_locked: false,
+            widgets: Vec::new(),
+        };
+        assert!(!empty.migrate_legacy_default_clock(1920));
+        assert!(empty.widgets.is_empty());
+    }
+
+    #[test]
+    fn clock_format_helpers_and_dot_arrow_glyphs_work() {
+        for slug in [
+            "mond_clock",
+            "valli_clock",
+            "glass_pill_clock",
+            "flip_clock",
+            "nothing_clock",
+            "binary_clock",
+            "liquid_glass_hero_clock",
+        ] {
+            assert!(is_clock_format_widget(slug), "{slug}");
+        }
+        assert!(!is_clock_format_widget("photo_frame"));
+        for p in ["12h", "12H", " 12 ", "12hr", "12-hour", "ampm", "AM/PM"] {
+            assert!(parse_is_12h_param(p), "{p}");
+        }
+        for p in ["", "24h", "24"] {
+            assert!(!parse_is_12h_param(p), "{p}");
+        }
+        assert_ne!(dot_glyph_5x7('↑'), [0; 7]);
+        assert_ne!(dot_glyph_5x7('↓'), [0; 7]);
+        assert_ne!(dot_glyph_5x7('/'), [0; 7]);
     }
 }

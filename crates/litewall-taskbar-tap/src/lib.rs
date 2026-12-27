@@ -76,7 +76,7 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 34;
+pub const TAP_SHARED_VERSION: u32 = 35;
 pub const TAP_SHARED_SIZE: usize = 512;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -8816,23 +8816,34 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
             let vtbl = &**(vts as *const *const IVisualTreeServiceVtbl);
             let advise_hr = (vtbl.advise_visual_tree_change)(vts, callback as *mut c_void);
             shared.diag_advise_hr.store(advise_hr.0, Ordering::Release);
+            let vtc_calls = shared.vtc_calls.load(Ordering::Acquire);
+            let frames = shared.vtc_frames.load(Ordering::Acquire);
+            let bg_names = shared.vtc_bg_names.load(Ordering::Acquire);
+            let styled_bars = shared.styled_bars.load(Ordering::Acquire);
             diag_log(&format!(
-                "AdviseVisualTreeChange hr=0x{:08X} vtc_calls={} frames={} bg_names={} styled_bars={}",
-                advise_hr.0 as u32,
-                shared.vtc_calls.load(Ordering::Acquire),
-                shared.vtc_frames.load(Ordering::Acquire),
-                shared.vtc_bg_names.load(Ordering::Acquire),
-                shared.styled_bars.load(Ordering::Acquire)
+                "AdviseVisualTreeChange hr=0x{:08X} vtc_calls={vtc_calls} frames={frames} bg_names={bg_names} styled_bars={styled_bars}",
+                advise_hr.0 as u32
             ));
             if advise_hr.is_err() {
-                shared.last_hr.store(advise_hr.0, Ordering::Release);
-                ctx.shared_addr.store(0, Ordering::Release);
-                *active_context().lock().unwrap() = None;
-                ACTIVE_WAKE_EVENT.store(0, Ordering::Release);
-                cb_release(callback as *mut c_void);
-                com_release(diag);
-                com_release(vts);
-                return;
+                if advise_delivered_live_tree(advise_hr, vtc_calls, frames, bg_names, styled_bars) {
+                    diag_log(&format!(
+                        "AdviseVisualTreeChange returned 0x{:08X} after delivering live taskbar tree (vtc_calls={vtc_calls} frames={frames} bg_names={bg_names} styled_bars={styled_bars}); continuing attached",
+                        advise_hr.0 as u32
+                    ));
+                    shared.last_hr.store(0, Ordering::Release);
+                } else {
+                    shared.last_hr.store(advise_hr.0, Ordering::Release);
+                    ctx.shutdown.store(true, Ordering::Release);
+                    let _ = (vtbl.unadvise_visual_tree_change)(vts, callback as *mut c_void);
+                    dispatch_cleanup_to_all_ui_threads(&ctx);
+                    ctx.shared_addr.store(0, Ordering::Release);
+                    *active_context().lock().unwrap() = None;
+                    ACTIVE_WAKE_EVENT.store(0, Ordering::Release);
+                    cb_release(callback as *mut c_void);
+                    com_release(diag);
+                    com_release(vts);
+                    return;
+                }
             }
             shared.tap_attached.store(1, Ordering::Release);
 
@@ -9096,9 +9107,30 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     }
 }
 
+#[inline]
+fn advise_delivered_live_tree(
+    advise_hr: HRESULT,
+    vtc_calls: u32,
+    frames: u32,
+    bg_names: u32,
+    styled_bars: u32,
+) -> bool {
+    advise_hr.is_ok() || (vtc_calls > 0 && (frames > 0 || bg_names > 0 || styled_bars > 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advise_delivered_live_tree_accepts_e_unexpected_when_tree_delivered() {
+        let e_unexpected = HRESULT(-2147418113); // 0x8000FFFF
+        assert!(advise_delivered_live_tree(S_OK, 0, 0, 0, 0));
+        assert!(advise_delivered_live_tree(e_unexpected, 381, 1, 1, 0));
+        assert!(advise_delivered_live_tree(e_unexpected, 381, 0, 0, 1));
+        assert!(!advise_delivered_live_tree(e_unexpected, 0, 0, 0, 0));
+        assert!(!advise_delivered_live_tree(e_unexpected, 12, 0, 0, 0));
+    }
 
     #[test]
     fn shared_state_layout_matches_contract() {
@@ -9380,7 +9412,7 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 34);
+        assert_eq!(TAP_SHARED_VERSION, 35);
         assert_eq!(TAP_SHARED_SIZE, 512);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);

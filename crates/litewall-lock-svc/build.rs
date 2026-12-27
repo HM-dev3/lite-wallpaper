@@ -1,10 +1,21 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+fn valid_sha256_lower(val: &str) -> Option<String> {
+    let t = val.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!("LITEWALL_LOCK_TAP_SHA256 must be empty or exactly 64 hex characters");
+    }
+    Some(t.to_ascii_lowercase())
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.ancestors().nth(2).unwrap().to_path_buf();
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "4.0.3".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "4.0.6".into());
     let mut parts = version
         .split('.')
         .map(|part| {
@@ -16,7 +27,7 @@ fn main() {
         .map(|part| part.parse::<u16>().unwrap_or(0));
     let a = parts.next().unwrap_or(4);
     let b = parts.next().unwrap_or(0);
-    let c = parts.next().unwrap_or(3);
+    let c = parts.next().unwrap_or(6);
     let csv = format!("{a},{b},{c},0");
     let commit = Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -65,5 +76,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LITEWALL_AUTHOR");
     println!("cargo:rerun-if-env-changed=LITEWALL_COPYRIGHT");
+    println!("cargo:rerun-if-env-changed=LITEWALL_LOCK_TAP_SHA256");
+    if let Ok(raw) = std::env::var("LITEWALL_LOCK_TAP_SHA256") {
+        if let Some(hex) = valid_sha256_lower(&raw) {
+            println!("cargo:rustc-env=LITEWALL_LOCK_TAP_SHA256={hex}");
+        }
+    }
     embed_resource::compile(&rc, embed_resource::NONE);
 }

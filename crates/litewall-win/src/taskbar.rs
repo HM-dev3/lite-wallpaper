@@ -66,9 +66,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 34;
+const TAP_SHARED_VERSION: u32 = 35;
 const TAP_SHARED_SIZE: usize = 512;
 const TAP_BAR_SLOTS: usize = 8;
+pub(crate) const MAX_TAP_RETRIES: u32 = 6;
+const TAP_OK_TIMEOUT_MS: u64 = 2000;
 const CLSID_LITEWALL_TASKBAR_TAP: GUID =
     GUID::from_u128(0x8D4599C6_018A_460B_A125_747AE3AE65CB);
 
@@ -769,11 +771,16 @@ pub(crate) fn classify_tap_terminal_status(
     }
 }
 
-pub(crate) fn is_transient_xaml_attach_result(hr: HRESULT, completed_at: Instant) -> bool {
+pub(crate) fn is_transient_xaml_attach_result(
+    hr: HRESULT,
+    completed_at: Instant,
+    retry_count: u32,
+) -> bool {
     let code = hr.0;
-    code == -2147023728
-        || code == -2147467259
-        || (hr.is_ok() && completed_at.elapsed() >= Duration::from_millis(2500))
+    if code == -2147023728 || code == -2147467259 {
+        return retry_count < MAX_TAP_RETRIES;
+    }
+    hr.is_ok() && retry_count < 2 && completed_at.elapsed() >= Duration::from_millis(1500)
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -952,7 +959,13 @@ pub(crate) fn has_canonical_tap_dll() -> bool {
     find_canonical_tap_dll().is_some()
 }
 
+fn strip_zone_identifier(path: &Path) {
+    let ads = format!("{}:Zone.Identifier", path.display());
+    let _ = std::fs::remove_file(ads);
+}
+
 fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
+    strip_zone_identifier(canonical);
     let canon_meta = std::fs::metadata(canonical).ok()?;
     let canon_len = canon_meta.len();
     let canon_mtime_ns = canon_meta
@@ -975,6 +988,8 @@ fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
             {
                 let staged = cache_dir.join(target_name);
                 if std::fs::metadata(&staged).is_ok_and(|m| m.len() == canon_len) {
+                    strip_zone_identifier(&staged);
+                    let _ = ensure_appcontainer_rx_acl_with_inherit(&staged, false);
                     return Some(staged);
                 }
             }
@@ -1007,6 +1022,7 @@ fn stage_versioned_tap_dll(canonical: &Path) -> Option<PathBuf> {
         }
     }
     let _ = ensure_appcontainer_rx_acl_with_inherit(&staged, false);
+    strip_zone_identifier(&staged);
 
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
         for entry in entries.flatten() {
@@ -1098,12 +1114,19 @@ impl TapBridge {
         }
     }
 
-    fn is_transient_attach_result(hr: HRESULT, completed_at: Instant) -> bool {
-        is_transient_xaml_attach_result(hr, completed_at)
+    fn is_transient_attach_result(hr: HRESULT, completed_at: Instant, retry_count: u32) -> bool {
+        is_transient_xaml_attach_result(hr, completed_at, retry_count)
     }
 
     fn resolve_tap_dll() -> Option<PathBuf> {
         resolve_tap_dll_path()
+    }
+
+    fn resolve_canonical_tap_dll() -> Option<PathBuf> {
+        let canonical = find_canonical_tap_dll()?;
+        strip_zone_identifier(&canonical);
+        let _ = ensure_appcontainer_rx_acl(&canonical);
+        Some(canonical)
     }
 
     fn current_shell_pid() -> u32 {
@@ -1331,24 +1354,39 @@ impl TapBridge {
                 self.next_retry_at = None;
                 return pushed;
             }
-            let vtc_active = self
+            let vtc_calls = self
                 .shared()
-                .is_some_and(|s| s.vtc_calls.load(Ordering::Acquire) > 0);
+                .map_or(0, |s| s.vtc_calls.load(Ordering::Acquire));
+            let diag_advise_hr = self
+                .shared()
+                .map_or(0, |s| s.diag_advise_hr.load(Ordering::Acquire));
             let completed = *self.init_result.lock().unwrap();
             if self.init_in_flight {
                 if let Some((hr, completed_at)) = completed {
                     self.init_in_flight = false;
-                    if !(hr.is_ok() && vtc_active)
-                        && !is_policy_block_hr(hr)
-                        && Self::is_transient_attach_result(hr, completed_at)
-                        && self.retry_count < 90
+                    let vtc_in_progress = is_vtc_handshake_in_progress(
+                        vtc_calls,
+                        diag_advise_hr,
+                        completed_at.elapsed(),
+                    );
+                    let effective_hr = if hr.is_ok() && diag_advise_hr < 0 {
+                        HRESULT(diag_advise_hr)
+                    } else {
+                        hr
+                    };
+                    if !(hr.is_ok() && vtc_in_progress)
+                        && !is_policy_block_hr(effective_hr)
+                        && Self::is_transient_attach_result(
+                            effective_hr,
+                            completed_at,
+                            self.retry_count,
+                        )
+                        && self.retry_count < MAX_TAP_RETRIES
                     {
-                        let backoff = Duration::from_millis(if self.retry_count < 30 {
-                            20
-                        } else if self.retry_count < 60 {
-                            100
+                        let backoff = Duration::from_millis(if self.retry_count < 4 {
+                            150
                         } else {
-                            250
+                            350
                         });
                         self.next_retry_at = Some(completed_at + backoff);
                     } else {
@@ -1360,20 +1398,32 @@ impl TapBridge {
             }
             let pending_retry = *self.init_result.lock().unwrap();
             if let Some((hr, completed_at)) = pending_retry {
-                if hr.is_ok() && vtc_active {
+                let vtc_in_progress = is_vtc_handshake_in_progress(
+                    vtc_calls,
+                    diag_advise_hr,
+                    completed_at.elapsed(),
+                );
+                let effective_hr = if hr.is_ok() && diag_advise_hr < 0 {
+                    HRESULT(diag_advise_hr)
+                } else {
+                    hr
+                };
+                if hr.is_ok() && vtc_in_progress {
                     self.next_retry_at = None;
                     return pushed;
                 }
-                if !is_policy_block_hr(hr)
-                    && Self::is_transient_attach_result(hr, completed_at)
-                    && self.retry_count < 90
+                if !is_policy_block_hr(effective_hr)
+                    && Self::is_transient_attach_result(
+                        effective_hr,
+                        completed_at,
+                        self.retry_count,
+                    )
+                    && self.retry_count < MAX_TAP_RETRIES
                 {
-                    let backoff = Duration::from_millis(if self.retry_count < 30 {
-                        20
-                    } else if self.retry_count < 60 {
-                        100
+                    let backoff = Duration::from_millis(if self.retry_count < 4 {
+                        150
                     } else {
-                        250
+                        350
                     });
                     if completed_at.elapsed() >= backoff {
                         self.retry_count += 1;
@@ -1386,13 +1436,26 @@ impl TapBridge {
             }
             if !self.init_in_flight && !self.init_active.load(Ordering::Acquire) {
                 if let Some((hr, completed_at)) = *self.init_result.lock().unwrap() {
-                    let timed_out_ok = hr.is_ok()
-                        && !vtc_active
-                        && completed_at.elapsed() >= Duration::from_millis(3500);
-                    let terminal_err = hr.is_err()
-                        && !is_policy_block_hr(hr)
-                        && (!Self::is_transient_attach_result(hr, completed_at)
-                            || self.retry_count >= 90);
+                    let vtc_in_progress = is_vtc_handshake_in_progress(
+                        vtc_calls,
+                        diag_advise_hr,
+                        completed_at.elapsed(),
+                    );
+                    let effective_hr = if hr.is_ok() && diag_advise_hr < 0 {
+                        HRESULT(diag_advise_hr)
+                    } else {
+                        hr
+                    };
+                    let timed_out_ok = effective_hr.is_ok()
+                        && !vtc_in_progress
+                        && completed_at.elapsed() >= Duration::from_millis(TAP_OK_TIMEOUT_MS);
+                    let terminal_err = effective_hr.is_err()
+                        && !is_policy_block_hr(effective_hr)
+                        && (!Self::is_transient_attach_result(
+                            effective_hr,
+                            completed_at,
+                            self.retry_count,
+                        ) || self.retry_count >= MAX_TAP_RETRIES);
                     if (terminal_err || timed_out_ok) && !self.conflict_checked {
                         self.conflicting_styler = detect_conflicting_taskbar_styler(shell_pid);
                         self.conflict_checked = true;
@@ -1406,14 +1469,13 @@ impl TapBridge {
                 self.init_in_flight = true;
                 self.next_retry_at = None;
                 let (max_endpoints, wait_ms) = if self.retry_count == 0 {
-                    (64, 4500)
-                } else if self.retry_count < 20 {
-                    (128, 0)
-                } else if self.retry_count < 45 {
-                    (512, 0)
+                    (64, 1200)
+                } else if self.retry_count == 1 {
+                    (256, 0)
                 } else {
-                    (2000, 0)
+                    (512, 0)
                 };
+                let use_canonical_fallback = self.retry_count == 4;
                 let need_legacy_clean = self.legacy_cleaned_pid != shell_pid;
                 if need_legacy_clean {
                     self.legacy_cleaned_pid = shell_pid;
@@ -1435,7 +1497,12 @@ impl TapBridge {
                         if need_legacy_clean {
                             shutdown_legacy_taps(shell_pid);
                         }
-                        let Some(dll_path) = TapBridge::resolve_tap_dll() else {
+                        let dll_opt = if use_canonical_fallback {
+                            TapBridge::resolve_canonical_tap_dll().or_else(TapBridge::resolve_tap_dll)
+                        } else {
+                            TapBridge::resolve_tap_dll()
+                        };
+                        let Some(dll_path) = dll_opt else {
                             *slot.lock().unwrap() =
                                 Some((HRESULT(-2147024894), Instant::now()));
                             return;
@@ -1610,23 +1677,35 @@ impl TapBridge {
             out.status = TapStatus::DllMissing;
             return out;
         }
-        let vtc_active = out.vtc_calls > 0;
         let init_res = *self.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = init_res {
-            if is_policy_block_hr(hr) {
+            let vtc_in_progress = is_vtc_handshake_in_progress(
+                out.vtc_calls,
+                out.diag_advise_hr,
+                completed_at.elapsed(),
+            );
+            let effective_hr = if hr.is_ok() && out.diag_advise_hr < 0 {
+                HRESULT(out.diag_advise_hr)
+            } else {
+                hr
+            };
+            if is_policy_block_hr(effective_hr) {
                 out.status = TapStatus::PolicyBlocked;
                 return out;
             }
-            if (hr.is_ok() && vtc_active)
-                || (Self::is_transient_attach_result(hr, completed_at) && self.retry_count < 90)
+            if (hr.is_ok() && vtc_in_progress)
+                || (Self::is_transient_attach_result(effective_hr, completed_at, self.retry_count)
+                    && self.retry_count < MAX_TAP_RETRIES)
             {
                 out.status = TapStatus::Pending;
                 return out;
             }
-            let timed_out_ok =
-                hr.is_ok() && !vtc_active && completed_at.elapsed() >= Duration::from_millis(3500);
-            if hr.is_err() || timed_out_ok {
-                out.status = classify_tap_terminal_status(hr, timed_out_ok, self.conflicting_styler);
+            let timed_out_ok = effective_hr.is_ok()
+                && !vtc_in_progress
+                && completed_at.elapsed() >= Duration::from_millis(TAP_OK_TIMEOUT_MS);
+            if effective_hr.is_err() || timed_out_ok {
+                out.status =
+                    classify_tap_terminal_status(effective_hr, timed_out_ok, self.conflicting_styler);
                 return out;
             }
         }
@@ -2790,13 +2869,45 @@ impl Drop for TaskbarController {
     }
 }
 
+pub(crate) fn is_vtc_handshake_in_progress(
+    vtc_calls: u32,
+    diag_advise_hr: i32,
+    elapsed: Duration,
+) -> bool {
+    vtc_calls > 0 && diag_advise_hr >= 0 && elapsed < Duration::from_millis(TAP_OK_TIMEOUT_MS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn vtc_handshake_never_hangs_pending_on_advise_error_or_timeout() {
+        assert!(!is_vtc_handshake_in_progress(
+            382,
+            -2147418113,
+            Duration::from_millis(100)
+        ));
+        assert!(is_vtc_handshake_in_progress(
+            382,
+            0,
+            Duration::from_millis(100)
+        ));
+        assert!(!is_vtc_handshake_in_progress(
+            382,
+            0,
+            Duration::from_millis(2500)
+        ));
+        assert!(!is_vtc_handshake_in_progress(
+            0,
+            0,
+            Duration::from_millis(100)
+        ));
+    }
+
+    #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 34);
+        assert_eq!(TAP_SHARED_VERSION, 35);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
@@ -3085,7 +3196,7 @@ mod tests {
         ));
         let pending_retry = *bridge.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = pending_retry {
-            if TapBridge::is_transient_attach_result(hr, completed_at) {
+            if TapBridge::is_transient_attach_result(hr, completed_at, bridge.retry_count) {
                 *bridge.init_result.lock().unwrap() = None;
             }
         }
@@ -3210,5 +3321,27 @@ mod tests {
         assert!(!is_live_other_runtime(0));
         let me = unsafe { GetCurrentProcessId() };
         assert!(!is_live_other_runtime(me));
+    }
+
+    #[test]
+    fn tap_attach_retries_are_bounded_and_timeout_triggers_fallback() {
+        let old = Instant::now() - Duration::from_secs(3);
+        let e_fail = HRESULT(-2147467259);
+        assert!(is_transient_xaml_attach_result(e_fail, old, 0));
+        assert!(is_transient_xaml_attach_result(e_fail, old, MAX_TAP_RETRIES - 1));
+        assert!(!is_transient_xaml_attach_result(e_fail, old, MAX_TAP_RETRIES));
+
+        // S_OK with no VTC callback only retries twice before timed_out_ok triggers fallback.
+        assert!(is_transient_xaml_attach_result(HRESULT(0), old, 0));
+        assert!(is_transient_xaml_attach_result(HRESULT(0), old, 1));
+        assert!(!is_transient_xaml_attach_result(HRESULT(0), old, 2));
+
+        let mut bridge = TapBridge::new();
+        bridge.retry_count = MAX_TAP_RETRIES;
+        *bridge.init_result.lock().unwrap() = Some((HRESULT(0), old));
+        let telem = bridge.telemetry(true);
+        if windows_build() >= 22000 {
+            assert_eq!(telem.status, TapStatus::Failed(e_fail.0));
+        }
     }
 }

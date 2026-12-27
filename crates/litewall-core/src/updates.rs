@@ -1259,6 +1259,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_v406_release_manifest_and_highlights_for_all_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.0.6","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1000002","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.6","body":"## Security Integrity Pinning, Live Island Telemetry, Win11 Taskbar & Win10 HUD Fixes!\n\n### Fixes & Improvements in 4.0.6\n- **Lock Service Security (GHSA-m9gj-hrcw-5462):** Pinned SHA-256 checks & locked handles prevent helper tampering.\n- **Dynamic Island Telemetry (#61):** Live CPU, GPU, RAM & NET even with Taskbar Stats off.\n- **Win11 Taskbar Attach (#61):** Clean v35 handoff, bounded retries & instant fallback styling.\n- **Win10 Taskbar Stats (#60):** Exact icon probing stops overlap; crisp Dot Matrix arrows & layout.\n- **Mond Clock & Toggle Fixes (#61):** Centered unlocked default, safe migration & redraw retries.\n- **One-Click 12h / 24h Clocks (#61):** Easy AM/PM toggles for desktop clocks & Dynamic Island.","assets":[{{"name":"LiteWallpaper-4.0.6-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.6/LiteWallpaper-4.0.6-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.0.6/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.0.6 manifest");
+        assert_eq!(info.version, "4.0.6");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.0.6"
+        );
+        for old in ["4.0.5", "4.0.4", "4.0.3", "4.0.2", "4.0.1", "4.0.0", "3.0.4"] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert!(info.notes.chars().count() <= 117);
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.0.6-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),

@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.0.6 — Release Notes
+
+Security Integrity Pinning, Live Island Telemetry, Win11 Taskbar & Win10 HUD Fixes!
+
+## Fixes & Improvements in 4.0.6
+
+- **Lock Service Security (GHSA-m9gj-hrcw-5462):** Pinned SHA-256 checks & locked handles prevent helper tampering.
+- **Dynamic Island Telemetry (#61):** Live CPU, GPU, RAM & NET even with Taskbar Stats off.
+- **Win11 Taskbar Attach (#61):** Clean v35 handoff, bounded retries & instant fallback styling.
+- **Win10 Taskbar Stats (#60):** Exact icon probing stops overlap; crisp Dot Matrix arrows & layout.
+- **Mond Clock & Toggle Fixes (#61):** Centered unlocked default, safe migration & redraw retries.
+- **One-Click 12h / 24h Clocks (#61):** Easy AM/PM toggles for desktop clocks & Dynamic Island.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (v35 / Start v29).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.0.6-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.0.5 — Release Notes
 
 Lock Service Security, Smooth 60 FPS Island, Fullscreen & Search Fixes!

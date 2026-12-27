@@ -32,8 +32,9 @@ use crate::widget_render::WidgetDib;
 use litewall_core::json::Json;
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::top_bar::{
-    compute_anchor_window_rect, glow_theme_rgb, is_bottom_position, normalize_top_bar_scale,
-    spring_step, spring_step_eps, top_bar_app_matches, TopBarSettings, TOP_BAR_GLOW_THEMES,
+    compute_anchor_window_rect, format_top_bar_clock, glow_theme_rgb, is_bottom_position,
+    normalize_top_bar_scale, spring_step, spring_step_eps, top_bar_app_matches, TopBarSettings,
+    TOP_BAR_GLOW_THEMES,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -1435,38 +1436,45 @@ fn resolve_glow_rgb(
     glow_theme_rgb(&settings.glow_theme)
 }
 
-fn island_target_geom_for_mode(
+fn island_target_geom_for_mode_clock(
     mode: &str,
     state: IslandState,
     full_h_dip: f32,
     minimal_idle: bool,
+    clock_24h: bool,
 ) -> (f32, f32, f32, f32) {
     let is_notch = mode == "notch";
     let h_base = full_h_dip.clamp(28.0, 44.0);
     let top_y = if is_notch { 0.0 } else { 8.0 };
+    let extra_12h = if clock_24h { 0.0 } else { 20.0 };
     match state {
         IslandState::Hidden => (164.0, 8.0, 4.0, if is_notch { -10.0 } else { -14.0 }),
         IslandState::Idle => {
             if mode == "orb" {
                 let d = if minimal_idle { 38.0 } else { 34.0 };
-                let w = if minimal_idle { d } else { 78.0 };
+                let w = if minimal_idle { d } else { 78.0 + extra_12h };
                 (w, d, d * 0.5, top_y)
             } else if mode == "split" {
-                let w = if minimal_idle { 164.0 } else { 228.0 };
+                let w = if minimal_idle { 164.0 } else { 228.0 + extra_12h };
                 let h = h_base.max(32.0);
                 (w, h, h * 0.5, top_y)
             } else if minimal_idle {
-                (136.0, 30.0, 15.0, top_y)
+                (136.0 + extra_12h, 30.0, 15.0, top_y)
             } else {
                 (
-                    212.0,
+                    212.0 + extra_12h,
                     h_base.max(32.0),
                     if is_notch { 15.0 } else { h_base.max(32.0) * 0.5 },
                     top_y,
                 )
             }
         }
-        IslandState::Timer => (248.0, h_base.max(34.0), if is_notch { 16.0 } else { 17.0 }, top_y),
+        IslandState::Timer => (
+            248.0 + extra_12h,
+            h_base.max(34.0),
+            if is_notch { 16.0 } else { 17.0 },
+            top_y,
+        ),
         IslandState::Media => (312.0, h_base.max(36.0), if is_notch { 17.0 } else { 18.0 }, top_y),
         IslandState::Osd => (308.0, 40.0, 20.0, top_y),
         IslandState::Toast => (408.0, 54.0, 22.0, top_y),
@@ -1474,14 +1482,26 @@ fn island_target_geom_for_mode(
     }
 }
 
-fn island_target_geom_for_pos(
+#[cfg(test)]
+fn island_target_geom_for_mode(
+    mode: &str,
+    state: IslandState,
+    full_h_dip: f32,
+    minimal_idle: bool,
+) -> (f32, f32, f32, f32) {
+    island_target_geom_for_mode_clock(mode, state, full_h_dip, minimal_idle, true)
+}
+
+fn island_target_geom_for_pos_clock(
     mode: &str,
     state: IslandState,
     full_h_dip: f32,
     minimal_idle: bool,
     bottom_anchored: bool,
+    clock_24h: bool,
 ) -> (f32, f32, f32, f32) {
-    let (w, h, r, top_y) = island_target_geom_for_mode(mode, state, full_h_dip, minimal_idle);
+    let (w, h, r, top_y) =
+        island_target_geom_for_mode_clock(mode, state, full_h_dip, minimal_idle, clock_24h);
     if !bottom_anchored {
         return (w, h, r, top_y);
     }
@@ -1498,6 +1518,17 @@ fn island_target_geom_for_pos(
     (w, h, eff_r, y)
 }
 
+#[cfg(test)]
+fn island_target_geom_for_pos(
+    mode: &str,
+    state: IslandState,
+    full_h_dip: f32,
+    minimal_idle: bool,
+    bottom_anchored: bool,
+) -> (f32, f32, f32, f32) {
+    island_target_geom_for_pos_clock(mode, state, full_h_dip, minimal_idle, bottom_anchored, true)
+}
+
 fn island_target_geom(
     state: IslandState,
     full_h_dip: f32,
@@ -1505,11 +1536,12 @@ fn island_target_geom(
     minimal_idle: bool,
     _scale_pct: u16,
 ) -> (f32, f32, f32, f32) {
-    island_target_geom_for_mode(
+    island_target_geom_for_mode_clock(
         if is_notch { "notch" } else { "island" },
         state,
         full_h_dip,
         minimal_idle,
+        true,
     )
 }
 
@@ -2154,12 +2186,23 @@ impl TopBarController {
         }
     }
 
+    pub fn needs_live_telemetry(&self) -> bool {
+        self.settings.enabled && self.expanded && self.page == NotchPage::System
+    }
+
+    pub fn is_visible_for_telemetry(&self) -> bool {
+        self.settings.enabled && !self.bars.is_empty()
+    }
+
     pub fn set_telemetry(&mut self, sample: &TelemetrySample) {
         let changed = (sample.cpu_pct - self.telemetry.cpu_pct).abs() >= 1.0
             || (sample.ram_pct - self.telemetry.ram_pct).abs() >= 1.0
             || (sample.gpu_pct - self.telemetry.gpu_pct).abs() >= 1.0
-            || (sample.net_down_bps - self.telemetry.net_down_bps).abs() >= 1024.0;
+            || (sample.net_down_bps - self.telemetry.net_down_bps).abs() >= 1024.0
+            || sample.gpu_available != self.telemetry.gpu_available
+            || sample.ram_total_bytes != self.telemetry.ram_total_bytes;
         self.telemetry = sample.clone();
+        let mut pushed_hist = false;
         if self
             .last_telemetry_push
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(900))
@@ -2169,8 +2212,13 @@ impl TopBarController {
                 self.cpu_history.pop_front();
             }
             self.cpu_history.push_back(sample.cpu_pct.clamp(0.0, 100.0));
+            pushed_hist = true;
         }
-        if changed && self.settings.enabled && self.expanded && self.page == NotchPage::System {
+        if (changed || pushed_hist)
+            && self.settings.enabled
+            && self.expanded
+            && self.page == NotchPage::System
+        {
             self.dirty = true;
         }
     }
@@ -2705,12 +2753,13 @@ impl TopBarController {
             self.last_compact_state = state;
         }
         self.last_island_state = state;
-        let (tw, th, tr, ty) = island_target_geom_for_pos(
+        let (tw, th, tr, ty) = island_target_geom_for_pos_clock(
             &self.settings.mode,
             state,
             f32::from(self.settings.height_px),
             self.settings.minimal_notch,
             self.bottom_anchored,
+            self.settings.clock_24h,
         );
         let ta = if state == IslandState::Hidden { 0.0 } else { 1.0 };
         let te = if state == IslandState::Expanded { 1.0 } else { 0.0 };
@@ -4473,7 +4522,7 @@ impl TopBarController {
             (Some((factory, sw_rt, sw_brush, gen)), dw, cf, cg)
         };
         let (hour, minute, _sec) = local_hour_minute();
-        let clock_text = format!("{hour:02}:{minute:02}");
+        let clock_text = format_top_bar_clock(hour, minute, self.settings.clock_24h);
         let (_, date_label) = greeting_and_date(hour);
         let timer_rem = self.current_timer_remaining();
         let timer_running = self.timer_end.is_some();
@@ -4550,12 +4599,13 @@ impl TopBarController {
         let mut new_shapes: Vec<(isize, HitShape)> = Vec::new();
         let mut device_lost_luid: Option<u64> = None;
         let comp_factory = comp_fac_opt;
-        let (exp_w, exp_h, _, exp_y) = island_target_geom_for_pos(
+        let (exp_w, exp_h, _, exp_y) = island_target_geom_for_pos_clock(
             &self.settings.mode,
             IslandState::Expanded,
             f32::from(self.settings.height_px),
             self.settings.minimal_notch,
             self.bottom_anchored,
+            self.settings.clock_24h,
         );
         let exp_rect = Frect::new((CANVAS_W_DIP - exp_w) * 0.5, exp_y, exp_w, exp_h);
         let is_anim = self.is_busy_animating();
@@ -6504,7 +6554,8 @@ fn draw_compact_content(
                 draw_ring(factory, rt, brush, cr.x + 22.0, ccy, 8.0, 2.0, ratio, glow_rgb, ink_rgb, alpha);
             }
             text(&rem_s, Frect::new(cr.x + 38.0, cr.y, 90.0, cr.h), 12.0, true, 0, ink_rgb, 0.96);
-            text(ctx.clock_text, Frect::new(cr.x + cr.w - 66.0, cr.y, 52.0, cr.h), 10.5, false, 2, sub_rgb, 0.85);
+            let cw_tmr = if ctx.clock_text.len() > 5 { 72.0 } else { 52.0 };
+            text(ctx.clock_text, Frect::new(cr.x + cr.w - cw_tmr - 14.0, cr.y, cw_tmr, cr.h), 10.5, false, 2, sub_rgb, 0.85);
             if emit_hits {
                 hits.push((expand_rect, HitZone::ExpandToggle));
             }
@@ -6610,7 +6661,8 @@ fn draw_compact_content(
                     cr.x + 16.0
                 };
                 if ctx.settings.show_clock {
-                    text(ctx.clock_text, Frect::new(left_end, cr.y, 70.0, cr.h), 11.4, true, 0, ink_rgb, 0.96);
+                    let cw_clk = if ctx.clock_text.len() > 5 { 84.0 } else { 70.0 };
+                    text(ctx.clock_text, Frect::new(left_end, cr.y, cw_clk, cr.h), 11.4, true, 0, ink_rgb, 0.96);
                 }
                 if ctx.settings.show_battery {
                     if let Some(pct) = ctx.battery_pct {
@@ -6947,12 +6999,13 @@ fn paint_living_notch_rt(
             };
             let base_a = compact_a * (1.0 - smoothstep(0.0, 0.52, osd_t));
             if base_a > 0.02 {
-                let (bw_t, bh_t, _, by_t) = island_target_geom_for_pos(
+                let (bw_t, bh_t, _, by_t) = island_target_geom_for_pos_clock(
                     &ctx.settings.mode,
                     under_st,
                     f32::from(ctx.settings.height_px),
                     ctx.settings.minimal_notch,
                     ctx.bottom_anchored,
+                    ctx.settings.clock_24h,
                 );
                 let br = Frect::new((CANVAS_W_DIP - bw_t) * 0.5, by_t, bw_t, bh_t);
                 let s_base = 0.94 + 0.06 * (1.0 - osd_t);
@@ -6975,12 +7028,13 @@ fn paint_living_notch_rt(
             }
             let osd_a = compact_a * smoothstep(0.22, 0.85, osd_t);
             if osd_a > 0.02 {
-                let (ow, oh, _, oy) = island_target_geom_for_pos(
+                let (ow, oh, _, oy) = island_target_geom_for_pos_clock(
                     &ctx.settings.mode,
                     IslandState::Osd,
                     f32::from(ctx.settings.height_px),
                     ctx.settings.minimal_notch,
                     ctx.bottom_anchored,
+                    ctx.settings.clock_24h,
                 );
                 let or = Frect::new((CANVAS_W_DIP - ow) * 0.5, oy, ow, oh);
                 let s_osd = 0.94 + 0.06 * osd_t;
@@ -7011,12 +7065,13 @@ fn paint_living_notch_rt(
             } else {
                 ctx.state
             };
-            let (cw, ch, _, cy_t) = island_target_geom_for_pos(
+            let (cw, ch, _, cy_t) = island_target_geom_for_pos_clock(
                 &ctx.settings.mode,
                 st_compact,
                 f32::from(ctx.settings.height_px),
                 ctx.settings.minimal_notch,
                 ctx.bottom_anchored,
+                ctx.settings.clock_24h,
             );
             let cr = if is_morphing {
                 Frect::new((CANVAS_W_DIP - cw) * 0.5, cy_t, cw, ch)
@@ -7803,8 +7858,9 @@ fn paint_full_bar(
 
     let mut rx = w - 14.0;
     if settings.show_clock {
-        rx -= 52.0;
-        text(clock_text, Frect::new(rx, 0.0, 52.0, h), 11.0, true, 2, ink_rgb, 0.96);
+        let cw_full = if clock_text.len() > 5 { 72.0 } else { 52.0 };
+        rx -= cw_full;
+        text(clock_text, Frect::new(rx, 0.0, cw_full, h), 11.0, true, 2, ink_rgb, 0.96);
     }
     if settings.show_battery {
         if let Some(pct) = battery_pct {
@@ -8775,5 +8831,38 @@ mod tests {
         ctl.on_system_brightness_changed(20);
         assert_eq!(ctl.brightness_pct, 73);
         assert!(ctl.osd.is_none());
+    }
+
+    #[test]
+    fn telemetry_marks_system_tab_dirty_and_tracks_cpu_history() {
+        let mut ctl = TopBarController::new();
+        ctl.settings.enabled = true;
+        assert!(!ctl.needs_live_telemetry());
+
+        ctl.expanded = true;
+        ctl.page = NotchPage::System;
+        assert!(ctl.needs_live_telemetry());
+
+        ctl.dirty = false;
+        let sample = TelemetrySample {
+            cpu_pct: 23.0,
+            ram_pct: 58.0,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            gpu_available: true,
+            gpu_pct: 12.0,
+            net_down_bps: 4096.0,
+            ..TelemetrySample::default()
+        };
+        ctl.set_telemetry(&sample);
+        assert!(ctl.dirty);
+        assert_eq!(ctl.cpu_history.len(), 1);
+        assert!((ctl.cpu_history[0] - 23.0).abs() < 0.01);
+
+        // Even identical values trigger redraw once history advances past 900ms.
+        ctl.dirty = false;
+        ctl.last_telemetry_push = Some(Instant::now() - Duration::from_secs(1));
+        ctl.set_telemetry(&sample);
+        assert!(ctl.dirty);
+        assert_eq!(ctl.cpu_history.len(), 2);
     }
 }

@@ -31,6 +31,7 @@ pub mod restore_journal;
 pub mod session_gate;
 pub mod settings;
 pub mod setup;
+pub mod sha256;
 pub mod speed;
 pub mod start_menu;
 pub mod startup_mapping;

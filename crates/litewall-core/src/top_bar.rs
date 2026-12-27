@@ -168,6 +168,21 @@ pub fn normalize_top_bar_scale(pct: u16) -> u16 {
     best
 }
 
+pub fn format_top_bar_clock(hour: u8, minute: u8, use_24h: bool) -> String {
+    let h = hour % 24;
+    let m = minute % 60;
+    if use_24h {
+        format!("{h:02}:{m:02}")
+    } else {
+        let suffix = if h >= 12 { "PM" } else { "AM" };
+        let h12 = match h % 12 {
+            0 => 12,
+            n => n,
+        };
+        format!("{h12}:{m:02} {suffix}")
+    }
+}
+
 pub fn glow_theme_rgb(theme_id: &str) -> u32 {
     TOP_BAR_GLOW_THEMES
         .iter()
@@ -188,6 +203,7 @@ pub struct TopBarSettings {
     pub show_brightness: bool,
     pub show_volume: bool,
     pub show_clock: bool,
+    pub clock_24h: bool,
     pub show_battery: bool,
     pub show_notifications: bool,
     pub show_quick_actions: bool,
@@ -222,6 +238,7 @@ impl Default for TopBarSettings {
             show_brightness: true,
             show_volume: true,
             show_clock: true,
+            clock_24h: true,
             show_battery: true,
             show_notifications: true,
             show_quick_actions: true,
@@ -281,6 +298,7 @@ impl TopBarSettings {
             .set("show_brightness", self.show_brightness)
             .set("show_volume", self.show_volume)
             .set("show_clock", self.show_clock)
+            .set("clock_24h", self.clock_24h)
             .set("show_battery", self.show_battery)
             .set("show_notifications", self.show_notifications)
             .set("show_quick_actions", self.show_quick_actions)
@@ -330,6 +348,7 @@ impl TopBarSettings {
                 "show_brightness",
                 "show_volume",
                 "show_clock",
+                "clock_24h",
                 "show_battery",
                 "show_notifications",
                 "show_quick_actions",
@@ -383,6 +402,7 @@ impl TopBarSettings {
         parse_bool(value, "show_brightness", &mut out.show_brightness)?;
         parse_bool(value, "show_volume", &mut out.show_volume)?;
         parse_bool(value, "show_clock", &mut out.show_clock)?;
+        parse_bool(value, "clock_24h", &mut out.clock_24h)?;
         parse_bool(value, "show_battery", &mut out.show_battery)?;
         parse_bool(value, "show_notifications", &mut out.show_notifications)?;
         parse_bool(value, "show_quick_actions", &mut out.show_quick_actions)?;
@@ -542,8 +562,10 @@ mod tests {
         assert_eq!(s.scale_pct, 100);
         assert!(!s.minimal_notch);
         assert!(s.show_shelf);
+        assert!(s.clock_24h);
 
         s.enabled = true;
+        s.clock_24h = false;
         s.mode = "auto-reveal".into();
         s.surface = "adaptive".into();
         s.opacity = 92;
@@ -588,6 +610,12 @@ mod tests {
         assert_eq!(parsed_legacy.scale_pct, 100);
         assert!(!parsed_legacy.minimal_notch);
         assert!(parsed_legacy.show_shelf);
+        assert!(parsed_legacy.clock_24h);
+        assert_eq!(format_top_bar_clock(0, 5, true), "00:05");
+        assert_eq!(format_top_bar_clock(0, 5, false), "12:05 AM");
+        assert_eq!(format_top_bar_clock(12, 30, false), "12:30 PM");
+        assert_eq!(format_top_bar_clock(15, 24, false), "3:24 PM");
+        assert_eq!(format_top_bar_clock(15, 24, true), "15:24");
         assert_eq!(parsed_legacy.hover_delay_ms, 180);
         assert_eq!(parsed_legacy.trigger_mode, "hover");
         assert_eq!(parsed_legacy.hotkey, "");

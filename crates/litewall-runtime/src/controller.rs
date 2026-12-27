@@ -339,6 +339,9 @@ pub struct Controller {
     top_bar_fg_exe: String,
     top_bar_fg_checked: Option<Instant>,
     top_bar_capturing: bool,
+    island_telemetry: litewall_core::taskbar_hud::TelemetrySample,
+    island_telemetry_at: Option<Instant>,
+    island_telemetry_primed: bool,
     cursor_settings: CursorSettings,
     cursor: CursorController,
     adaptive_tint_poster: String,
@@ -523,6 +526,9 @@ impl Controller {
             top_bar_fg_exe: String::new(),
             top_bar_fg_checked: None,
             top_bar_capturing: false,
+            island_telemetry: litewall_core::taskbar_hud::TelemetrySample::default(),
+            island_telemetry_at: None,
+            island_telemetry_primed: false,
             cursor_settings: CursorSettings::default(),
             cursor: CursorController::new(),
             adaptive_tint_poster: String::new(),
@@ -795,9 +801,12 @@ impl Controller {
         }
         let wgt_path = self.directory.join("widgets.json");
         if wgt_path.is_file() {
-            if let Ok(parsed) = fileio::read_json(&wgt_path, fileio::MESSAGE_LIMIT)
+            if let Ok(mut parsed) = fileio::read_json(&wgt_path, fileio::MESSAGE_LIMIT)
                 .and_then(|v| WidgetsSettings::parse(&v))
             {
+                if parsed.migrate_legacy_default_clock(primary_logical_work_width()) {
+                    let _ = fileio::write_json(&wgt_path, &parsed.json());
+                }
                 self.widgets_settings = parsed;
             }
         } else {
@@ -6685,7 +6694,39 @@ impl Controller {
             if self.top_bar_settings.enabled && !overlay_blocked {
                 let playing = self.config.active && !self.policy.has(PAUSED);
                 self.top_bar.set_wallpaper_playing(playing);
-                self.top_bar.set_telemetry(&self.taskbar_hud.last_sample());
+                let hud_fresh = self.taskbar_hud_settings.enabled
+                    && self
+                        .taskbar_hud
+                        .last_sample_age()
+                        .is_some_and(|age| age <= Duration::from_millis(1600))
+                    && self.taskbar_hud.last_sample().ram_total_bytes > 0;
+                if hud_fresh {
+                    self.island_telemetry = self.taskbar_hud.last_sample();
+                    self.island_telemetry_at = Some(Instant::now());
+                    self.island_telemetry_primed = true;
+                } else {
+                    let interval = if !self.island_telemetry_primed
+                        && self.island_telemetry_at.is_some()
+                    {
+                        Duration::from_millis(250)
+                    } else if self.top_bar.needs_live_telemetry() {
+                        Duration::from_millis(1000)
+                    } else {
+                        Duration::from_millis(3000)
+                    };
+                    if self
+                        .island_telemetry_at
+                        .is_none_or(|t| t.elapsed() >= interval)
+                    {
+                        if self.island_telemetry_at.is_some() {
+                            self.island_telemetry_primed = true;
+                        }
+                        self.island_telemetry =
+                            self.telemetry.sample_mask(true, false, true, true, false, true, false);
+                        self.island_telemetry_at = Some(Instant::now());
+                    }
+                }
+                self.top_bar.set_telemetry(&self.island_telemetry);
                 if self.top_bar_settings.hide_in_fullscreen {
                     let due_fs = self.visibility_dirty
                         || self
@@ -7074,6 +7115,26 @@ impl Controller {
             } else {
                 if let Some(tb_bar_due) = self.top_bar.next_deadline() {
                     deadline = Some(deadline.map_or(tb_bar_due, |value| value.min(tb_bar_due)));
+                }
+                let hud_fresh = self.taskbar_hud_settings.enabled
+                    && self
+                        .taskbar_hud
+                        .last_sample_age()
+                        .is_some_and(|age| age <= Duration::from_millis(1600))
+                    && self.taskbar_hud.last_sample().ram_total_bytes > 0;
+                if self.top_bar_settings.enabled
+                    && !hud_fresh
+                    && (self.top_bar.needs_live_telemetry() || !self.island_telemetry_primed)
+                {
+                    let iv = if !self.island_telemetry_primed && self.island_telemetry_at.is_some() {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    let telem_due = self
+                        .island_telemetry_at
+                        .map_or_else(Instant::now, |t| t + iv);
+                    deadline = Some(deadline.map_or(telem_due, |value| value.min(telem_due)));
                 }
                 if self.top_bar_settings.enabled
                     && self.top_bar_settings.hide_in_fullscreen

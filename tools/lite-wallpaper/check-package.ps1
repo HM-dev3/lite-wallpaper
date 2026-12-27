@@ -136,6 +136,32 @@ if($SetupExe){
         if($setupSummary -and $summary){Check ($setupSummary.manifest.commit -ceq $summary.manifest.commit) 'Setup payload commit differs from the portable ZIP commit'}
         $payloadHash=(Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash
         Check ($payloadHash -eq $zipHash) 'Setup payload bytes differ from the portable ZIP'
+        # Verify pinned SHA-256 digests embedded inside Runtime and LockSvc (GHSA-m9gj-hrcw-5462)
+        $pinArchive=[IO.Compression.ZipFile]::OpenRead($tempZip)
+        try{
+            $pPrefix=if($setupSummary -and $setupSummary.root){$setupSummary.root+'/'}else{''}
+            $getEntryBytes={param($name)
+                $en=$pinArchive.GetEntry($pPrefix+$name)
+                if(-not $en){return $null}
+                $ms=New-Object IO.MemoryStream
+                $st=$en.Open(); try{$st.CopyTo($ms); return ,$ms.ToArray()}finally{$st.Dispose();$ms.Dispose()}
+            }
+            $tapBytes=& $getEntryBytes 'LiteWallpaper.LockTap.dll'
+            $svcBytes=& $getEntryBytes 'LiteWallpaper.LockSvc.exe'
+            $rtBytes=& $getEntryBytes 'LiteWallpaper.Runtime.exe'
+            if($tapBytes -and $svcBytes -and $rtBytes){
+                $shaPin=[Security.Cryptography.SHA256]::Create()
+                try{
+                    $tapHex=([BitConverter]::ToString($shaPin.ComputeHash($tapBytes))).Replace('-','').ToLowerInvariant()
+                    $svcHex=([BitConverter]::ToString($shaPin.ComputeHash($svcBytes))).Replace('-','').ToLowerInvariant()
+                }finally{$shaPin.Dispose()}
+                $svcTxt=[Text.Encoding]::ASCII.GetString($svcBytes)
+                $rtTxt=[Text.Encoding]::ASCII.GetString($rtBytes)
+                Check $svcTxt.Contains($tapHex) "LockSvc does not embed pinned LockTap SHA-256 ($tapHex)"
+                Check $rtTxt.Contains($svcHex) "Runtime does not embed pinned LockSvc SHA-256 ($svcHex)"
+                Check $rtTxt.Contains($tapHex) "Runtime does not embed pinned LockTap SHA-256 ($tapHex)"
+            }
+        }finally{$pinArchive.Dispose()}
     }finally{Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue}
     $versionInfo=(Get-Item -LiteralPath $setup).VersionInfo
     if($summary){

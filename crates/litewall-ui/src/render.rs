@@ -2802,7 +2802,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                     "8 animated user cursor packs loaded natively with .ani loops intact. Click Restore anytime for default Windows pointers."
                 }
                 DESKTOP_TAB_STATS => {
-                    "Clean left-side taskbar readout for CPU, RAM, GPU, Network & SSD that automatically avoids colliding with your Start button."
+                    "Adaptive taskbar readout for CPU, RAM, GPU, Network & SSD that avoids colliding with icons and tray."
                 }
                 DESKTOP_TAB_WHEEL => {
                     "Pop open a radial orbit menu anywhere on screen with real app icons, folders, and wallpaper presets."

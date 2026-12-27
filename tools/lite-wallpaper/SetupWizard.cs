@@ -1788,7 +1788,7 @@ internal sealed class SetupWizard : Form
                         tb2["schema"] = 1; tb2["enabled"] = true; tb2["mode"] = "notch"; tb2["surface"] = "frame";
                         tb2["opacity"] = 78; tb2["all_monitors"] = false; tb2["hide_in_fullscreen"] = true;
                         tb2["show_media"] = true; tb2["media_only_when_playing"] = true; tb2["show_brightness"] = true;
-                        tb2["show_volume"] = true; tb2["show_clock"] = true; tb2["show_battery"] = true;
+                        tb2["show_volume"] = true; tb2["show_clock"] = true; tb2["clock_24h"] = true; tb2["show_battery"] = true;
                         tb2["show_notifications"] = true; tb2["show_quick_actions"] = true; tb2["height_px"] = 29;
                         tb2["mascot"] = "eyes"; tb2["glow_theme"] = "violet"; tb2["scale_pct"] = 100;
                         tb2["minimal_notch"] = false; tb2["show_shelf"] = true;
@@ -1822,11 +1822,20 @@ internal sealed class SetupWizard : Form
                     }
                     string wgtFile = Path.Combine(storeDir, "widgets.json");
                     if (!File.Exists(wgtFile)) {
+                        int workW = 1280;
+                        try {
+                            var scr = Screen.PrimaryScreen;
+                            if (scr != null && scr.WorkingArea.Width > 0) {
+                                workW = Math.Max(640, (int)Math.Round(scr.WorkingArea.Width / Math.Max(1.0f, _scale)));
+                            }
+                        } catch { }
+                        int clockW = (int)Math.Round(340 * 1.26);
+                        int clockX = Math.Max(24, (workW - clockW) / 2);
                         var w0 = new Dictionary<string, object>();
-                        w0["uid"] = "mond_clock_1"; w0["kind"] = "mond_clock"; w0["x"] = 639; w0["y"] = 28;
+                        w0["uid"] = "mond_clock_1"; w0["kind"] = "mond_clock"; w0["x"] = clockX; w0["y"] = 28;
                         w0["scale_pct"] = 126; w0["surface"] = "clear"; w0["accent_rgb"] = 16119287;
                         w0["opacity_pct"] = 0; w0["text_mode"] = "auto"; w0["param"] = "24h";
-                        w0["locked"] = true; w0["enabled"] = true; w0["monitor"] = ""; w0["visibility"] = "always";
+                        w0["locked"] = false; w0["enabled"] = true; w0["monitor"] = ""; w0["visibility"] = "always";
                         var wgtDefault = new Dictionary<string, object>();
                         wgtDefault["schema"] = 1;
                         wgtDefault["enabled"] = true;

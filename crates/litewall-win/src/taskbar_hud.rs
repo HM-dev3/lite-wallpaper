@@ -17,8 +17,9 @@ use litewall_core::taskbar_hud::{
 use litewall_core::Json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{Interface, GUID, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -42,15 +43,20 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Com::IDispatch;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Variant::{
+    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_DISPATCH, VT_I4,
+};
+use windows::Win32::UI::Accessibility::IAccessible;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindow, GetWindowRect,
-    RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow, GW_HWNDPREV, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NCHITTEST,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetClassNameW, GetWindow,
+    GetWindowRect, IsWindowVisible, RegisterClassExW, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
@@ -885,6 +891,8 @@ pub struct TaskbarHudController {
     wallpaper_is_light: bool,
     battery_pct: Option<u8>,
     last_power_poll: Option<Instant>,
+    hidden_no_space: bool,
+    win32_geoms: HashMap<isize, (Instant, Win32TaskbarGeometry)>,
 }
 
 impl Default for TaskbarHudController {
@@ -916,7 +924,13 @@ impl TaskbarHudController {
             wallpaper_is_light: false,
             battery_pct: None,
             last_power_poll: None,
+            hidden_no_space: false,
+            win32_geoms: HashMap::new(),
         }
+    }
+
+    pub fn last_sample_age(&self) -> Option<Duration> {
+        self.last_sample_at.map(|t| t.elapsed())
     }
 
     pub fn set_adaptive_tint(&mut self, rgb: u32, is_light: bool) {
@@ -993,14 +1007,20 @@ impl TaskbarHudController {
         self.canvas.release_surface_caches();
         self.visible_monitors = 0;
         self.last_enabled = false;
+        self.last_sample = TelemetrySample::default();
         self.last_sample_at = None;
         self.last_shell_probe = None;
         self.last_cells.clear();
         self.last_style = "normal".into();
+        self.hidden_no_space = false;
+        self.win32_geoms.clear();
     }
 
     pub fn status_json(&self) -> Json {
-        let summary = if self.last_cells.is_empty() {
+        let summary = if self.visible_monitors == 0 && self.hidden_no_space {
+            "Taskbar full — HUD hidden to avoid overlapping icons (try Compact layout or smaller Search)"
+                .to_string()
+        } else if self.last_cells.is_empty() {
             "Taskbar stats off".to_string()
         } else {
             self.last_cells
@@ -1140,6 +1160,8 @@ impl TaskbarHudController {
         };
         let extra_w_dip = extra_clock_w + extra_bat_w;
         let mut visible_now = 0u32;
+        let mut any_hidden_no_space = false;
+        self.win32_geoms.retain(|k, _| keep_keys.contains(k));
 
         for (bar, key, bar_w, bar_h) in active_bars {
 
@@ -1169,21 +1191,45 @@ impl TaskbarHudController {
             };
             let hud_h_dip = (bar_h_dip - pad_top_dip - pad_bottom_dip).max(24.0);
 
-            let tray_left_win32_dip = read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale);
-            let Some(mut placement) = solve_hud_placement(
+            let has_live_bounds = match_live_bar_bounds(&ctx.bar_bounds, key, bar_w_dip).is_some();
+            let win32_geom = if left_aligned || !has_live_bounds {
+                let stale = self
+                    .win32_geoms
+                    .get(&key)
+                    .is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(500));
+                if stale {
+                    let probed = probe_win32_taskbar_geometry(bar.hwnd, bar.rect, scale);
+                    self.win32_geoms.insert(key, (Instant::now(), probed.clone()));
+                    probed
+                } else {
+                    self.win32_geoms
+                        .get(&key)
+                        .map(|(_, g)| g.clone())
+                        .unwrap_or_default()
+                }
+            } else {
+                Win32TaskbarGeometry::default()
+            };
+            let tray_left_win32_dip = win32_geom
+                .tray_left_dip
+                .or_else(|| read_tray_notify_left_dip(bar.hwnd, bar.rect.left, scale));
+            let Some(mut placement) = solve_hud_placement_with_geom(
                 key,
                 bar.is_primary,
                 bar_w_dip,
                 active_style,
+                &settings.style_preset,
                 ctx,
                 settings.avoid_widgets,
                 left_aligned,
                 search_mode,
                 settings.compact,
                 tray_left_win32_dip,
+                &win32_geom,
                 &normal_col_widths,
                 &tight_col_widths,
             ) else {
+                any_hidden_no_space = true;
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
                         unsafe {
@@ -1200,32 +1246,27 @@ impl TaskbarHudController {
             let mut use_clock = settings.show_clock && is_bento;
             let mut use_bat = settings.show_battery && is_bento && self.battery_pct.is_some();
             if extra_w_dip > 0.0 {
-                if left_aligned {
+                let expand_ok = |extra: f32| -> bool {
+                    if placement.on_right_pocket {
+                        placement.x_dip - extra >= placement.pocket_left_dip
+                    } else {
+                        placement.x_dip + placement.w_dip + extra <= placement.pocket_right_dip
+                    }
+                };
+                if expand_ok(extra_w_dip) {
+                    if placement.on_right_pocket {
+                        placement.x_dip -= extra_w_dip;
+                    }
+                    placement.w_dip += extra_w_dip;
+                } else if use_bat && expand_ok(extra_bat_w) {
+                    if placement.on_right_pocket {
+                        placement.x_dip -= extra_bat_w;
+                    }
+                    placement.w_dip += extra_bat_w;
+                    use_clock = false;
+                } else {
                     use_clock = false;
                     use_bat = false;
-                } else {
-                    let expand_ok = |extra: f32| -> bool {
-                        if placement.on_right_pocket {
-                            placement.x_dip - extra >= placement.pocket_left_dip
-                        } else {
-                            placement.x_dip + placement.w_dip + extra <= placement.pocket_right_dip
-                        }
-                    };
-                    if expand_ok(extra_w_dip) {
-                        if placement.on_right_pocket {
-                            placement.x_dip -= extra_w_dip;
-                        }
-                        placement.w_dip += extra_w_dip;
-                    } else if use_bat && expand_ok(extra_bat_w) {
-                        if placement.on_right_pocket {
-                            placement.x_dip -= extra_bat_w;
-                        }
-                        placement.w_dip += extra_bat_w;
-                        use_clock = false;
-                    } else {
-                        use_clock = false;
-                        use_bat = false;
-                    }
                 }
             }
             let hud_x_px = bar.rect.left + (placement.x_dip * scale).round() as i32;
@@ -1386,6 +1427,7 @@ impl TaskbarHudController {
         }
 
         self.visible_monitors = visible_now;
+        self.hidden_no_space = visible_now == 0 && any_hidden_no_space;
     }
 }
 
@@ -1407,7 +1449,332 @@ struct HudPlacement {
     on_right_pocket: bool,
 }
 
-fn hud_spacing(style: &str, compact: bool, tight: bool) -> (f32, f32, f32) {
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Win32TaskbarGeometry {
+    tray_left_dip: Option<f32>,
+    rebar_left_dip: Option<f32>,
+    content_right_dip: Option<f32>,
+}
+
+type AccessibleObjectFromWindowFn =
+    unsafe extern "system" fn(HWND, u32, *const GUID, *mut *mut c_void) -> windows::core::HRESULT;
+type AccessibleChildrenFn =
+    unsafe extern "system" fn(*mut c_void, i32, i32, *mut VARIANT, *mut i32) -> windows::core::HRESULT;
+
+fn oleacc_fns() -> Option<(AccessibleObjectFromWindowFn, AccessibleChildrenFn)> {
+    static FNS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let pair = *FNS.get_or_init(|| unsafe {
+        let m = GetModuleHandleW(windows::core::w!("oleacc.dll"))
+            .or_else(|_| LoadLibraryW(windows::core::w!("oleacc.dll")))
+            .ok()?;
+        let obj_fn = GetProcAddress(m, PCSTR(c"AccessibleObjectFromWindow".as_ptr().cast()))?;
+        let ch_fn = GetProcAddress(m, PCSTR(c"AccessibleChildren".as_ptr().cast()))?;
+        Some((obj_fn as usize, ch_fn as usize))
+    });
+    pair.map(|(a, b)| unsafe {
+        (
+            std::mem::transmute::<usize, AccessibleObjectFromWindowFn>(a),
+            std::mem::transmute::<usize, AccessibleChildrenFn>(b),
+        )
+    })
+}
+
+fn variant_i4(val: i32) -> VARIANT {
+    let mut v = VARIANT::default();
+    let inner = VARIANT_0_0 {
+        vt: VT_I4,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 { lVal: val },
+    };
+    v.Anonymous = VARIANT_0 {
+        Anonymous: std::mem::ManuallyDrop::new(inner),
+    };
+    v
+}
+
+fn read_variant_i4(v: &VARIANT) -> Option<i32> {
+    unsafe {
+        let inner = &*v.Anonymous.Anonymous;
+        if inner.vt == VT_I4 {
+            Some(inner.Anonymous.lVal)
+        } else {
+            None
+        }
+    }
+}
+
+fn collect_msaa_max_right_px(
+    acc: &IAccessible,
+    children_fn: AccessibleChildrenFn,
+    task_rect: &RECT,
+    bar_w_px: i32,
+    depth: u8,
+) -> Option<i32> {
+    let mut max_right: Option<i32> = None;
+    if depth > 1 {
+        return None;
+    }
+    let count = unsafe { acc.accChildCount() }.ok()?.clamp(0, 128);
+    if count <= 0 {
+        return None;
+    }
+    let mut children: Vec<VARIANT> = (0..count).map(|_| VARIANT::default()).collect();
+    let mut obtained = 0i32;
+    let hr = unsafe {
+        children_fn(
+            acc.as_raw(),
+            0,
+            count,
+            children.as_mut_ptr(),
+            &mut obtained,
+        )
+    };
+    if hr.is_err() || obtained <= 0 {
+        for v in &mut children {
+            unsafe {
+                let _ = VariantClear(v);
+            }
+        }
+        return None;
+    }
+    const ROLE_SYSTEM_TOOLBAR: i32 = 22;
+    const ROLE_SYSTEM_LIST: i32 = 33;
+    const STATE_SYSTEM_INVISIBLE: i32 = 0x0000_8000;
+    const STATE_SYSTEM_OFFSCREEN: i32 = 0x0001_0000;
+
+    for v in children.iter_mut().take(obtained as usize) {
+        let (vt, child_acc_opt, child_id_var) = unsafe {
+            let inner = &*v.Anonymous.Anonymous;
+            if inner.vt == VT_DISPATCH {
+                let disp_opt = inner
+                    .Anonymous
+                    .pdispVal
+                    .as_ref()
+                    .map(IDispatch::clone);
+                let sub = disp_opt.and_then(|d| d.cast::<IAccessible>().ok());
+                (VT_DISPATCH, sub, variant_i4(0))
+            } else if inner.vt == VT_I4 {
+                let cid = inner.Anonymous.lVal;
+                let sub = acc
+                    .get_accChild(&variant_i4(cid))
+                    .ok()
+                    .and_then(|d| d.cast::<IAccessible>().ok());
+                (VT_I4, sub, variant_i4(cid))
+            } else {
+                (inner.vt, None, variant_i4(0))
+            }
+        };
+
+        if let Some(sub) = child_acc_opt {
+            let self_var = variant_i4(0);
+            let role = unsafe { sub.get_accRole(&self_var) }
+                .ok()
+                .and_then(|mut rv| {
+                    let r = read_variant_i4(&rv);
+                    unsafe {
+                        let _ = VariantClear(&mut rv);
+                    }
+                    r
+                })
+                .unwrap_or(0);
+            let state = unsafe { sub.get_accState(&self_var) }
+                .ok()
+                .and_then(|mut sv| {
+                    let s = read_variant_i4(&sv);
+                    unsafe {
+                        let _ = VariantClear(&mut sv);
+                    }
+                    s
+                })
+                .unwrap_or(0);
+            if (state & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) == 0 {
+                if matches!(role, ROLE_SYSTEM_TOOLBAR | ROLE_SYSTEM_LIST) && depth == 0 {
+                    if let Some(r) =
+                        collect_msaa_max_right_px(&sub, children_fn, task_rect, bar_w_px, depth + 1)
+                    {
+                        max_right = Some(max_right.map_or(r, |cur| cur.max(r)));
+                    }
+                } else {
+                    let (mut l, mut t, mut w, mut h) = (0i32, 0i32, 0i32, 0i32);
+                    if unsafe { sub.accLocation(&mut l, &mut t, &mut w, &mut h, &self_var) }.is_ok()
+                        && w >= 12
+                        && w <= (bar_w_px / 2).max(12)
+                        && h >= 16
+                        && l >= task_rect.left - 8
+                        && l < task_rect.right + 8
+                    {
+                        let r = (l + w).min(task_rect.right);
+                        max_right = Some(max_right.map_or(r, |cur| cur.max(r)));
+                    }
+                }
+            }
+        } else if vt == VT_I4 {
+            let state = unsafe { acc.get_accState(&child_id_var) }
+                .ok()
+                .and_then(|mut sv| {
+                    let s = read_variant_i4(&sv);
+                    unsafe {
+                        let _ = VariantClear(&mut sv);
+                    }
+                    s
+                })
+                .unwrap_or(0);
+            if (state & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) == 0 {
+                let (mut l, mut t, mut w, mut h) = (0i32, 0i32, 0i32, 0i32);
+                if unsafe { acc.accLocation(&mut l, &mut t, &mut w, &mut h, &child_id_var) }.is_ok()
+                    && w >= 12
+                    && w <= (bar_w_px / 2).max(12)
+                    && h >= 16
+                    && l >= task_rect.left - 8
+                    && l < task_rect.right + 8
+                {
+                    let r = (l + w).min(task_rect.right);
+                    max_right = Some(max_right.map_or(r, |cur| cur.max(r)));
+                }
+            }
+        }
+
+        unsafe {
+            let _ = VariantClear(v);
+        }
+    }
+    max_right
+}
+
+fn hwnd_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 96];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+fn probe_win32_taskbar_geometry(bar_hwnd: HWND, bar_rect: RECT, scale: f32) -> Win32TaskbarGeometry {
+    let s = scale.max(1.0);
+    let bar_w_px = (bar_rect.right - bar_rect.left).max(1);
+    let mut out = Win32TaskbarGeometry::default();
+    let mut rebar_hwnd = HWND::default();
+    let mut rebar_rect = RECT::default();
+    let mut right_edge_candidates: Vec<i32> = Vec::new();
+    let mut max_left_content_px: Option<i32> = None;
+
+    unsafe {
+        let mut child = FindWindowExW(Some(bar_hwnd), None, PCWSTR::null(), PCWSTR::null())
+            .unwrap_or_default();
+        for _ in 0..48 {
+            if child.0.is_null() {
+                break;
+            }
+            if IsWindowVisible(child).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(child, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+                    let cls = hwnd_class_name(child);
+                    if cls == "ReBarWindow32" || cls == "WorkerW" {
+                        if rebar_hwnd.0.is_null() || cls == "ReBarWindow32" {
+                            rebar_hwnd = child;
+                            rebar_rect = r;
+                            out.rebar_left_dip = Some((r.left - bar_rect.left) as f32 / s);
+                        }
+                    } else if matches!(
+                        cls.as_str(),
+                        "TrayNotifyWnd"
+                            | "DynamicContent2"
+                            | "TrayShowDesktopButtonWClass"
+                            | "TrayInputIndicatorWClass"
+                            | "ClockButton"
+                    ) {
+                        right_edge_candidates.push(r.left);
+                    } else if r.right <= bar_rect.left + bar_w_px / 2 {
+                        max_left_content_px =
+                            Some(max_left_content_px.map_or(r.right, |cur| cur.max(r.right)));
+                    }
+                }
+            }
+            child = FindWindowExW(Some(bar_hwnd), Some(child), PCWSTR::null(), PCWSTR::null())
+                .unwrap_or_default();
+        }
+
+        if let Some(min_right_px) = right_edge_candidates
+            .into_iter()
+            .filter(|&l| rebar_hwnd.0.is_null() || l >= rebar_rect.left + 80)
+            .min()
+        {
+            out.tray_left_dip = Some((min_right_px - bar_rect.left) as f32 / s);
+        }
+
+        let mut task_list = HWND::default();
+        if !rebar_hwnd.0.is_null() {
+            let sw_cls = to_wide("MSTaskSwWClass");
+            let sw = FindWindowExW(Some(rebar_hwnd), None, PCWSTR(sw_cls.as_ptr()), None)
+                .unwrap_or_default();
+            let mut sw_rect = RECT::default();
+            if !sw.0.is_null() && GetWindowRect(sw, &mut sw_rect).is_ok() {
+                let mut band =
+                    FindWindowExW(Some(rebar_hwnd), None, PCWSTR::null(), PCWSTR::null())
+                        .unwrap_or_default();
+                for _ in 0..24 {
+                    if band.0.is_null() {
+                        break;
+                    }
+                    if band != sw && IsWindowVisible(band).as_bool() {
+                        let mut br = RECT::default();
+                        if GetWindowRect(band, &mut br).is_ok()
+                            && br.right > br.left
+                            && br.right <= sw_rect.left + 16
+                        {
+                            max_left_content_px =
+                                Some(max_left_content_px.map_or(br.right, |cur| cur.max(br.right)));
+                        }
+                    }
+                    band = FindWindowExW(Some(rebar_hwnd), Some(band), PCWSTR::null(), PCWSTR::null())
+                        .unwrap_or_default();
+                }
+                let list_cls = to_wide("MSTaskListWClass");
+                task_list = FindWindowExW(Some(sw), None, PCWSTR(list_cls.as_ptr()), None)
+                    .unwrap_or_default();
+            }
+            if task_list.0.is_null() {
+                let list_cls = to_wide("MSTaskListWClass");
+                task_list = FindWindowExW(Some(rebar_hwnd), None, PCWSTR(list_cls.as_ptr()), None)
+                    .unwrap_or_default();
+            }
+        }
+        if !task_list.0.is_null() && IsWindowVisible(task_list).as_bool() {
+            let mut tr = RECT::default();
+            if GetWindowRect(task_list, &mut tr).is_ok() && tr.right > tr.left {
+                if let Some((obj_from_win, children_fn)) = oleacc_fns() {
+                    const OBJID_CLIENT: u32 = 0xFFFF_FFFC;
+                    let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+                    let hr = obj_from_win(task_list, OBJID_CLIENT, &IAccessible::IID, &mut raw_ptr);
+                    if hr.is_ok() && !raw_ptr.is_null() {
+                        let acc = IAccessible::from_raw(raw_ptr);
+                        if let Some(btn_right) =
+                            collect_msaa_max_right_px(&acc, children_fn, &tr, bar_w_px, 0)
+                        {
+                            max_left_content_px = Some(
+                                max_left_content_px.map_or(btn_right, |cur| cur.max(btn_right)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(px) = max_left_content_px {
+        out.content_right_dip = Some(((px - bar_rect.left).max(0) as f32) / s);
+    }
+    out
+}
+
+fn hud_spacing(style: &str, style_preset: &str, compact: bool, tight: bool) -> (f32, f32, f32) {
+    if matches!(style_preset, "bento" | "dot_matrix") {
+        return (6.0, 0.0, 4.0);
+    }
     let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "frame");
     let (inner_pad, gap) = if tight {
         (
@@ -1529,14 +1896,25 @@ fn measure_hud_columns(
     (normal_widths, tight_widths)
 }
 
-fn total_hud_width(style: &str, compact: bool, tight: bool, col_widths: &[f32]) -> f32 {
+fn total_hud_width(
+    style: &str,
+    style_preset: &str,
+    compact: bool,
+    tight: bool,
+    col_widths: &[f32],
+) -> f32 {
     if col_widths.is_empty() {
         return 0.0;
     }
-    let (inner_pad, prism_stripe, gap) = hud_spacing(style, compact, tight);
+    let (inner_pad, prism_stripe, gap) = hud_spacing(style, style_preset, compact, tight);
+    let card_extra = if matches!(style_preset, "bento" | "dot_matrix") {
+        6.0 * col_widths.len() as f32
+    } else {
+        0.0
+    };
     let cols_sum: f32 = col_widths.iter().sum();
     let gaps = gap * (col_widths.len().saturating_sub(1)) as f32;
-    inner_pad * 2.0 + prism_stripe + cols_sum + gaps
+    inner_pad * 2.0 + prism_stripe + cols_sum + card_extra + gaps
 }
 
 #[cfg(test)]
@@ -1554,13 +1932,14 @@ fn compute_hud_layout(
             ..TaskbarHudSettings::default()
         },
     );
-    let total_w = total_hud_width(style, compact, false, &normal);
+    let total_w = total_hud_width(style, "minimal", compact, false, &normal);
     (total_w, normal)
 }
 
 fn fit_cells_in_budget(
     avail_dip: f32,
     style: &str,
+    style_preset: &str,
     compact: bool,
     normal_widths: &[f32],
     tight_widths: &[f32],
@@ -1569,16 +1948,26 @@ fn fit_cells_in_budget(
     if n == 0 || !avail_dip.is_finite() || avail_dip <= 0.0 {
         return None;
     }
+    let is_bento = matches!(style_preset, "bento" | "dot_matrix");
+    let expand_cards = |slice: &[f32]| -> Vec<f32> {
+        if is_bento {
+            slice.iter().map(|w| w + 6.0).collect()
+        } else {
+            slice.to_vec()
+        }
+    };
     for count in (1..=n).rev() {
         let norm_slice = &normal_widths[..count];
-        let norm_w = total_hud_width(style, compact, false, norm_slice);
+        let norm_w = total_hud_width(style, style_preset, compact, false, norm_slice);
         if norm_w <= avail_dip {
-            return Some((count, norm_w, norm_slice.to_vec(), false));
+            return Some((count, norm_w, expand_cards(norm_slice), false));
         }
-        let tight_slice = &tight_widths[..count];
-        let tight_w = total_hud_width(style, compact, true, tight_slice);
-        if tight_w <= avail_dip {
-            return Some((count, tight_w, tight_slice.to_vec(), true));
+        if !is_bento {
+            let tight_slice = &tight_widths[..count];
+            let tight_w = total_hud_width(style, style_preset, compact, true, tight_slice);
+            if tight_w <= avail_dip {
+                return Some((count, tight_w, tight_slice.to_vec(), true));
+            }
         }
     }
     None
@@ -1613,6 +2002,7 @@ fn read_tray_notify_left_dip(bar_hwnd: HWND, bar_left_px: i32, scale: f32) -> Op
     Some((r.left - bar_left_px) as f32 / scale.max(1.0))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn solve_hud_placement(
     bar_hwnd: isize,
@@ -1628,7 +2018,44 @@ fn solve_hud_placement(
     normal_widths: &[f32],
     tight_widths: &[f32],
 ) -> Option<HudPlacement> {
-    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "frame");
+    let empty_geom = Win32TaskbarGeometry::default();
+    solve_hud_placement_with_geom(
+        bar_hwnd,
+        is_primary,
+        bar_w_dip,
+        style,
+        "minimal",
+        ctx,
+        avoid_widgets,
+        left_aligned,
+        search_mode,
+        compact,
+        tray_left_win32_dip,
+        &empty_geom,
+        normal_widths,
+        tight_widths,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_hud_placement_with_geom(
+    bar_hwnd: isize,
+    is_primary: bool,
+    bar_w_dip: f32,
+    style: &str,
+    style_preset: &str,
+    ctx: &HudTaskbarContext,
+    avoid_widgets: bool,
+    left_aligned: bool,
+    search_mode: u32,
+    compact: bool,
+    tray_left_win32_dip: Option<f32>,
+    win32_geom: &Win32TaskbarGeometry,
+    normal_widths: &[f32],
+    tight_widths: &[f32],
+) -> Option<HudPlacement> {
+    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "frame")
+        || matches!(style_preset, "bento" | "dot_matrix");
     let gap_to_cluster = if has_shell { 10.0 } else { 8.0 };
     let live = match_live_bar_bounds(&ctx.bar_bounds, bar_hwnd, bar_w_dip);
 
@@ -1661,19 +2088,24 @@ fn solve_hud_placement(
             (est_left - gap_to_cluster).min(bar_w_dip * 0.36).max(0.0)
         };
         let avail_left = (safe_right - left_dip).max(0.0);
-        let left_pocket = fit_cells_in_budget(avail_left, style, compact, normal_widths, tight_widths)
-            .map(|(k, w, cols, tight)| HudPlacement {
-                x_dip: left_dip,
-                w_dip: w,
-                visible_cell_count: k,
-                col_widths: cols,
-                tight,
-                pocket_left_dip: left_dip,
-                pocket_right_dip: safe_right,
-                on_right_pocket: false,
-            });
-        // Try both left and right pockets on centered taskbars and keep whichever fits more
-        // metrics (or avoids tight packing on a tie).
+        let left_pocket = fit_cells_in_budget(
+            avail_left,
+            style,
+            style_preset,
+            compact,
+            normal_widths,
+            tight_widths,
+        )
+        .map(|(k, w, cols, tight)| HudPlacement {
+            x_dip: left_dip,
+            w_dip: w,
+            visible_cell_count: k,
+            col_widths: cols,
+            tight,
+            pocket_left_dip: left_dip,
+            pocket_right_dip: safe_right,
+            on_right_pocket: false,
+        });
         let right_pocket = live
             .filter(|b| b.content_right_dip > 0.0)
             .and_then(|b| {
@@ -1688,18 +2120,24 @@ fn solve_hud_placement(
                 if pocket_w < 64.0 {
                     return None;
                 }
-                fit_cells_in_budget(pocket_w, style, compact, normal_widths, tight_widths).map(
-                    |(k, w, cols, tight)| HudPlacement {
-                        x_dip: pocket_r - w,
-                        w_dip: w,
-                        visible_cell_count: k,
-                        col_widths: cols,
-                        tight,
-                        pocket_left_dip: pocket_l,
-                        pocket_right_dip: pocket_r,
-                        on_right_pocket: true,
-                    },
+                fit_cells_in_budget(
+                    pocket_w,
+                    style,
+                    style_preset,
+                    compact,
+                    normal_widths,
+                    tight_widths,
                 )
+                .map(|(k, w, cols, tight)| HudPlacement {
+                    x_dip: pocket_r - w,
+                    w_dip: w,
+                    visible_cell_count: k,
+                    col_widths: cols,
+                    tight,
+                    pocket_left_dip: pocket_l,
+                    pocket_right_dip: pocket_r,
+                    on_right_pocket: true,
+                })
             });
         return match (left_pocket, right_pocket) {
             (Some(left), Some(right)) => {
@@ -1715,16 +2153,19 @@ fn solve_hud_placement(
         };
     }
 
-    // Left-aligned taskbar (Windows 10 or Win11 TaskbarAl=0): dock right next to the system tray / clock.
     let safe_right = if let Some(b) = live.filter(|b| b.tray_left_dip > 1.0) {
         b.tray_left_dip - gap_to_cluster
-    } else if let Some(tw) = tray_left_win32_dip {
+    } else if let Some(tw) = win32_geom.tray_left_dip.or(tray_left_win32_dip) {
         tw - gap_to_cluster
     } else {
         bar_w_dip - (if is_primary { 270.0 } else { 128.0 }) - gap_to_cluster
     };
     let safe_left = if let Some(b) = live.filter(|b| b.content_right_dip > 1.0) {
         b.content_right_dip + gap_to_cluster
+    } else if let Some(right_px) = win32_geom.content_right_dip.filter(|&v| v > 1.0) {
+        right_px + gap_to_cluster
+    } else if let Some(rebar_l) = win32_geom.rebar_left_dip.filter(|&v| v > 0.0) {
+        rebar_l + 360.0 + gap_to_cluster
     } else {
         let search_w = match search_mode {
             0 => 0.0,
@@ -1732,11 +2173,17 @@ fn solve_hud_placement(
             2 => 228.0,
             _ => 112.0,
         };
-        48.0 + search_w + 48.0 + 320.0
+        48.0 + search_w + 48.0 + 360.0
     };
     let avail = (safe_right - safe_left).max(0.0);
-    let (k, w, cols, tight) =
-        fit_cells_in_budget(avail, style, compact, normal_widths, tight_widths)?;
+    let (k, w, cols, tight) = fit_cells_in_budget(
+        avail,
+        style,
+        style_preset,
+        compact,
+        normal_widths,
+        tight_widths,
+    )?;
     Some(HudPlacement {
         x_dip: safe_right - w,
         w_dip: w,
@@ -1840,6 +2287,9 @@ fn draw_hud_scene(
         let count = cells.len().max(1);
         let total_req: f32 = col_widths.iter().sum::<f32>() + col_gap * (count - 1) as f32;
         let width_scale = if total_req > avail_cols { avail_cols / total_req } else { 1.0 };
+        let short_bar = h <= 35.5;
+        let card_top = if short_bar { 2.5 } else { 3.5 };
+        let card_h = (h - card_top * 2.0).max(16.0);
         for (idx, (cell, &cw_raw)) in cells.iter().zip(col_widths.iter()).enumerate() {
             let cw = (cw_raw * width_scale).max(28.0);
             if x + cw > w - 4.0 && idx > 0 {
@@ -1848,27 +2298,61 @@ fn draw_hud_scene(
             let led_rgb = hud_led_rgb(extras.accent_theme, cell.load_ratio, extras.adaptive_tint_rgb, false);
             canvas.fill_rounded_rect_grad(
                 x,
-                3.5,
+                card_top,
                 cw,
-                h - 7.0,
+                card_h,
                 (rad - 4.0).max(6.0),
                 &[
                     (0.0, PremulHudCanvas::rgba(0xFFFFFF, 0.09)),
                     (1.0, PremulHudCanvas::rgba(0xFFFFFF, 0.025)),
                 ],
             );
-            canvas.label(&cell.label, x + 3.0, 4.0, cw - 6.0, 10.0, 7.6, 0xCFD6E2, 0.88, 1, 0.0);
+            canvas.label(
+                &cell.label,
+                x + 3.0,
+                card_top + 0.5,
+                cw - 6.0,
+                if short_bar { 8.5 } else { 10.0 },
+                if short_bar { 6.8 } else { 7.6 },
+                0xCFD6E2,
+                0.88,
+                1,
+                0.0,
+            );
             if is_dot {
                 let clean: String = cell
                     .value
                     .chars()
-                    .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '.' || *ch == '%' || *ch == ':')
+                    .filter(|ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(*ch, '.' | '%' | ':' | '↑' | '↓' | '/')
+                    })
                     .collect();
-                let dw = clean.len() as f32 * 1.05 * 6.0;
+                let pitch = if short_bar { 0.88 } else { 1.05 };
+                let dw = clean.chars().count() as f32 * pitch * 6.0;
                 let dx = x + ((cw - dw) * 0.5).max(3.0);
-                canvas.draw_dot_matrix(&clean, dx, h * 0.50, 1.05, 0.45, 0xFFFFFF, 0.96);
+                canvas.draw_dot_matrix(
+                    &clean,
+                    dx,
+                    if short_bar { h * 0.52 } else { h * 0.50 },
+                    pitch,
+                    pitch * 0.43,
+                    0xFFFFFF,
+                    0.96,
+                );
             } else {
-                canvas.label(&cell.value, x + 2.0, 12.0, cw - 4.0, 13.0, 10.6, 0xFFFFFF, 0.98, 2, 0.0);
+                canvas.label(
+                    &cell.value,
+                    x + 2.0,
+                    if short_bar { card_top + 8.0 } else { 12.0 },
+                    cw - 4.0,
+                    if short_bar { 12.0 } else { 13.0 },
+                    if short_bar { 9.6 } else { 10.6 },
+                    0xFFFFFF,
+                    0.98,
+                    2,
+                    0.0,
+                );
             }
             // 8 segmented LED pill bars (Video 2 Bento Glass!)
             let segs = 8usize;
@@ -1876,15 +2360,22 @@ fn draw_hud_scene(
             let seg_gap = 1.6;
             let seg_w = (bar_w - seg_gap * (segs - 1) as f32) / segs as f32;
             let lit = (cell.load_ratio.clamp(0.0, 1.0) * segs as f32).ceil() as usize;
-            let sy = h - 9.0;
+            let sy = h - if short_bar { 5.5 } else { 8.0 };
+            let stroke_w = if short_bar {
+                1.9
+            } else if is_dot {
+                2.4
+            } else {
+                2.8
+            };
             for s in 0..segs {
                 let sx = x + 4.0 + s as f32 * (seg_w + seg_gap);
                 let active = s < lit.max(if cell.load_ratio > 0.02 { 1 } else { 0 });
                 let col = if active { led_rgb } else { 0xFFFFFF };
                 let alpha = if active { 0.95 } else { 0.14 };
-                canvas.line(sx, sy, sx + seg_w, sy, col, alpha, if is_dot { 2.4 } else { 2.8 });
+                canvas.line(sx, sy, sx + seg_w, sy, col, alpha, stroke_w);
             }
-            if !is_dot && cw >= 42.0 && idx < 2 {
+            if !is_dot && !short_bar && cw >= 42.0 && idx < 2 {
                 canvas.label(hud_load_tag(cell.load_ratio), x + 2.0, h - 18.0, cw - 4.0, 7.0, 6.2, led_rgb, 0.84, 1, 0.0);
             }
             x += cw + col_gap;
@@ -1894,7 +2385,7 @@ fn draw_hud_scene(
     }
 
     let t = f32::from(ctx.opacity.min(100)) / 100.0;
-    let (inner_pad, prism_stripe, gap) = hud_spacing(style, compact, tight);
+    let (inner_pad, prism_stripe, gap) = hud_spacing(style, "minimal", compact, tight);
 
     match style {
         "islands" => {
@@ -2708,8 +3199,8 @@ mod tests {
             assert_eq!(low_tight, high_tight);
             for style in ["clear", "dock", "islands", "shelf", "tiles", "notch"] {
                 assert_eq!(
-                    total_hud_width(style, settings.compact, false, &low_normal),
-                    total_hud_width(style, settings.compact, false, &high_normal)
+                    total_hud_width(style, "minimal", settings.compact, false, &low_normal),
+                    total_hud_width(style, "minimal", settings.compact, false, &high_normal)
                 );
             }
         }
@@ -2760,5 +3251,96 @@ mod tests {
         .expect("tray window fallback keeps right pocket usable");
         assert_eq!(fallback.visible_cell_count, 5);
         assert_eq!(fallback.x_dip, p.x_dip);
+    }
+
+    #[test]
+    fn issue60_win10_dot_matrix_never_overlaps_icons_and_renders_short_bar() {
+        let (normal, tight) = fixture_widths();
+        let ctx = HudTaskbarContext::default();
+        // Issue #60 exact geometry: 1920x1080 @ 125% = 1536 DIP bar; icons reach 1168, tray at 1188.
+        let full_geom = Win32TaskbarGeometry {
+            rebar_left_dip: Some(304.0),
+            content_right_dip: Some(1168.0),
+            tray_left_dip: Some(1188.0),
+        };
+        assert!(solve_hud_placement_with_geom(
+            1, true, 1536.0, "normal", "dot_matrix", &ctx, false, true, 2, false, None, &full_geom,
+            &normal[..4], &tight[..4],
+        )
+        .is_none());
+
+        // When free space exists between buttons (760) and tray (1188), all 4 dot_matrix cells fit un-squished.
+        let spacious_geom = Win32TaskbarGeometry {
+            rebar_left_dip: Some(304.0),
+            content_right_dip: Some(760.0),
+            tray_left_dip: Some(1188.0),
+        };
+        let placed = solve_hud_placement_with_geom(
+            1, true, 1536.0, "normal", "dot_matrix", &ctx, false, true, 2, false, None,
+            &spacious_geom, &normal[..4], &tight[..4],
+        )
+        .expect("all 4 dot_matrix cells fit cleanly");
+        assert_eq!(placed.visible_cell_count, 4);
+        assert!(!placed.tight);
+        assert!(placed.x_dip >= 770.0 && placed.x_dip + placed.w_dip <= 1178.0);
+        let expected_w = total_hud_width("normal", "dot_matrix", false, false, &normal[..4]);
+        assert!((placed.w_dip - expected_w).abs() < 0.01);
+
+        // Partial pocket trims gracefully instead of overlapping icons.
+        let partial_geom = Win32TaskbarGeometry {
+            rebar_left_dip: Some(304.0),
+            content_right_dip: Some(980.0),
+            tray_left_dip: Some(1188.0),
+        };
+        let partial = solve_hud_placement_with_geom(
+            1, true, 1536.0, "normal", "dot_matrix", &ctx, false, true, 2, false, None,
+            &partial_geom, &normal[..4], &tight[..4],
+        )
+        .expect("trimmed cells fit strictly inside pocket");
+        assert!(partial.visible_cell_count >= 2 && partial.visible_cell_count < 4);
+        assert!(partial.x_dip >= 990.0 && partial.x_dip + partial.w_dip <= 1178.0);
+
+        // Offscreen render on Windows 10 40px taskbar (h = 34 DIP @ 1.25x) preserves ↑/↓ arrows.
+        let mut canvas = PremulHudCanvas::new();
+        let settings = TaskbarHudSettings {
+            style_preset: "dot_matrix".into(),
+            ..TaskbarHudSettings::default()
+        };
+        let sample = TelemetrySample {
+            cpu_pct: 52.0,
+            ram_pct: 85.0,
+            gpu_available: true,
+            gpu_pct: 25.0,
+            net_down_bps: 1536.0,
+            net_up_bps: 712.0,
+            ..TelemetrySample::default()
+        };
+        let cells = build_hud_cells(&settings, &sample);
+        let (norm_c, _) = measure_hud_columns(&mut canvas, &cells, &settings);
+        let sample_hist: VecDeque<f32> = [30.0, 45.0, 52.0].into();
+        for preset in ["dot_matrix", "bento"] {
+            let w_dip = total_hud_width("normal", preset, false, false, &norm_c);
+            let card_cols: Vec<f32> = norm_c.iter().map(|w| w + 6.0).collect();
+            let scale = 1.25f32;
+            let dib = LayeredDib::new((w_dip * scale).round() as i32, (34.0 * scale).round() as i32)
+                .unwrap();
+            let extras = HudVisualExtras {
+                style_preset: preset,
+                accent_theme: "mono",
+                show_clock: false,
+                show_battery: false,
+                clock_text: "15:55",
+                battery_pct: None,
+                adaptive_tint_rgb: 0,
+                cpu_history: &sample_hist,
+            };
+            draw_hud_scene(
+                &mut canvas, &dib, scale, w_dip, 34.0, &cells, &card_cols, "normal", &ctx, false,
+                false, false, &extras,
+            );
+            let len = (dib.width as usize) * (dib.height as usize) * 4;
+            let px = unsafe { std::slice::from_raw_parts(dib.bits, len) };
+            assert!(px.iter().skip(3).step_by(4).any(|&a| a > 0));
+        }
     }
 }

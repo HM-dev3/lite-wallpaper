@@ -223,6 +223,7 @@ pub struct DesktopWidgetsController {
     force_z_refresh: bool,
     last_sync_at: Option<Instant>,
     last_sync_hm: Option<(u16, u16)>,
+    retry_render_at: Option<Instant>,
 
     v4_state: WidgetPersistentState,
     v4_pomo_tick_at: Option<Instant>,
@@ -297,6 +298,7 @@ impl DesktopWidgetsController {
             force_z_refresh: false,
             last_sync_at: None,
             last_sync_hm: None,
+            retry_render_at: None,
             v4_state: WidgetPersistentState::load(),
             v4_pomo_tick_at: None,
             v4_ext_net: ExtendedNetWorker::new(),
@@ -410,6 +412,7 @@ impl DesktopWidgetsController {
         self.last_enabled = false;
         self.last_sync_at = None;
         self.last_sync_hm = None;
+        self.retry_render_at = None;
     }
 
     pub fn status_json(&self) -> Json {
@@ -803,6 +806,7 @@ impl DesktopWidgetsController {
         self.last_insert_after = insert_after_raw;
         let force_z_refresh = std::mem::take(&mut self.force_z_refresh);
         let mut visible_now = 0u32;
+        let mut any_render_failed = false;
 
         for inst in &settings.widgets {
             if !inst.enabled {
@@ -1103,7 +1107,7 @@ impl DesktopWidgetsController {
                             SourceConstantAlpha: 255,
                             AlphaFormat: AC_SRC_ALPHA as u8,
                         };
-                        let _ = unsafe {
+                        let ok = unsafe {
                             UpdateLayeredWindow(
                                 win.hwnd,
                                 None,
@@ -1115,11 +1119,20 @@ impl DesktopWidgetsController {
                                 Some(&blend),
                                 ULW_ALPHA,
                             )
-                        };
-                        win.last_sig = sig;
-                        win.last_render_at = Some(Instant::now());
-                        self.redraw_count = self.redraw_count.wrapping_add(1);
+                        }
+                        .is_ok();
+                        if ok {
+                            win.last_sig = sig;
+                            win.last_render_at = Some(Instant::now());
+                            self.redraw_count = self.redraw_count.wrapping_add(1);
+                        } else {
+                            any_render_failed = true;
+                        }
+                    } else {
+                        any_render_failed = true;
                     }
+                } else {
+                    any_render_failed = true;
                 }
             }
 
@@ -1172,7 +1185,12 @@ impl DesktopWidgetsController {
 
         self.visible_count = visible_now;
         self.last_sync_at = Some(Instant::now());
-        self.last_sync_hm = Some((lt.wHour, lt.wMinute));
+        if any_render_failed {
+            self.retry_render_at = Some(Instant::now() + Duration::from_millis(250));
+        } else {
+            self.retry_render_at = None;
+            self.last_sync_hm = Some((lt.wHour, lt.wMinute));
+        }
     }
 
     pub fn next_deadline(&self, settings: &WidgetsSettings, session_blocked: bool) -> Option<Instant> {
@@ -1255,6 +1273,9 @@ impl DesktopWidgetsController {
         }
 
         let mut out = min_periodic_ms.map(|ms| base + Duration::from_millis(ms));
+        if let Some(retry_at) = self.retry_render_at {
+            out = Some(out.map_or(retry_at, |cur| cur.min(retry_at)));
+        }
         if has_minute_aligned {
             let lt = unsafe { GetLocalTime() };
             if self.last_sync_hm != Some((lt.wHour, lt.wMinute)) {

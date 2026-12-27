@@ -1412,7 +1412,7 @@ fn month_short(m: u32) -> &'static str {
 }
 
 fn format_hm(hour24: u32, minute: u32, param: &str) -> (String, String, String, &'static str) {
-    let is_12h = param.trim().eq_ignore_ascii_case("12h");
+    let is_12h = litewall_core::widgets::parse_is_12h_param(param);
     if is_12h {
         let ampm = if hour24 >= 12 { "PM" } else { "AM" };
         let h12 = match hour24 % 12 {
@@ -5165,7 +5165,7 @@ fn render_binary_clock(
     pal: &Palette,
 ) {
     draw_surface(c, inst, w, h, 14.0, data);
-    let is_12h = inst.param.trim().eq_ignore_ascii_case("12h");
+    let is_12h = litewall_core::widgets::parse_is_12h_param(&inst.param);
     let disp_h = if is_12h {
         match data.hour24 % 12 {
             0 => 12,

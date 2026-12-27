@@ -629,7 +629,13 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             ];
             for (r, (left_id, right_id)) in rows.into_iter().enumerate() {
                 let y = 260.0 + r as f32 * 24.0;
-                put(left_id, Pane::Right, pad, y, rhalf, 22.0);
+                if left_id == 657 {
+                    let fmt_w = 50.0;
+                    put(left_id, Pane::Right, pad, y, rhalf - fmt_w - 4.0, 22.0);
+                    put(815, Pane::Right, pad + rhalf - fmt_w, y, fmt_w, 22.0);
+                } else {
+                    put(left_id, Pane::Right, pad, y, rhalf, 22.0);
+                }
                 put(right_id, Pane::Right, pad + rhalf + 14.0, y, rhalf, 22.0);
             }
             put(662, Pane::Right, pad, 408.0, riw, 13.0);

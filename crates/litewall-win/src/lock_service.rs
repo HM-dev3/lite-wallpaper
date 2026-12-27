@@ -2,20 +2,37 @@
 //! powers native Windows `Win+L` live lock screen video and instant boot launch.
 
 use crate::fileio;
+use crate::handles::OwnedHandle;
 use crate::imaging;
 use crate::strings::to_wide;
 use litewall_core::lock_screen::LockScreenSettings;
+use litewall_core::sha256::{constant_time_eq_hex, is_valid_sha256_hex, Sha256};
 use litewall_core::{Error, Json, Result};
+use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, WAIT_OBJECT_0};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, GENERIC_READ, HLOCAL, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, WICBitmapDitherTypeNone,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows::Win32::Security::{
+    AclSizeInformation, EqualSid, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetDriveTypeW, GetFileAttributesW, GetFileSizeEx, GetFileType, ReadFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
@@ -35,6 +52,209 @@ const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x0000_4000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const ERROR_CANCELLED: u32 = 1223;
+const MAX_LOCK_BINARY_BYTES: u64 = 16 * 1024 * 1024;
+const PINNED_LOCK_SVC_SHA256: Option<&str> = option_env!("LITEWALL_LOCK_SVC_SHA256");
+const PINNED_LOCK_TAP_SHA256: Option<&str> = option_env!("LITEWALL_LOCK_TAP_SHA256");
+
+fn pinned_hash(opt: Option<&'static str>) -> Option<&'static str> {
+    opt.filter(|s| is_valid_sha256_hex(s))
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let wide = to_wide(&path.to_string_lossy());
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn path_or_ancestors_reparse(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// Opens a file with `FILE_SHARE_READ` only (no write/delete sharing), blocking any
+/// concurrent overwrite, rename, or unlink while the returned `OwnedHandle` stays alive.
+fn open_locked_read(path: &Path) -> Result<OwnedHandle> {
+    if path_or_ancestors_reparse(path) {
+        return Err(Error::new(format!(
+            "Refusing to open reparse point: {}",
+            path.display()
+        )));
+    }
+    let wide = to_wide(&path.to_string_lossy());
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| Error::new(format!("Could not lock helper {}: 0x{:08X}", path.display(), e.code().0 as u32)))?;
+    let owned = OwnedHandle::new(raw)
+        .ok_or_else(|| Error::new("Invalid helper file handle."))?;
+    let ftype = unsafe { GetFileType(owned.get()) };
+    if ftype != FILE_TYPE_DISK {
+        return Err(Error::new("Helper binary must be a regular disk file."));
+    }
+    Ok(owned)
+}
+
+fn open_and_verify_locked(path: &Path, expected_sha256: &str, max_bytes: u64) -> Result<OwnedHandle> {
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Err(Error::new("Invalid pinned SHA-256 hash configuration."));
+    }
+    let handle = open_locked_read(path)?;
+    let mut size = 0i64;
+    if unsafe { GetFileSizeEx(handle.get(), &mut size) }.is_err()
+        || size <= 0
+        || (size as u64) > max_bytes
+    {
+        return Err(Error::new("Lock service helper file size is invalid."));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let mut read = 0u32;
+        if unsafe { ReadFile(handle.get(), Some(&mut buf), Some(&mut read), None) }.is_err() {
+            return Err(Error::new("Failed reading lock service helper for verification."));
+        }
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read as usize]);
+    }
+    let actual = hasher.finalize_hex();
+    if !constant_time_eq_hex(&actual, expected_sha256) {
+        return Err(Error::new(format!(
+            "Integrity check failed for {} (expected {}, got {}). Reinstall Lite Wallpaper from the official release.",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("helper"),
+            &expected_sha256[..12],
+            &actual[..12]
+        )));
+    }
+    Ok(handle)
+}
+
+fn dacl_allows_only_admin_write(path: &Path) -> bool {
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const WRITE_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+    let wide = to_wide(&path.to_string_lossy());
+    let allowed_admin_sids_w = [
+        to_wide("S-1-5-18"), // NT AUTHORITY\SYSTEM
+        to_wide("S-1-5-32-544"), // BUILTIN\Administrators
+        to_wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"), // NT SERVICE\TrustedInstaller
+    ];
+    let mut sid_ptrs = [PSID::default(); 3];
+    unsafe {
+        for (i, sw) in allowed_admin_sids_w.iter().enumerate() {
+            if ConvertStringSidToSidW(PCWSTR(sw.as_ptr()), &mut sid_ptrs[i]).is_err()
+                || sid_ptrs[i].0.is_null()
+            {
+                for s in sid_ptrs {
+                    if !s.0.is_null() {
+                        let _ = LocalFree(Some(HLOCAL(s.0)));
+                    }
+                }
+                return false;
+            }
+        }
+        let mut owner_sid = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        let mut safe = false;
+        if err == ERROR_SUCCESS
+            && !owner_sid.0.is_null()
+            && sid_ptrs.iter().any(|s| EqualSid(owner_sid, *s).is_ok())
+            && !dacl.is_null()
+        {
+            let mut info = ACL_SIZE_INFORMATION::default();
+            if GetAclInformation(
+                dacl as *const ACL,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+            .is_ok()
+                && info.AceCount > 0
+            {
+                safe = true;
+                for i in 0..info.AceCount {
+                    let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+                    if GetAce(dacl as *const ACL, i, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                        safe = false;
+                        break;
+                    }
+                    let hdr = &*(ace_ptr as *const ACE_HEADER);
+                    if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE
+                        || (hdr.AceFlags & (INHERIT_ONLY_ACE.0 as u8)) != 0
+                    {
+                        continue;
+                    }
+                    let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                    if (ace.Mask & WRITE_MASK) == 0 {
+                        continue;
+                    }
+                    let ace_sid = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                    if !sid_ptrs.iter().any(|s| EqualSid(ace_sid, *s).is_ok()) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = PWSTR::null();
+        if !sd.0.is_null() {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        for s in sid_ptrs {
+            if !s.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(s.0)));
+            }
+        }
+        safe
+    }
+}
+
+fn is_admin_protected_binary(path: &Path) -> bool {
+    if path_or_ancestors_reparse(path) || !path.is_file() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    dacl_allows_only_admin_write(path) && dacl_allows_only_admin_write(parent)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeLockServiceStatus {
@@ -208,14 +428,30 @@ pub fn install_service_elevated(
     install_dir: &Path,
     _runtime_exe: &Path,
 ) -> Result<NativeLockServiceStatus> {
-    let Some((svc_exe, _tap_dll)) = find_lock_service_binaries(install_dir) else {
+    let Some(expected_svc) = pinned_hash(PINNED_LOCK_SVC_SHA256) else {
         return Err(Error::new(
-            "LiteWallpaper.LockSvc.exe or LiteWallpaper.LockTap.dll is missing.",
+            "Lock service integrity hash is missing in this build. Use the official release installer.",
+        ));
+    };
+    let Some(expected_tap) = pinned_hash(PINNED_LOCK_TAP_SHA256) else {
+        return Err(Error::new(
+            "Lock helper DLL integrity hash is missing in this build. Use the official release installer.",
         ));
     };
     let user_sid = crate::ipc::task_user_sid().unwrap_or_default();
     let args = format!("--install-service --user-sid \"{user_sid}\"");
-    let exit_code = run_elevated_and_wait(&svc_exe, &args, Duration::from_secs(25))?;
+
+    let Some((local_svc, local_tap)) = find_lock_service_binaries(install_dir) else {
+        return Err(Error::new(
+            "LiteWallpaper.LockSvc.exe or LiteWallpaper.LockTap.dll is missing.",
+        ));
+    };
+    let _svc_lock = open_and_verify_locked(&local_svc, expected_svc, MAX_LOCK_BINARY_BYTES)?;
+    let _tap_lock = open_and_verify_locked(&local_tap, expected_tap, MAX_LOCK_BINARY_BYTES)?;
+
+    // Both FILE_SHARE_READ-only handles stay open across runas launch and execution (zero TOCTOU).
+    let exit_code = run_elevated_and_wait(&local_svc, &args, Duration::from_secs(25))?;
+    drop((_svc_lock, _tap_lock));
     if exit_code != 0 {
         return Err(Error::new(format!(
             "Lock service install failed (code {exit_code}). Check ProgramData\\LiteWallpaper\\lock-live\\sys\\lock-svc.log."
@@ -226,15 +462,23 @@ pub fn install_service_elevated(
 
 pub fn uninstall_service_elevated(install_dir: &Path) -> Result<NativeLockServiceStatus> {
     let bin_svc = lock_live_bin_dir().join("LiteWallpaper.LockSvc.exe");
-    let svc_exe = if bin_svc.is_file() {
-        bin_svc
+    let (svc_exe, _svc_lock) = if is_admin_protected_binary(&bin_svc) {
+        let sl = open_locked_read(&bin_svc)?;
+        (bin_svc, sl)
     } else if let Some((local_svc, _)) = find_lock_service_binaries(install_dir) {
-        local_svc
+        let Some(expected_svc) = pinned_hash(PINNED_LOCK_SVC_SHA256) else {
+            return Err(Error::new(
+                "Refusing to run unverified lock service uninstaller.",
+            ));
+        };
+        let sl = open_and_verify_locked(&local_svc, expected_svc, MAX_LOCK_BINARY_BYTES)?;
+        (local_svc, sl)
     } else {
         return Ok(query_service_status());
     };
     let exit_code =
         run_elevated_and_wait(&svc_exe, "--uninstall-service", Duration::from_secs(15))?;
+    drop(_svc_lock);
     if exit_code != 0 {
         return Err(Error::new(format!(
             "Lock service removal failed (code {exit_code})."
@@ -248,7 +492,14 @@ pub fn reset_crash_guard() -> Result<()> {
     if !bin_svc.is_file() {
         return Ok(());
     }
+    if !is_admin_protected_binary(&bin_svc) {
+        return Err(Error::new(
+            "Protected lock service binary permissions are invalid.",
+        ));
+    }
+    let _svc_lock = open_locked_read(&bin_svc)?;
     let exit_code = run_elevated_and_wait(&bin_svc, "--reset-guard", Duration::from_secs(15))?;
+    drop(_svc_lock);
     if exit_code != 0 {
         return Err(Error::new(format!(
             "Crash guard reset failed (code {exit_code})."
@@ -564,5 +815,43 @@ mod tests {
         assert!(!st.installed && !st.running && !st.crash_guard_tripped);
         assert!(lock_live_data_dir().ends_with(r"LiteWallpaper\lock-live\data"));
         assert!(lock_live_bin_dir().ends_with(r"LiteWallpaper\lock-live\bin"));
+    }
+
+    #[test]
+    fn locked_hash_verification_blocks_tamper_and_concurrent_write() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "lw-lock-hash-test-{}",
+            unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("helper.bin");
+        fs::write(&file, b"abc").unwrap();
+
+        let good_hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let bad_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(open_and_verify_locked(&file, bad_hash, MAX_LOCK_BINARY_BYTES).is_err());
+
+        let locked = open_and_verify_locked(&file, good_hash, MAX_LOCK_BINARY_BYTES)
+            .expect("matching SHA-256 opens locked handle");
+        // Write and delete must fail while FILE_SHARE_READ-only handle is held.
+        assert!(fs::OpenOptions::new().write(true).open(&file).is_err());
+        assert!(fs::remove_file(&file).is_err());
+        // Concurrent read-only open with read+delete share flags (matching OS loader) succeeds.
+        assert!(fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001 | 0x0000_0004)
+            .open(&file)
+            .is_ok());
+        // Normal user temp files must NOT pass admin-protected DACL allowlist check,
+        // while Windows system binaries MUST pass.
+        assert!(!is_admin_protected_binary(&file));
+        assert!(is_admin_protected_binary(Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+
+        drop(locked);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

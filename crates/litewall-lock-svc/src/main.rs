@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, HANDLE, HLOCAL, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, GENERIC_READ, HANDLE, HLOCAL, LUID, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -27,8 +28,9 @@ use windows::Win32::Security::{
     TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
-    MOVEFILE_DELAY_UNTIL_REBOOT,
+    CreateFileW, GetFileAttributesW, GetFileSizeEx, GetFileType, MoveFileExW, ReadFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, OPEN_EXISTING,
 };
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -143,7 +145,205 @@ fn log_file() -> PathBuf {
 // ADMIN_RX: SYSTEM Full, Administrators Full, Users Read+Execute only (tamper-proof bin/sys/root).
 const SDDL_ADMIN_RX: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 const MAX_JSON_BYTES: u64 = 16 * 1024;
+const MAX_LOCK_TAP_BYTES: u64 = 16 * 1024 * 1024;
 const SYSTEM_SID: &str = "S-1-5-18";
+const PINNED_LOCK_TAP_SHA256: Option<&str> = option_env!("LITEWALL_LOCK_TAP_SHA256");
+
+// Self-contained FIPS 180-4 SHA-256 so litewall-lock-svc stays dependency-free.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in state {
+        for b in word.to_be_bytes() {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn constant_time_eq_hex(a: &str, b: &str) -> bool {
+    if !is_valid_sha256_hex(a) || !is_valid_sha256_hex(b) {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+fn read_locked_and_verify_tap(src: &Path, expected_sha256: Option<&str>) -> Result<Vec<u8>, String> {
+    if path_or_ancestors_reparse(src) {
+        return Err("Refusing to read LockTap DLL from a reparse point".to_string());
+    }
+    let wide = to_wide_null(&src.to_string_lossy());
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| format!("open LockTap locked failed hr=0x{:08X}", e.code().0 as u32))?;
+    let ftype = unsafe { GetFileType(h) };
+    if ftype != FILE_TYPE_DISK {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return Err("LockTap DLL must be a regular disk file".to_string());
+    }
+    let mut size = 0i64;
+    if unsafe { GetFileSizeEx(h, &mut size) }.is_err()
+        || size <= 0
+        || (size as u64) > MAX_LOCK_TAP_BYTES
+    {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return Err("LockTap DLL size is invalid".to_string());
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    let mut buf = [0u8; 65_536];
+    loop {
+        let mut read = 0u32;
+        if unsafe { ReadFile(h, Some(&mut buf), Some(&mut read), None) }.is_err() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err("Failed reading LockTap DLL".to_string());
+        }
+        if read == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..read as usize]);
+        if (data.len() as u64) > MAX_LOCK_TAP_BYTES {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err("LockTap DLL exceeded maximum allowed size".to_string());
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    if let Some(exp) = expected_sha256 {
+        let actual = sha256_hex(&data);
+        if !constant_time_eq_hex(&actual, exp) {
+            return Err(format!(
+                "LockTap DLL integrity check failed (expected {}, got {})",
+                &exp[..12],
+                &actual[..12]
+            ));
+        }
+    }
+    Ok(data)
+}
+
+fn write_replace_bytes(bytes: &[u8], dst: &Path) -> Result<(), String> {
+    if is_reparse_point(dst) {
+        return Err(format!("Refusing to overwrite reparse point: {}", dst.display()));
+    }
+    let tmp = dst.with_extension(format!("tmp-{}", now_ms()));
+    fs::write(&tmp, bytes).map_err(|e| format!("write temp {} failed: {e}", tmp.display()))?;
+    match fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(_) if dst.is_file() => {
+            let old = dst.with_extension(format!("old-{}", now_ms()));
+            let _ = fs::rename(dst, &old);
+            let res = fs::rename(&tmp, dst).map_err(|e| format!("replace {} failed: {e}", dst.display()));
+            if res.is_ok() {
+                let old_w = to_wide_null(&old.to_string_lossy());
+                unsafe {
+                    let _ = MoveFileExW(PCWSTR(old_w.as_ptr()), None, MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+            res
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("rename {} -> {} failed: {e}", tmp.display(), dst.display()))
+        }
+    }
+}
 
 fn is_valid_user_sid(sid: &str) -> bool {
     if sid.is_empty() || sid.len() > 96 || !sid.starts_with("S-1-5-21-") {
@@ -1393,9 +1593,19 @@ fn install_service(args: &[String]) -> Result<(), String> {
             install_dir.display()
         ));
     }
-    if path_or_ancestors_reparse(&src_svc) || path_or_ancestors_reparse(&src_tap) {
+    if path_or_ancestors_reparse(&self_exe)
+        || path_or_ancestors_reparse(&src_svc)
+        || path_or_ancestors_reparse(&src_tap)
+    {
         return Err("Refusing to install service binaries from a reparse point".to_string());
     }
+    let pinned_tap = PINNED_LOCK_TAP_SHA256.filter(|s| is_valid_sha256_hex(s));
+    #[cfg(not(debug_assertions))]
+    if pinned_tap.is_none() {
+        return Err("LockTap pinned SHA-256 hash is missing in release build".to_string());
+    }
+    // Read & verify LockTap DLL once through a FILE_SHARE_READ-only locked handle (zero TOCTOU).
+    let verified_tap_bytes = read_locked_and_verify_tap(&src_tap, pinned_tap)?;
     let runtime_exe = if src_runtime.is_file() && !path_or_ancestors_reparse(&src_runtime) {
         fs::canonicalize(&src_runtime)
             .map(|p| {
@@ -1404,7 +1614,12 @@ fn install_service(args: &[String]) -> Result<(), String> {
             })
             .unwrap_or_else(|_| src_runtime.to_string_lossy().to_string())
     } else {
-        String::new()
+        let existing = read_policy().runtime_exe;
+        if !existing.is_empty() && !path_or_ancestors_reparse(Path::new(&existing)) {
+            existing
+        } else {
+            String::new()
+        }
     };
 
     let lw_root = litewall_program_data();
@@ -1467,13 +1682,17 @@ fn install_service(args: &[String]) -> Result<(), String> {
             let _ = CloseServiceHandle(existing);
         }
 
-        if let Err(e) = copy_replace(&src_svc, &svc_dst) {
-            let _ = CloseServiceHandle(scm);
-            return Err(e);
+        if !self_exe.eq_ignore_ascii_case_path(&svc_dst) {
+            if let Err(e) = copy_replace(&self_exe, &svc_dst) {
+                let _ = CloseServiceHandle(scm);
+                return Err(e);
+            }
         }
-        if let Err(e) = copy_replace(&src_tap, &dll_dst) {
-            let _ = CloseServiceHandle(scm);
-            return Err(e);
+        if !src_tap.eq_ignore_ascii_case_path(&dll_dst) {
+            if let Err(e) = write_replace_bytes(&verified_tap_bytes, &dll_dst) {
+                let _ = CloseServiceHandle(scm);
+                return Err(e);
+            }
         }
         let _ = apply_protected_dacl(&svc_dst_str, SDDL_ADMIN_RX);
         let _ = apply_protected_dacl(&dll_dst_str, SDDL_ADMIN_RX);
@@ -1765,5 +1984,26 @@ mod tests {
             r"C:\Windows\Temp\LogonUI.exe",
             r"C:\Windows"
         ));
+    }
+
+    #[test]
+    fn sha256_and_locked_tap_verification_reject_tamper() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "lw-svc-tap-hash-{}",
+            unsafe { GetCurrentProcessId() }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tap.dll");
+        fs::write(&p, b"abc").unwrap();
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let bad = "1111111111111111111111111111111111111111111111111111111111111111";
+        assert_eq!(read_locked_and_verify_tap(&p, Some(good)).unwrap(), b"abc");
+        assert!(read_locked_and_verify_tap(&p, Some(bad)).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

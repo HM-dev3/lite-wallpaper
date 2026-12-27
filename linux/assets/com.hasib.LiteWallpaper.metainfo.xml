@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.0.6" date="2026-12-27">
+      <description>
+        <p>Windows reliability and security release: fixed Dynamic Island live CPU/GPU/RAM/NET telemetry when Taskbar Stats are off (#61); capped Windows 11 taskbar and Start Menu XAML TAP attach retries with immediate Win32 fallback and clean v35 upgrade handoff (#61); fixed legacy Mond Clock centering/unlock migration, Setup Wizard default clock, minute-redraw retry resilience, and widget toggle sync (#61); added one-click 12h/24h clock toggles for desktop clock widgets and Dynamic Island (#61); fixed Windows 10 Taskbar Live Stats placement via MSAA button probing and refined Dot Matrix layout with arrow glyphs (#60); and hardened elevated Lock Service installation with pinned SHA-256 verification and zero-TOCTOU read-locked handles (GHSA-m9gj-hrcw-5462).</p>
+      </description>
+    </release>
     <release version="4.0.5" date="2026-12-27">
       <description>
         <p>Community fixes and security hardening release: hardened Lock Screen helper service with separate SYSTEM-only sys directory, policy pinning, LogonUI verification, fail-closed non-elevated launch, reparse-point checks, and safe local video validation (#52); fixed Islands center capsule stretching into the system tray (#48); masked clipboard history by default with pause and auto-clear on lock (#51); upgraded Dynamic Island media wave and progress bar to smooth 60 FPS expanded / 30 FPS collapsed (#54); hid Start Menu and Search hover tooltip boxes (#55); kept custom taskbar styling active in fullscreen apps (#56); centered and unlocked the default Mond Clock with clean widget removal (#53); and fixed clean build metadata and embedded commit tracking (#50).</p>

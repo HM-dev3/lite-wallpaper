@@ -6,7 +6,8 @@ use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
     invoke_initialize_xaml_diagnostics_wait, is_live_other_runtime, is_policy_block_hr,
-    is_transient_xaml_attach_result, next_tap_seq, resolve_tap_dll_path, TapStatus,
+    is_transient_xaml_attach_result, is_vtc_handshake_in_progress, next_tap_seq,
+    resolve_tap_dll_path, TapStatus, MAX_TAP_RETRIES,
 };
 use litewall_core::start_menu::{start_menu_size_code, start_menu_style_code, StartMenuSettings};
 use litewall_core::Json;
@@ -586,24 +587,35 @@ impl StartMenuTapBridge {
             self.next_retry_at = None;
             return;
         }
-        let vtc_active = self
+        let vtc_calls = self
             .shared()
-            .is_some_and(|s| s.vtc_calls.load(Ordering::Acquire) > 0);
+            .map_or(0, |s| s.vtc_calls.load(Ordering::Acquire));
+        let diag_advise_hr = self
+            .shared()
+            .map_or(0, |s| s.diag_advise_hr.load(Ordering::Acquire));
         let completed = *self.init_result.lock().unwrap();
         if self.init_in_flight {
             if let Some((hr, completed_at)) = completed {
                 self.init_in_flight = false;
-                if !(hr.is_ok() && vtc_active)
-                    && !is_policy_block_hr(hr)
-                    && is_transient_xaml_attach_result(hr, completed_at)
-                    && self.retry_count < 90
+                let vtc_in_progress = is_vtc_handshake_in_progress(
+                    vtc_calls,
+                    diag_advise_hr,
+                    completed_at.elapsed(),
+                );
+                let effective_hr = if hr.is_ok() && diag_advise_hr < 0 {
+                    HRESULT(diag_advise_hr)
+                } else {
+                    hr
+                };
+                if !(hr.is_ok() && vtc_in_progress)
+                    && !is_policy_block_hr(effective_hr)
+                    && is_transient_xaml_attach_result(effective_hr, completed_at, self.retry_count)
+                    && self.retry_count < MAX_TAP_RETRIES
                 {
-                    let backoff = Duration::from_millis(if self.retry_count < 30 {
-                        20
-                    } else if self.retry_count < 60 {
-                        100
+                    let backoff = Duration::from_millis(if self.retry_count < 4 {
+                        150
                     } else {
-                        250
+                        350
                     });
                     self.next_retry_at = Some(completed_at + backoff);
                 } else {
@@ -615,20 +627,28 @@ impl StartMenuTapBridge {
         }
         let pending_retry = *self.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = pending_retry {
-            if hr.is_ok() && vtc_active {
+            let vtc_in_progress = is_vtc_handshake_in_progress(
+                vtc_calls,
+                diag_advise_hr,
+                completed_at.elapsed(),
+            );
+            let effective_hr = if hr.is_ok() && diag_advise_hr < 0 {
+                HRESULT(diag_advise_hr)
+            } else {
+                hr
+            };
+            if hr.is_ok() && vtc_in_progress {
                 self.next_retry_at = None;
                 return;
             }
-            if !is_policy_block_hr(hr)
-                && is_transient_xaml_attach_result(hr, completed_at)
-                && self.retry_count < 90
+            if !is_policy_block_hr(effective_hr)
+                && is_transient_xaml_attach_result(effective_hr, completed_at, self.retry_count)
+                && self.retry_count < MAX_TAP_RETRIES
             {
-                let backoff = Duration::from_millis(if self.retry_count < 30 {
-                    20
-                } else if self.retry_count < 60 {
-                    100
+                let backoff = Duration::from_millis(if self.retry_count < 4 {
+                    150
                 } else {
-                    250
+                    350
                 });
                 if completed_at.elapsed() >= backoff {
                     self.retry_count += 1;
@@ -646,13 +666,11 @@ impl StartMenuTapBridge {
             self.init_in_flight = true;
             self.next_retry_at = None;
             let (max_endpoints, wait_ms) = if self.retry_count == 0 {
-                (64, 2500)
-            } else if self.retry_count < 20 {
-                (128, 0)
-            } else if self.retry_count < 45 {
-                (512, 0)
+                (64, 1000)
+            } else if self.retry_count == 1 {
+                (256, 0)
             } else {
-                (2000, 0)
+                (512, 0)
             };
             let need_legacy_clean = self.legacy_cleaned_pid != host_pid;
             if need_legacy_clean {
@@ -854,21 +872,31 @@ impl StartMenuTapBridge {
             out.status = TapStatus::DllMissing;
             return out;
         }
-        let vtc_active = out.vtc_calls > 0;
         let init_res = *self.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = init_res {
-            if is_policy_block_hr(hr) {
+            let vtc_in_progress = is_vtc_handshake_in_progress(
+                out.vtc_calls,
+                out.diag_advise_hr,
+                completed_at.elapsed(),
+            );
+            let effective_hr = if hr.is_ok() && out.diag_advise_hr < 0 {
+                HRESULT(out.diag_advise_hr)
+            } else {
+                hr
+            };
+            if is_policy_block_hr(effective_hr) {
                 out.status = TapStatus::PolicyBlocked;
                 return out;
             }
-            if (hr.is_ok() && vtc_active)
-                || (is_transient_xaml_attach_result(hr, completed_at) && self.retry_count < 90)
+            if (hr.is_ok() && vtc_in_progress)
+                || (is_transient_xaml_attach_result(effective_hr, completed_at, self.retry_count)
+                    && self.retry_count < MAX_TAP_RETRIES)
             {
                 out.status = TapStatus::Pending;
                 return out;
             }
-            if hr.is_err() {
-                let code = hr.0;
+            if effective_hr.is_err() {
+                let code = effective_hr.0;
                 if code == -2147467259
                     || code == -2147023728
                     || code == -2147024713
@@ -880,7 +908,7 @@ impl StartMenuTapBridge {
                 }
                 return out;
             }
-            if completed_at.elapsed() >= Duration::from_millis(3500) {
+            if completed_at.elapsed() >= Duration::from_millis(2000) {
                 out.status = TapStatus::SlotBusy;
                 return out;
             }
@@ -1192,7 +1220,7 @@ mod tests {
         ));
         let pending_retry = *bridge.init_result.lock().unwrap();
         if let Some((hr, completed_at)) = pending_retry {
-            if is_transient_xaml_attach_result(hr, completed_at) {
+            if is_transient_xaml_attach_result(hr, completed_at, bridge.retry_count) {
                 *bridge.init_result.lock().unwrap() = None;
                 bridge.retry_count += 1;
             }

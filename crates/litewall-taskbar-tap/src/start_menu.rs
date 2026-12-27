@@ -4841,6 +4841,11 @@ pub(crate) fn run_start_tap_worker(
                 ctx: Arc::clone(&ctx),
             }));
 
+#[inline]
+fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfaces: u32) -> bool {
+    advise_hr.is_ok() || vtc_calls > 0 || styled_surfaces > 0
+}
+
             let vtbl = &**(vts as *const *const IVisualTreeServiceVtbl);
             let advise_hr = (vtbl.advise_visual_tree_change)(vts, callback as *mut c_void);
             shared.diag_advise_hr.store(advise_hr.0, Ordering::Release);
@@ -4850,15 +4855,28 @@ pub(crate) fn run_start_tap_worker(
             ));
 
             if advise_hr.is_err() {
-                shared.last_hr.store(advise_hr.0, Ordering::Release);
-                shared.tap_attached.store(0, Ordering::Release);
-                ctx.shared_addr.store(0, Ordering::Release);
-                *active_start_context().lock().unwrap() = None;
-                START_WAKE_EVENT.store(0, Ordering::Release);
-                stc_release(callback as *mut c_void);
-                com_release(diag);
-                com_release(vts);
-                return;
+                let vtc_calls = shared.vtc_calls.load(Ordering::Acquire);
+                let styled_surfaces = shared.styled_surfaces.load(Ordering::Acquire);
+                if start_advise_delivered_tree(advise_hr, vtc_calls, styled_surfaces) {
+                    diag_start_log(&format!(
+                        "Start AdviseVisualTreeChange returned 0x{:08X} after delivering tree (vtc_calls={vtc_calls} styled_surfaces={styled_surfaces}); continuing attached",
+                        advise_hr.0 as u32
+                    ));
+                    shared.last_hr.store(0, Ordering::Release);
+                } else {
+                    shared.last_hr.store(advise_hr.0, Ordering::Release);
+                    shared.tap_attached.store(0, Ordering::Release);
+                    ctx.shutdown.store(true, Ordering::Release);
+                    let _ = (vtbl.unadvise_visual_tree_change)(vts, callback as *mut c_void);
+                    dispatch_cleanup_sync(&ctx);
+                    ctx.shared_addr.store(0, Ordering::Release);
+                    *active_start_context().lock().unwrap() = None;
+                    START_WAKE_EVENT.store(0, Ordering::Release);
+                    stc_release(callback as *mut c_void);
+                    com_release(diag);
+                    com_release(vts);
+                    return;
+                }
             }
             shared.tap_attached.store(1, Ordering::Release);
 
