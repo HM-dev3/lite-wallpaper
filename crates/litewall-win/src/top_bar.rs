@@ -166,6 +166,80 @@ fn user_idle_secs() -> u32 {
     now_tick.wrapping_sub(info.dwTime) / 1000
 }
 
+const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const CURSOR_TRACK_INTERVAL: Duration = Duration::from_millis(50);
+const CURSOR_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CURSOR_GAZE_RANGE_X: f32 = 4.2;
+const CURSOR_GAZE_RANGE_Y: f32 = 2.2;
+const CURSOR_GAZE_FALLOFF_DIP: f32 = 180.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EyeCursorEvent {
+    None,
+    Started,
+    Moved,
+    Idle,
+}
+
+#[derive(Default)]
+struct EyeCursorTracker {
+    last_pos: Option<(i32, i32)>,
+    moved_at: Option<Instant>,
+    tracking: bool,
+}
+
+impl EyeCursorTracker {
+    fn observe(&mut self, pos: (i32, i32), now: Instant) -> EyeCursorEvent {
+        let previous = self.last_pos.replace(pos);
+        match previous {
+            None => EyeCursorEvent::None,
+            Some(prev) if prev != pos => {
+                let was_tracking = self.tracking;
+                self.tracking = true;
+                self.moved_at = Some(now);
+                if was_tracking {
+                    EyeCursorEvent::Moved
+                } else {
+                    EyeCursorEvent::Started
+                }
+            }
+            Some(_) if self.tracking => {
+                let stopped = self
+                    .moved_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= CURSOR_IDLE_TIMEOUT);
+                if stopped {
+                    self.tracking = false;
+                    self.moved_at = None;
+                    EyeCursorEvent::Idle
+                } else {
+                    EyeCursorEvent::None
+                }
+            }
+            Some(_) => EyeCursorEvent::None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_pos = None;
+        self.moved_at = None;
+        self.tracking = false;
+    }
+}
+
+fn cursor_eye_gaze(center: (f32, f32), cursor: (f32, f32)) -> (f32, f32) {
+    let dx = cursor.0 - center.0;
+    let dy = cursor.1 - center.1;
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist < 0.5 {
+        return (0.0, 0.0);
+    }
+    let strength = (dist / CURSOR_GAZE_FALLOFF_DIP).min(1.0);
+    (
+        dx / dist * CURSOR_GAZE_RANGE_X * strength,
+        dy / dist * CURSOR_GAZE_RANGE_Y * strength,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MascotMood {
     Calm,
@@ -8775,5 +8849,75 @@ mod tests {
         ctl.on_system_brightness_changed(20);
         assert_eq!(ctl.brightness_pct, 73);
         assert!(ctl.osd.is_none());
+    }
+
+    #[test]
+    fn cursor_eye_gaze_points_at_cursor_and_saturates_far_away() {
+        let center = (500.0, 500.0);
+        assert_eq!(cursor_eye_gaze(center, center), (0.0, 0.0));
+
+        let (right_x, right_y) = cursor_eye_gaze(center, (900.0, 500.0));
+        assert!((right_x - CURSOR_GAZE_RANGE_X).abs() < 0.01);
+        assert!(right_y.abs() < 0.01);
+
+        let (left_x, left_y) = cursor_eye_gaze(center, (100.0, 500.0));
+        assert!((left_x + CURSOR_GAZE_RANGE_X).abs() < 0.01);
+        assert!(left_y.abs() < 0.01);
+
+        let (_, up_y) = cursor_eye_gaze(center, (500.0, 200.0));
+        assert!((up_y + CURSOR_GAZE_RANGE_Y).abs() < 0.01);
+
+        let (_, down_y) = cursor_eye_gaze(center, (500.0, 800.0));
+        assert!((down_y - CURSOR_GAZE_RANGE_Y).abs() < 0.01);
+
+        // Near the island the gaze is proportional, far away it stays inside the eye range.
+        let (near_x, _) = cursor_eye_gaze(center, (590.0, 500.0));
+        assert!(near_x > 1.5 && near_x < CURSOR_GAZE_RANGE_X);
+        let (far_x, far_y) = cursor_eye_gaze(center, (5000.0, 5000.0));
+        assert!(far_x.hypot(far_y) <= CURSOR_GAZE_RANGE_X + 0.01);
+    }
+
+    #[test]
+    fn eye_cursor_tracker_tracks_movement_and_returns_to_idle_after_five_seconds() {
+        let mut tracker = EyeCursorTracker::default();
+        let start = Instant::now();
+
+        // First sample sets the baseline.
+        assert_eq!(tracker.observe((100, 100), start), EyeCursorEvent::None);
+        assert!(!tracker.tracking);
+
+        // Movement starts tracking.
+        let moved = start + Duration::from_millis(250);
+        assert_eq!(tracker.observe((140, 100), moved), EyeCursorEvent::Started);
+        assert!(tracker.tracking);
+
+        // Continued movement keeps tracking active.
+        assert_eq!(
+            tracker.observe((180, 120), moved + Duration::from_millis(50)),
+            EyeCursorEvent::Moved
+        );
+        assert!(tracker.tracking);
+
+        // A stationary cursor stays tracked for just under 5 seconds.
+        let last_moved = moved + Duration::from_millis(50);
+        assert_eq!(
+            tracker.observe((180, 120), last_moved + Duration::from_millis(4999)),
+            EyeCursorEvent::None
+        );
+        assert!(tracker.tracking);
+
+        // After 5 seconds without movement, return to idle.
+        assert_eq!(
+            tracker.observe((180, 120), last_moved + CURSOR_IDLE_TIMEOUT),
+            EyeCursorEvent::Idle
+        );
+        assert!(!tracker.tracking);
+
+        // New movement starts tracking again.
+        assert_eq!(
+            tracker.observe((200, 120), last_moved + Duration::from_secs(6)),
+            EyeCursorEvent::Started
+        );
+        assert!(tracker.tracking);
     }
 }
