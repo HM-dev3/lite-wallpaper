@@ -295,12 +295,22 @@ fn cache_stamp_for_pack(
     format!("{pak_size}:{pak_modified}:{}:{payload_sum}", entries.len())
 }
 
+static CURSOR_CACHE_EXTRACT_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+static CURSOR_CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn extract_pack_files_streaming_to(
     pak_path: &Path,
     pack_id: &str,
     cache_root: &Path,
 ) -> Result<Vec<(u32, PathBuf)>> {
     use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+
+    let _extract_guard = CURSOR_CACHE_EXTRACT_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     let facts = crate::fileio::file_facts(pak_path)?;
     let file = std::fs::File::open(pak_path)
@@ -343,7 +353,13 @@ fn extract_pack_files_streaming_to(
     for entry in &entries {
         let ext = if entry.is_ani { "ani" } else { "cur" };
         let dst = base.join(format!("role_{}.{ext}", entry.role_id));
-        let tmp = base.join(format!("role_{}.{ext}.tmp", entry.role_id));
+        let seq = CURSOR_CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = base.join(format!(
+            "role_{}.{ext}.{}.{}.tmp",
+            entry.role_id,
+            std::process::id(),
+            seq,
+        ));
         reader
             .seek(SeekFrom::Start(entry.offset as u64))
             .map_err(|e| Error::new(format!("seek cursor pak: {e}")))?;
@@ -364,11 +380,37 @@ fn extract_pack_files_streaming_to(
             .flush()
             .map_err(|e| Error::new(format!("flush cursor cache file: {e}")))?;
         drop(dst_file);
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
+        let mut last_err: Option<std::io::Error> = None;
+        let mut finalized = false;
+        for attempt in 0..6 {
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            match std::fs::rename(&tmp, &dst) {
+                Ok(()) => {
+                    finalized = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 5 {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+            }
         }
-        std::fs::rename(&tmp, &dst)
-            .map_err(|e| Error::new(format!("finalize cursor cache: {e}")))?;
+        if !finalized {
+            let _ = std::fs::remove_file(&tmp);
+            let existing_ok = std::fs::File::open(&dst)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| m.len() == entry.length as u64);
+            if !existing_ok {
+                let err = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".to_string());
+                return Err(Error::new(format!("finalize cursor cache: {err}")));
+            }
+        }
         out.push((entry.role_id, dst));
     }
     let _ = std::fs::write(&stamp_path, &expected_stamp);
@@ -1701,6 +1743,44 @@ mod tests {
         assert_eq!(first.len(), second.len());
         let mtime2 = std::fs::metadata(sample).unwrap().modified().unwrap();
         assert_eq!(mtime1, mtime2, "cache hit must not rewrite extracted cursor file");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_streaming_pack_extraction_is_race_free() {
+        let pak_path = locate_cursor_pak().expect("locate pak");
+        let tmp = std::env::temp_dir().join(format!("litewall_cur_race_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let pak_path = pak_path.clone();
+            let tmp = tmp.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                extract_pack_files_streaming_to(&pak_path, "azure_chrome", &tmp)
+            }));
+        }
+        let mut expected_len = None;
+        for handle in handles {
+            let files = handle
+                .join()
+                .expect("worker thread panicked")
+                .expect("concurrent extract failed");
+            assert!(!files.is_empty());
+            for (_, path) in &files {
+                assert!(
+                    path.is_file() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false),
+                    "extracted cursor file missing or empty: {path:?}"
+                );
+            }
+            if let Some(len) = expected_len {
+                assert_eq!(files.len(), len);
+            } else {
+                expected_len = Some(files.len());
+            }
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
