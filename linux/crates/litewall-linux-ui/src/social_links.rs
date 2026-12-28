@@ -3,7 +3,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocialPlatform {
     Github,
-    Telegram,
     X,
     Instagram,
     Tiktok,
@@ -70,18 +69,12 @@ pub struct SocialLinks;
 
 impl SocialLinks {
     #[allow(non_upper_case_globals)]
-    pub const all: [SocialLink; 6] = [
+    pub const all: [SocialLink; 5] = [
         SocialLink {
             platform: SocialPlatform::Github,
             name: "GitHub",
             subtitle: "@HM-dev3",
             url: "https://github.com/HM-dev3",
-        },
-        SocialLink {
-            platform: SocialPlatform::Telegram,
-            name: "Telegram",
-            subtitle: "@hasib_on",
-            url: "https://t.me/hasib_on",
         },
         SocialLink {
             platform: SocialPlatform::X,
@@ -129,6 +122,13 @@ mod tests {
         assert_eq!(SUPPORT_LINK.url, "https://buymeacoffee.com/Lite.Wallpaper");
         assert!(litewall_core::build::safe_link(SUPPORT_LINK.url));
         assert!(!SocialLinks::all.iter().any(|link| link.url == SUPPORT_LINK.url));
+    }
+
+    #[test]
+    fn registry_has_all_five_profiles_in_order() {
+        assert_eq!(SocialLinks::all.len(), 5);
+        let names = SocialLinks::all.map(|link| link.name);
+        assert_eq!(names, ["GitHub", "X", "Instagram", "TikTok", "Facebook"]);
     }
 
     #[test]

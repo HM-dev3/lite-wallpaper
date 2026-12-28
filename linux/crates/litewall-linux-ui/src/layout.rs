@@ -1,6 +1,7 @@
 //! Pure DIP layout geometry & control placement IDs for `litewall-linux-ui`.
 
 use crate::canvas::Rect;
+use crate::social_links::SocialLinks;
 
 pub const PAGE_WALLPAPER: i32 = 0;
 pub const PAGE_PLAYLISTS: i32 = 1;
@@ -542,10 +543,10 @@ fn layout_preferences_page(s: &mut Scene) {
     }
     ry += 48.0;
 
-    // Official Social Links (6 in 2x3 or 3x2 grid)
+    // Official Social Links (in 3-column grid)
     ry += 22.0;
     let social_w = (rw - 12.0) / 3.0;
-    for i in 0..6 {
+    for i in 0..SocialLinks::all.len() as i32 {
         let row = i / 3;
         let col = i % 3;
         s.put(
@@ -558,7 +559,7 @@ fn layout_preferences_page(s: &mut Scene) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_scene, Rect, ID_SOCIAL_LINK_BASE, ID_SUPPORT_BTN, INSPECTOR_PLAYBACK,
+        build_scene, Rect, SocialLinks, ID_SOCIAL_LINK_BASE, ID_SUPPORT_BTN, INSPECTOR_PLAYBACK,
         PAGE_PLAYLISTS, PAGE_PREFERENCES, PAGE_WALLPAPER,
     };
 
@@ -574,7 +575,7 @@ mod tests {
             assert!(sup.w > 0.0 && sup.h > 0.0, "page {page} missing support button");
             assert!(sup.bottom() <= 48.0, "support button outside top header on page {page}");
             if page == PAGE_PREFERENCES {
-                for i in 0..6 {
+                for i in 0..SocialLinks::all.len() as i32 {
                     let soc = scene.rect(ID_SOCIAL_LINK_BASE + i);
                     assert!(
                         !overlaps(sup, soc),

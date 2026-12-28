@@ -844,7 +844,8 @@ impl App {
                 let url = WallpaperSources::all[(id - ID_SOURCE_LINK_BASE) as usize].url;
                 open_external_url(url);
             }
-            id if (ID_SOCIAL_LINK_BASE..ID_SOCIAL_LINK_BASE + 6).contains(&id) => {
+            id if (ID_SOCIAL_LINK_BASE..ID_SOCIAL_LINK_BASE + SocialLinks::all.len() as i32)
+                .contains(&id) => {
                 let url = SocialLinks::all[(id - ID_SOCIAL_LINK_BASE) as usize].url;
                 open_external_url(url);
             }

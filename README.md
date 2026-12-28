@@ -479,7 +479,6 @@ Created by **Hasib (`@HM-dev3`)**.
 <p>
   <a href="https://hasibm.com">Website (hasibm.com)</a> ·
   <a href="https://github.com/HM-dev3">GitHub (@HM-dev3)</a> ·
-  <a href="https://t.me/hasib_on">Telegram (@hasib_on)</a> ·
   <a href="https://x.com/hasib_on">X (@hasib_on)</a> ·
   <a href="https://www.instagram.com/hasib_on_?jplx=MTV6bnNvMDF1c3V1cA==">Instagram (@hasib_on_)</a> ·
   <a href="https://tiktok.com/@hasib_on">TikTok (@hasib_on)</a> ·

@@ -135,7 +135,7 @@ pub fn classify_app_activity(exe_name: &str) -> &'static str {
         | "wmplayer" | "foobar2000" | "musicbee" | "mpc-hc64" | "mpc-be64" => "media",
         "chrome" | "msedge" | "firefox" | "brave" | "arc" | "opera" | "vivaldi" | "zen"
         | "librewolf" | "waterfox" | "thorium" => "browser",
-        "discord" | "slack" | "telegram" | "whatsapp" | "teams" | "ms-teams" | "signal"
+        "discord" | "slack" | "whatsapp" | "teams" | "ms-teams" | "signal"
         | "element" | "zoom" => "chat",
         _ => "general",
     }

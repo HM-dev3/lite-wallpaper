@@ -6,7 +6,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocialPlatform {
     Github,
-    Telegram,
     X,
     Instagram,
     Tiktok,
@@ -73,18 +72,12 @@ pub struct SocialLinks;
 impl SocialLinks {
     // Kept as `all` to match the requested registry API; the array is immutable.
     #[allow(non_upper_case_globals)]
-    pub const all: [SocialLink; 6] = [
+    pub const all: [SocialLink; 5] = [
         SocialLink {
             platform: SocialPlatform::Github,
             name: "GitHub",
             subtitle: "@HM-dev3",
             url: "https://github.com/HM-dev3",
-        },
-        SocialLink {
-            platform: SocialPlatform::Telegram,
-            name: "Telegram",
-            subtitle: "@hasib_on",
-            url: "https://t.me/hasib_on",
         },
         SocialLink {
             platform: SocialPlatform::X,
@@ -122,10 +115,9 @@ impl SocialLinks {
 mod tests {
     use super::{SocialLink, SocialLinks, SocialPlatform};
 
-    fn expected() -> [(&'static str, &'static str, &'static str); 6] {
+    fn expected() -> [(&'static str, &'static str, &'static str); 5] {
         [
             ("GitHub", "@HM-dev3", "https://github.com/HM-dev3"),
-            ("Telegram", "@hasib_on", "https://t.me/hasib_on"),
             ("X", "@hasib_on", "https://x.com/hasib_on"),
             (
                 "Instagram",
@@ -142,8 +134,8 @@ mod tests {
     }
 
     #[test]
-    fn registry_has_all_six_profiles_in_order_with_exact_data() {
-        assert_eq!(SocialLinks::all.len(), 6);
+    fn registry_has_all_five_profiles_in_order_with_exact_data() {
+        assert_eq!(SocialLinks::all.len(), 5);
         for (index, (name, subtitle, url)) in expected().into_iter().enumerate() {
             let link = SocialLinks::all[index];
             assert_eq!(link.name, name);
@@ -156,7 +148,7 @@ mod tests {
     fn registry_is_immutable_by_construction_and_find_is_consistent() {
         // The registry is a const array of Copy values; there is no mutable
         // global or setter. A local copy can be inspected without changing it.
-        let copy: [SocialLink; 6] = SocialLinks::all;
+        let copy: [SocialLink; 5] = SocialLinks::all;
         assert_eq!(copy, SocialLinks::all);
         for link in SocialLinks::all {
             assert_eq!(SocialLinks::find(link.platform), Some(&link));
