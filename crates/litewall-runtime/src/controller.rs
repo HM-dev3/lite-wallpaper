@@ -7340,6 +7340,24 @@ impl Controller {
                     }
                 } else if !circuit_paused
                     && !session_blocked
+                    && litewall_win::session::windows_build() >= 22000
+                {
+                    let (needs_poll, fast_autohide) = self.taskbar.needs_recovery_poll();
+                    if needs_poll {
+                        let iv = if fast_autohide {
+                            Duration::from_millis(400)
+                        } else {
+                            Duration::from_secs(10)
+                        };
+                        let poll_at = self.taskbar_last_eval.unwrap_or_else(Instant::now) + iv;
+                        if Instant::now() >= poll_at {
+                            self.taskbar_dirty = true;
+                        } else {
+                            deadline = Some(deadline.map_or(poll_at, |value| value.min(poll_at)));
+                        }
+                    }
+                } else if !circuit_paused
+                    && !session_blocked
                     && !self.policy.has(FULLSCREEN)
                     && litewall_win::session::windows_build() < 22000
                 {
@@ -7379,6 +7397,21 @@ impl Controller {
                         .start_menu_last_eval
                         .unwrap_or_else(Instant::now)
                         + Duration::from_millis(sm_poll_ms);
+                    if Instant::now() >= tap_poll {
+                        self.start_menu_dirty = true;
+                    } else {
+                        deadline = Some(deadline.map_or(tap_poll, |value| value.min(tap_poll)));
+                    }
+                } else if self.start_menu.needs_wakeup_poll() {
+                    let wake_ms = if self.start_menu.has_dormant_host() {
+                        350
+                    } else {
+                        10_000
+                    };
+                    let tap_poll = self
+                        .start_menu_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(wake_ms);
                     if Instant::now() >= tap_poll {
                         self.start_menu_dirty = true;
                     } else {

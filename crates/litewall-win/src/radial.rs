@@ -41,10 +41,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps,
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -78,9 +78,23 @@ enum WheelInput {
 
 #[derive(Clone, Debug)]
 enum TriggerInput {
-    Hover(bool),
+    Hover { monitor: isize, hovered: bool },
     Click,
 }
+
+struct TriggerInstance {
+    monitor: isize,
+    hwnd: HWND,
+    rect: RECT,
+    scale: f32,
+    dib: Option<LayeredDib>,
+    hovered: bool,
+    suppressed: bool,
+    suppressed_fullscreen: bool,
+    suppressed_overlap: bool,
+}
+
+type TriggerUserData = (isize, Arc<Mutex<VecDeque<TriggerInput>>>);
 
 struct LayeredDib {
     dc: HDC,
@@ -479,26 +493,6 @@ fn dpi_for_point(pt: POINT) -> u32 {
             if dpi >= 96 {
                 return dpi as u32;
             }
-        }
-    }
-    96
-}
-
-fn dpi_for_hwnd(hwnd: HWND) -> u32 {
-    static FN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let addr = *FN.get_or_init(|| unsafe {
-        let user32 = GetModuleHandleW(windows::core::w!("user32.dll")).ok()?;
-        let proc = GetProcAddress(
-            user32,
-            windows::core::PCSTR(c"GetDpiForWindow".as_ptr().cast()),
-        )?;
-        Some(proc as usize)
-    });
-    if let Some(p) = addr {
-        let f: unsafe extern "system" fn(HWND) -> u32 = unsafe { std::mem::transmute(p) };
-        let dpi = unsafe { f(hwnd) };
-        if dpi >= 96 {
-            return dpi;
         }
     }
     96
@@ -920,19 +914,71 @@ fn is_excluded_radial_visibility_class(class: &str) -> bool {
     )
 }
 
+fn enumerate_monitor_work_areas() -> Vec<(HMONITOR, RECT, u32)> {
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _dc: HDC,
+        _rc: *mut RECT,
+        lp: LPARAM,
+    ) -> windows::core::BOOL {
+        let out = &mut *(lp.0 as *mut Vec<(HMONITOR, RECT, u32)>);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let center = POINT {
+                x: (mi.rcWork.left + mi.rcWork.right) / 2,
+                y: (mi.rcWork.top + mi.rcWork.bottom) / 2,
+            };
+            out.push((hmon, mi.rcWork, dpi_for_point(center)));
+        }
+        true.into()
+    }
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM(&mut list as *mut Vec<(HMONITOR, RECT, u32)> as isize),
+        );
+    }
+    if list.is_empty() {
+        let pt = POINT { x: 200, y: 200 };
+        let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        list.push((mon, work_area_at_point(pt), dpi_for_point(pt)));
+    }
+    list
+}
+
+fn compute_trigger_rect(work: RECT, edge: &str, scale: f32) -> RECT {
+    let s = scale.max(0.5);
+    let px_sz = (36.0 * s).round() as i32;
+    let pad = (14.0 * s).round() as i32;
+    let (x, y) = match edge {
+        "left" => (work.left + pad, (work.top + work.bottom - px_sz) / 2),
+        "bottom-right" => (work.right - px_sz - pad, work.bottom - px_sz - pad),
+        "top-right" => (work.right - px_sz - pad, work.top + pad),
+        _ => (work.right - px_sz - pad, (work.top + work.bottom - px_sz) / 2),
+    };
+    RECT {
+        left: x,
+        top: y,
+        right: x + px_sz,
+        bottom: y + px_sz,
+    }
+}
+
 pub struct RadialOverlay {
     owner_hwnd: HWND,
     wheel_hwnd: HWND,
-    trigger_hwnd: HWND,
+    triggers: Vec<TriggerInstance>,
     wheel_queue: Arc<Mutex<VecDeque<WheelInput>>>,
     trigger_queue: Arc<Mutex<VecDeque<TriggerInput>>>,
-    trigger_hovered: bool,
     trigger_suppressed: bool,
     trigger_suppressed_fullscreen: bool,
     trigger_suppressed_overlap: bool,
-    trigger_rect: RECT,
-    trigger_scale: f32,
-    trigger_dib: Option<LayeredDib>,
     wheel_dib: Option<LayeredDib>,
     canvas: PremulCanvas,
     icons: IconCache,
@@ -953,16 +999,12 @@ impl RadialOverlay {
         Self {
             owner_hwnd: HWND::default(),
             wheel_hwnd: HWND::default(),
-            trigger_hwnd: HWND::default(),
+            triggers: Vec::new(),
             wheel_queue: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
             trigger_queue: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
-            trigger_hovered: false,
             trigger_suppressed: false,
             trigger_suppressed_fullscreen: false,
             trigger_suppressed_overlap: false,
-            trigger_rect: RECT::default(),
-            trigger_scale: 1.0,
-            trigger_dib: None,
             wheel_dib: None,
             canvas: PremulCanvas::new(),
             icons: IconCache::new(),
@@ -1003,8 +1045,8 @@ impl RadialOverlay {
             return;
         }
         if settings.floating_button {
-            if edge_changed || self.trigger_hwnd.0.is_null() {
-                self.show_or_update_trigger();
+            if edge_changed || self.triggers.is_empty() {
+                self.show_or_update_triggers();
             }
         } else {
             self.trigger_suppressed = false;
@@ -1019,7 +1061,7 @@ impl RadialOverlay {
 
     pub fn refresh_trigger_geometry(&mut self) {
         if self.settings.enabled && self.settings.floating_button {
-            self.show_or_update_trigger();
+            self.show_or_update_triggers();
         }
     }
 
@@ -1046,7 +1088,8 @@ impl RadialOverlay {
                 pt = POINT { x: 200, y: 200 };
             }
             let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-            let (is_fs, _) = self.inspect_window_obstruction(mon, own_pid, exclusive_fs, true, false);
+            let (is_fs, _) =
+                self.inspect_window_obstruction(mon, RECT::default(), own_pid, exclusive_fs, true, false);
             if is_fs {
                 return;
             }
@@ -1058,29 +1101,74 @@ impl RadialOverlay {
         if !self.settings.enabled {
             return;
         }
-        let trigger_pt = if self.trigger_rect.right > self.trigger_rect.left
-            && self.trigger_rect.bottom > self.trigger_rect.top
-        {
-            POINT {
-                x: (self.trigger_rect.left + self.trigger_rect.right) / 2,
-                y: (self.trigger_rect.top + self.trigger_rect.bottom) / 2,
+        if self.settings.floating_button {
+            let live_count = enumerate_monitor_work_areas().len();
+            if live_count != self.triggers.len() {
+                self.show_or_update_triggers();
             }
-        } else {
-            POINT { x: 200, y: 200 }
-        };
-        let trigger_mon = unsafe { MonitorFromPoint(trigger_pt, MONITOR_DEFAULTTONEAREST) };
+        }
         let need_fs = self.settings.hide_in_fullscreen;
-        let need_overlap = self.settings.hide_on_overlap
-            && self.settings.floating_button
-            && self.trigger_rect.right > self.trigger_rect.left
-            && self.trigger_rect.bottom > self.trigger_rect.top;
-        let (is_fs, overlapped) = self.inspect_window_obstruction(
-            trigger_mon,
-            own_pid,
-            exclusive_fs,
-            need_fs,
-            need_overlap,
-        );
+        let mut any_fs = false;
+        let mut any_overlap = false;
+        let mut all_suppressed = !self.triggers.is_empty();
+        let mut dirty_indices = Vec::new();
+
+        for i in 0..self.triggers.len() {
+            let tr_rect = self.triggers[i].rect;
+            let tr_mon = HMONITOR(self.triggers[i].monitor as *mut c_void);
+            let need_overlap = self.settings.hide_on_overlap
+                && self.settings.floating_button
+                && tr_rect.right > tr_rect.left
+                && tr_rect.bottom > tr_rect.top;
+            let (is_fs, overlapped) = self.inspect_window_obstruction(
+                tr_mon,
+                tr_rect,
+                own_pid,
+                exclusive_fs,
+                need_fs,
+                need_overlap,
+            );
+            let tr_fs = self.settings.hide_in_fullscreen && is_fs;
+            let tr_ov = self.settings.hide_on_overlap && overlapped;
+            let should_hide = trigger_should_hide(
+                self.settings.hide_in_fullscreen,
+                self.settings.hide_on_overlap,
+                is_fs,
+                overlapped,
+            );
+            any_fs |= tr_fs;
+            any_overlap |= tr_ov;
+            all_suppressed &= should_hide;
+
+            let tr = &mut self.triggers[i];
+            tr.suppressed_fullscreen = tr_fs;
+            tr.suppressed_overlap = tr_ov;
+            let visible =
+                !tr.hwnd.0.is_null() && unsafe { IsWindowVisible(tr.hwnd) }.as_bool();
+            if should_hide {
+                if !tr.suppressed || visible {
+                    tr.suppressed = true;
+                    tr.hovered = false;
+                    if !tr.hwnd.0.is_null() {
+                        unsafe {
+                            let _ = ShowWindow(tr.hwnd, SW_HIDE);
+                        }
+                    }
+                    tr.dib = None;
+                }
+            } else if tr.suppressed || !visible {
+                tr.suppressed = false;
+                dirty_indices.push(i);
+            }
+        }
+
+        if self.triggers.is_empty() && need_fs {
+            let pt = POINT { x: 200, y: 200 };
+            let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+            any_fs = self
+                .inspect_window_obstruction(mon, RECT::default(), own_pid, exclusive_fs, true, false)
+                .0;
+        }
 
         let wheel_fs = if need_fs {
             if let Some(sim) = &self.sim {
@@ -1089,10 +1177,18 @@ impl RadialOverlay {
                     y: sim.open_y + sim.size_px / 2,
                 };
                 let wheel_mon = unsafe { MonitorFromPoint(wheel_pt, MONITOR_DEFAULTTONEAREST) };
-                if wheel_mon == trigger_mon {
-                    is_fs
+                if let Some(tr) = self.triggers.iter().find(|t| t.monitor == wheel_mon.0 as isize) {
+                    tr.suppressed_fullscreen
                 } else {
-                    self.inspect_window_obstruction(wheel_mon, own_pid, exclusive_fs, true, false).0
+                    self.inspect_window_obstruction(
+                        wheel_mon,
+                        RECT::default(),
+                        own_pid,
+                        exclusive_fs,
+                        true,
+                        false,
+                    )
+                    .0
                 }
             } else {
                 false
@@ -1101,43 +1197,24 @@ impl RadialOverlay {
             false
         };
 
-        self.trigger_suppressed_fullscreen = self.settings.hide_in_fullscreen && is_fs;
-        self.trigger_suppressed_overlap = self.settings.hide_on_overlap && overlapped;
+        self.trigger_suppressed_fullscreen = any_fs;
+        self.trigger_suppressed_overlap = any_overlap;
+        self.trigger_suppressed = self.settings.floating_button && all_suppressed;
 
         if wheel_fs && self.is_open() {
             self.hide_wheel();
         }
-
         if !self.settings.floating_button {
-            self.trigger_suppressed = false;
             return;
         }
-
-        let should_hide = trigger_should_hide(
-            self.settings.hide_in_fullscreen,
-            self.settings.hide_on_overlap,
-            is_fs,
-            overlapped,
-        );
-        if should_hide {
-            let visible = !self.trigger_hwnd.0.is_null()
-                && unsafe { IsWindowVisible(self.trigger_hwnd) }.as_bool();
-            if !self.trigger_suppressed || visible {
-                self.trigger_suppressed = true;
-                self.trigger_hovered = false;
-                if !self.trigger_hwnd.0.is_null() {
-                    unsafe {
-                        let _ = ShowWindow(self.trigger_hwnd, SW_HIDE);
-                    }
-                }
-                self.trigger_dib = None;
+        for i in dirty_indices {
+            if self.triggers[i].dib.is_none() {
+                let r = self.triggers[i].rect;
+                self.triggers[i].dib = LayeredDib::new(r.right - r.left, r.bottom - r.top);
             }
-        } else {
-            let visible = !self.trigger_hwnd.0.is_null()
-                && unsafe { IsWindowVisible(self.trigger_hwnd) }.as_bool();
-            if self.trigger_suppressed || !visible {
-                self.trigger_suppressed = false;
-                self.show_or_update_trigger();
+            self.render_trigger_at(i);
+            unsafe {
+                let _ = ShowWindow(self.triggers[i].hwnd, SW_SHOWNOACTIVATE);
             }
         }
     }
@@ -1145,6 +1222,7 @@ impl RadialOverlay {
     fn inspect_window_obstruction(
         &self,
         target_mon: HMONITOR,
+        overlap_rect: RECT,
         own_pid: u32,
         exclusive_fs: bool,
         need_fs: bool,
@@ -1185,8 +1263,8 @@ impl RadialOverlay {
                     break;
                 };
                 cur = GetWindow(hwnd, GW_HWNDNEXT).ok();
-                if hwnd == self.trigger_hwnd
-                    || hwnd == self.wheel_hwnd
+                if hwnd == self.wheel_hwnd
+                    || self.triggers.iter().any(|t| t.hwnd == hwnd)
                     || !IsWindowVisible(hwnd).as_bool()
                     || IsIconic(hwnd).as_bool()
                 {
@@ -1270,7 +1348,7 @@ impl RadialOverlay {
                         is_fs = true;
                     }
                 }
-                if need_overlap && !overlapped && rects_overlap(rect, self.trigger_rect) {
+                if need_overlap && !overlapped && rects_overlap(rect, overlap_rect) {
                     overlapped = true;
                 }
                 if (!need_fs || is_fs) && (!need_overlap || overlapped) {
@@ -1392,7 +1470,7 @@ impl RadialOverlay {
     /// Returns `true` if a launch action requires opening the Dashboard UI window.
     pub fn service(&mut self) -> bool {
         let mut trigger_clicked = false;
-        let mut hover_changed = false;
+        let mut hover_dirty_mons = Vec::new();
         let trig_events: Vec<TriggerInput> = self
             .trigger_queue
             .lock()
@@ -1400,21 +1478,29 @@ impl RadialOverlay {
             .unwrap_or_default();
         for ev in trig_events {
             match ev {
-                TriggerInput::Hover(h) => {
-                    if self.trigger_hovered != h {
-                        self.trigger_hovered = h;
-                        hover_changed = true;
+                TriggerInput::Hover { monitor, hovered } => {
+                    if let Some(tr) = self.triggers.iter_mut().find(|t| t.monitor == monitor) {
+                        if tr.hovered != hovered {
+                            tr.hovered = hovered;
+                            if !hover_dirty_mons.contains(&monitor) {
+                                hover_dirty_mons.push(monitor);
+                            }
+                        }
                     }
                 }
                 TriggerInput::Click => trigger_clicked = true,
             }
         }
-        if hover_changed
-            && self.settings.floating_button
-            && !self.trigger_suppressed
-            && !self.trigger_hwnd.0.is_null()
-        {
-            self.render_trigger();
+        if self.settings.floating_button {
+            for mon in hover_dirty_mons {
+                if let Some(idx) = self
+                    .triggers
+                    .iter()
+                    .position(|t| t.monitor == mon && !t.suppressed && !t.hwnd.0.is_null())
+                {
+                    self.render_trigger_at(idx);
+                }
+            }
         }
         if trigger_clicked {
             self.toggle_at_cursor();
@@ -1767,101 +1853,137 @@ impl RadialOverlay {
         }
     }
 
-    fn show_or_update_trigger(&mut self) {
-        if self.trigger_hwnd.0.is_null() {
-            let cls = to_wide("LiteWallpaperRadialTrigger");
-            let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
-                return;
-            };
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(trigger_proc),
-                hInstance: HINSTANCE(module.0),
-                hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-                lpszClassName: PCWSTR(cls.as_ptr()),
-                ..Default::default()
-            };
-            let atom = unsafe { RegisterClassExW(&wc) };
-            if atom == 0 && crate::error::last_error() != 1410 {
-                return;
-            }
-            let ptr = Arc::into_raw(Arc::clone(&self.trigger_queue));
-            let Ok(hwnd) = (unsafe {
-                CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    PCWSTR(cls.as_ptr()),
-                    PCWSTR(to_wide("Lite Wallpaper Wheel Button").as_ptr()),
-                    WS_POPUP,
-                    0,
-                    0,
-                    40,
-                    40,
-                    None,
-                    None,
-                    Some(HINSTANCE(module.0)),
-                    Some(ptr.cast()),
-                )
-            }) else {
+    fn create_trigger_window(&self, monitor: isize) -> Option<HWND> {
+        let cls = to_wide("LiteWallpaperRadialTrigger");
+        let module = unsafe { GetModuleHandleW(None) }.ok()?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(trigger_proc),
+            hInstance: HINSTANCE(module.0),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 && crate::error::last_error() != 1410 {
+            return None;
+        }
+        let payload: Arc<TriggerUserData> = Arc::new((monitor, Arc::clone(&self.trigger_queue)));
+        let ptr = Arc::into_raw(payload);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(to_wide("Lite Wallpaper Wheel Button").as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                Some(HINSTANCE(module.0)),
+                Some(ptr.cast()),
+            )
+        };
+        match hwnd {
+            Ok(h) if !h.0.is_null() => Some(h),
+            _ => {
                 unsafe {
                     drop(Arc::from_raw(ptr));
                 }
-                return;
-            };
-            self.trigger_hwnd = hwnd;
-        }
-        let dpi = dpi_for_hwnd(self.trigger_hwnd);
-        let scale = dpi as f32 / 96.0;
-        let dip_sz = 36.0f32;
-        let px_sz = (dip_sz * scale).round() as i32;
-        let work = work_area_at_point(POINT { x: 200, y: 200 });
-        let pad = (14.0 * scale).round() as i32;
-        let (x, y) = match self.settings.floating_edge.as_str() {
-            "left" => (work.left + pad, (work.top + work.bottom - px_sz) / 2),
-            "bottom-right" => (work.right - px_sz - pad, work.bottom - px_sz - pad),
-            "top-right" => (work.right - px_sz - pad, work.top + pad),
-            _ => (work.right - px_sz - pad, (work.top + work.bottom - px_sz) / 2),
-        };
-        self.trigger_scale = scale;
-        self.trigger_rect = RECT {
-            left: x,
-            top: y,
-            right: x + px_sz,
-            bottom: y + px_sz,
-        };
-        if self
-            .trigger_dib
-            .as_ref()
-            .is_none_or(|d| d.width != px_sz || d.height != px_sz)
-        {
-            self.trigger_dib = LayeredDib::new(px_sz, px_sz);
-        }
-        if !self.trigger_suppressed {
-            self.render_trigger();
-        }
-        unsafe {
-            let _ = ShowWindow(
-                self.trigger_hwnd,
-                if self.trigger_suppressed {
-                    SW_HIDE
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
-            );
+                None
+            }
         }
     }
 
-    fn render_trigger(&mut self) {
-        let Some(dib) = &self.trigger_dib else {
+    fn show_or_update_triggers(&mut self) {
+        let monitors = enumerate_monitor_work_areas();
+        let live_keys: Vec<isize> = monitors.iter().map(|&(m, _, _)| m.0 as isize).collect();
+
+        // Remove triggers belonging to disconnected monitors.
+        let mut i = 0;
+        while i < self.triggers.len() {
+            if !live_keys.contains(&self.triggers[i].monitor) {
+                let mut dead = self.triggers.remove(i);
+                dead.dib = None;
+                if !dead.hwnd.0.is_null() {
+                    unsafe {
+                        let _ = DestroyWindow(dead.hwnd);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        // Create/update one floating trigger button on every active monitor (issue #75).
+        for (hmon, work, dpi) in monitors {
+            let key = hmon.0 as isize;
+            let scale = dpi as f32 / 96.0;
+            let rect = compute_trigger_rect(work, &self.settings.floating_edge, scale);
+            let px_sz = (rect.right - rect.left).max(1);
+            let existing_idx = self.triggers.iter().position(|t| t.monitor == key);
+            let idx = if let Some(idx) = existing_idx {
+                let tr = &mut self.triggers[idx];
+                tr.scale = scale;
+                tr.rect = rect;
+                if tr
+                    .dib
+                    .as_ref()
+                    .is_none_or(|d| d.width != px_sz || d.height != px_sz)
+                {
+                    tr.dib = LayeredDib::new(px_sz, px_sz);
+                }
+                idx
+            } else {
+                let Some(hwnd) = self.create_trigger_window(key) else {
+                    continue;
+                };
+                self.triggers.push(TriggerInstance {
+                    monitor: key,
+                    hwnd,
+                    rect,
+                    scale,
+                    dib: LayeredDib::new(px_sz, px_sz),
+                    hovered: false,
+                    suppressed: false,
+                    suppressed_fullscreen: false,
+                    suppressed_overlap: false,
+                });
+                self.triggers.len() - 1
+            };
+            if !self.triggers[idx].suppressed {
+                self.render_trigger_at(idx);
+            }
+            unsafe {
+                let _ = ShowWindow(
+                    self.triggers[idx].hwnd,
+                    if self.triggers[idx].suppressed {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+            }
+        }
+    }
+
+    fn render_trigger_at(&mut self, idx: usize) {
+        let Some(tr) = self.triggers.get(idx) else {
             return;
         };
-        if self.trigger_hwnd.0.is_null() {
+        let Some(dib) = &tr.dib else {
+            return;
+        };
+        if tr.hwnd.0.is_null() {
             return;
         }
-        if !self.canvas.begin(dib, self.trigger_scale) {
+        if !self.canvas.begin(dib, tr.scale) {
             return;
         }
         let sz = 36.0f32;
-        let hov = self.trigger_hovered;
+        let hov = tr.hovered;
         // Soft rounded-rect drop shadow (zero circles)
         self.canvas.fill_rounded_rect(
             1.0,
@@ -1903,8 +2025,8 @@ impl RadialOverlay {
         self.canvas.end();
 
         let dst = POINT {
-            x: self.trigger_rect.left,
-            y: self.trigger_rect.top,
+            x: tr.rect.left,
+            y: tr.rect.top,
         };
         let s = SIZE {
             cx: dib.width,
@@ -1919,7 +2041,7 @@ impl RadialOverlay {
         };
         unsafe {
             let _ = UpdateLayeredWindow(
-                self.trigger_hwnd,
+                tr.hwnd,
                 None,
                 Some(&dst),
                 Some(&s),
@@ -1933,28 +2055,31 @@ impl RadialOverlay {
     }
 
     fn hide_trigger(&mut self) {
-        if !self.trigger_hwnd.0.is_null() {
-            unsafe {
-                let _ = ShowWindow(self.trigger_hwnd, SW_HIDE);
+        for tr in &mut self.triggers {
+            if !tr.hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(tr.hwnd, SW_HIDE);
+                }
             }
+            tr.dib = None;
         }
-        self.trigger_dib = None;
     }
 
     pub fn destroy(&mut self) {
         self.hide_wheel();
-        self.hide_trigger();
+        for mut tr in self.triggers.drain(..) {
+            tr.dib = None;
+            if !tr.hwnd.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(tr.hwnd);
+                }
+            }
+        }
         if !self.wheel_hwnd.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(self.wheel_hwnd);
             }
             self.wheel_hwnd = HWND::default();
-        }
-        if !self.trigger_hwnd.0.is_null() {
-            unsafe {
-                let _ = DestroyWindow(self.trigger_hwnd);
-            }
-            self.trigger_hwnd = HWND::default();
         }
     }
 
@@ -2036,7 +2161,7 @@ unsafe extern "system" fn trigger_proc(
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
         return LRESULT(1);
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<VecDeque<TriggerInput>>;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TriggerUserData;
     if msg == WM_NCDESTROY {
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if !ptr.is_null() {
@@ -2045,7 +2170,7 @@ unsafe extern "system" fn trigger_proc(
         return LRESULT(0);
     }
     if !ptr.is_null() {
-        let q = &*ptr;
+        let (monitor, ref q) = *ptr;
         match msg {
             WM_MOUSEMOVE => {
                 let mut tme = TRACKMOUSEEVENT {
@@ -2056,13 +2181,19 @@ unsafe extern "system" fn trigger_proc(
                 };
                 let _ = TrackMouseEvent(&mut tme);
                 if let Ok(mut guard) = q.lock() {
-                    guard.push_back(TriggerInput::Hover(true));
+                    guard.push_back(TriggerInput::Hover {
+                        monitor,
+                        hovered: true,
+                    });
                 }
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
                 if let Ok(mut guard) = q.lock() {
-                    guard.push_back(TriggerInput::Hover(false));
+                    guard.push_back(TriggerInput::Hover {
+                        monitor,
+                        hovered: false,
+                    });
                 }
                 return LRESULT(0);
             }
@@ -2144,5 +2275,37 @@ mod tests {
         assert!(!trigger_should_hide(false, true, true, false));
         assert!(trigger_should_hide(false, true, false, true));
         assert!(!trigger_should_hide(true, false, false, true));
+    }
+
+    #[test]
+    fn compute_trigger_rect_handles_multi_monitor_negative_coords_and_dpi() {
+        let left_mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1032,
+        };
+        let r_right = compute_trigger_rect(left_mon, "right", 1.5);
+        assert_eq!(r_right.right - r_right.left, 54);
+        assert_eq!(r_right.bottom - r_right.top, 54);
+        assert_eq!(r_right.right, -21);
+        assert!(r_right.top > 0 && r_right.bottom < 1032);
+
+        let r_left = compute_trigger_rect(left_mon, "left", 1.0);
+        assert_eq!(r_left.left, -1906);
+        assert_eq!(r_left.right - r_left.left, 36);
+
+        let r_br = compute_trigger_rect(
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1392,
+            },
+            "bottom-right",
+            1.25,
+        );
+        assert_eq!(r_br.right, 4480 - 18);
+        assert_eq!(r_br.bottom, 1392 - 18);
     }
 }

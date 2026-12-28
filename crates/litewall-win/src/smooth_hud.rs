@@ -172,11 +172,16 @@ pub(crate) fn total_group_width(pills: &[SmoothPillSpec]) -> f32 {
         .map_or(0.0, |p| p.x_dip + p.w_dip)
 }
 
-pub(crate) fn sample_system_drive_space() -> Option<(u64, u64)> {
-    let drive = std::env::var("SystemDrive")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "C:".into());
+pub(crate) fn sample_drive_space(drive_pref: &str) -> Option<(u64, u64)> {
+    let norm = litewall_core::taskbar_hud::normalize_ssd_drive(drive_pref);
+    let drive = if norm != "all" {
+        norm.clone()
+    } else {
+        std::env::var("SystemDrive")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "C:".into())
+    };
     let root = if drive.ends_with('\\') {
         drive
     } else {
@@ -197,6 +202,8 @@ pub(crate) fn sample_system_drive_space() -> Option<(u64, u64)> {
     .is_ok();
     if ok && total > 0 {
         Some((free_avail, total))
+    } else if norm != "all" {
+        sample_drive_space("all")
     } else {
         None
     }
@@ -715,7 +722,14 @@ unsafe fn paint_smooth_pills_ui(
                     let gb_txt = format_gb(free);
                     draw_text(&gb_txt, px + 34.0, py, if compact { pw - 42.0 } else { 52.0 }, pill_h, 11.4, 2, 0xF6F6F8, 0.98, false);
                     if !compact {
-                        draw_text("free", px + 84.0, py, pw - 92.0, pill_h, 10.2, 0, 0xFFFFFF, 0.55, false);
+                        let norm_drv =
+                            litewall_core::taskbar_hud::normalize_ssd_drive(&data.settings.ssd_drive);
+                        let sub = if norm_drv != "all" {
+                            norm_drv
+                        } else {
+                            "free".into()
+                        };
+                        draw_text(&sub, px + 84.0, py, pw - 92.0, pill_h, 10.2, 0, 0xFFFFFF, 0.55, false);
                     }
                 }
             }
@@ -1094,6 +1108,7 @@ pub(crate) struct SmoothHudManager {
     stroke_style: Option<ID2D1StrokeStyle>,
     windows: HashMap<(isize, bool), SmoothGroupWindow>,
     cached_storage: Option<(u64, u64)>,
+    cached_storage_drive: String,
     last_storage_poll: Option<Instant>,
     pub(crate) visible_monitors: u32,
 }
@@ -1113,18 +1128,22 @@ impl SmoothHudManager {
             stroke_style: None,
             windows: HashMap::new(),
             cached_storage: None,
+            cached_storage_drive: String::new(),
             last_storage_poll: None,
             visible_monitors: 0,
         }
     }
 
-    pub(crate) fn storage_space(&mut self) -> Option<(u64, u64)> {
-        let stale = self
-            .last_storage_poll
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+    pub(crate) fn storage_space(&mut self, drive_pref: &str) -> Option<(u64, u64)> {
+        let norm = litewall_core::taskbar_hud::normalize_ssd_drive(drive_pref);
+        let stale = self.cached_storage_drive != norm
+            || self
+                .last_storage_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
         if stale {
+            self.cached_storage_drive = norm.clone();
             self.last_storage_poll = Some(Instant::now());
-            self.cached_storage = sample_system_drive_space();
+            self.cached_storage = sample_drive_space(&norm);
         }
         self.cached_storage
     }
@@ -1220,7 +1239,7 @@ impl SmoothHudManager {
             self.windows.remove(&key);
             return (false, false);
         }
-        let storage = self.storage_space();
+        let storage = self.storage_space(&settings.ssd_drive);
         if self.fonts.is_none() {
             self.fonts = SmoothFonts::new();
         }

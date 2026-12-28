@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-const PANELS_TAP_SHARED_VERSION: u32 = 6;
+const PANELS_TAP_SHARED_VERSION: u32 = 7;
 
 #[repr(C)]
 struct ShellPanelsTapSharedState {
@@ -1195,7 +1195,7 @@ fn aux_flyout_accent_policy(_style: &str, opacity_pct: u8, _wallpaper_is_light: 
 }
 
 fn is_swca_aux_flyout_class(class_name: &str) -> bool {
-    class_name == "NotifyIconOverflowWindow"
+    class_name == "NotifyIconOverflowWindow" || class_name == "Shell_InputSwitchTopLevelWindow"
 }
 
 fn find_overflow_xaml_island_hwnds() -> Vec<HWND> {
@@ -1344,7 +1344,7 @@ mod tests {
     fn host_shared_state_matches_tap_dll() {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 6);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 7);
         let s = ShellPanelsSettings::default();
         let n = PanelCfgParams::for_host(&s, PanelHost::NotificationCenter, 0x112233, false);
         let c = PanelCfgParams::for_host(&s, PanelHost::ControlCenter, 0x112233, false);
@@ -1356,6 +1356,7 @@ mod tests {
     fn aux_flyout_accent_policy_scales_by_opacity() {
         assert!(!is_swca_aux_flyout_class("TopLevelWindowForOverflowXamlIsland"));
         assert!(is_swca_aux_flyout_class("NotifyIconOverflowWindow"));
+        assert!(is_swca_aux_flyout_class("Shell_InputSwitchTopLevelWindow"));
 
         let (low_state, low_abgr, low_dark) = aux_flyout_accent_policy("glass", 10, true);
         assert_eq!(low_state, 4);

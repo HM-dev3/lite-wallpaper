@@ -25,6 +25,7 @@ pub const SSD_UNITS: &[(&str, &str)] = &[
     ("speed", "Speed (B/s)"),
     ("rw", "Read / Write"),
     ("pct", "Active (%)"),
+    ("free", "Free Space"),
 ];
 pub const REFRESH_RATES: &[(u16, &str)] = &[
     (500, "Fast · 0.5s"),
@@ -63,6 +64,7 @@ pub struct TaskbarHudSettings {
     pub gpu_unit: String,
     pub net_unit: String,
     pub ssd_unit: String,
+    pub ssd_drive: String,
     pub refresh_ms: u16,
     pub compact: bool,
     pub avoid_widgets: bool,
@@ -86,6 +88,7 @@ impl Default for TaskbarHudSettings {
             gpu_unit: "pct".into(),
             net_unit: "bytes".into(),
             ssd_unit: "speed".into(),
+            ssd_drive: "all".into(),
             refresh_ms: 1000,
             compact: false,
             avoid_widgets: false,
@@ -103,6 +106,24 @@ fn normalize_unit(raw: &str, allowed: &[(&str, &str)], fallback: &str) -> String
         lower
     } else {
         fallback.into()
+    }
+}
+
+pub fn normalize_ssd_drive(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return "all".into();
+    }
+    let bytes = trimmed.as_bytes();
+    let ch = bytes[0].to_ascii_uppercase();
+    if ch.is_ascii_alphabetic()
+        && (bytes.len() == 1
+            || (bytes.len() == 2 && bytes[1] == b':')
+            || (bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/')))
+    {
+        format!("{}:", ch as char)
+    } else {
+        "all".into()
     }
 }
 
@@ -145,6 +166,7 @@ impl TaskbarHudSettings {
             .set("gpu_unit", self.gpu_unit.clone())
             .set("net_unit", self.net_unit.clone())
             .set("ssd_unit", self.ssd_unit.clone())
+            .set("ssd_drive", self.ssd_drive.clone())
             .set("refresh_ms", f64::from(self.refresh_ms))
             .set("compact", self.compact)
             .set("avoid_widgets", self.avoid_widgets)
@@ -193,6 +215,9 @@ impl TaskbarHudSettings {
         if let Some(s) = value.str_field("ssd_unit") {
             out.ssd_unit = normalize_unit(s, SSD_UNITS, "speed");
         }
+        if let Some(s) = value.str_field("ssd_drive") {
+            out.ssd_drive = normalize_ssd_drive(s);
+        }
         if let Some(v) = value.get("refresh_ms") {
             let n = v
                 .as_f64()
@@ -204,6 +229,13 @@ impl TaskbarHudSettings {
         }
         Ok(out)
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriveSpaceSample {
+    pub letter: char,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -224,6 +256,7 @@ pub struct TelemetrySample {
     pub ssd_read_bps: f64,
     pub ssd_write_bps: f64,
     pub ssd_active_pct: f32,
+    pub ssd_drives: Vec<DriveSpaceSample>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -463,7 +496,88 @@ pub fn format_net(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> Hu
     }
 }
 
+pub fn format_storage_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * MB;
+    const TB: f64 = 1024.0 * GB;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.1}T", b / TB)
+    } else if b >= 100.0 * GB {
+        format!("{:.0}G", b / GB)
+    } else if b >= GB {
+        format!("{:.1}G", b / GB)
+    } else if b >= MB {
+        format!("{:.0}M", b / MB)
+    } else {
+        "0M".into()
+    }
+}
+
+fn format_drive_space_cell(d: &DriveSpaceSample) -> HudMetricCell {
+    let letter = d.letter.to_ascii_uppercase();
+    let free = format_storage_bytes(d.free_bytes);
+    let label = format!("SSD({letter}:)");
+    let compact_text = format!("{label} {free}");
+    let used = d.total_bytes.saturating_sub(d.free_bytes);
+    let load_ratio = if d.total_bytes > 0 {
+        (used as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    HudMetricCell {
+        label,
+        value: free,
+        compact_text,
+        load_ratio,
+        accent_kind: ACCENT_SSD,
+    }
+}
+
+pub fn format_ssd_cells(
+    settings: &TaskbarHudSettings,
+    sample: &TelemetrySample,
+) -> Vec<HudMetricCell> {
+    if settings.ssd_unit != "free" {
+        return vec![format_ssd(settings, sample)];
+    }
+    if sample.ssd_drives.is_empty() {
+        return vec![HudMetricCell {
+            label: "SSD".into(),
+            value: "--".into(),
+            compact_text: "SSD --".into(),
+            load_ratio: 0.0,
+            accent_kind: ACCENT_SSD,
+        }];
+    }
+    let mut sorted: Vec<&DriveSpaceSample> = sample.ssd_drives.iter().collect();
+    sorted.sort_by_key(|d| d.letter.to_ascii_uppercase());
+    let norm = normalize_ssd_drive(&settings.ssd_drive);
+    if norm == "all" {
+        return sorted.into_iter().take(2).map(format_drive_space_cell).collect();
+    }
+    let target = norm.chars().next().unwrap_or('C').to_ascii_uppercase();
+    let chosen = sorted
+        .iter()
+        .copied()
+        .find(|d| d.letter.to_ascii_uppercase() == target)
+        .unwrap_or(sorted[0]);
+    vec![format_drive_space_cell(chosen)]
+}
+
 pub fn format_ssd(settings: &TaskbarHudSettings, sample: &TelemetrySample) -> HudMetricCell {
+    if settings.ssd_unit == "free" {
+        return format_ssd_cells(settings, sample)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| HudMetricCell {
+                label: "SSD".into(),
+                value: "--".into(),
+                compact_text: "SSD --".into(),
+                load_ratio: 0.0,
+                accent_kind: ACCENT_SSD,
+            });
+    }
     if !sample.ssd_available {
         return HudMetricCell {
             label: "SSD".into(),
@@ -529,7 +643,7 @@ pub fn build_hud_cells(
         cells.push(format_net(settings, sample));
     }
     if settings.show_ssd {
-        cells.push(format_ssd(settings, sample));
+        cells.extend(format_ssd_cells(settings, sample));
     }
     cells
 }
@@ -556,6 +670,18 @@ mod tests {
             ssd_read_bps: 12.0 * 1024.0 * 1024.0,
             ssd_write_bps: 2.1 * 1024.0 * 1024.0,
             ssd_active_pct: 4.4,
+            ssd_drives: vec![
+                DriveSpaceSample {
+                    letter: 'C',
+                    free_bytes: 245 * 1024 * 1024 * 1024,
+                    total_bytes: 512 * 1024 * 1024 * 1024,
+                },
+                DriveSpaceSample {
+                    letter: 'D',
+                    free_bytes: 1_280 * 1024 * 1024 * 1024,
+                    total_bytes: 2_048 * 1024 * 1024 * 1024,
+                },
+            ],
         }
     }
 
@@ -697,5 +823,49 @@ mod tests {
         let cells = build_hud_cells(&def, &sample);
         assert_eq!(cells[2].value, "--");
         assert_eq!(cells[4].value, "--");
+    }
+
+    #[test]
+    fn ssd_free_space_option_and_drive_picker_work_for_single_and_dual_drives() {
+        assert_eq!(SSD_UNITS.len(), 4);
+        assert_eq!(SSD_UNITS[3].0, "free");
+        assert_eq!(normalize_ssd_drive(""), "all");
+        assert_eq!(normalize_ssd_drive("ALL"), "all");
+        assert_eq!(normalize_ssd_drive("c"), "C:");
+        assert_eq!(normalize_ssd_drive("d:\\"), "D:");
+        assert_eq!(normalize_ssd_drive("invalid!"), "all");
+
+        let sample = sample_fixture();
+        // Default "all" shows up to two fixed drives: SSD(C:) and SSD(D:)
+        let both = TaskbarHudSettings {
+            show_cpu: false,
+            show_ram: false,
+            show_gpu: false,
+            show_net: false,
+            show_ssd: true,
+            ssd_unit: "free".into(),
+            ssd_drive: "all".into(),
+            ..TaskbarHudSettings::default()
+        };
+        let both_cells = build_hud_cells(&both, &sample);
+        assert_eq!(both_cells.len(), 2);
+        assert_eq!(both_cells[0].label, "SSD(C:)");
+        assert_eq!(both_cells[0].value, "245G");
+        assert_eq!(both_cells[1].label, "SSD(D:)");
+        assert_eq!(both_cells[1].value, "1.2T");
+
+        // Selecting D: filters strictly to SSD(D:)
+        let mut only_d = both.clone();
+        only_d.ssd_drive = "D:".into();
+        let d_round = TaskbarHudSettings::parse(&only_d.json()).unwrap();
+        assert_eq!(d_round.ssd_drive, "D:");
+        let d_cells = build_hud_cells(&only_d, &sample);
+        assert_eq!(d_cells.len(), 1);
+        assert_eq!(d_cells[0].label, "SSD(D:)");
+        assert_eq!(d_cells[0].value, "1.2T");
+
+        // Legacy JSON missing ssd_drive defaults cleanly to "all".
+        let legacy = Json::parse(r#"{"enabled":true,"show_ssd":true,"ssd_unit":"free"}"#).unwrap();
+        assert_eq!(TaskbarHudSettings::parse(&legacy).unwrap().ssd_drive, "all");
     }
 }

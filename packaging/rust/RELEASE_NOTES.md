@@ -4,18 +4,18 @@ Liquid Glass File Explorer & Panels, 70x Lower Idle CPU, Reworked Taskbar & Inst
 
 ## Highlights in 4.1.0
 
-- **Liquid Glass File Explorer:** Seamless frosted titlebar, adjustable blur, segmented drives & icon pills.
-- **Liquid Glass Panels:** Pure Liquid Glass Notification Center & Quick Settings with real 0-40px blur.
+- **Liquid Glass File Explorer & Panels:** Frosted titlebar, blur controls, active Wi-Fi tile fix & keyboard flyout.
+- **Reworked Taskbar & Start (v43 / v30):** True Notch, frosted Tiles, auto-hide reveal (#68) & 23H2 Start wake (#63).
 - **70x Lower Idle CPU & 21 MB RAM:** Tightened Island redraws, PLM standby & 8.6x faster shell startup.
-- **Reworked Taskbar Glass (v43):** True concave Notch, frosted Tiles, zero-jitter SmoothIslands & dark ink.
-- **Instant Boot & Low-End Ready:** Locked curated defaults, hidden lock-svc launch & legacy PC support.
-- **Studio Polish:** Real vector social icons, Explorer & Panels tabs, overflow fix & deduped library.
+- **Dual-Monitor & Alt+Drag (#65, #75):** External monitor brightness, multi-monitor Wheel icon & smooth Alt+drag.
+- **HUD SSD Free Space & Polish (#58, #76):** Free Space drive picker (C:/D:), zero Stage flicker & borderless widgets.
+- **Studio Cleanup & Dedup:** Real vector social icons, Explorer & Panels tabs, overflow fix & deduped library.
 
 ## What Is Included
 
 - `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
 - `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime (`~0.31%` idle core CPU, `~20.6 MB` Working Set).
-- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v43` / Start `v30` / Panels `v6` / Explorer `v7`).
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v43` / Start `v30` / Panels `v7` / Explorer `v7`).
 - `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
 - `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
 - `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).

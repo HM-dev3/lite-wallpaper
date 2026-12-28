@@ -28,7 +28,7 @@ use crate::{
     do_get_value, do_set_value, fe_get_name, glass_fallback_argb, insp_get_class_name,
     is_modifying, is_ui_element, liquid_glass_brush, liquid_rim_brush, parse_init_data,
     resolve_handle_for_inspectable, ro_get_static, set_boxed_thickness_dp, set_brush_dp,
-    set_corner_radius_dp, set_solid_brush_dp, set_type_matched_brush_dp, static_get_dp,
+    set_corner_radius_dp, set_solid_brush_dp, static_get_dp,
     vth_get_parent, wide_z, HandleGuard, IDependencyObject2Vtbl, IDependencyObjectVtbl,
     IDependencyPropertyChangedCallbackVtbl, IUnknownVtbl, IVisualTreeServiceCallback2Vtbl,
     IVisualTreeServiceVtbl, IXamlDiagnosticsVtbl, MappingViewGuard, ModifyingGuard,
@@ -51,7 +51,7 @@ const IID_ICONTROL: GUID = GUID::from_u128(0xA8912263_2951_4F58_A9C5_5A134EAA7F0
 const IID_ICONTROL_STATICS7: GUID = GUID::from_u128(0xAEE1CA45_C910_5DAB_A266_FDF50C0BEDD2);
 
 pub(crate) const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 6;
+pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 7;
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PANEL_STYLE_CLEAR: u32 = 0;
@@ -86,8 +86,8 @@ impl PanelHostKind {
     }
     fn banner(self) -> &'static str {
         match self {
-            Self::NotificationCenter => "=== LiteWallpaper NotificationCenter TAP v6 attached ===",
-            Self::ControlCenter => "=== LiteWallpaper ControlCenter TAP v6 attached ===",
+            Self::NotificationCenter => "=== LiteWallpaper NotificationCenter TAP v7 attached ===",
+            Self::ControlCenter => "=== LiteWallpaper ControlCenter TAP v7 attached ===",
         }
     }
 }
@@ -265,6 +265,18 @@ pub(crate) fn classify_panel_node(
         || parent_chain
             .iter()
             .any(|&(pt, _)| pt.contains("ControlCenter") || pt.contains("QuickActions"));
+    let in_quick_settings_control = parent_chain.iter().any(|&(pt, pn)| {
+        pt.contains("ToggleButton")
+            || pt.contains("SplitL2Button")
+            || pt.contains("SplitButton")
+            || pt.contains("QuickAction")
+            || pt.contains("PaginatedToggleButton")
+            || pt.ends_with(".Button")
+            || pt == "Button"
+            || pt.ends_with(".Slider")
+            || pt == "Slider"
+            || matches!(pn, "ToggleButton" | "SplitL2Button" | "L2Button")
+    });
     let in_notif_or_cal = parent_chain.iter().any(|&(_, pn)| {
         matches!(
             pn,
@@ -367,9 +379,11 @@ pub(crate) fn classify_panel_node(
         || (elem_type.ends_with("StackPanel") && elem_name == "CalendarHeader")
         // Win11 Build 26300 ControlCenter opaque inner plates covering ControlCenterRegion.
         || (in_control_center
+            && !in_quick_settings_control
             && elem_type.ends_with("Border")
             && matches!(elem_name, "RootGridBorder" | "BackgroundBorder" | "Root"))
         || (in_control_center
+            && !in_quick_settings_control
             && elem_type.ends_with("Grid")
             && matches!(
                 elem_name,
@@ -1036,9 +1050,12 @@ unsafe fn apply_panel_target_on_ui(
                 | PanelTargetKind::PipsPager
                 | PanelTargetKind::ToolTip
         );
+        let capture_bg = is_surface_target && t.kind != PanelTargetKind::QuickSettingsTile;
         if !t.styled {
             if is_surface_target {
-                t.orig_bg.ensure_captured(do_iface, bg_dp, p.unset_key);
+                if capture_bg {
+                    t.orig_bg.ensure_captured(do_iface, bg_dp, p.unset_key);
+                }
                 t.orig_border_brush
                     .ensure_captured(do_iface, bb_dp, p.unset_key);
                 t.orig_border_thickness
@@ -1245,19 +1262,15 @@ unsafe fn apply_panel_target_on_ui(
             }
             PanelTargetKind::QuickSettingsTile => {
                 if cfg.style_control_center {
-                    let _ = set_type_matched_brush_dp(
-                        do_iface,
-                        bg_dp,
-                        &t.orig_bg,
-                        params.tile_bg_argb,
-                        true,
-                    );
+                    // Never write a local Background DP on Quick Settings tiles: doing so
+                    // overrides VisualStateManager Checked/Active accent brushes and makes
+                    // active Wi-Fi/Bluetooth split tiles show a dark icon on a dark grey fill.
                     let _ = set_solid_brush_dp(do_iface, bb_dp, params.tile_border_argb);
                     if !bt_dp.is_null() {
                         set_boxed_thickness_dp(do_iface, bt_dp, p.border_thickness, 1, 1, 1, 1);
                     }
                     set_corner_radius_dp(do_iface, cr_dp, p.border_corner, params.tile_radius);
-                    styled_now = !bg_dp.is_null();
+                    styled_now = !cr_dp.is_null() || !bb_dp.is_null();
                 } else {
                     restore_saved_target(&mut t, &p);
                 }
@@ -2415,7 +2428,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
         assert_eq!(PANELS_TAP_SHARED_MAGIC, 0x4C57_504E);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 6);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 7);
     }
 
     #[test]
@@ -2524,6 +2537,35 @@ mod tests {
             ),
             Some(PanelTargetKind::QuickSettingsTile)
         );
+        assert_eq!(
+            classify_panel_node(
+                "Windows.UI.Xaml.Controls.ContentPresenter",
+                "ContentPresenter",
+                &[("Windows.UI.Xaml.Controls.Button", "SplitL2Button")]
+            ),
+            Some(PanelTargetKind::QuickSettingsTile)
+        );
+        // Inner chrome inside Quick Settings buttons/toggles/sliders must never be
+        // zeroed as TransparentInnerPlate (preserves active Wi-Fi/Bluetooth visuals).
+        for ctl_parent in [
+            ("ControlCenter.PaginatedToggleButton", "ToggleButton"),
+            ("Windows.UI.Xaml.Controls.Primitives.ToggleButton", "ToggleButton"),
+            ("Windows.UI.Xaml.Controls.Button", "SplitL2Button"),
+            ("Windows.UI.Xaml.Controls.Button", "Button"),
+            ("Windows.UI.Xaml.Controls.Slider", "Slider"),
+        ] {
+            let chain = [ctl_parent, ("Windows.UI.Xaml.Controls.Grid", "ControlCenterRegion")];
+            assert_eq!(
+                classify_panel_node("Windows.UI.Xaml.Controls.Border", "BackgroundBorder", &chain),
+                None,
+                "BackgroundBorder under {ctl_parent:?}"
+            );
+            assert_eq!(
+                classify_panel_node("Windows.UI.Xaml.Controls.Grid", "RootGrid", &chain),
+                None,
+                "RootGrid under {ctl_parent:?}"
+            );
+        }
         assert_eq!(
             classify_panel_node(
                 "ActionCenter.FocusSessionControl",

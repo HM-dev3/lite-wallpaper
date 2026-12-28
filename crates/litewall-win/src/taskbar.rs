@@ -793,6 +793,37 @@ pub(crate) fn effective_floating_for_auto_hide(floating: bool, auto_hide: bool) 
     floating && !auto_hide
 }
 
+/// Returns `true` when at least 24px of a taskbar's shorter axis lies inside its monitor rect.
+/// Tucked auto-hide taskbars overlap the monitor by only 1–2px.
+pub(crate) fn is_taskbar_rect_revealed_on_monitor(bar_rect: RECT, mon_rect: RECT) -> bool {
+    let bw = (bar_rect.right - bar_rect.left).max(0);
+    let bh = (bar_rect.bottom - bar_rect.top).max(0);
+    if bw == 0 || bh == 0 {
+        return false;
+    }
+    let inter_w = (bar_rect.right.min(mon_rect.right) - bar_rect.left.max(mon_rect.left)).max(0);
+    let inter_h = (bar_rect.bottom.min(mon_rect.bottom) - bar_rect.top.max(mon_rect.top)).max(0);
+    if bw >= bh {
+        inter_w >= 48 && inter_h >= 24
+    } else {
+        inter_h >= 48 && inter_w >= 24
+    }
+}
+
+fn is_any_taskbar_revealed(bars: &[TaskbarWindow]) -> bool {
+    bars.iter().any(|bar| {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(bar.monitor, &mut mi) }.as_bool() {
+            is_taskbar_rect_revealed_on_monitor(bar.rect, mi.rcMonitor)
+        } else {
+            true
+        }
+    })
+}
+
 pub(crate) fn is_transient_xaml_attach_result_for(
     hr: HRESULT,
     completed_at: Instant,
@@ -2520,6 +2551,7 @@ pub struct TaskbarController {
     last_swca_err: u32,
     swca_missing: bool,
     last_transparency_enabled: bool,
+    auto_hide_was_tucked: bool,
 }
 
 impl Default for TaskbarController {
@@ -2548,6 +2580,7 @@ impl TaskbarController {
             last_swca_err: 0,
             swca_missing: false,
             last_transparency_enabled: true,
+            auto_hide_was_tucked: false,
         }
     }
 
@@ -2592,6 +2625,22 @@ impl TaskbarController {
 
     pub fn is_tap_attached(&self) -> bool {
         self.tap.telemetry(self.tap_wanted).status == TapStatus::Attached
+    }
+
+    /// Returns `(needs_poll, fast_autohide_poll)` so Windows 11 retries failed XAML TAP attaches
+    /// — especially when an auto-hidden taskbar slides back onto the screen (issue #68).
+    pub fn needs_recovery_poll(&self) -> (bool, bool) {
+        if !self.active || !self.tap_wanted || windows_build() < 22000 {
+            return (false, false);
+        }
+        let telem = self.tap.telemetry(self.tap_wanted);
+        let recoverable = matches!(telem.status, TapStatus::Failed(_))
+            || (matches!(telem.status, TapStatus::SlotBusy)
+                && self.tap.conflicting_styler.is_none());
+        if !recoverable {
+            return (false, false);
+        }
+        (true, is_taskbar_auto_hide_enabled())
     }
 
     pub fn effective_style(&self) -> &str {
@@ -2666,8 +2715,11 @@ impl TaskbarController {
                 _ => 0,
             };
             let tint_argb = taskbar_tint_argb(tint_rgb, settings.opacity, &primary_style);
-            let tap_floating =
-                settings.floating && primary_style == "clear" && !is_opaque;
+            let auto_hide = is_taskbar_auto_hide_enabled();
+            let tap_floating = effective_floating_for_auto_hide(
+                settings.floating && primary_style == "clear" && !is_opaque,
+                auto_hide,
+            );
             let tap_hide_border = (settings.hide_border || primary_style != "clear") && !is_opaque;
             let cfg = TapConfigParams {
                 enabled: primary_style != "normal",
@@ -2690,7 +2742,36 @@ impl TaskbarController {
                 smooth_hud_right_w_x10: self.smooth_hud_right_w_x10,
             };
             self.tap_wanted = settings.win11_xaml_tap;
-            let tap_pushed = self.tap.sync(settings.win11_xaml_tap, &cfg, force);
+            let pre_status = self.tap.telemetry(settings.win11_xaml_tap).status;
+            let skip_tucked_retry = if auto_hide
+                && settings.win11_xaml_tap
+                && !matches!(
+                    pre_status,
+                    TapStatus::Attached | TapStatus::PolicyBlocked | TapStatus::DllMissing
+                )
+            {
+                let revealed = is_any_taskbar_revealed(&bars);
+                if !revealed {
+                    self.auto_hide_was_tucked = true;
+                    self.tap.retry_count >= 1
+                } else {
+                    if self.auto_hide_was_tucked {
+                        self.auto_hide_was_tucked = false;
+                        if !self.tap.init_active.load(Ordering::Acquire) {
+                            self.tap.reset_retries();
+                        }
+                    }
+                    false
+                }
+            } else {
+                self.auto_hide_was_tucked = false;
+                false
+            };
+            let tap_pushed = if skip_tucked_retry {
+                false
+            } else {
+                self.tap.sync(settings.win11_xaml_tap, &cfg, force)
+            };
             let force_win32 = force || tap_pushed;
 
             let telem = self.tap.telemetry(settings.win11_xaml_tap);
@@ -3668,5 +3749,37 @@ mod tests {
         assert!(is_transient_xaml_attach_result_for(e_unexpected, now, 0, true, 0));
         assert!(!is_transient_xaml_attach_result_for(e_unexpected, now, 0, false, 0));
         assert!(!is_transient_xaml_attach_result_for(e_unexpected, now, 0, true, 12));
+    }
+
+    #[test]
+    fn taskbar_revealed_detection_distinguishes_tucked_and_visible_edges() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Bottom auto-hide tucked (2px visible) vs revealed (48px visible)
+        assert!(!is_taskbar_rect_revealed_on_monitor(
+            RECT { left: 0, top: 1078, right: 1920, bottom: 1126 },
+            mon
+        ));
+        assert!(is_taskbar_rect_revealed_on_monitor(
+            RECT { left: 0, top: 1032, right: 1920, bottom: 1080 },
+            mon
+        ));
+        // Top auto-hide tucked vs revealed
+        assert!(!is_taskbar_rect_revealed_on_monitor(
+            RECT { left: 0, top: -46, right: 1920, bottom: 2 },
+            mon
+        ));
+        assert!(is_taskbar_rect_revealed_on_monitor(
+            RECT { left: 0, top: 0, right: 1920, bottom: 48 },
+            mon
+        ));
+        // Left / right vertical tucked vs revealed
+        assert!(!is_taskbar_rect_revealed_on_monitor(
+            RECT { left: -60, top: 0, right: 2, bottom: 1080 },
+            mon
+        ));
+        assert!(is_taskbar_rect_revealed_on_monitor(
+            RECT { left: 1858, top: 0, right: 1920, bottom: 1080 },
+            mon
+        ));
     }
 }

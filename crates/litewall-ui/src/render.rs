@@ -3009,10 +3009,19 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             }
             DESKTOP_TAB_STATS => {
                 eyebrow(c, "LIVE HARDWARE METRICS & UNITS", Rect::new(pad, 12.0, riw, 12.0));
-                whisper_divider(c, pad, 184.0, pad + riw);
-                eyebrow(c, "STYLE", Rect::new(pad, 192.0, riw, 12.0));
-                eyebrow(c, "THEME", Rect::new(pad, 238.0, riw, 12.0));
-                eyebrow(c, "REFRESH RATE", Rect::new(pad, 284.0, riw, 12.0));
+                c.label_rgba(
+                    "SSD drive (Free Space)",
+                    Rect::new(pad + 6.0, 180.0, (riw * 0.50).round() - 6.0, 26.0),
+                    11.0,
+                    TEXT2,
+                    0.82,
+                    false,
+                    false,
+                );
+                whisper_divider(c, pad, 216.0, pad + riw);
+                eyebrow(c, "STYLE", Rect::new(pad, 224.0, riw, 12.0));
+                eyebrow(c, "THEME", Rect::new(pad, 270.0, riw, 12.0));
+                eyebrow(c, "REFRESH RATE", Rect::new(pad, 316.0, riw, 12.0));
             }
             DESKTOP_TAB_WHEEL => {
                 eyebrow(c, "LAUNCH TRIGGER", Rect::new(pad, 10.0, riw, 12.0));

@@ -1317,12 +1317,87 @@ struct HitShape {
 enum BarEvent {
     MouseMove(isize, f32, f32),
     MouseLeave(isize),
-    MouseDown(isize, f32, f32),
+    MouseDown(isize, f32, f32, bool),
     RightDown(isize, f32, f32),
     MouseUp(isize, f32, f32),
     MouseWheel(isize, i32, bool),
     FilesDropped(isize, Vec<String>),
     CaptureLost,
+}
+
+/// Computes the clamped `(win_left, win_top)` during Alt+drag so the visible pill can
+/// travel all the way from the monitor top edge to `work_bottom - pill_h_px` (issue #65).
+#[allow(clippy::too_many_arguments)]
+fn compute_reposition_drag_window_pos(
+    mon: (i32, i32, i32, i32),
+    work_bottom: i32,
+    start_win: (i32, i32),
+    delta: (i32, i32),
+    canvas_w_px: i32,
+    pill_offset_y_px: i32,
+    pill_h_px: i32,
+) -> (i32, i32) {
+    let (mon_l, mon_t, mon_r, mon_b) = mon;
+    let eff_work_b = if work_bottom > mon_t && work_bottom <= mon_b {
+        work_bottom
+    } else {
+        mon_b
+    };
+    let half_w = canvas_w_px / 2;
+    let nx = (start_win.0 + delta.0).clamp(mon_l - half_w + 32, mon_r - half_w - 32);
+    let min_win_y = mon_t - pill_offset_y_px;
+    let max_pill_top = (eff_work_b - pill_h_px.max(1)).max(mon_t);
+    let max_win_y = max_pill_top - pill_offset_y_px;
+    let ny = (start_win.1 + delta.1).clamp(min_win_y.min(max_win_y), max_win_y);
+    (nx, ny)
+}
+
+/// Inverts `compute_anchor_window_rect` for `"custom"` positioning so releasing an Alt+drag
+/// leaves the visible pill exactly where the user dropped it with zero jump.
+#[allow(clippy::too_many_arguments)]
+fn compute_reposition_custom_pct(
+    mon: (i32, i32, i32, i32),
+    work_bottom: i32,
+    win_pos: (i32, i32),
+    scale: f32,
+    sc: f32,
+    canvas_w_dip: f32,
+    exp_w_dip: f32,
+    pill_offset_y_px: i32,
+) -> (u8, u8) {
+    let (mon_l, mon_t, mon_r, mon_b) = mon;
+    let s = scale.max(0.5);
+    let sc_eff = sc.clamp(0.5, 2.0);
+    let pw = (canvas_w_dip * s).round() as i32;
+    let half_exp_px = (exp_w_dip * 0.5 * sc_eff * s).round() as i32;
+    let margin_px = (12.0 * s).round() as i32;
+    let mid_cx = mon_l + (mon_r - mon_l) / 2;
+    let min_cx = (mon_l + half_exp_px + margin_px).min(mid_cx);
+    let max_cx = (mon_r - half_exp_px - margin_px).max(mid_cx);
+    let cx = win_pos.0 + pw / 2;
+    let x_pct = if max_cx > min_cx {
+        (((cx - min_cx) as f32 / (max_cx - min_cx) as f32) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        50
+    };
+    let eff_work_b = if work_bottom > mon_t && work_bottom <= mon_b {
+        work_bottom
+    } else {
+        mon_b
+    };
+    let pill_min_y = mon_t + (8.0 * s).round() as i32;
+    let pill_max_y = (eff_work_b - (42.0 * s).round() as i32).max(pill_min_y);
+    let pill_y = win_pos.1 + pill_offset_y_px;
+    let y_pct = if pill_max_y > pill_min_y {
+        (((pill_y - pill_min_y) as f32 / (pill_max_y - pill_min_y) as f32) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
+    (x_pct, y_pct)
 }
 
 struct TopBarSharedInput {
@@ -3367,6 +3442,9 @@ impl TopBarController {
         let mut take = |t: Instant| {
             due = Some(due.map_or(t, |cur| cur.min(t)));
         };
+        if self.dragging.is_some() {
+            take(now + Duration::from_millis(8));
+        }
         if self.is_animating() && !self.effectively_hidden() {
             let interactive = self.is_interactive_animating();
             let step_ms = if !interactive {
@@ -3475,6 +3553,9 @@ impl TopBarController {
             return Vec::new();
         }
         self.process_events();
+        if self.dragging.is_some() {
+            self.service_active_drag(Instant::now());
+        }
 
         let now = Instant::now();
         let can_blink = matches!(self.settings.mascot.as_str(), "eyes" | "cat")
@@ -4180,7 +4261,11 @@ impl TopBarController {
                                         self.brightness_initialized = true;
                                         self.brightness_fill_p.snap(f32::from(pct));
                                         self.last_local_brightness_set = Some(now);
-                                        self.brightness.set_pct(pct);
+                                        self.brightness.set_pct_for_monitor(
+                                            Some(dmon),
+                                            self.settings.all_monitors,
+                                            pct,
+                                        );
                                         self.dirty = true;
                                     }
                                 }
@@ -4213,9 +4298,17 @@ impl TopBarController {
                                         if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor == mon) {
                                             let scale = bar.dpi as f32 / 96.0;
                                             let pw = (bar.canvas_w_dip * scale).round() as i32;
-                                            let ph = (CANVAS_H_DIP * scale).round() as i32;
-                                            let nx = (start_win_left + dx).clamp(bar.mon_left - pw / 2, bar.mon_right - pw / 2);
-                                            let ny = (start_win_top + dy).clamp(bar.mon_top, (bar.work_bottom - ph).max(bar.mon_top));
+                                            let pill_offset_y_px = (self.spring_y.val * sc * scale).round() as i32;
+                                            let pill_h_px = (34.0 * sc * scale).round() as i32;
+                                            let (nx, ny) = compute_reposition_drag_window_pos(
+                                                (bar.mon_left, bar.mon_top, bar.mon_right, bar.mon_bottom),
+                                                bar.work_bottom,
+                                                (start_win_left, start_win_top),
+                                                (dx, dy),
+                                                pw,
+                                                pill_offset_y_px,
+                                                pill_h_px,
+                                            );
                                             if nx != bar.win_left || ny != bar.win_top {
                                                 bar.win_left = nx;
                                                 bar.win_top = ny;
@@ -4344,7 +4437,7 @@ impl TopBarController {
                         }
                     }
                 }
-                BarEvent::MouseDown(mon, raw_px, raw_py) => {
+                BarEvent::MouseDown(mon, raw_px, raw_py, ev_alt) => {
                     let canvas_w = self
                         .bars
                         .iter()
@@ -4355,7 +4448,7 @@ impl TopBarController {
                     self.pointer_inside = true;
                     self.leave_deadline = None;
                     self.hover_expand_at = None;
-                    let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+                    let alt_held = ev_alt || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
                     if alt_held {
                         // Alt+drag repositions the pill even after hover-expand or pin (issue #65).
                         if self.expanded || self.pinned || self.hotkey_open {
@@ -4539,7 +4632,11 @@ impl TopBarController {
                             self.brightness_initialized = true;
                             self.brightness_fill_p.snap(f32::from(pct));
                             self.last_local_brightness_set = Some(now);
-                            self.brightness.set_pct(pct);
+                            self.brightness.set_pct_for_monitor(
+                                Some(mon),
+                                self.settings.all_monitors,
+                                pct,
+                            );
                             self.dragging = Some((mon, DragTarget::Brightness(x0, x1)));
                             if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
                                 unsafe {
@@ -4576,65 +4673,9 @@ impl TopBarController {
                         .find(|b| b.monitor == mon)
                         .map_or(CANVAS_W_DIP, |b| b.canvas_w_dip);
                     let (px, _) = scale_to_base_dip_anchored(raw_px, 0.0, canvas_w, sc, self.bottom_anchored);
-                    if let Some((dmon, drag)) = self.dragging.take() {
-                        unsafe {
-                            let _ = ReleaseCapture();
-                        }
-                        match drag {
-                            DragTarget::Seek(x0, x1) => {
-                                let ratio = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
-                                self.media_info
-                                    .set_seek_ratio(ratio, self.media_info.playing.then_some(now));
-                                self.media_seek_hold_until = Some(now + Duration::from_millis(900));
-                                self.media_worker.send_action(MediaAction::Seek(ratio));
-                            }
-                            DragTarget::Reposition { moved: true, .. } => {
-                                if let Some(bar) = self.bars.iter().find(|b| b.monitor == dmon) {
-                                    let scale = bar.dpi as f32 / 96.0;
-                                    let pw = (bar.canvas_w_dip * scale).round() as i32;
-                                    let half_exp_px = (EXP_W * 0.5 * sc * scale).round() as i32;
-                                    let margin_px = (12.0 * scale).round() as i32;
-                                    let mid_cx = bar.mon_left + (bar.mon_right - bar.mon_left) / 2;
-                                    let min_cx = (bar.mon_left + half_exp_px + margin_px).min(mid_cx);
-                                    let max_cx = (bar.mon_right - half_exp_px - margin_px).max(mid_cx);
-                                    let cx = bar.win_left + pw / 2;
-                                    let x_pct = if max_cx > min_cx {
-                                        (((cx - min_cx) as f32 / (max_cx - min_cx) as f32) * 100.0)
-                                            .round()
-                                            .clamp(0.0, 100.0) as u8
-                                    } else {
-                                        50
-                                    };
-                                    let pill_min_y = bar.mon_top + (8.0 * scale).round() as i32;
-                                    let pill_max_y = (bar.work_bottom - (42.0 * scale).round() as i32)
-                                        .max(pill_min_y);
-                                    let pill_y = bar.win_top + (self.spring_y.val * sc * scale).round() as i32;
-                                    let y_pct = if pill_max_y > pill_min_y {
-                                        (((pill_y - pill_min_y) as f32
-                                            / (pill_max_y - pill_min_y) as f32)
-                                            * 100.0)
-                                            .round()
-                                            .clamp(0.0, 100.0) as u8
-                                    } else {
-                                        0
-                                    };
-                                    self.settings.position = "custom".into();
-                                    self.settings.custom_x_pct = x_pct;
-                                    self.settings.custom_y_pct = y_pct;
-                                    self.repositioned_for_app = false;
-                                    self.save_settings_file();
-                                    self.reposition_bars();
-                                    self.actions.push_back(TopBarAction::SettingsChanged(
-                                        Box::new(self.settings.clone()),
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        }
-                        self.dirty = true;
-                    }
+                    self.finish_active_drag(now, Some(px));
                 }
-                BarEvent::MouseWheel(_mon, delta, shift) => {
+                BarEvent::MouseWheel(mon, delta, shift) => {
                     let step_sign = if delta > 0 { 1i32 } else { -1i32 };
                     if shift {
                         let next = (i32::from(self.brightness_pct) + step_sign * 5)
@@ -4643,7 +4684,11 @@ impl TopBarController {
                         self.brightness_initialized = true;
                         self.brightness_fill_p.set_target(f32::from(next));
                         self.last_local_brightness_set = Some(now);
-                        self.brightness.set_pct(next);
+                        self.brightness.set_pct_for_monitor(
+                            Some(mon),
+                            self.settings.all_monitors,
+                            next,
+                        );
                         if !self.expanded {
                             self.trigger_osd(OsdKind::Brightness, next, false, now);
                         } else {
@@ -4672,11 +4717,177 @@ impl TopBarController {
                     self.add_shelf_paths(&paths_in);
                 }
                 BarEvent::CaptureLost => {
-                    if self.dragging.take().is_some() {
+                    // `WS_EX_NOACTIVATE` windows drop Win32 capture immediately once the pointer
+                    // leaves their tiny pill hit region; keep reposition drags alive while LMB is down.
+                    let keep_reposition = matches!(
+                        self.dragging,
+                        Some((_, DragTarget::Reposition { .. }))
+                    ) && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 };
+                    if !keep_reposition && self.dragging.take().is_some() {
                         self.dirty = true;
                     }
                 }
             }
+        }
+    }
+
+    fn finish_active_drag(&mut self, now: Instant, last_px_dip: Option<f32>) {
+        let Some((dmon, drag)) = self.dragging.take() else {
+            return;
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        match drag {
+            DragTarget::Seek(x0, x1) => {
+                if let Some(px) = last_px_dip {
+                    let ratio = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+                    self.media_info
+                        .set_seek_ratio(ratio, self.media_info.playing.then_some(now));
+                    self.media_seek_hold_until = Some(now + Duration::from_millis(900));
+                    self.media_worker.send_action(MediaAction::Seek(ratio));
+                }
+            }
+            DragTarget::Reposition { moved: true, .. } => {
+                if let Some(bar) = self.bars.iter().find(|b| b.monitor == dmon) {
+                    let scale = bar.dpi as f32 / 96.0;
+                    let pill_offset_y_px = (self.spring_y.val * sc * scale).round() as i32;
+                    let (x_pct, y_pct) = compute_reposition_custom_pct(
+                        (bar.mon_left, bar.mon_top, bar.mon_right, bar.mon_bottom),
+                        bar.work_bottom,
+                        (bar.win_left, bar.win_top),
+                        scale,
+                        sc,
+                        bar.canvas_w_dip,
+                        EXP_W,
+                        pill_offset_y_px,
+                    );
+                    self.settings.position = "custom".into();
+                    self.settings.custom_x_pct = x_pct;
+                    self.settings.custom_y_pct = y_pct;
+                    self.repositioned_for_app = false;
+                    self.save_settings_file();
+                    self.reposition_bars();
+                    self.actions.push_back(TopBarAction::SettingsChanged(
+                        Box::new(self.settings.clone()),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn service_active_drag(&mut self, now: Instant) {
+        let Some((dmon, drag)) = self.dragging else {
+            return;
+        };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let lmb_down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 };
+        let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        let bar_meta = self.bars.iter().find(|b| b.monitor == dmon).map(|b| {
+            (
+                b.bar_hwnd,
+                b.dpi,
+                b.canvas_w_dip,
+                b.win_left,
+                b.win_top,
+                (b.mon_left, b.mon_top, b.mon_right, b.mon_bottom),
+                b.work_bottom,
+            )
+        });
+        let Some((hwnd, dpi, canvas_w, win_left, win_top, mon_rect, work_bottom)) = bar_meta else {
+            self.finish_active_drag(now, None);
+            return;
+        };
+        let scale = dpi as f32 / 96.0;
+        let raw_px = (pt.x - win_left) as f32 / scale.max(0.5);
+        let raw_py = (pt.y - win_top) as f32 / scale.max(0.5);
+        let (px, _) = scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored);
+
+        match drag {
+            DragTarget::Brightness(x0, x1) => {
+                let pct = slider_pct_from_x(px, x0, x1, 0);
+                if pct != self.brightness_pct {
+                    self.brightness_pct = pct;
+                    self.brightness_initialized = true;
+                    self.brightness_fill_p.snap(f32::from(pct));
+                    self.last_local_brightness_set = Some(now);
+                    self.brightness
+                        .set_pct_for_monitor(Some(dmon), self.settings.all_monitors, pct);
+                    self.dirty = true;
+                }
+            }
+            DragTarget::Volume(x0, x1) => {
+                let pct = slider_pct_from_x(px, x0, x1, 0);
+                if pct != self.volume_pct {
+                    self.volume_pct = pct;
+                    self.volume_muted = pct == 0;
+                    self.vol_fill_p.snap(f32::from(pct));
+                    let _ = self.vol_watcher.set_pct(now, pct);
+                    self.dirty = true;
+                }
+            }
+            DragTarget::Seek(x0, x1) => {
+                let ratio = ((px - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+                self.media_info.set_seek_ratio(ratio, None);
+                self.dirty = true;
+            }
+            DragTarget::Reposition {
+                start_cursor,
+                start_win_left,
+                start_win_top,
+                moved,
+            } => {
+                let dx = pt.x - start_cursor.0;
+                let dy = pt.y - start_cursor.1;
+                let next_moved = moved || dx.abs() >= 6 || dy.abs() >= 6;
+                let pw = (canvas_w * scale).round() as i32;
+                let pill_offset_y_px = (self.spring_y.val * sc * scale).round() as i32;
+                let pill_h_px = (34.0 * sc * scale).round() as i32;
+                let (nx, ny) = compute_reposition_drag_window_pos(
+                    mon_rect,
+                    work_bottom,
+                    (start_win_left, start_win_top),
+                    (dx, dy),
+                    pw,
+                    pill_offset_y_px,
+                    pill_h_px,
+                );
+                if nx != win_left || ny != win_top {
+                    if let Some(bar) = self.bars.iter_mut().find(|b| b.monitor == dmon) {
+                        bar.win_left = nx;
+                        bar.win_top = ny;
+                    }
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE,
+                        );
+                    }
+                }
+                self.dragging = Some((
+                    dmon,
+                    DragTarget::Reposition {
+                        start_cursor,
+                        start_win_left,
+                        start_win_top,
+                        moved: next_moved,
+                    },
+                ));
+            }
+        }
+        if !lmb_down {
+            self.finish_active_drag(now, Some(px));
         }
     }
 
@@ -8578,7 +8789,13 @@ unsafe extern "system" fn top_bar_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             let mon = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             let dpi = dpi_for_window(hwnd).max(96) as f32;
             let (px, py) = unpack_xy(lp);
-            push_event(BarEvent::MouseDown(mon, px * 96.0 / dpi, py * 96.0 / dpi));
+            let alt_held = GetAsyncKeyState(i32::from(VK_MENU.0)) < 0;
+            push_event(BarEvent::MouseDown(
+                mon,
+                px * 96.0 / dpi,
+                py * 96.0 / dpi,
+                alt_held,
+            ));
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
@@ -9235,6 +9452,99 @@ mod tests {
             },
         ));
         assert_ne!(ctl.desired_island_state(), IslandState::Expanded);
+    }
+
+    #[test]
+    fn reposition_drag_clamps_full_vertical_range_and_roundtrips_custom_pct() {
+        let mon = (0, 0, 1920, 1080);
+        let work_b = 1032;
+        let canvas_w = CANVAS_W_DIP;
+        let scale = 1.0f32;
+        let sc = 1.0f32;
+        let pill_h = 34;
+
+        // Top-anchored drag can reach both top edge (0) and bottom edge (work_b - pill_h).
+        let (_nx, ny_top) =
+            compute_reposition_drag_window_pos(mon, work_b, (400, 0), (0, -200), canvas_w as i32, 8, pill_h);
+        assert_eq!(ny_top + 8, 0);
+        let (_nx, ny_bot) =
+            compute_reposition_drag_window_pos(mon, work_b, (400, 0), (0, 1500), canvas_w as i32, 8, pill_h);
+        assert_eq!(ny_bot + 8, work_b - pill_h);
+
+        // Round-trip top-left, center, mid-screen, and bottom-right with compute_anchor_window_rect.
+        for (tx, ty) in [(0u8, 0u8), (50, 0), (50, 40), (100, 100), (20, 75)] {
+            let (wl, wt, bot) = compute_anchor_window_rect(
+                mon,
+                (0, 0, 1920, work_b),
+                "custom",
+                tx,
+                ty,
+                scale,
+                sc,
+                canvas_w,
+                CANVAS_H_DIP,
+                EXP_W,
+                EXP_H,
+            );
+            let pill_offset_y = if bot {
+                (CANVAS_H_DIP as i32) - 8 - 34
+            } else {
+                8
+            };
+            let (rx, ry) = compute_reposition_custom_pct(
+                mon,
+                work_b,
+                (wl, wt),
+                scale,
+                sc,
+                canvas_w,
+                EXP_W,
+                pill_offset_y,
+            );
+            assert!(rx.abs_diff(tx) <= 1, "x roundtrip {tx} -> {rx}");
+            assert!(ry.abs_diff(ty) <= 1, "y roundtrip {ty} -> {ry}");
+        }
+    }
+
+    #[test]
+    fn alt_mousedown_event_starts_reposition_even_when_expanded_and_pinned() {
+        let mut ctl = TopBarController::new();
+        ctl.settings.enabled = true;
+        ctl.settings.mode = "island".into();
+        ctl.expanded = true;
+        ctl.pinned = true;
+        ctl.bars.push(BarMonitor {
+            monitor: 42,
+            mon_left: 0,
+            mon_top: 0,
+            mon_right: 1920,
+            mon_bottom: 1080,
+            work_bottom: 1032,
+            bar_hwnd: HWND::default(),
+            dpi: 96,
+            canvas_w_dip: CANVAS_W_DIP,
+            win_left: 400,
+            win_top: 0,
+            shown: true,
+            hidden_for_fs: false,
+            has_painted: false,
+            last_dirty_px: RECT::default(),
+            last_rgn_px: RECT::default(),
+            dib: None,
+            comp: None,
+        });
+        TOP_BAR_INPUT.with(|cell| {
+            cell.borrow_mut()
+                .pending_events
+                .push_back(BarEvent::MouseDown(42, 100.0, 20.0, true));
+        });
+        ctl.process_events();
+        assert!(!ctl.expanded);
+        assert!(!ctl.pinned);
+        assert!(matches!(
+            ctl.dragging,
+            Some((42, DragTarget::Reposition { .. }))
+        ));
     }
 
     #[test]

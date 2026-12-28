@@ -33,10 +33,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{implement, GUID, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, PROPERTYKEY, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplaySettingsW, GetDC, MonitorFromPoint, ReleaseDC, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC,
-    HMONITOR, MONITOR_DEFAULTTOPRIMARY,
+    CreateDCW, DeleteDC, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetMonitorInfoW,
+    MonitorFromPoint, ReleaseDC, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -1000,10 +1001,10 @@ struct PhysicalMonitor {
 }
 
 struct BrightnessWorkerState {
-    pending_pct: Option<u8>,
+    pending_target: Option<(Option<isize>, bool, u8)>,
     refresh_requested: bool,
     stop: bool,
-    gamma_applied: bool,
+    gamma_monitors: HashSet<isize>,
 }
 
 pub struct BrightnessController {
@@ -1042,10 +1043,10 @@ impl BrightnessController {
             last_probe: None,
             worker_state: Arc::new((
                 Mutex::new(BrightnessWorkerState {
-                    pending_pct: None,
+                    pending_target: None,
                     refresh_requested: false,
                     stop: false,
-                    gamma_applied: false,
+                    gamma_monitors: HashSet::new(),
                 }),
                 Condvar::new(),
             )),
@@ -1095,17 +1096,17 @@ impl BrightnessController {
         self.worker = std::thread::Builder::new()
             .name("litewall-brightness".into())
             .spawn(move || {
-                let mut dxva2_fail_streak = 0u8;
+                let mut dxva2_fail_streaks: HashMap<isize, u8> = HashMap::new();
                 loop {
-                    let (mut next_pct, do_refresh) = {
+                    let (mut next_req, do_refresh) = {
                         let (lock, cvar) = &*shared;
                         let mut st = lock.lock().unwrap();
-                        while st.pending_pct.is_none() && !st.refresh_requested && !st.stop {
+                        while st.pending_target.is_none() && !st.refresh_requested && !st.stop {
                             let (guard, timeout_res) =
                                 cvar.wait_timeout(st, Duration::from_secs(45)).unwrap();
                             st = guard;
                             if timeout_res.timed_out()
-                                && st.pending_pct.is_none()
+                                && st.pending_target.is_none()
                                 && !st.refresh_requested
                             {
                                 return;
@@ -1114,12 +1115,12 @@ impl BrightnessController {
                         if st.stop {
                             return;
                         }
-                        let p = st.pending_pct.take();
+                        let p = st.pending_target.take();
                         let r = std::mem::take(&mut st.refresh_requested);
                         (p, r)
                     };
-                    if next_pct.is_some() && !has_lcd_panel() {
-                        // Coalesce rapid slider drags so DDC/CI monitors never queue slow I2C stalls.
+                    if next_req.is_some() {
+                        // Coalesce rapid slider drags so DDC/CI external monitors never queue I2C stalls.
                         let (lock, cvar) = &*shared;
                         let mut st = lock.lock().unwrap();
                         let deadline = Instant::now() + Duration::from_millis(28);
@@ -1130,8 +1131,8 @@ impl BrightnessController {
                             }
                             let (guard, timeout_res) = cvar.wait_timeout(st, rem).unwrap();
                             st = guard;
-                            if let Some(newer) = st.pending_pct.take() {
-                                next_pct = Some(newer);
+                            if let Some(newer) = st.pending_target.take() {
+                                next_req = Some(newer);
                             }
                             if timeout_res.timed_out() {
                                 break;
@@ -1141,36 +1142,30 @@ impl BrightnessController {
                             return;
                         }
                     }
-                    if let Some(target) = next_pct {
-                        let set_ok = if has_lcd_panel() {
-                            set_power_policy_brightness(target) || set_lcd_brightness(target)
-                        } else {
-                            dxva2_fail_streak < 3 && {
-                                let ok = set_dxva2_brightness(target);
-                                if ok {
-                                    dxva2_fail_streak = 0;
-                                } else {
-                                    dxva2_fail_streak = dxva2_fail_streak.saturating_add(1);
-                                }
-                                ok
-                            }
-                        };
-                        if set_ok {
-                            shared.0.lock().unwrap().gamma_applied = false;
-                        } else if set_display_gamma_pct(target) {
-                            shared.0.lock().unwrap().gamma_applied = target < 100;
-                        }
+                    if let Some((target_hmon, all_monitors_mode, target_pct)) = next_req {
+                        apply_brightness_request(
+                            target_hmon,
+                            all_monitors_mode,
+                            target_pct,
+                            &mut dxva2_fail_streaks,
+                            &shared.0,
+                        );
                     } else if do_refresh {
+                        let primary = unsafe {
+                            MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY)
+                        };
+                        let p_key = primary.0 as isize;
                         let got = if has_lcd_panel() {
                             query_lcd_brightness().or_else(query_power_policy_brightness)
-                        } else if dxva2_fail_streak >= 3 {
+                        } else if dxva2_fail_streaks.get(&p_key).copied().unwrap_or(0) >= 3 {
                             None
                         } else {
-                            let v = query_dxva2_brightness();
+                            let v = query_dxva2_brightness_for_hmon(primary);
                             if v.is_some() {
-                                dxva2_fail_streak = 0;
+                                dxva2_fail_streaks.remove(&p_key);
                             } else {
-                                dxva2_fail_streak = dxva2_fail_streak.saturating_add(1);
+                                let streak = dxva2_fail_streaks.entry(p_key).or_insert(0);
+                                *streak = streak.saturating_add(1);
                             }
                             v
                         };
@@ -1209,47 +1204,52 @@ impl BrightnessController {
     }
 
     pub fn set_pct(&mut self, pct: u8) {
+        self.set_pct_for_monitor(None, false, pct);
+    }
+
+    pub fn set_pct_for_monitor(
+        &mut self,
+        target_hmon: Option<isize>,
+        all_monitors_mode: bool,
+        pct: u8,
+    ) {
         let clamped = pct.min(100);
         self.cached_pct.store(clamped, Ordering::Release);
         self.ensure_worker();
         if self.worker.is_some() {
             let (lock, cvar) = &*self.worker_state;
             let mut st = lock.lock().unwrap();
-            st.pending_pct = Some(clamped);
+            st.pending_target = Some((target_hmon, all_monitors_mode, clamped));
             cvar.notify_one();
         } else {
-            let set_ok = if has_lcd_panel() {
-                set_power_policy_brightness(clamped) || set_lcd_brightness(clamped)
-            } else {
-                set_dxva2_brightness(clamped)
-            };
-            if set_ok {
-                self.worker_state.0.lock().unwrap().gamma_applied = false;
-                return;
-            }
-            if set_display_gamma_pct(clamped) {
-                self.worker_state.0.lock().unwrap().gamma_applied = clamped < 100;
-            }
+            let mut streaks = HashMap::new();
+            apply_brightness_request(
+                target_hmon,
+                all_monitors_mode,
+                clamped,
+                &mut streaks,
+                &self.worker_state.0,
+            );
         }
     }
 }
 
 impl Drop for BrightnessController {
     fn drop(&mut self) {
-        let restore_gamma = {
+        let gamma_monitors: Vec<isize> = {
             let (lock, cvar) = &*self.worker_state;
             let mut st = lock.lock().unwrap();
             st.stop = true;
-            let g = st.gamma_applied;
-            st.gamma_applied = false;
+            let mons = st.gamma_monitors.drain().collect();
             cvar.notify_all();
-            g
+            mons
         };
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if restore_gamma {
-            let _ = set_display_gamma_pct(100);
+        for raw in gamma_monitors {
+            let hmon = HMONITOR(raw as *mut c_void);
+            let _ = set_display_gamma_for_hmon(Some(hmon), 100);
         }
     }
 }
@@ -1480,9 +1480,159 @@ fn dxva2_fns() -> Option<(DxvaCntFn, DxvaPhysFn, DxvaDestFn, DxvaGetBFn, DxvaSet
     }
 }
 
-fn query_dxva2_brightness() -> Option<u8> {
+fn enumerate_all_hmonitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _dc: HDC,
+        _rc: *mut RECT,
+        lp: LPARAM,
+    ) -> windows::core::BOOL {
+        let out = &mut *(lp.0 as *mut Vec<HMONITOR>);
+        if !hmon.0.is_null() {
+            out.push(hmon);
+        }
+        true.into()
+    }
+    let mut list = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut list as *mut Vec<HMONITOR> as isize));
+    }
+    if list.is_empty() {
+        let primary = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+        if !primary.0.is_null() {
+            list.push(primary);
+        }
+    }
+    list
+}
+
+fn is_monitor_internal_lcd(target: HMONITOR) -> Option<bool> {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        QDC_ONLY_ACTIVE_PATHS,
+    };
+    type GetBufSizesFn = unsafe extern "system" fn(u32, *mut u32, *mut u32) -> i32;
+    type QueryCfgFn = unsafe extern "system" fn(
+        u32,
+        *mut u32,
+        *mut DISPLAYCONFIG_PATH_INFO,
+        *mut u32,
+        *mut DISPLAYCONFIG_MODE_INFO,
+        *mut c_void,
+    ) -> i32;
+    type GetDevInfoFn = unsafe extern "system" fn(*mut DISPLAYCONFIG_DEVICE_INFO_HEADER) -> i32;
+    static DC_FNS: OnceLock<Option<(usize, usize, usize)>> = OnceLock::new();
+    let (get_sizes_addr, query_addr, dev_info_addr) = (*DC_FNS.get_or_init(|| unsafe {
+        let u32m = GetModuleHandleW(windows::core::w!("user32.dll")).ok()?;
+        let gs = GetProcAddress(
+            u32m,
+            PCSTR(c"GetDisplayConfigBufferSizes".as_ptr().cast()),
+        )? as usize;
+        let qc = GetProcAddress(u32m, PCSTR(c"QueryDisplayConfig".as_ptr().cast()))? as usize;
+        let di = GetProcAddress(
+            u32m,
+            PCSTR(c"DisplayConfigGetDeviceInfo".as_ptr().cast()),
+        )? as usize;
+        Some((gs, qc, di))
+    }))?;
+
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(target, (&mut info as *mut MONITORINFOEXW).cast()) }.as_bool() {
+        return None;
+    }
+    let dev_len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let target_name = &info.szDevice[..dev_len];
+
+    let get_sizes: GetBufSizesFn = unsafe { std::mem::transmute(get_sizes_addr) };
+    let query_cfg: QueryCfgFn = unsafe { std::mem::transmute(query_addr) };
+    let get_dev_info: GetDevInfoFn = unsafe { std::mem::transmute(dev_info_addr) };
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    if unsafe { get_sizes(QDC_ONLY_ACTIVE_PATHS.0, &mut num_paths, &mut num_modes) } != 0
+        || num_paths == 0
+    {
+        return None;
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes.max(1) as usize];
+    if unsafe {
+        query_cfg(
+            QDC_ONLY_ACTIVE_PATHS.0,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    for path in paths.iter().take(num_paths as usize) {
+        let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { get_dev_info((&mut src as *mut DISPLAYCONFIG_SOURCE_DEVICE_NAME).cast()) } != 0
+        {
+            continue;
+        }
+        let s_len = src
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(src.viewGdiDeviceName.len());
+        if &src.viewGdiDeviceName[..s_len] != target_name {
+            continue;
+        }
+        let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { get_dev_info((&mut tgt as *mut DISPLAYCONFIG_TARGET_DEVICE_NAME).cast()) } != 0
+        {
+            continue;
+        }
+        let tech = tgt.outputTechnology;
+        return Some(
+            tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+        );
+    }
+    None
+}
+
+fn query_dxva2_brightness_for_hmon(hmon: HMONITOR) -> Option<u8> {
     let (cnt_fn, phys_fn, dest_fn, get_fn, _) = dxva2_fns()?;
-    let hmon = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+    if hmon.0.is_null() {
+        return None;
+    }
     let mut n = 0u32;
     if unsafe { cnt_fn(hmon, &mut n) } == 0 || n == 0 || n > 8 {
         return None;
@@ -1496,25 +1646,30 @@ fn query_dxva2_brightness() -> Option<u8> {
     if unsafe { phys_fn(hmon, n, vec.as_mut_ptr()) } == 0 {
         return None;
     }
-    let mut min_b = 0u32;
-    let mut cur_b = 0u32;
-    let mut max_b = 0u32;
-    let ok = unsafe { get_fn(vec[0].h_monitor, &mut min_b, &mut cur_b, &mut max_b) } != 0;
+    let mut out = None;
+    for pm in &vec {
+        let mut min_b = 0u32;
+        let mut cur_b = 0u32;
+        let mut max_b = 0u32;
+        if unsafe { get_fn(pm.h_monitor, &mut min_b, &mut cur_b, &mut max_b) } != 0 && max_b > min_b
+        {
+            out = Some((((cur_b - min_b) as f32 / (max_b - min_b) as f32) * 100.0).round() as u8);
+            break;
+        }
+    }
     unsafe {
         let _ = dest_fn(n, vec.as_ptr());
     }
-    if ok && max_b > min_b {
-        Some((((cur_b - min_b) as f32 / (max_b - min_b) as f32) * 100.0).round() as u8)
-    } else {
-        None
-    }
+    out
 }
 
-fn set_dxva2_brightness(pct: u8) -> bool {
+fn set_dxva2_brightness_for_hmon(hmon: HMONITOR, pct: u8) -> bool {
     let Some((cnt_fn, phys_fn, dest_fn, get_fn, set_fn)) = dxva2_fns() else {
         return false;
     };
-    let hmon = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+    if hmon.0.is_null() {
+        return false;
+    }
     let mut n = 0u32;
     if unsafe { cnt_fn(hmon, &mut n) } == 0 || n == 0 || n > 8 {
         return false;
@@ -1528,22 +1683,27 @@ fn set_dxva2_brightness(pct: u8) -> bool {
     if unsafe { phys_fn(hmon, n, vec.as_mut_ptr()) } == 0 {
         return false;
     }
-    let mut min_b = 0u32;
-    let mut cur_b = 0u32;
-    let mut max_b = 0u32;
-    let mut applied = false;
-    if unsafe { get_fn(vec[0].h_monitor, &mut min_b, &mut cur_b, &mut max_b) } != 0 && max_b > min_b
-    {
-        let val = min_b + ((f32::from(pct.min(100)) / 100.0) * (max_b - min_b) as f32).round() as u32;
-        applied = unsafe { set_fn(vec[0].h_monitor, val.clamp(min_b, max_b)) } != 0;
+    let mut any_applied = false;
+    for pm in &vec {
+        let mut min_b = 0u32;
+        let mut cur_b = 0u32;
+        let mut max_b = 0u32;
+        if unsafe { get_fn(pm.h_monitor, &mut min_b, &mut cur_b, &mut max_b) } != 0 && max_b > min_b
+        {
+            let val =
+                min_b + ((f32::from(pct.min(100)) / 100.0) * (max_b - min_b) as f32).round() as u32;
+            if unsafe { set_fn(pm.h_monitor, val.clamp(min_b, max_b)) } != 0 {
+                any_applied = true;
+            }
+        }
     }
     unsafe {
         let _ = dest_fn(n, vec.as_ptr());
     }
-    applied
+    any_applied
 }
 
-fn set_display_gamma_pct(pct: u8) -> bool {
+fn set_display_gamma_for_hmon(target: Option<HMONITOR>, pct: u8) -> bool {
     type SetGammaFn = unsafe extern "system" fn(HDC, *const c_void) -> i32;
     static GAMMA_FN: OnceLock<Option<usize>> = OnceLock::new();
     let Some(fn_addr) = GAMMA_FN
@@ -1565,6 +1725,36 @@ fn set_display_gamma_pct(pct: u8) -> bool {
         ramp[1][i] = v;
         ramp[2][i] = v;
     }
+    if let Some(hmon) = target.filter(|h| !h.0.is_null()) {
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast()) }.as_bool() {
+            let dc = unsafe {
+                CreateDCW(
+                    windows::core::w!("DISPLAY"),
+                    PCWSTR(info.szDevice.as_ptr()),
+                    None,
+                    None,
+                )
+            };
+            if !dc.0.is_null() {
+                let ok = unsafe { set_gamma(dc, ramp.as_ptr().cast()) } != 0;
+                unsafe {
+                    let _ = DeleteDC(dc);
+                }
+                return ok;
+            }
+        }
+        let primary = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+        if hmon != primary {
+            return false;
+        }
+    }
     let dc = unsafe { GetDC(None) };
     if dc.0.is_null() {
         return false;
@@ -1574,6 +1764,90 @@ fn set_display_gamma_pct(pct: u8) -> bool {
         let _ = ReleaseDC(None, dc);
     }
     ok
+}
+
+fn apply_brightness_request(
+    target_hmon: Option<isize>,
+    all_monitors_mode: bool,
+    pct: u8,
+    dxva2_fail_streaks: &mut HashMap<isize, u8>,
+    state_lock: &Mutex<BrightnessWorkerState>,
+) {
+    let target = pct.min(100);
+    let primary = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let lcd_present = has_lcd_panel();
+
+    let mut apply_external = |hmon: HMONITOR| {
+        let key = hmon.0 as isize;
+        let streak = dxva2_fail_streaks.get(&key).copied().unwrap_or(0);
+        let ddc_ok = if streak < 3 {
+            let ok = set_dxva2_brightness_for_hmon(hmon, target);
+            if ok {
+                dxva2_fail_streaks.remove(&key);
+            } else {
+                *dxva2_fail_streaks.entry(key).or_insert(0) = streak.saturating_add(1);
+            }
+            ok
+        } else {
+            false
+        };
+        if ddc_ok {
+            let was_gamma = state_lock.lock().unwrap().gamma_monitors.remove(&key);
+            if was_gamma {
+                let _ = set_display_gamma_for_hmon(Some(hmon), 100);
+            }
+        } else if set_display_gamma_for_hmon(Some(hmon), target) {
+            let mut st = state_lock.lock().unwrap();
+            if target < 100 {
+                st.gamma_monitors.insert(key);
+            } else {
+                st.gamma_monitors.remove(&key);
+            }
+        }
+    };
+
+    if all_monitors_mode {
+        if let Some(raw) = target_hmon.filter(|&r| r != 0) {
+            let hmon = HMONITOR(raw as *mut c_void);
+            let is_lcd = is_monitor_internal_lcd(hmon);
+            let lcd_target = lcd_present
+                && (is_lcd == Some(true) || (is_lcd.is_none() && hmon == primary));
+            if lcd_target {
+                let ok = set_power_policy_brightness(target) || set_lcd_brightness(target);
+                if ok {
+                    let was_gamma = state_lock.lock().unwrap().gamma_monitors.remove(&raw);
+                    if was_gamma {
+                        let _ = set_display_gamma_for_hmon(Some(hmon), 100);
+                    }
+                    return;
+                }
+            }
+            apply_external(hmon);
+            return;
+        }
+    }
+
+    // Unified mode (default single island): adjust laptop LCD panel AND every external monitor (issue #75).
+    let lcd_ok = if lcd_present {
+        set_power_policy_brightness(target) || set_lcd_brightness(target)
+    } else {
+        false
+    };
+    let monitors = enumerate_all_hmonitors();
+    for hmon in monitors {
+        if lcd_ok {
+            let is_lcd = is_monitor_internal_lcd(hmon);
+            if is_lcd == Some(true) || (is_lcd.is_none() && hmon == primary) {
+                let key = hmon.0 as isize;
+                let was_gamma = state_lock.lock().unwrap().gamma_monitors.remove(&key);
+                if was_gamma {
+                    let _ = set_display_gamma_for_hmon(Some(hmon), 100);
+                }
+                continue;
+            }
+        }
+        apply_external(hmon);
+    }
 }
 
 // ---------------- On-Demand WinHTTP Background Worker (`#10`, `#13`, `#19`) ----------------

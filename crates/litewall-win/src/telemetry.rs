@@ -9,7 +9,7 @@
 
 use crate::handles::OwnedHandle;
 use crate::strings::to_wide;
-use litewall_core::taskbar_hud::{TaskbarHudSettings, TelemetrySample};
+use litewall_core::taskbar_hud::{DriveSpaceSample, TaskbarHudSettings, TelemetrySample};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::NetworkManagement::IpHelper::{MIB_IF_ROW2, MIB_IF_TABLE2};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetDriveTypeW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_NORMAL,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -192,6 +192,9 @@ pub struct SystemTelemetry {
     last_ssd_read: f64,
     last_ssd_write: f64,
     last_ssd_active: f32,
+
+    cached_drives: Vec<DriveSpaceSample>,
+    last_drives_at: Option<Instant>,
 }
 
 impl Default for SystemTelemetry {
@@ -233,6 +236,8 @@ impl SystemTelemetry {
             last_ssd_read: 0.0,
             last_ssd_write: 0.0,
             last_ssd_active: 0.0,
+            cached_drives: Vec::new(),
+            last_drives_at: None,
         }
     }
 
@@ -928,7 +933,69 @@ impl SystemTelemetry {
         out.ssd_read_bps = self.last_ssd_read;
         out.ssd_write_bps = self.last_ssd_write;
         out.ssd_active_pct = self.last_ssd_active;
+
+        let drives_stale = self
+            .last_drives_at
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+        if drives_stale {
+            self.last_drives_at = Some(now);
+            self.cached_drives = sample_fixed_drives_space();
+        }
+        out.ssd_drives = self.cached_drives.clone();
     }
+}
+
+/// Lists fixed logical drive roots (`["C:", "D:", ...]`) in ascending order for the Studio UI.
+pub fn enumerate_fixed_drive_letters() -> Vec<String> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = to_wide(&format!("{letter}:\\"));
+        // DRIVE_FIXED == 3
+        if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 3 {
+            out.push(format!("{letter}:"));
+        }
+    }
+    out
+}
+
+fn sample_fixed_drives_space() -> Vec<DriveSpaceSample> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = to_wide(&format!("{letter}:\\"));
+        if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != 3 {
+            continue;
+        }
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(root.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total),
+                Some(&mut total_free),
+            )
+        }
+        .is_ok();
+        if ok && total > 0 {
+            out.push(DriveSpaceSample {
+                letter,
+                free_bytes: free_avail,
+                total_bytes: total,
+            });
+        }
+    }
+    out
 }
 
 fn open_perf_device(path: &str) -> Option<CachedDiskHandle> {

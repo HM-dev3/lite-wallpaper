@@ -452,6 +452,7 @@ const CMB_HUD_RAM_UNIT: i32 = 490;
 const CMB_HUD_GPU_UNIT: i32 = 491;
 const CMB_HUD_NET_UNIT: i32 = 492;
 const CMB_HUD_SSD_UNIT: i32 = 493;
+const CMB_HUD_SSD_DRIVE: i32 = 761;
 const BTN_HUD_RATE_BASE: i32 = 494;
 const CHK_HUD_COMPACT: i32 = 497;
 const CHK_HUD_AVOID_WIDGETS: i32 = 498;
@@ -777,6 +778,7 @@ struct App {
     native_lock_crash_guard_tripped: bool,
     native_lock_inject_blocked: bool,
     taskbar_hud_status_text: String,
+    hud_drive_choices: Vec<String>,
     start_menu_status_text: String,
     shell_panels_status_text: String,
     explorer_status_text: String,
@@ -1210,6 +1212,7 @@ impl App {
             native_lock_crash_guard_tripped: false,
             native_lock_inject_blocked: false,
             taskbar_hud_status_text: "Taskbar Live Stats · Ready".into(),
+            hud_drive_choices: vec!["all".into()],
             start_menu_status_text: default_start_menu_status(),
             shell_panels_status_text: "Ready · Notification & Control Center".into(),
             explorer_status_text: "Ready · Open File Explorer to attach".into(),
@@ -1823,6 +1826,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Combo, "", CMB_HUD_GPU_UNIT),
         (Kind::Combo, "", CMB_HUD_NET_UNIT),
         (Kind::Combo, "", CMB_HUD_SSD_UNIT),
+        (Kind::Combo, "", CMB_HUD_SSD_DRIVE),
         (Kind::Button, "Minimal", BTN_HUD_STYLE_BASE),
         (Kind::Button, "Bento Glass", BTN_HUD_STYLE_BASE + 1),
         (Kind::Button, "Dot Matrix", BTN_HUD_STYLE_BASE + 2),
@@ -2211,6 +2215,25 @@ impl App {
             widget.items = SSD_UNITS.iter().map(|&(_, l)| l.into()).collect();
             widget.selected = 0;
         }
+        let detected_drives = litewall_win::telemetry::enumerate_fixed_drive_letters();
+        let mut drive_values = vec!["all".to_string()];
+        let mut drive_labels = if detected_drives.len() >= 2 {
+            vec![format!(
+                "All Drives ({} & {})",
+                detected_drives[0], detected_drives[1]
+            )]
+        } else {
+            vec!["All Drives".to_string()]
+        };
+        for drv in detected_drives {
+            drive_labels.push(format!("SSD ({drv})"));
+            drive_values.push(drv);
+        }
+        self.hud_drive_choices = drive_values;
+        if let Some(widget) = self.control_mut(CMB_HUD_SSD_DRIVE) {
+            widget.items = drive_labels;
+            widget.selected = 0;
+        }
         if let Some(widget) = self.control_mut(CMB_WGT_TEXT_MODE) {
             widget.items = WIDGET_TEXT_MODES.iter().map(|&(_, l)| l.into()).collect();
             widget.selected = 0;
@@ -2451,6 +2474,7 @@ impl App {
             (CMB_HUD_GPU_UNIT, "GPU display format"),
             (CMB_HUD_NET_UNIT, "Network speed format"),
             (CMB_HUD_SSD_UNIT, "SSD / Disk display format"),
+            (CMB_HUD_SSD_DRIVE, "Choose which SSD drive(s) to show in Free Space mode (All Drives shows C: & D:)"),
             (BTN_HUD_RATE_BASE, "Fast 0.5 second refresh interval"),
             (BTN_HUD_RATE_BASE + 1, "Balanced 1 second refresh interval"),
             (BTN_HUD_RATE_BASE + 2, "Eco 2 second refresh interval"),
@@ -2534,7 +2558,7 @@ impl App {
 
     fn repaint(&self) {
         unsafe {
-            let _ = InvalidateRect(Some(self.window), None, true);
+            let _ = InvalidateRect(Some(self.window), None, false);
         }
     }
 
@@ -3928,16 +3952,17 @@ impl App {
         )
     }
 
-    fn enabled(&mut self) {
-        let optimizer = self.optimizer_state();
-        let available = !self.busy
+    fn is_ui_available_for_job(busy: bool, active_job: &str) -> bool {
+        !busy
             || matches!(
-                self.active_job.as_str(),
+                active_job,
                 "status"
                     | "startup-query"
                     | "repair-preview"
                     | "preview"
                     | "preview-still"
+                    | "apply"
+                    | "apply-playlist"
                     | "settings"
                     | "live"
                     | "taskbar-config"
@@ -3969,7 +3994,12 @@ impl App {
                     | "radial-toggle"
                     | "widgets-config"
                     | "widgets-restore"
-            );
+            )
+    }
+
+    fn enabled(&mut self) {
+        let optimizer = self.optimizer_state();
+        let available = Self::is_ui_available_for_job(self.busy, &self.active_job);
         let selected = self.selected_library();
         let sort = self
             .control(SORT_COMBO)
@@ -3983,7 +4013,8 @@ impl App {
             .control(PLAYLIST_ITEMS)
             .map(|widget| widget.selected)
             .unwrap_or(-1);
-        let has_preview = self.preview.is_object();
+        let has_preview = self.preview.is_object()
+            || (!self.path.is_empty() && self.selection_error.is_empty());
         let speed_modified = self.settings.rate_milli != 1000;
         let visual_modified = self.settings.visual.values.iter().any(|&v| v != 0);
         for widget in self.controls.values_mut() {
@@ -4342,6 +4373,13 @@ impl App {
             if let Some(widget) = self.control_mut(CMB_HUD_CPU_UNIT + i as i32) {
                 widget.enabled = available && hud_on && metric_flags[i];
             }
+        }
+        let ssd_drive_on = available
+            && hud_on
+            && self.taskbar_hud.show_ssd
+            && self.taskbar_hud.ssd_unit == "free";
+        if let Some(widget) = self.control_mut(CMB_HUD_SSD_DRIVE) {
+            widget.enabled = ssd_drive_on;
         }
         for i in 0..REFRESH_RATES.len() as i32 {
             if let Some(widget) = self.control_mut(BTN_HUD_RATE_BASE + i) {
@@ -5362,6 +5400,15 @@ impl App {
         }
         if let Some(widget) = self.control_mut(CMB_HUD_SSD_UNIT) {
             widget.selected = unit_sel(SSD_UNITS, &hud.ssd_unit);
+        }
+        let sel_drive = self
+            .hud_drive_choices
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case(&hud.ssd_drive))
+            .unwrap_or(0) as i32;
+        if let Some(widget) = self.control_mut(CMB_HUD_SSD_DRIVE) {
+            widget.selected = sel_drive;
+            widget.enabled = hud.enabled && hud.show_ssd && hud.ssd_unit == "free";
         }
         let hud_status = self.taskbar_hud_status_text.clone();
         self.set(LBL_HUD_STATUS, &hud_status);
@@ -8465,6 +8512,15 @@ impl App {
                 CMB_HUD_SSD_UNIT => {
                     if let Some(&(u, _)) = SSD_UNITS.get(index as usize) {
                         self.taskbar_hud.ssd_unit = u.into();
+                        self.save_taskbar_hud();
+                        self.set_controls();
+                        self.enabled();
+                        self.job("taskbar-hud-config", false);
+                    }
+                }
+                CMB_HUD_SSD_DRIVE => {
+                    if let Some(drv) = self.hud_drive_choices.get(index as usize) {
+                        self.taskbar_hud.ssd_drive = drv.clone();
                         self.save_taskbar_hud();
                         self.set_controls();
                         self.job("taskbar-hud-config", false);
@@ -15254,6 +15310,7 @@ mod wiring_tests {
             CMB_HUD_GPU_UNIT,
             CMB_HUD_NET_UNIT,
             CMB_HUD_SSD_UNIT,
+            CMB_HUD_SSD_DRIVE,
             CMB_WGT_TEXT_MODE,
             CMB_WGT_SNAP,
             CMB_WGT_VISIBILITY,
@@ -15505,5 +15562,15 @@ mod startup_toggle_tests {
             |_, _: &Path| Ok(()),
         );
         assert!(err_res.is_err());
+    }
+
+    #[test]
+    fn stage_buttons_stay_enabled_during_wallpaper_apply_and_preview() {
+        assert!(super::App::is_ui_available_for_job(true, "apply"));
+        assert!(super::App::is_ui_available_for_job(true, "apply-playlist"));
+        assert!(super::App::is_ui_available_for_job(true, "preview"));
+        assert!(super::App::is_ui_available_for_job(true, "preview-still"));
+        assert!(super::App::is_ui_available_for_job(false, "convert"));
+        assert!(!super::App::is_ui_available_for_job(true, "convert"));
     }
 }

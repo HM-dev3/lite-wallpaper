@@ -874,17 +874,19 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 put(484 + index, Pane::Right, pad, y, chk_w, 26.0);
                 put(489 + index, Pane::Right, pad + chk_w + 12.0, y, unit_w, 26.0);
             }
+            // SSD Free Space drive selector (All Drives C:/D: or single drive)
+            put(761, Pane::Right, pad + chk_w + 12.0, 180.0, unit_w, 26.0);
             let rate_w = (riw - 12.0) / 3.0;
             for index in 0..3 {
-                put(753 + index, Pane::Right, pad + index as f32 * (rate_w + 6.0), 208.0, rate_w, 26.0);
-                put(756 + index, Pane::Right, pad + index as f32 * (rate_w + 6.0), 254.0, rate_w, 26.0);
-                put(494 + index, Pane::Right, pad + index as f32 * (rate_w + 6.0), 300.0, rate_w, 26.0);
+                put(753 + index, Pane::Right, pad + index as f32 * (rate_w + 6.0), 240.0, rate_w, 26.0);
+                put(756 + index, Pane::Right, pad + index as f32 * (rate_w + 6.0), 286.0, rate_w, 26.0);
+                put(494 + index, Pane::Right, pad + index as f32 * (rate_w + 6.0), 332.0, rate_w, 26.0);
             }
-            put(759, Pane::Right, pad, 346.0, rhalf, 26.0);
-            put(760, Pane::Right, pad + rhalf + 14.0, 346.0, rhalf, 26.0);
-            put(497, Pane::Right, pad, 378.0, rhalf, 26.0);
-            put(498, Pane::Right, pad + rhalf + 14.0, 378.0, rhalf, 26.0);
-            scene.right_height = 428.0;
+            put(759, Pane::Right, pad, 378.0, rhalf, 26.0);
+            put(760, Pane::Right, pad + rhalf + 14.0, 378.0, rhalf, 26.0);
+            put(497, Pane::Right, pad, 410.0, rhalf, 26.0);
+            put(498, Pane::Right, pad + rhalf + 14.0, 410.0, rhalf, 26.0);
+            scene.right_height = 460.0;
         } else if inspector_tab == DESKTOP_TAB_WHEEL {
             let mode_w = (riw - 12.0) / 3.0;
             for index in 0..3 {

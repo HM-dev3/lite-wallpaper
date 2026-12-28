@@ -1435,7 +1435,7 @@ impl TaskbarHudController {
                 } else {
                     0.0
                 };
-                let has_storage = self.smooth.storage_space().is_some();
+                let has_storage = self.smooth.storage_space(&settings.ssd_drive).is_some();
                 let (left_pills, right_pill) = crate::smooth_hud::compute_smooth_pill_specs(
                     settings,
                     avail_left,
@@ -2275,6 +2275,7 @@ fn hud_width_template(
                 "R99.9M W99.9M".into(),
             ),
             "pct" => ("SSD".into(), "100%".into(), "SSD 100%".into()),
+            "free" => ("SSD(C:)".into(), "999G".into(), "SSD(C:) 999G".into()),
             _ => ("SSD".into(), "999M".into(), "SSD 999M".into()),
         },
         _ => ("--".into(), "--".into(), "--".into()),
@@ -3696,6 +3697,7 @@ mod tests {
             ssd_read_bps: 0.0,
             ssd_write_bps: 0.0,
             ssd_active_pct: 0.0,
+            ssd_drives: Vec::new(),
         };
         let high = TelemetrySample {
             cpu_pct: 100.0,
@@ -3714,6 +3716,7 @@ mod tests {
             ssd_read_bps: 1_537_500_000.0,
             ssd_write_bps: 1_537_500_000.0,
             ssd_active_pct: 100.0,
+            ssd_drives: Vec::new(),
         };
         let variants = [
             TaskbarHudSettings {

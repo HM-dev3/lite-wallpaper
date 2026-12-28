@@ -27,8 +27,8 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcessId, GetProcessTimes, OpenEventW, OpenProcess, SetEvent,
+    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
@@ -170,6 +170,32 @@ struct StartMenuTapBridge {
     miss_streak: u32,
     seq: u32,
     last_pushed: Option<StartTapConfigParams>,
+    dormant_cpu_100ns: Option<u64>,
+}
+
+pub(crate) fn should_skip_dormant_start_retry(prev_cpu: Option<u64>, cur_cpu: Option<u64>) -> bool {
+    prev_cpu.is_some() && cur_cpu == prev_cpu
+}
+
+fn process_cpu_time_100ns(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut create = windows::Win32::Foundation::FILETIME::default();
+        let mut exit = windows::Win32::Foundation::FILETIME::default();
+        let mut kernel = windows::Win32::Foundation::FILETIME::default();
+        let mut user = windows::Win32::Foundation::FILETIME::default();
+        let ok = GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let k = (u64::from(kernel.dwHighDateTime) << 32) | u64::from(kernel.dwLowDateTime);
+        let u = (u64::from(user.dwHighDateTime) << 32) | u64::from(user.dwLowDateTime);
+        Some(k.saturating_add(u))
+    }
 }
 
 impl StartMenuTapBridge {
@@ -195,6 +221,7 @@ impl StartMenuTapBridge {
             miss_streak: 0,
             seq: 1,
             last_pushed: None,
+            dormant_cpu_100ns: None,
         }
     }
 
@@ -203,6 +230,7 @@ impl StartMenuTapBridge {
         self.next_retry_at = None;
         self.last_retry_at = None;
         self.miss_streak = 0;
+        self.dormant_cpu_100ns = None;
         if !self.init_active.load(Ordering::Acquire) {
             self.init_in_flight = false;
             *self.init_result.lock().unwrap() = None;
@@ -630,7 +658,22 @@ impl StartMenuTapBridge {
             self.init_in_flight = false;
             self.retry_count = 0;
             self.next_retry_at = None;
+            self.dormant_cpu_100ns = None;
             return;
+        }
+        if self.dormant_cpu_100ns.is_some() {
+            let cur_cpu = process_cpu_time_100ns(host_pid);
+            if should_skip_dormant_start_retry(self.dormant_cpu_100ns, cur_cpu) {
+                return;
+            }
+            // Host woke up (Start Menu / Search opened): clear dormancy and attach immediately.
+            self.dormant_cpu_100ns = None;
+            self.retry_count = 0;
+            self.next_retry_at = None;
+            if !self.init_active.load(Ordering::Acquire) {
+                self.init_in_flight = false;
+                *self.init_result.lock().unwrap() = None;
+            }
         }
         let vtc_calls = self
             .shared()
@@ -697,6 +740,23 @@ impl StartMenuTapBridge {
                 self.retry_count = MAX_TAP_RETRIES.saturating_sub(1);
                 *self.init_result.lock().unwrap() = None;
                 self.next_retry_at = None;
+            }
+            if !is_policy_block_hr(effective_hr)
+                && hr.is_ok()
+                && vtc_calls == 0
+                && diag_advise_hr == 0
+                && self.retry_count >= 2
+                && completed_at.elapsed() >= Duration::from_millis(2000)
+                && !self.init_active.load(Ordering::Acquire)
+            {
+                // On Win11 22H2/23H2, a PLM-suspended StartMenuExperienceHost/SearchHost
+                // returns S_OK with zero VTC callbacks. Stop spawning attach threads until
+                // its CPU time advances (issue #63).
+                if let Some(cpu) = process_cpu_time_100ns(host_pid) {
+                    self.dormant_cpu_100ns = Some(cpu);
+                    self.next_retry_at = None;
+                    return;
+                }
             }
             if !is_policy_block_hr(effective_hr)
                 && is_transient_xaml_attach_result(effective_hr, completed_at, self.retry_count)
@@ -1141,6 +1201,24 @@ impl StartMenuController {
         self.last_opacity = 0;
     }
 
+    pub fn has_dormant_host(&self) -> bool {
+        self.active
+            && windows_build() >= 22000
+            && (self.tap.dormant_cpu_100ns.is_some() || self.search_tap.dormant_cpu_100ns.is_some())
+    }
+
+    pub fn needs_wakeup_poll(&self) -> bool {
+        if !self.active || windows_build() < 22000 {
+            return false;
+        }
+        if self.has_dormant_host() {
+            return true;
+        }
+        let tap = self.tap.telemetry(self.tap_wanted).status;
+        let search = self.search_tap.telemetry(self.tap_wanted).status;
+        matches!(tap, TapStatus::SlotBusy) || matches!(search, TapStatus::SlotBusy)
+    }
+
     /// Returns a zero-allocation summary signature for the runtime polling loop.
     pub fn status_signature(&self) -> (bool, TapStatus, u32, u8) {
         let build = windows_build();
@@ -1307,5 +1385,20 @@ mod tests {
         drop(bridge);
         assert_eq!(next_tap_seq(7, 2), 8);
         assert_eq!(next_tap_seq(u32::MAX, 0), 1);
+    }
+
+    #[test]
+    fn dormant_start_retry_skips_while_suspended_and_wakes_on_cpu_advance() {
+        assert!(should_skip_dormant_start_retry(Some(50_000), Some(50_000)));
+        assert!(!should_skip_dormant_start_retry(Some(50_000), Some(50_010)));
+        assert!(!should_skip_dormant_start_retry(None, Some(50_000)));
+        assert!(!should_skip_dormant_start_retry(Some(50_000), None));
+
+        let mut bridge = StartMenuTapBridge::new(TapHostTarget::StartMenu);
+        bridge.dormant_cpu_100ns = Some(50_000);
+        bridge.retry_count = 3;
+        bridge.reset_retries();
+        assert!(bridge.dormant_cpu_100ns.is_none());
+        assert_eq!(bridge.retry_count, 0);
     }
 }

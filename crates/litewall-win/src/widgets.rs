@@ -2506,6 +2506,7 @@ pub fn render_widget_preview_still(
         ssd_read_bps: 185_000_000.0,
         ssd_write_bps: 42_000_000.0,
         ssd_active_pct: 9.0,
+        ssd_drives: Vec::new(),
     };
     let mut spark = SparklineHistory::default();
     for (c, g, r, n) in [

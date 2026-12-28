@@ -3539,8 +3539,9 @@ fn render_vis_bubble(
     let base_r = (w.min(h) * 0.28).max(42.0);
     let max_spoke = (w.min(h) * 0.18).max(20.0);
 
-    // Subtle outer horizon reference ring + inner lens border only on boxed surfaces
-    if !is_clear {
+    let is_boxed_circle = surf == "nothing" || surf == "obsidian";
+    // Subtle outer horizon reference ring + inner lens border only on boxed surfaces (#46 item 8)
+    if is_boxed_circle {
         c.stroke_circle(cx, cy, base_r + max_spoke * 0.55, pal.ink, 0.06, 0.9);
     }
     let lens_rgb = if data.wallpaper_is_light && (surf == "glass" || is_clear) {
@@ -3556,7 +3557,7 @@ fn render_vis_bubble(
         0.52
     };
     c.fill_circle(cx, cy, base_r, lens_rgb, lens_a);
-    if !is_clear {
+    if is_boxed_circle {
         c.stroke_circle(cx, cy, base_r, pal.ink, 0.18, 1.1);
     }
 
@@ -4943,7 +4944,7 @@ fn render_lyrics_card(
     pal: &Palette,
 ) {
     let surf = inst.effective_surface();
-    if surf == "clear" && inst.opacity_pct <= 2 {
+    if surf == "clear" {
         if !data.effective_locked {
             c.fill_rr(0.5, 0.5, w - 1.0, h - 1.0, 14.0, 0x000000, 1.5 / 255.0);
             if data.is_hovered || data.is_dragging {
@@ -6683,5 +6684,119 @@ mod adaptive_and_bubble_tests {
             colors.insert(col);
         }
         assert!(colors.len() >= 12);
+    }
+
+    #[test]
+    fn vis_bubble_and_lyrics_render_cleanly_on_clear_and_glass_surfaces() {
+        let mut canvas = PremulWidgetCanvas::new();
+        let sample = TelemetrySample::default();
+        let spark = SparklineHistory::default();
+        let hw = HardwareSpecs::default();
+        let net = NetAdapterInfo::default();
+        let disp = DisplayInfo::default();
+        let pwr = PowerAndBtSnapshot::default();
+        let audio = AudioState::default();
+        let media = MediaSessionInfo {
+            active: true,
+            title: "Test".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        let mut spec = [0.0f32; SPECTRUM_BANDS];
+        for (i, s) in spec.iter_mut().enumerate() {
+            *s = ((i + 1) as f32 / SPECTRUM_BANDS as f32).clamp(0.1, 1.0);
+        }
+        let data = WidgetRenderData {
+            year: 2026,
+            month: 12,
+            day: 29,
+            dow: 2,
+            hour24: 3,
+            minute: 45,
+            second: 0,
+            utc_hour24: 22,
+            utc_minute: 45,
+            flip_anim_t: 1.0,
+            sample: &sample,
+            sparkline: &spark,
+            hw_specs: &hw,
+            uptime_secs: 0,
+            net_info: &net,
+            ping_ms: None,
+            drives: &[],
+            display: &disp,
+            wallpaper_fps: 0.0,
+            wallpaper_state: "",
+            power: &pwr,
+            audio: &audio,
+            weather: None,
+            tickers: &[],
+            media: &media,
+            spectrum: &spec,
+            spectrum_active: true,
+            focus_elapsed_sec: 0,
+            focus_running: false,
+            cal_year: 2026,
+            cal_month: 12,
+            photo_caption: "",
+            photo_still: None,
+            dock_icons: &[],
+            spotlight_active: false,
+            spotlight_query: "",
+            spotlight_results: &[],
+            spotlight_sel: 0,
+            light_theme: false,
+            wallpaper_is_light: false,
+            is_hovered: false,
+            is_dragging: false,
+            effective_locked: true,
+            hover_pt: None,
+            todo_items: &[],
+            sticky_text: "",
+            note_editing: false,
+            note_draft: "",
+            habit_masks: &[],
+            pomo_remaining_s: 0,
+            pomo_running: false,
+            pomo_is_break: false,
+            quote_index: 0,
+            lyrics_lines: &[],
+            app_sessions: &[],
+            audio_outputs: &[],
+            clips: &[],
+            clip_copied_flash: false,
+            clip_masked: false,
+            clip_paused: false,
+            processes: &[],
+            github_cells: &[],
+            cpu_cores: &[],
+            drawer_title: "",
+            drawer_items: &[],
+            ambient_levels: (0, 0, 0),
+            fx_rates: &[],
+        };
+        for slug in ["vis_bubble", "lyrics_card"] {
+            let entry = litewall_core::widgets::find_catalog(slug).expect(slug);
+            for surf in ["clear", "glass"] {
+                let mut inst = WidgetInstance::from_catalog(entry, format!("t_{slug}"), 0, 0);
+                inst.surface = surf.into();
+                inst.opacity_pct = 50;
+                let dib = WidgetDib::new(entry.default_w as i32, entry.default_h as i32)
+                    .expect("dib");
+                assert!(canvas.begin(&dib, 1.0));
+                let pal = resolve_palette(&inst, &data);
+                if slug == "vis_bubble" {
+                    render_vis_bubble(&mut canvas, &inst, entry.default_w as f32, entry.default_h as f32, &data, &pal);
+                } else {
+                    render_lyrics_card(&mut canvas, &inst, entry.default_w as f32, entry.default_h as f32, &data, &pal);
+                }
+                canvas.end();
+                // For clear surface, corner pixel must stay completely transparent (borderless).
+                let px = unsafe { std::slice::from_raw_parts(dib.bits, 4) };
+                if surf == "clear" {
+                    assert_eq!(px[3], 0, "{slug} clear corner should stay transparent");
+                }
+            }
+        }
     }
 }
