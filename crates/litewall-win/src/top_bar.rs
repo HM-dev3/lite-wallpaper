@@ -2630,7 +2630,7 @@ impl TopBarController {
         if self.effectively_hidden() {
             return IslandState::Hidden;
         }
-        if self.expanded || self.pinned || self.dragging.is_some() {
+        if self.expanded || self.pinned {
             return IslandState::Expanded;
         }
         if self.osd.is_some() {
@@ -3828,8 +3828,10 @@ impl TopBarController {
                         GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
                             || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
                     };
+                    let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
                     if self.settings.mode != "full"
                         && !self.expanded
+                        && !alt_held
                         && !self.collapsed_by_click
                         && !mouse_btn_held
                         && self.hover_expand_at.is_none()
@@ -3940,7 +3942,21 @@ impl TopBarController {
                     self.leave_deadline = None;
                     self.hover_expand_at = None;
                     let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
-                    if alt_held && !is_full && !self.expanded {
+                    if alt_held && !is_full {
+                        // Alt+drag repositions the pill. Hover may have already expanded
+                        // the island, so collapse it first and keep the drag on the pill.
+                        if self.expanded || self.pinned || self.hotkey_open {
+                            self.expanded = false;
+                            self.pinned = false;
+                            self.hotkey_open = false;
+                            self.expanded_at = None;
+                            self.dots_expanded = false;
+                            self.vol_slider_open = false;
+                            self.user_picked_page = false;
+                            self.hover_expand_at = None;
+                            self.sync_island_targets(false);
+                            self.dirty = true;
+                        }
                         let mut pt = POINT::default();
                         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                             if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
