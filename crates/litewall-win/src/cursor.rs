@@ -403,11 +403,13 @@ fn load_cursor_from_file(path: &Path, size_px: i32) -> Option<HCURSOR> {
     }
 }
 
-fn apply_pack_from_pak(pack_id: &str, size_px: u16) -> Result<usize> {
+fn apply_pack_from_pak(pack_id: &str, size_px: u16, text_size_px: u16) -> Result<usize> {
     let pak_path = locate_cursor_pak()
         .ok_or_else(|| Error::new("LiteWallpaper.Cursors.pak not found"))?;
     let files = extract_pack_files_streaming(&pak_path, pack_id)?;
     let sz = i32::from(size_px.clamp(24, 64));
+    let text_sz = i32::from(text_size_px.clamp(16, 64));
+    let text_role = OCR_IBEAM.0;
 
     // Reset OS cursors only for partial packs; full 17-role packs overwrite every role directly.
     if files.len() < 17 {
@@ -418,7 +420,9 @@ fn apply_pack_from_pak(pack_id: &str, size_px: u16) -> Result<usize> {
 
     let mut applied = 0usize;
     for (role_id, path) in files {
-        let Some(hcur) = load_cursor_from_file(&path, sz) else {
+        // The Text (I-beam) role gets its own size so it does not look oversized.
+        let role_sz = if role_id == text_role { text_sz } else { sz };
+        let Some(hcur) = load_cursor_from_file(&path, role_sz) else {
             continue;
         };
         unsafe {
@@ -608,6 +612,7 @@ pub struct CursorController {
     scheme_applied: bool,
     applied_pack: String,
     applied_size: u16,
+    applied_text_size: u16,
     applied_roles: usize,
     last_error: String,
     class_registered: bool,
@@ -635,6 +640,7 @@ impl CursorController {
             scheme_applied: false,
             applied_pack: String::new(),
             applied_size: 0,
+            applied_text_size: 0,
             applied_roles: 0,
             last_error: String::new(),
             class_registered: false,
@@ -696,14 +702,20 @@ impl CursorController {
         }
         let need_scheme = !self.scheme_applied
             || self.applied_pack != settings.pack
-            || self.applied_size != settings.size_px;
+            || self.applied_size != settings.size_px
+            || self.applied_text_size != settings.text_size_px;
         self.settings = settings.clone();
         if need_scheme {
-            match apply_pack_from_pak(&self.settings.pack, self.settings.size_px) {
+            match apply_pack_from_pak(
+                &self.settings.pack,
+                self.settings.size_px,
+                self.settings.text_size_px,
+            ) {
                 Ok(roles) => {
                     self.scheme_applied = true;
                     self.applied_pack = self.settings.pack.clone();
                     self.applied_size = self.settings.size_px;
+                    self.applied_text_size = self.settings.text_size_px;
                     self.applied_roles = roles;
                     self.last_error.clear();
                     self.set_active_flag(true);
@@ -737,6 +749,7 @@ impl CursorController {
         self.scheme_applied = false;
         self.applied_pack.clear();
         self.applied_size = 0;
+        self.applied_text_size = 0;
         self.applied_roles = 0;
         self.ripples.clear();
         self.trail.clear();
@@ -846,6 +859,7 @@ impl CursorController {
         obj.set("enabled", self.settings.enabled)
             .set("pack", self.settings.pack.clone())
             .set("size_px", f64::from(self.settings.size_px))
+            .set("text_size_px", f64::from(self.settings.text_size_px))
             .set("roles_applied", self.applied_roles as f64)
             .set("ripple", self.settings.click_ripple)
             .set("trail", self.settings.cursor_trail)

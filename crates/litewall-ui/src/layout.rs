@@ -546,14 +546,16 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 put(704 + idx, Pane::Right, pad + idx as f32 * (pk_w + 8.0), 34.0, pk_w, 52.0);
                 put(708 + idx, Pane::Right, pad + idx as f32 * (pk_w + 8.0), 94.0, pk_w, 52.0);
             }
-            put(714, Pane::Right, pad, 166.0, riw, 16.0);
-            put(715, Pane::Right, pad, 186.0, riw, 22.0);
+            put(714, Pane::Right, pad, 154.0, riw, 16.0);
+            put(715, Pane::Right, pad, 172.0, riw, 22.0);
+            put(716, Pane::Right, pad, 198.0, riw, 16.0);
+            put(717, Pane::Right, pad, 216.0, riw, 22.0);
             let sw_w = (riw - 42.0) / 8.0;
             for idx in 0..8 {
-                put(718 + idx, Pane::Right, pad + idx as f32 * (sw_w + 6.0), 236.0, sw_w, 30.0);
+                put(718 + idx, Pane::Right, pad + idx as f32 * (sw_w + 6.0), 250.0, sw_w, 30.0);
             }
-            put(731, Pane::Right, pad, 284.0, rhalf, 28.0);
-            put(732, Pane::Right, pad + rhalf + 14.0, 284.0, rhalf, 28.0);
+            put(731, Pane::Right, pad, 292.0, rhalf, 28.0);
+            put(732, Pane::Right, pad + rhalf + 14.0, 292.0, rhalf, 28.0);
             scene.right_height = 336.0;
         } else if inspector_tab == DESKTOP_TAB_LOCK_SCREEN {
             // Section 1: Live Lock Overlay

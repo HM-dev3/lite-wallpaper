@@ -123,6 +123,7 @@ pub struct View {
     pub cursor_pack_idx: i32,
     pub cursor_pack_label: String,
     pub cursor_size_px: u16,
+    pub cursor_text_size_px: u16,
     pub cursor_ripple: bool,
     pub cursor_trail: bool,
 
@@ -246,6 +247,7 @@ impl Default for View {
             cursor_pack_idx: 0,
             cursor_pack_label: "Azure Chrome".into(),
             cursor_size_px: 40,
+            cursor_text_size_px: 28,
             cursor_ripple: true,
             cursor_trail: false,
             ls_standby: false,
@@ -2358,7 +2360,10 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             let glyph_r = Rect::new(cx - 28.0, cy - 28.0, 56.0, 56.0);
             cursor_pack_glyph(c, glyph_r, v.cursor_pack_idx, v.cursor_enabled, WHITE);
             c.label_rgba(
-                &format!("{}  ·  {} px", v.cursor_pack_label, v.cursor_size_px),
+                &format!(
+                    "{}  ·  Arrow {} px · Text {} px",
+                    v.cursor_pack_label, v.cursor_size_px, v.cursor_text_size_px
+                ),
                 Rect::new(stage.x + 20.0, stage.bottom() - 34.0, stage.w - 40.0, 20.0),
                 11.0,
                 WHITE,

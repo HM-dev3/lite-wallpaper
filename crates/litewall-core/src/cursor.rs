@@ -45,6 +45,8 @@ pub struct CursorSettings {
     pub enabled: bool,
     pub pack: String,
     pub size_px: u16,
+    /// Separate size for the Text (I-beam) cursor so it can stay smaller than the pointer.
+    pub text_size_px: u16,
     pub primary_rgb: u32,
     pub accent_rgb: u32,
     pub outline_width: u8,
@@ -60,6 +62,7 @@ impl Default for CursorSettings {
             enabled: true,
             pack: "sakura_petal".into(),
             size_px: 40,
+            text_size_px: 28,
             primary_rgb: 0xFFFFFF,
             accent_rgb: 0x38D9FF,
             outline_width: 2,
@@ -100,6 +103,7 @@ impl CursorSettings {
             .set("enabled", self.enabled)
             .set("pack", self.pack.clone())
             .set("size_px", f64::from(self.size_px.clamp(24, 64)))
+            .set("text_size_px", f64::from(self.text_size_px.clamp(16, 64)))
             .set("primary_rgb", f64::from(self.primary_rgb & 0x00FF_FFFF))
             .set("accent_rgb", f64::from(self.accent_rgb & 0x00FF_FFFF))
             .set("outline_width", f64::from(self.outline_width.min(3)))
@@ -118,6 +122,7 @@ impl CursorSettings {
                 "enabled",
                 "pack",
                 "size_px",
+                "text_size_px",
                 "primary_rgb",
                 "accent_rgb",
                 "outline_width",
@@ -140,6 +145,8 @@ impl CursorSettings {
             return Err(Error::new("invalid cursor pack"));
         }
         out.size_px = parse_u32_range(value, "size_px", 24, 64, u32::from(out.size_px))? as u16;
+        out.text_size_px =
+            parse_u32_range(value, "text_size_px", 16, 64, u32::from(out.text_size_px))? as u16;
         out.primary_rgb = parse_u32_range(value, "primary_rgb", 0, 0x00FF_FFFF, out.primary_rgb)?;
         out.accent_rgb = parse_u32_range(value, "accent_rgb", 0, 0x00FF_FFFF, out.accent_rgb)?;
         out.outline_width =
@@ -176,11 +183,13 @@ mod tests {
         assert!(s.enabled);
         assert_eq!(s.pack, "sakura_petal");
         assert_eq!(s.size_px, 40);
+        assert_eq!(s.text_size_px, 28);
         assert!(s.reactive_click_shapes);
         assert_eq!(s.glow_pct, 45);
         s.enabled = true;
         s.pack = "sakura_petal".into();
         s.size_px = 48;
+        s.text_size_px = 24;
         s.primary_rgb = 0xF6F2FF;
         s.accent_rgb = 0x9C6BFF;
         s.outline_width = 3;
@@ -211,6 +220,10 @@ mod tests {
         let mut bad_size = s.json();
         bad_size.set("size_px", 120);
         assert!(CursorSettings::parse(&bad_size).is_err());
+
+        let mut bad_text_size = s.json();
+        bad_text_size.set("text_size_px", 12);
+        assert!(CursorSettings::parse(&bad_text_size).is_err());
 
         let mut bad_glow = s.json();
         bad_glow.set("glow_pct", 101);

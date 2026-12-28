@@ -303,6 +303,8 @@ const LBL_CURSOR_STATUS: i32 = 703;
 const BTN_CURSOR_PACK_BASE: i32 = 704;
 const LBL_CURSOR_SIZE: i32 = 714;
 const SLD_CURSOR_SIZE: i32 = 715;
+const LBL_CURSOR_TEXT_SIZE: i32 = 716;
+const SLD_CURSOR_TEXT_SIZE: i32 = 717;
 const BTN_CURSOR_COLOR_BASE: i32 = 718;
 const CHK_CURSOR_RIPPLE: i32 = 731;
 const CHK_CURSOR_TRAIL: i32 = 732;
@@ -1648,6 +1650,8 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Old School", BTN_CURSOR_PACK_BASE + 7),
         (Kind::Label, "Size · 44 px", LBL_CURSOR_SIZE),
         (Kind::Slider, "", SLD_CURSOR_SIZE),
+        (Kind::Label, "Text cursor · 28 px", LBL_CURSOR_TEXT_SIZE),
+        (Kind::Slider, "", SLD_CURSOR_TEXT_SIZE),
         (Kind::Button, "", BTN_CURSOR_COLOR_BASE),
         (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 1),
         (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 2),
@@ -2051,6 +2055,12 @@ impl App {
             widget.high = 64;
             widget.value = cursor_size;
         }
+        let cursor_text_size = i32::from(self.cursor.text_size_px);
+        if let Some(widget) = self.control_mut(SLD_CURSOR_TEXT_SIZE) {
+            widget.low = 16;
+            widget.high = 64;
+            widget.value = cursor_text_size;
+        }
         if let Some(widget) = self.control_mut(SLD_SM_OPACITY) {
             widget.low = 0;
             widget.high = 100;
@@ -2270,6 +2280,7 @@ impl App {
             (CHK_CURSOR_ENABLED, "Enable animated custom mouse cursor pack"),
             (BTN_CURSOR_RESTORE, "Restore default Windows cursors"),
             (SLD_CURSOR_SIZE, "Custom cursor size in pixels (24–64)"),
+            (SLD_CURSOR_TEXT_SIZE, "Text (I-beam) cursor size in pixels (16–64)"),
             (CHK_CURSOR_RIPPLE, "Show lightweight click ripple FX overlay"),
             (CHK_CURSOR_TRAIL, "Show lightweight motion trail behind cursor"),
             (BTN_ADD_WEB_URL, "Add YouTube/web URL from clipboard (or pick local .html file)"),
@@ -4074,7 +4085,12 @@ impl App {
         let cur_on = self.cursor.enabled;
         for id in (BTN_CURSOR_PACK_BASE..BTN_CURSOR_PACK_BASE + CURSOR_PACKS.len() as i32)
             .chain(BTN_CURSOR_COLOR_BASE..BTN_CURSOR_COLOR_BASE + CURSOR_COLOR_PRESETS.len() as i32)
-            .chain([SLD_CURSOR_SIZE, CHK_CURSOR_RIPPLE, CHK_CURSOR_TRAIL])
+            .chain([
+                SLD_CURSOR_SIZE,
+                SLD_CURSOR_TEXT_SIZE,
+                CHK_CURSOR_RIPPLE,
+                CHK_CURSOR_TRAIL,
+            ])
         {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && cur_on;
@@ -4877,6 +4893,13 @@ impl App {
             widget.value = i32::from(cur.size_px);
         }
         self.set(LBL_CURSOR_SIZE, &format!("Size · {} px", cur.size_px));
+        if let Some(widget) = self.control_mut(SLD_CURSOR_TEXT_SIZE) {
+            widget.value = i32::from(cur.text_size_px);
+        }
+        self.set(
+            LBL_CURSOR_TEXT_SIZE,
+            &format!("Text cursor · {} px", cur.text_size_px),
+        );
         let cur_status = self.cursor_status_text.clone();
         self.set(LBL_CURSOR_STATUS, &cur_status);
 
@@ -5691,6 +5714,7 @@ impl App {
             view.cursor_pack_label = label.to_string();
         }
         view.cursor_size_px = self.cursor.size_px;
+        view.cursor_text_size_px = self.cursor.text_size_px;
         view.cursor_ripple = self.cursor.click_ripple;
         view.cursor_trail = self.cursor.cursor_trail;
         view.ls_standby = self.lock_screen.live_standby_enabled;
@@ -7770,6 +7794,17 @@ impl App {
         if id == SLD_CURSOR_SIZE {
             if let Some(widget) = self.control(SLD_CURSOR_SIZE) {
                 self.cursor.size_px = widget.value.clamp(24, 64) as u16;
+            }
+            self.set_controls();
+            self.cursor_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 140, None);
+            }
+            return;
+        }
+        if id == SLD_CURSOR_TEXT_SIZE {
+            if let Some(widget) = self.control(SLD_CURSOR_TEXT_SIZE) {
+                self.cursor.text_size_px = widget.value.clamp(16, 64) as u16;
             }
             self.set_controls();
             self.cursor_pending = true;
@@ -14430,6 +14465,7 @@ mod wiring_tests {
             SLD_TOPBAR_HEIGHT,
             SLD_TOPBAR_DELAY,
             SLD_CURSOR_SIZE,
+            SLD_CURSOR_TEXT_SIZE,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
             SLD_SM_FLOAT_GAP,
