@@ -6323,7 +6323,7 @@ impl App {
                         && self.start_menu.hide_recommended
                         && self.start_menu.hide_all_apps
                         && !self.start_menu.hide_search
-                        && self.start_menu.hide_footer)
+                        && !self.start_menu.hide_footer)
                     || START_MENU_SIZES
                         .iter()
                         .enumerate()

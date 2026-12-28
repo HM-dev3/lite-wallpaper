@@ -20,6 +20,10 @@ pub const START_MENU_SIZES: &[(&str, &str)] = &[
     ("wide", "Wide"),
 ];
 
+/// Schema 2 keeps the footer (Account + Power) visible under the Minimal preset.
+/// Older configs from the schema 1 Minimal preset saved `hide_footer = true`.
+pub const START_MENU_SCHEMA: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartMenuSettings {
     pub enabled: bool,
@@ -98,7 +102,7 @@ impl StartMenuSettings {
     pub fn json(&self) -> Json {
         let mut value = Json::object();
         value
-            .set("schema", 1)
+            .set("schema", START_MENU_SCHEMA)
             .set("enabled", self.enabled)
             .set("style", self.style.clone())
             .set("opacity", f64::from(self.opacity))
@@ -131,8 +135,11 @@ impl StartMenuSettings {
                 "float_gap",
             ],
         )?;
+        let mut legacy_schema = false;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
-            if schema != 1.0 {
+            if schema == 1.0 {
+                legacy_schema = true;
+            } else if schema != f64::from(START_MENU_SCHEMA) {
                 return Err(Error::new("unsupported start_menu schema"));
             }
         }
@@ -162,6 +169,16 @@ impl StartMenuSettings {
         parse_bool(value, "win11_xaml_tap", &mut out.win11_xaml_tap)?;
         out.float_gap =
             parse_u32_range(value, "float_gap", 0, 24, u32::from(out.float_gap))? as u16;
+        // Migrate the old Minimal preset, which hid the Start Menu footer (issue #58).
+        if legacy_schema
+            && out.size == "compact"
+            && out.hide_recommended
+            && out.hide_all_apps
+            && !out.hide_search
+            && out.hide_footer
+        {
+            out.hide_footer = false;
+        }
         Ok(out)
     }
 }
@@ -234,5 +251,43 @@ mod tests {
         let mut bad_radius = s.json();
         bad_radius.set("corner_radius", 60);
         assert!(StartMenuSettings::parse(&bad_radius).is_err());
+    }
+
+    #[test]
+    fn legacy_minimal_preset_restores_power_footer() {
+        let mut legacy = StartMenuSettings {
+            size: "compact".into(),
+            hide_recommended: true,
+            hide_all_apps: true,
+            hide_search: false,
+            hide_footer: true,
+            ..StartMenuSettings::default()
+        }
+        .json();
+        legacy.set("schema", 1);
+        let migrated = StartMenuSettings::parse(&legacy).unwrap();
+        assert!(!migrated.hide_footer);
+        assert_eq!(migrated.json().get("schema").and_then(Json::as_f64), Some(2.0));
+
+        // Explicitly hiding the footer outside the Minimal preset is kept.
+        let mut explicit = StartMenuSettings {
+            style: "bento".into(),
+            hide_recommended: false,
+            hide_footer: true,
+            ..StartMenuSettings::default()
+        }
+        .json();
+        explicit.set("schema", 1);
+        assert!(StartMenuSettings::parse(&explicit).unwrap().hide_footer);
+
+        // Schema 2 always keeps the user's current choice, including the preset.
+        let current = StartMenuSettings {
+            size: "compact".into(),
+            hide_recommended: true,
+            hide_all_apps: true,
+            hide_footer: true,
+            ..StartMenuSettings::default()
+        };
+        assert!(StartMenuSettings::parse(&current.json()).unwrap().hide_footer);
     }
 }
