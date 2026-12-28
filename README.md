@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v4.0.6-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.0.6" />
+    <img src="https://img.shields.io/badge/Release-v4.1.0-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.0" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
@@ -25,9 +25,10 @@
 </p>
 
 <p>
-  <a href="#download-v403">Download</a> ·
-  <a href="#real-live-footage-showcase-v400">Live Footage</a> ·
-  <a href="#visual-showcase">Showcase</a> ·
+  <a href="#download-v410">Download</a> ·
+  <a href="#3d-motion-graphics--real-live-footage-showcase-v410">3D Showcase</a> ·
+  <a href="#dynamic-island--every-shape-surface-mascot--glow">Dynamic Island</a> ·
+  <a href="#visual-showcase">Screenshots</a> ·
   <a href="#core-engineering-capabilities">Capabilities</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#performance--footprint">Performance</a> ·
@@ -38,7 +39,7 @@
 
 <br />
 
-<img src="./docs/images/hero-banner.png" alt="Lite Wallpaper 4.0 Showcase" width="100%" />
+<img src="./docs/images/hero-banner.png" alt="Lite Wallpaper 4.1.0 Showcase" width="100%" />
 
 </div>
 
@@ -52,22 +53,35 @@
 
 ---
 
-## Real Live Footage Showcase (v4.0.0)
+## 3D Motion Graphics & Real Live Footage Showcase (v4.1.0)
 
-Real unedited Windows 11 desktop captures showing **4K Samurai Warrior & live wallpapers**, **Smooth GPU Crossfade transitions**, **Expanded Dynamic Island Control Center**, **Glass Taskbar + Compact Glass Start Menu**, **54 Native Direct2D Widgets**, **8 Animated Cursor Packs**, **5-App Liquid-Glass Radial Wheel**, **Live Standby Lock Screen**, and **real Task Manager footprint (`13.4 MB` live / `10.8 MB` idle)**:
+Deterministic Three.js 3D obsidian motion graphics paired with **real unedited Windows 11 v4.1.0 desktop captures** showing **Dynamic Island across 6 live showcases (5 shapes, 5 surfaces, 4 mascots &amp; 8 glows)**, **Liquid Glass File Explorer (`Explorer TAP v7`)**, **Liquid Glass Notification Center & Quick Settings (`Panels TAP v6`, real `0–40 px` blur)**, **Reworked Taskbar Glass (`Taskbar TAP v43`: Frosted Tiles, SmoothIslands & True Concave Notch)**, **54 Native Direct2D Widgets**, **Liquid-Glass Radial Wheel**, **Live Standby Lock Screen**, and **verified live benchmarks (`0.31%` idle core CPU · `20.6 MB` Working Set · `136 ms` cold shell startup)**:
 
 <div align="center">
-  <img src="./docs/images/v4-live-preview.gif" alt="Lite Wallpaper 4.0.0 Real Desktop Live Preview — Dynamic Island, 54 Widgets, Animated Cursors, Glass Taskbar, Radial Wheel & Lock Screen" width="100%" />
+  <img src="./docs/images/v41-live-preview.gif" alt="Lite Wallpaper 4.1.0 3D Motion Graphics & Real Desktop Live Preview — Dynamic Island Modes, Liquid Glass File Explorer, Shell Panels, Taskbar Glass & 0.31% CPU Proof" width="100%" />
   <br /><br />
-  <a href="./docs/media/LiteWallpaper-4.0.0-Real-Showcase-16x9.mp4">
-    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 4.0.0 Real Live Footage Showcase" width="100%" />
+  <a href="./docs/media/LiteWallpaper-4.1.0-3D-Showcase-16x9.mp4">
+    <img src="./docs/images/promo-poster.png" alt="Watch Lite Wallpaper 4.1.0 3D Motion Graphics & Real Live Footage Showcase" width="100%" />
   </a>
   <p>
-    <a href="./docs/media/LiteWallpaper-4.0.0-Real-Showcase-16x9.mp4"><strong>Watch Real Showcase MP4 (1080p)</strong></a> ·
+    <a href="./docs/media/LiteWallpaper-4.1.0-3D-Showcase-16x9.mp4"><strong>Watch 3D Motion Graphics + Real Showcase MP4 (1080p, 8.7 MB)</strong></a> ·
     <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest"><strong>Latest Release Downloads</strong></a>
     <br />
     <sub>Open Source Native Release — <a href="https://hasibm.com">hasibm.com</a> · <a href="https://github.com/HM-dev3/lite-wallpaper">github.com/HM-dev3/lite-wallpaper</a></sub>
   </p>
+</div>
+
+---
+
+## Dynamic Island — Every Shape, Surface, Mascot & Glow
+
+Switch instantly between **Notch**, **Dynamic**, **Twin**, **Orb**, and **Edge** shapes across **Glass**, **Adaptive**, **Obsidian**, **Clear**, and **Frame** surfaces with animated mascots (**Eyes**, **Cat**, **Pulse**, **Off**) and **8 ambient aura glow themes** — all sharing a single hardware `ID3D11Device` with `Alt+Drag` free positioning, hover delays, click-only/hotkey triggers, and per-app rules:
+
+<div align="center">
+  <a href="./docs/images/real-island-modes.png">
+    <img src="./docs/images/real-island-modes.png" alt="Lite Wallpaper 4.1.0 Dynamic Island — 6 Real Windows 11 Modes, Surfaces, Mascots & Aura Glows" width="100%" />
+  </a>
+  <p><sub>Real unedited Windows 11 captures: Notch (Obsidian + Eyes) · Dynamic (Glass + Cat) · Twin (Obsidian + Pulse) · Orb (Adaptive + Eyes) · Notch (Glass + Eyes) · Expanded Hub (Emerald Aura Glow).</sub></p>
 </div>
 
 ---
@@ -95,41 +109,40 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 
 ---
 
-## What's New in 4.0.0
+## What's New in 4.1.0
 
-- **Dynamic Island & Top Control Bar:** Monochrome concave **Notch**, **Dynamic Island**, **Twin**, **Orb**, **Edge**, and **Menu Bar** modes with interactive GSMTC Now Playing controls, animated mascots (`Eyes`, `Cat`, `Pulse`), ambient glow themes, brightness/volume sliders, battery, clock, and notifications (including the fixed **Next** track transport button).
-- **54 Native Direct2D Desktop Widgets & Wallpaper-Linked Presets (#24):** Adds 23 new productivity, focus, audio, clock, and system widgets (Todo, Sticky Note, Pomodoro, Countdown, Habit Streak, Vinyl Turntable, Synced Lyrics, Per-App Volume Mixer, Output Switcher, BCD Clock, Year/Day Progress, Sun & Moon Arc, Quotes, Clipboard Vault, Top Processes, GitHub Heatmap, Per-Core CPU, Folder Drawer, Ambient Soundscape Synth, Currency/Crypto), conditional visibility, and automatic preset switching per wallpaper/playlist.
-- **8 Animated Cursor Packs & Streaming Cache:** Ships **8 animated cursor packs** (`Azure Chrome`, `Sakura Aurora`, `My Melody`, `Matrix`, `Kagamine Rin`, `Black Cat`, `Floating Pixel`, `Old School`) in `LiteWallpaper.Cursors.pak` with reactive click shapes, glow, and streaming 64 KB extraction + `.pak-stamp` disk cache.
-- **Browser / URL & YouTube Wallpapers:** Paste HTTPS pages, YouTube links (chromeless `youtube-nocookie.com/embed`), or local `.html` files via dynamic Edge WebView2 COM hosting (zero `WebView2Loader.dll` bundled), with automatic fullscreen/occlusion mute and suspend.
-- **Lock Screen Sync & Live Standby:** Native Windows `Win+L` poster sync via WinRT `LockScreen::SetImageFileAsync` plus an optional monochrome Live Standby overlay (`Ctrl+Alt+L`, idle timer, or `/s` screensaver mode) with clock, date, weather, battery, and Now Playing controls.
-- **Up to 85% Lower Hibernated RAM & Shared D3D11 GPU:** Shares one hardware `ID3D11Device` between video decode and Dynamic Island `glass` (`+2.26 MB` dedicated VRAM overhead), drops idle D2D/media/cursor caches, adds disk-cached Studio thumbnails, and tightens hibernation — reducing hibernated Private Bytes by **84.9%** (`156.7 -> 23.59 MB`), Peak WS by **61.2%**, Handles by **65.3%**, and Threads by **44–50%**.
-- **All Reported Fixes (#25, #32, #34, #35, #37) & Winter Snowfall Studio:** Upgrades Taskbar/Start Menu to TAP v34 / Start v29, adds Winter Snowfall Studio ambiance, curated fresh-install defaults (Radial Wheel unchanged), playlist rotation modes (#25), taskbar leak/watchdog fixes (#35), Win10 widget z-order (#37), stable Live Stats HUD (#32) & video loop crossfade (#34, thanks `@amanjangrawork-lab` PR #36), maximized stale-poster protection, and Studio exit crash fix (`0xc000000d`).
+- **Liquid Glass File Explorer (`Explorer TAP v7`):** Seamless edge-to-edge clipped frosted titlebar aligned to `DWMWA_CAPTION_BUTTON_BOUNDS`, adjustable Crystal blur (`0–24`), tint opacity, corner radius (`0–28`), drive storage bar shapes (`Capsule`, `Segmented`, `Hairline`, `Chamfer`, `Classic`), pill icon framing, clean scrollbars, hidden command dividers, and clean COM teardown (`SiteReleaseGuard` + `WM_MUX_CLEANUP`).
+- **Liquid Glass Shell Panels (`Panels TAP v6`):** Pure Liquid Glass Notification Center, Calendar, Toast, and Quick Settings with real `0–40 px` adjustable blur (`CreateBackdropBrush()` + property-change callbacks), tray overflow (`^`) white-background fix, and PLM-suspended `ShellExperienceHost` standby detection (`Notif: standby`, instant `Win+N` wake).
+- **Reworked Taskbar Glass (`Taskbar TAP v43` / `Start TAP v30`):** Distinct **true concave Notch** vs **Shelf**, reworked **Frosted Tiles** matching right-side tray capsules, **SmoothIslands** with 320 ms timer-based transient stabilization (zero ±11 DIP jitter), and adaptive `wallpaper_is_light` dark-ink HUD metrics.
+- **70× Lower Idle CPU, ~20.6 MB RAM & 8.6× Faster Startup:** Verified live on Windows 11 Build 26300 — idle core CPU dropped **`21.76% → 0.31%`** (`0.02%` total), Working Set settled at **`20.55–21.18 MB`** (`23.29–26.06 MB` private), page faults fell **`250×–1,156×`** (`~43,500/s → 37.6–173.7/s`), and cold shell startup fell **`1,293.7 ms → 136.2 ms`** (`low_end_mode` blur degradation included for older PCs).
+- **Locked Curated Defaults & Hidden Instant Boot:** Fresh installs start out-of-the-box with curated `Tiles` taskbar, `Clear` Start Menu, `Liquid Glass` Panels (`blur=40`), `Crystal` File Explorer (`blur=16`, `Segmented`, `Pill`), Dynamic Island, and hidden `LiteWallpaper.LockSvc` child launches.
+- **Studio Polish, Island Cleanup & Library Deduplication:** New **Desktop → Panels** and **Desktop → Explorer** Studio tabs, real monochrome vector brand/social icons, removed legacy Dynamic Island **Menu Bar** mode (auto-migrating existing configs cleanly to **Notch**), and idempotent `deduplicate_optimized_entries` preserving `favorite`/`pinned` flags on optimized videos.
 
 Full details: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Download v4.0.6
+## Download v4.1.0
 
 Get the latest official release directly from [GitHub Releases](https://github.com/HM-dev3/lite-wallpaper/releases/latest) (see [CHANGELOG.md](CHANGELOG.md)):
 
 | Artifact | Purpose | Details |
 | --- | --- | --- |
-| **`LiteWallpaper-4.0.6-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
-| **`LiteWallpaper-4.0.6-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
-| **`lite-wallpaper_4.0.6_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.0.6_amd64.deb` |
-| **`LiteWallpaper-4.0.6-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
+| **`LiteWallpaper-4.1.0-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
+| **`LiteWallpaper-4.1.0-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
+| **`lite-wallpaper_4.1.0_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.1.0_amd64.deb` |
+| **`LiteWallpaper-4.1.0-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
 | **`SHA256SUMS.txt`** | **Integrity Verification** | SHA-256 checksums for all release downloads |
 
 Verify downloaded binaries before installation:
 
 ```powershell
 # Check SHA-256 digests against SHA256SUMS.txt
-Get-FileHash .\LiteWallpaper-4.0.6-Setup.exe -Algorithm SHA256
-Get-FileHash .\LiteWallpaper-4.0.6-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.1.0-Setup.exe -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.1.0-windows-x64.zip -Algorithm SHA256
 
 # Verify the Setup Wizard's embedded payload & release commit offline
-.\LiteWallpaper-4.0.6-Setup.exe --verify-payload
+.\LiteWallpaper-4.1.0-Setup.exe --verify-payload
 ```
 
 > **Unsigned binary & Smart App Control notice:** Release executables do not carry a paid Authenticode signature yet. Compare SHA-256 checksums, build logs from GitHub Actions CI, and commit provenance from `HM-dev3/lite-wallpaper`. Note that Windows 11 Smart App Control in strict *On* mode may block unsigned binaries even when clean in VirusTotal/Defender. See [SECURITY.md](SECURITY.md).
@@ -138,16 +151,30 @@ Get-FileHash .\LiteWallpaper-4.0.6-windows-x64.zip -Algorithm SHA256
 
 ## Visual Showcase
 
-### Real Windows 11 Live Desktop Captures (v4.0.0)
+### Real Windows 11 Live Desktop Captures (v4.1.0)
 
 <table>
   <tr>
     <td width="33%" valign="top">
+      <a href="./docs/images/real-explorer-glass.png">
+        <img src="./docs/images/real-explorer-glass.png" alt="Liquid Glass File Explorer with Frosted Titlebar and Segmented Drives" width="100%" />
+      </a>
+      <p align="center"><strong>Liquid Glass File Explorer (v7)</strong><br /><sub>Seamless frosted titlebar, adjustable blur, segmented drive bars &amp; icon pills (personal names blurred)</sub></p>
+    </td>
+    <td width="33%" valign="top">
+      <a href="./docs/images/real-panels-glass.png">
+        <img src="./docs/images/real-panels-glass.png" alt="Liquid Glass Quick Settings with Real 0-40px Live Blur" width="100%" />
+      </a>
+      <p align="center"><strong>Liquid Glass Shell Panels (v6)</strong><br /><sub>Quick Settings &amp; Notification Center with real 0–40 px live wallpaper blur &amp; tray overflow fix</sub></p>
+    </td>
+    <td width="33%" valign="top">
       <a href="./docs/images/real-desktop-showcase.png">
         <img src="./docs/images/real-desktop-showcase.png" alt="4K Samurai Warrior Live Wallpaper, Dynamic Island, Mond Clock & Clear Taskbar" width="100%" />
       </a>
-      <p align="center"><strong>4K Live Wallpaper + Notch + HUD</strong><br /><sub>DXVA video behind Clear Taskbar, Mond serif clock, Dynamic Island &amp; Live Stats HUD</sub></p>
+      <p align="center"><strong>4K Live Wallpaper + Notch + HUD</strong><br /><sub>DXVA video behind Taskbar Glass, Mond serif clock, Dynamic Island &amp; Live Stats HUD</sub></p>
     </td>
+  </tr>
+  <tr>
     <td width="33%" valign="top">
       <a href="./docs/images/real-dynamic-island.png">
         <img src="./docs/images/real-dynamic-island.png" alt="Expanded Dynamic Island Control Center over Celestial Veil Live Wallpaper" width="100%" />
@@ -160,34 +187,70 @@ Get-FileHash .\LiteWallpaper-4.0.6-windows-x64.zip -Algorithm SHA256
       </a>
       <p align="center"><strong>54 Widgets + Animated Cursor</strong><br /><sub>Vinyl Turntable, Calendar, Weather, Telemetry gauges, Twin Island &amp; Azure Chrome cursor</sub></p>
     </td>
-  </tr>
-  <tr>
     <td width="33%" valign="top">
       <a href="./docs/images/real-startmenu.png">
         <img src="./docs/images/real-startmenu.png" alt="Compact Glass Start Menu & Glass Taskbar over Live Drift Car Wallpaper" width="100%" />
       </a>
       <p align="center"><strong>Compact Glass Start Menu</strong><br /><sub>Translucent Windows 11 Start styling &amp; glass taskbar over live video (pins blurred for privacy)</sub></p>
     </td>
-    <td width="33%" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <a href="./docs/images/real-radial-wheel.png">
         <img src="./docs/images/real-radial-wheel.png" alt="5-App Liquid-Glass Radial Wheel over Live Wallpaper and Widgets" width="100%" />
       </a>
       <p align="center"><strong>5-App Radial App Wheel</strong><br /><sub>This PC · Browser · Task Manager · Drive D · Settings in spring-animated glass</sub></p>
     </td>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <a href="./docs/images/real-lockscreen.png">
         <img src="./docs/images/real-lockscreen.png" alt="Monochrome Live Standby Lock Screen Overlay with Now Playing Controls" width="100%" />
       </a>
-      <p align="center"><strong>Live Standby Lock Screen</strong><br /><sub>Pre-lock monochrome clock, date, battery &amp; Now Playing controls alongside Win+L sync</sub></p>
+      <p align="center"><strong>Live Standby Lock Screen</strong><br /><sub>Pre-lock monochrome clock, date, battery &amp; Now Playing controls alongside Win+L live video service</sub></p>
     </td>
   </tr>
 </table>
 
-### Monochrome Direct2D Studio (`LiteWallpaper.exe`)
+<p align="center">
+  <a href="./docs/images/real-taskbar-notch.png">
+    <img src="./docs/images/real-taskbar-notch.png" alt="Reworked Windows 11 Taskbar Glass v43 — Frosted Tiles, SmoothIslands & True Concave Notch" width="100%" />
+  </a>
+  <br />
+  <sub><strong>Taskbar Glass v43 Comparison:</strong> Frosted Tiles (matching tray capsules + adaptive dark ink) · SmoothIslands (CPU/RAM/GPU/NET/Storage pills) · True Concave Notch (zero overlap, 320 ms stabilization).</sub>
+</p>
 
-Every screen inside **Lite Wallpaper 4.0.0** is crafted in a restrained **Pure Monochrome Sunlit** palette (`#050505` obsidian surfaces, crisp `1px` borders, subtle Winter Snowfall ambiance, directional depth, and aligned layouts across scaling levels from `1100×660` up to 4K DPI).
+### Monochrome Direct2D Studio (`LiteWallpaper.exe` 4.1)
+
+Every screen inside **Lite Wallpaper 4.1.0** is crafted in a restrained **Pure Monochrome Sunlit** palette (`#050505` obsidian surfaces, crisp `1px` borders, real vector brand icons, subtle Winter Snowfall ambiance, and aligned layouts across scaling levels from `1100×660` up to 4K DPI).
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-explorer.png">
+        <img src="./docs/images/ui-desktop-explorer.png" alt="Desktop Studio — Liquid Glass File Explorer v7" width="100%" />
+      </a>
+      <p align="center"><strong>File Explorer Studio (Explorer TAP v7)</strong><br /><sub>Adjustable Crystal blur (0–24), tint, corner radius, 5 drive bar shapes &amp; icon pill framing</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-panels.png">
+        <img src="./docs/images/ui-desktop-panels.png" alt="Desktop Studio — Liquid Glass Shell Panels v6" width="100%" />
+      </a>
+      <p align="center"><strong>Shell Panels Studio (Panels TAP v6)</strong><br /><sub>Pure Liquid Glass Notification Center &amp; Quick Settings with real 0–40 px blur &amp; tile shapes</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-island.png">
+        <img src="./docs/images/ui-desktop-island.png" alt="Desktop Studio — Dynamic Island & Top Control Bar" width="100%" />
+      </a>
+      <p align="center"><strong>Dynamic Island &amp; Top Control Bar</strong><br /><sub>5 shapes, 5 surfaces, 4 mascots, 8 ambient glows, 24h toggle &amp; Trigger/Placement tab</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/images/ui-desktop-tools.png">
+        <img src="./docs/images/ui-desktop-tools.png" alt="Desktop Studio — Taskbar Glass Styles v43" width="100%" />
+      </a>
+      <p align="center"><strong>Taskbar Glass Studio (TAP v43)</strong><br /><sub>Clear, Unified, Frosted Tiles, SmoothIslands, Shelf &amp; True Concave Notch with Rim Glow</sub></p>
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-wallpaper-playback.png">
@@ -204,30 +267,16 @@ Every screen inside **Lite Wallpaper 4.0.0** is crafted in a restrained **Pure M
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="./docs/images/ui-desktop-island.png">
-        <img src="./docs/images/ui-desktop-island.png" alt="Desktop Studio — Dynamic Island & Top Control Bar" width="100%" />
-      </a>
-      <p align="center"><strong>Dynamic Island &amp; Top Control Bar</strong><br /><sub>Notch / Dynamic / Twin / Orb / Edge / Menu Bar modes, mascots, ambient glow &amp; modules</sub></p>
-    </td>
-    <td width="50%" valign="top">
       <a href="./docs/images/ui-desktop-cursors.png">
         <img src="./docs/images/ui-desktop-cursors.png" alt="Desktop Studio — 8 Animated Custom Cursor Packs" width="100%" />
       </a>
       <p align="center"><strong>8 Animated Custom Cursor Packs</strong><br /><sub>Azure Chrome, Sakura Aurora, My Melody, Matrix, Rin, Black Cat, Pixel &amp; Old School with ripples</sub></p>
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-desktop-lockscreen.png">
         <img src="./docs/images/ui-desktop-lockscreen.png" alt="Desktop Studio — Lock Screen Sync & Live Standby" width="100%" />
       </a>
-      <p align="center"><strong>Lock Screen Sync &amp; Live Standby</strong><br /><sub>Native Windows Win+L poster sync plus configurable pre-lock Live Standby overlay</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <a href="./docs/images/ui-desktop-tools.png">
-        <img src="./docs/images/ui-desktop-tools.png" alt="Desktop Studio — Taskbar Glass Styles" width="100%" />
-      </a>
-      <p align="center"><strong>Taskbar Glass Studio (TAP v33)</strong><br /><sub>Clear, Unified, Tiles, Islands, Shelf &amp; Notch styles with Rim Glow &amp; Adaptive Frost</sub></p>
+      <p align="center"><strong>Lock Screen Sync &amp; Live Standby</strong><br /><sub>Native Windows Win+L live video service + configurable pre-lock Live Standby overlay</sub></p>
     </td>
   </tr>
   <tr>
@@ -326,7 +375,7 @@ flowchart LR
 | [`litewall-win`](crates/litewall-win) | Win32 & Desktop Surfaces | `Progman`/`WorkerW` self-healing, 54 Direct2D widget renderers & telemetry providers, Dynamic Island, 8 animated cursor packs, Lock Screen sync/Standby, dynamic Edge WebView2 host, shared `ID3D11Device`, Radial Wheel, Taskbar styler & HUD, IPC |
 | [`litewall-media`](crates/litewall-media) | GPU Media & Crossfade Pipeline | Direct3D 11 device & VideoProcessor, 3-tier `HW NV12` / `SW NV12` / `SW RGB32` decode, precompiled HLSL crossfade & loop fade shaders, bounded `8 MB` `WallpaperPreloader`, DXGI flip swapchains, WASAPI audio |
 | [`litewall-runtime`](crates/litewall-runtime) | Headless Background Engine | Controller message loop (`WNDCLASSEXW`), closed-loop adaptive governor, pre-unlock priming, bounded recovery ladder, tray menu & rich update toast, playlist rotation |
-| [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Start Menu & Taskbar visual tree styling inside Explorer / `StartMenuExperienceHost` with hot-swap contract versioning (Taskbar `v34` / Start `v29`) |
+| [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Taskbar, Start Menu, Shell Panels & File Explorer visual tree styling (`Taskbar v43` / `Start v30` / `Panels v6` / `Explorer v7`) |
 | [`litewall-ui`](crates/litewall-ui) | Control Studio App | Custom Direct2D / DirectWrite monochrome renderer across 5 pages (**Wallpaper**, **Playlists**, **Preferences**, **Desktop**, **Widgets**), update changelog modal, background jobs, `--capture` mode |
 
 ---
@@ -335,6 +384,9 @@ flowchart LR
 
 | Characteristic | Architectural Guarantee |
 | --- | --- |
+| **Idle Core CPU (Verified Win11 26300)** | **`0.31%`** (`0.02%` total — **70× lower** than `21.76%` baseline) |
+| **Runtime Working Set / Private Commit** | **`20.55–21.18 MB` WS** / `23.29–26.06 MB` PM (`173.7 → 37.6` page faults/s) |
+| **Cold Shell Startup (`last-autostart.json`)** | **`136.2 ms`** shell detected / `151.9 ms` host ready (**8.6× faster** than `1,293.7 ms`) |
 | **Idle UI Memory Footprint** | `0 MiB` when closed (`LiteWallpaper.exe` terminates cleanly; does not minimize to background RAM) |
 | **Runtime Dependencies** | Self-contained static MSVC CRT executables — `0` external VC++/WebView/Chromium DLLs |
 | **CPU Frame Readbacks** | `0` (`application_cpu_readbacks = 0`; decoded NV12/BGRA textures stay on GPU) |
@@ -348,8 +400,8 @@ flowchart LR
 
 ### Interactive Setup vs Portable Mode
 
-1. **Setup Wizard:** Double-click `LiteWallpaper-4.0.6-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
-2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.0.6-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
+1. **Setup Wizard:** Double-click `LiteWallpaper-4.1.0-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
+2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.1.0-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
 3. **Uninstall:** Remove natively via **Settings > Apps > Lite Wallpaper** or run `LiteWallpaper.exe --uninstall`. Your library, playlists, widgets, and settings in `%LOCALAPPDATA%\LiteWallpaper` stay intact.
 
 ### Command-Line Interfaces
@@ -359,7 +411,7 @@ flowchart LR
 | `LiteWallpaper.exe` | `--capture <out.png> --page <0..4> --tab <0..2> --size <WxH>` | Render deterministic UI page screenshot to PNG |
 | `LiteWallpaper.exe` | `--preview <media> <poster.png> <meta.json>` | Inspect media streams & generate WIC/MF poster frame |
 | `LiteWallpaper.Runtime.exe` | `--start` / `--autostart` / `--status` / `--pause` / `--resume` / `--restore` | Direct headless runtime control and JSON status inspection |
-| `LiteWallpaper-4.0.6-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
+| `LiteWallpaper-4.1.0-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
 
 ---
 
@@ -385,9 +437,9 @@ cargo build --release --workspace
 
 # 4. Package portable ZIP, compile Setup Wizard, and verify bit-for-bit integrity
 $commit = (git rev-parse HEAD).Trim()
-./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.0.6 -Version '4.0.6'
-./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.0.6-windows-x64.zip -OutputExe dist\LiteWallpaper-4.0.6-Setup.exe
-./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.0.6-windows-x64.zip -SetupExe dist\LiteWallpaper-4.0.6-Setup.exe -ExpectCommit $commit -ExpectVersion '4.0.6'
+./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.1.0 -Version '4.1.0'
+./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.1.0-windows-x64.zip -OutputExe dist\LiteWallpaper-4.1.0-Setup.exe
+./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.1.0-windows-x64.zip -SetupExe dist\LiteWallpaper-4.1.0-Setup.exe -ExpectCommit $commit -ExpectVersion '4.1.0'
 ```
 
 ---

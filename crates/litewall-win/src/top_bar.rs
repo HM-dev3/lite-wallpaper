@@ -16,6 +16,11 @@
 //! - **Analytical `WM_NCHITTEST`**: click-through everywhere outside the live shape (and
 //!   extended upward to `y=0` in `island` mode so moving to the top edge never flickers).
 
+use crate::comp_glass::{
+    build_host_blur_brush, create_d2d_geometry_source,
+    enable_host_backdrop_for_hwnd, invalidate_ui_comp_device,
+    UiCompD3dDevice,
+};
 use crate::d2d_shared;
 use crate::dpi::dpi_for_window;
 use crate::imaging::Still;
@@ -32,9 +37,10 @@ use crate::widget_render::WidgetDib;
 use litewall_core::json::Json;
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::top_bar::{
-    compute_anchor_window_rect, format_top_bar_clock, glow_theme_rgb, is_bottom_position,
+    classify_app_activity, compute_anchor_window_rect, compute_cursor_eye_gaze,
+    format_top_bar_clock, glow_theme_rgb, is_bottom_position, next_idle_variety,
     normalize_top_bar_scale, spring_step, spring_step_eps, top_bar_app_matches, TopBarSettings,
-    TOP_BAR_GLOW_THEMES,
+    UserActivityKind, TOP_BAR_GLOW_THEMES,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -43,38 +49,29 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{Interface, GUID, HRESULT, HSTRING, PCSTR, PCWSTR};
-use windows::Foundation::IPropertyValue;
-use windows::Foundation::PropertyValue;
+use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::Graphics::Effects::{IGraphicsEffect, IGraphicsEffectSource};
-use windows::Graphics::IGeometrySource2D;
 use windows::Graphics::SizeInt32;
 use windows::UI::Composition::{
-    CompositionBrush, CompositionEffectBrush, CompositionEffectFactory,
-    CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
-    CompositionGeometricClip, CompositionGraphicsDevice, CompositionPath,
-    CompositionPathGeometry, Compositor, ContainerVisual, Desktop::DesktopWindowTarget,
-    ICompositionBrush, SpriteVisual,
+    CompositionBrush, CompositionEffectFactory, CompositionGeometricClip,
+    CompositionGraphicsDevice, CompositionPath, CompositionPathGeometry, Compositor,
+    ContainerVisual, Desktop::DesktopWindowTarget, SpriteVisual,
 };
-use windows::Win32::Foundation::{
-    COLORREF, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HINSTANCE, HWND, LPARAM,
-    LRESULT, POINT, RECT, SIZE, S_OK, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Bitmap, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
     ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry,
     ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
     D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
@@ -87,37 +84,32 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
-};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, ScreenToClient,
-    SetWindowRgn, BLENDFUNCTION, HDC, HMONITOR, MONITORINFO,
+    ClientToScreen, CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
+    ScreenToClient, SetWindowRgn, BLENDFUNCTION, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::WinRT::Composition::{
-    ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop,
+    ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop,
 };
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, ReleaseCapture, SetCapture, TrackMouseEvent, LASTINPUTINFO,
     TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, SHAppBarMessage, ShellExecuteW, ABE_TOP, ABM_NEW,
-    ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, HDROP,
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, PostMessageW,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
-    WM_CAPTURECHANGED, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetGUIThreadInfo,
+    GetWindowLongPtrW, PostMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW,
+    GUITHREADINFO, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WM_CAPTURECHANGED, WM_DROPFILES,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -154,17 +146,596 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn user_idle_secs() -> u32 {
+fn user_idle_info() -> (u32, u32) {
     let mut info = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
     let ok = unsafe { GetLastInputInfo(&mut info).as_bool() };
     if !ok {
-        return 0;
+        return (0, 0);
     }
     let now_tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
-    now_tick.wrapping_sub(info.dwTime) / 1000
+    (now_tick.wrapping_sub(info.dwTime) / 1000, info.dwTime)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn user_idle_secs() -> u32 {
+    user_idle_info().0
+}
+
+fn current_caret_screen_pos() -> Option<(f32, f32)> {
+    unsafe {
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(0, &mut gui).is_err() || gui.hwndCaret.0.is_null() {
+            return None;
+        }
+        let r = gui.rcCaret;
+        if r.right <= r.left && r.bottom <= r.top {
+            return None;
+        }
+        let mut pt = POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        if ClientToScreen(gui.hwndCaret, &mut pt).as_bool() {
+            Some((pt.x as f32, pt.y as f32))
+        } else {
+            None
+        }
+    }
+}
+
+const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const CURSOR_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CURSOR_ACTIVE_POLL_LOW_END: Duration = Duration::from_millis(120);
+const CURSOR_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CURSOR_GAZE_RANGE_X: f32 = 4.6;
+const CURSOR_GAZE_RANGE_Y: f32 = 2.5;
+const CURSOR_GAZE_FALLOFF_PX: f32 = 240.0;
+const TYPING_ACTIVE_WINDOW: Duration = Duration::from_millis(1800);
+const TYPING_RATE_WINDOW: Duration = Duration::from_millis(1600);
+const FAST_CURSOR_SPEED_PX_S: f32 = 1650.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorObserveResult {
+    moved: bool,
+    started: bool,
+    became_idle: bool,
+    shook: bool,
+}
+
+#[derive(Default)]
+struct CursorActivityState {
+    last_cursor: Option<(i32, i32)>,
+    last_cursor_move_at: Option<Instant>,
+    last_poll_at: Option<Instant>,
+    cursor_velocity: f32,
+    cursor_proximity: f32,
+    shake_last_x: i32,
+    shake_dir: i8,
+    shake_count: u8,
+    shake_window: Option<Instant>,
+    last_input_tick: Option<u32>,
+    key_times: VecDeque<Instant>,
+    last_caret_screen: Option<(f32, f32, Instant)>,
+    last_clipboard_seq: Option<u32>,
+    tracking: bool,
+    fg_category: &'static str,
+    mic_active: bool,
+    cam_active: bool,
+    activity: UserActivityKind,
+}
+
+impl CursorActivityState {
+    fn new() -> Self {
+        Self {
+            fg_category: "general",
+            activity: UserActivityKind::Idle,
+            ..Self::default()
+        }
+    }
+
+    fn observe_cursor(&mut self, pos: (i32, i32), now: Instant) -> CursorObserveResult {
+        let mut res = CursorObserveResult {
+            moved: false,
+            started: false,
+            became_idle: false,
+            shook: false,
+        };
+        let dt = self
+            .last_poll_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
+            .unwrap_or(0.033)
+            .clamp(0.008, 0.5);
+        self.last_poll_at = Some(now);
+        match self.last_cursor.replace(pos) {
+            None => {
+                self.shake_last_x = pos.0;
+            }
+            Some(prev) if prev != pos => {
+                res.moved = true;
+                let was_tracking = self.tracking;
+                self.tracking = true;
+                self.last_cursor_move_at = Some(now);
+                res.started = !was_tracking;
+                let dx = (pos.0 - prev.0) as f32;
+                let dy = (pos.1 - prev.1) as f32;
+                let inst_speed = dx.hypot(dy) / dt;
+                self.cursor_velocity = self.cursor_velocity * 0.55 + inst_speed * 0.45;
+                // Detect rapid left-right cursor shaking across desktop -> playful Dizzy!
+                let sdx = pos.0 - self.shake_last_x;
+                if sdx.abs() >= 75 {
+                    let dir: i8 = if sdx > 0 { 1 } else { -1 };
+                    self.shake_last_x = pos.0;
+                    let in_win = self
+                        .shake_window
+                        .is_some_and(|w| now.saturating_duration_since(w) <= Duration::from_millis(950));
+                    if !in_win {
+                        self.shake_window = Some(now);
+                        self.shake_dir = dir;
+                        self.shake_count = 1;
+                    } else if dir != self.shake_dir {
+                        self.shake_dir = dir;
+                        self.shake_count = self.shake_count.saturating_add(1);
+                        if self.shake_count >= 5 {
+                            self.shake_count = 0;
+                            self.shake_window = None;
+                            res.shook = true;
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                self.cursor_velocity *= 0.65;
+                if self.cursor_velocity < 10.0 {
+                    self.cursor_velocity = 0.0;
+                }
+                if self.tracking
+                    && self
+                        .last_cursor_move_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= CURSOR_IDLE_TIMEOUT)
+                {
+                    self.tracking = false;
+                    self.last_cursor_move_at = None;
+                    res.became_idle = true;
+                }
+            }
+        }
+        res
+    }
+
+    fn observe_input_tick(
+        &mut self,
+        tick: u32,
+        cursor_moved: bool,
+        btn_down: bool,
+        caret_screen: Option<(f32, f32)>,
+        now: Instant,
+    ) -> bool {
+        let mut recorded_key = false;
+        match self.last_input_tick.replace(tick) {
+            Some(prev) if prev != tick && !cursor_moved && !btn_down => {
+                while self
+                    .key_times
+                    .front()
+                    .is_some_and(|&t| now.saturating_duration_since(t) > Duration::from_millis(2500))
+                {
+                    self.key_times.pop_front();
+                }
+                if self.key_times.len() >= 32 {
+                    self.key_times.pop_front();
+                }
+                self.key_times.push_back(now);
+                if let Some((cx, cy)) = caret_screen {
+                    self.last_caret_screen = Some((cx, cy, now));
+                }
+                recorded_key = true;
+            }
+            _ => {}
+        }
+        recorded_key
+    }
+
+    fn observe_clipboard(&mut self, seq: u32) -> bool {
+        matches!(self.last_clipboard_seq.replace(seq), Some(prev) if prev != seq)
+    }
+
+    fn typing_state(&self, now: Instant) -> (bool, f32) {
+        let Some(&last) = self.key_times.back() else {
+            return (false, 0.0);
+        };
+        if now.saturating_duration_since(last) > TYPING_ACTIVE_WINDOW {
+            return (false, 0.0);
+        }
+        let recent = self
+            .key_times
+            .iter()
+            .filter(|&&t| now.saturating_duration_since(t) <= TYPING_RATE_WINDOW)
+            .count();
+        let hz = recent as f32 / TYPING_RATE_WINDOW.as_secs_f32();
+        (true, hz)
+    }
+
+    fn active_caret(&self, now: Instant) -> Option<(f32, f32)> {
+        self.last_caret_screen.and_then(|(x, y, at)| {
+            (now.saturating_duration_since(at) <= Duration::from_secs(3)).then_some((x, y))
+        })
+    }
+
+    fn reset(&mut self) {
+        self.last_cursor = None;
+        self.last_cursor_move_at = None;
+        self.last_poll_at = None;
+        self.cursor_velocity = 0.0;
+        self.cursor_proximity = 0.0;
+        self.shake_count = 0;
+        self.shake_dir = 0;
+        self.shake_window = None;
+        self.last_caret_screen = None;
+        self.tracking = false;
+        self.key_times.clear();
+        self.activity = UserActivityKind::Idle;
+    }
+}
+
+/// Shared handle guard so `PrivacyActivityWatcher::drop` signals the stop event
+/// without closing it while the background thread may still be waiting on it.
+struct EventHandleGuard(std::sync::atomic::AtomicUsize);
+
+impl EventHandleGuard {
+    fn new(handle: windows::Win32::Foundation::HANDLE) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(handle.0 as usize))
+    }
+
+    fn raw(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn signal(&self) {
+        let raw = self.0.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(raw as *mut c_void),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        let raw = self.0.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(raw as *mut c_void),
+                );
+            }
+        }
+    }
+}
+
+/// Zero-polling Windows camera/microphone ConsentStore watcher woken solely by
+/// `RegNotifyChangeKeyValue` (0% idle CPU, zero hooks, zero background polling).
+struct PrivacyActivityWatcher {
+    mic_active: Arc<std::sync::atomic::AtomicBool>,
+    cam_active: Arc<std::sync::atomic::AtomicBool>,
+    stop_event: Option<Arc<EventHandleGuard>>,
+    wake_hwnd: Arc<std::sync::atomic::AtomicIsize>,
+    wake_msg: Arc<AtomicU32>,
+    started: bool,
+}
+
+impl Default for PrivacyActivityWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PrivacyActivityWatcher {
+    fn new() -> Self {
+        Self {
+            mic_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cam_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_event: None,
+            wake_hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
+            wake_msg: Arc::new(AtomicU32::new(0)),
+            started: false,
+        }
+    }
+
+    fn set_wake_target(&mut self, hwnd: HWND, msg: u32) {
+        self.wake_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        self.wake_msg.store(msg, Ordering::Release);
+    }
+
+    fn ensure_started(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let stop_ev = unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, true, false, None).ok()
+        };
+        let Some(stop_ev) = stop_ev else {
+            return;
+        };
+        let stop_guard = Arc::new(EventHandleGuard::new(stop_ev));
+        self.stop_event = Some(Arc::clone(&stop_guard));
+        let mic = Arc::clone(&self.mic_active);
+        let cam = Arc::clone(&self.cam_active);
+        let whwnd = Arc::clone(&self.wake_hwnd);
+        let wmsg = Arc::clone(&self.wake_msg);
+        let _ = std::thread::Builder::new()
+            .name("litewall-privacy-watch".into())
+            .spawn(move || unsafe {
+                let stop_raw = stop_guard.raw();
+                use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                use windows::Win32::System::Registry::{
+                    RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
+                    KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+                };
+                use windows::Win32::System::Threading::{
+                    CreateEventW, WaitForMultipleObjects, INFINITE,
+                };
+                let keys_cfg = [
+                    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+                    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged",
+                    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+                    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\NonPackaged",
+                ];
+                let mut open_keys: Vec<(HKEY, HANDLE)> = Vec::new();
+                for path in keys_cfg {
+                    let wp = to_wide(path);
+                    let mut hk = HKEY::default();
+                    if RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(wp.as_ptr()),
+                        Some(0),
+                        KEY_READ | KEY_NOTIFY,
+                        &mut hk,
+                    )
+                    .is_ok()
+                    {
+                        if let Ok(ev) = CreateEventW(None, false, false, None) {
+                            open_keys.push((hk, ev));
+                        } else {
+                            let _ = RegCloseKey(hk);
+                        }
+                    }
+                }
+                let mut last_mic = read_consent_store_active("microphone");
+                let mut last_cam = read_consent_store_active("webcam");
+                mic.store(last_mic, Ordering::Release);
+                cam.store(last_cam, Ordering::Release);
+                if last_mic || last_cam {
+                    let h = whwnd.load(Ordering::Acquire);
+                    let m = wmsg.load(Ordering::Acquire);
+                    if h != 0 && m != 0 {
+                        let _ = PostMessageW(Some(HWND(h as *mut c_void)), m, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if !open_keys.is_empty() {
+                    let mut handles: Vec<HANDLE> = Vec::with_capacity(open_keys.len() + 1);
+                    handles.push(HANDLE(stop_raw as *mut c_void));
+                    for &(hk, ev) in &open_keys {
+                        let _ = RegNotifyChangeKeyValue(
+                            hk,
+                            true,
+                            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                            Some(ev),
+                            true,
+                        );
+                        handles.push(ev);
+                    }
+                    loop {
+                        let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                        if wait == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        let idx = (wait.0.saturating_sub(WAIT_OBJECT_0.0)) as usize;
+                        if idx == 0 || idx > open_keys.len() {
+                            break;
+                        }
+                        let (hk, ev) = open_keys[idx - 1];
+                        let _ = RegNotifyChangeKeyValue(
+                            hk,
+                            true,
+                            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                            Some(ev),
+                            true,
+                        );
+                        let nm = read_consent_store_active("microphone");
+                        let nc = read_consent_store_active("webcam");
+                        if nm != last_mic || nc != last_cam {
+                            last_mic = nm;
+                            last_cam = nc;
+                            mic.store(nm, Ordering::Release);
+                            cam.store(nc, Ordering::Release);
+                            let h = whwnd.load(Ordering::Acquire);
+                            let m = wmsg.load(Ordering::Acquire);
+                            if h != 0 && m != 0 {
+                                let _ = PostMessageW(
+                                    Some(HWND(h as *mut c_void)),
+                                    m,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                    for (hk, ev) in open_keys {
+                        let _ = RegCloseKey(hk);
+                        let _ = windows::Win32::Foundation::CloseHandle(ev);
+                    }
+                }
+            });
+    }
+
+    fn stop(&mut self) {
+        if let Some(ev) = self.stop_event.take() {
+            ev.signal();
+        }
+        self.started = false;
+        self.mic_active.store(false, Ordering::Release);
+        self.cam_active.store(false, Ordering::Release);
+    }
+
+    fn state(&self) -> (bool, bool) {
+        (
+            self.mic_active.load(Ordering::Acquire),
+            self.cam_active.load(Ordering::Acquire),
+        )
+    }
+}
+
+impl Drop for PrivacyActivityWatcher {
+    fn drop(&mut self) {
+        if let Some(ev) = self.stop_event.take() {
+            ev.signal();
+        }
+    }
+}
+
+fn read_consent_store_active(device: &str) -> bool {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_READ, REG_QWORD,
+    };
+    use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
+
+    unsafe {
+        let now_ft: FILETIME = GetSystemTimeAsFileTime();
+        let now_100ns = (u64::from(now_ft.dwHighDateTime) << 32) | u64::from(now_ft.dwLowDateTime);
+        let boot_100ns = now_100ns.saturating_sub(GetTickCount64().saturating_mul(10_000));
+
+        let read_qword = |hk: HKEY, name: &str| -> Option<u64> {
+            let wn = to_wide(name);
+            let mut val = 0u64;
+            let mut sz = std::mem::size_of::<u64>() as u32;
+            let mut ty = REG_QWORD;
+            if RegQueryValueExW(
+                hk,
+                PCWSTR(wn.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some((&mut val as *mut u64).cast()),
+                Some(&mut sz),
+            )
+            .is_ok()
+                && sz == 8
+            {
+                Some(val)
+            } else {
+                None
+            }
+        };
+
+        let check_parent = |subpath: &str, skip_non_packaged: bool| -> bool {
+            let wp = to_wide(subpath);
+            let mut parent = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wp.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut parent,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut found = false;
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                if RegEnumKeyExW(
+                    parent,
+                    idx,
+                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                idx += 1;
+                let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if skip_non_packaged && sub.eq_ignore_ascii_case("NonPackaged") {
+                    continue;
+                }
+                let ws = to_wide(&sub);
+                let mut child = HKEY::default();
+                if RegOpenKeyExW(parent, PCWSTR(ws.as_ptr()), Some(0), KEY_READ, &mut child).is_ok()
+                {
+                    let start = read_qword(child, "LastUsedTimeStart");
+                    let stop = read_qword(child, "LastUsedTimeStop");
+                    let _ = RegCloseKey(child);
+                    if start.is_some_and(|s| s > boot_100ns) && stop == Some(0) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            let _ = RegCloseKey(parent);
+            found
+        };
+
+        let base = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{device}"
+        );
+        check_parent(&base, true) || check_parent(&format!(r"{base}\NonPackaged"), false)
+    }
+}
+
+fn bar_mascot_screen_center(
+    bar: &BarMonitor,
+    island_rect: Frect,
+    sc: f32,
+    settings: &TopBarSettings,
+    bottom_anchored: bool,
+    is_media: bool,
+) -> (f32, f32) {
+    let scale = bar.dpi as f32 / 96.0;
+    let sc_eff = sc.clamp(0.5, 2.0);
+    let (local_x, local_y) = if is_media && settings.mascot != "off" && island_rect.w >= 190.0 {
+        (island_rect.x + island_rect.w - 58.0, island_rect.y + island_rect.h * 0.5)
+    } else if settings.mode == "split" {
+        let half_w = ((island_rect.w - SPLIT_GAP_IDLE_DIP) * 0.5).max(32.0);
+        (island_rect.x + half_w * 0.5, island_rect.y + island_rect.h * 0.5)
+    } else if settings.mode == "orb" {
+        let ox = if settings.minimal_notch {
+            island_rect.x + island_rect.w * 0.5
+        } else {
+            island_rect.x + 22.0
+        };
+        (ox, island_rect.y + island_rect.h * 0.5)
+    } else if settings.minimal_notch {
+        (island_rect.x + island_rect.w * 0.5, island_rect.y + island_rect.h * 0.5)
+    } else {
+        (island_rect.x + 25.0, island_rect.y + island_rect.h * 0.5)
+    };
+    let cx_px = bar.canvas_w_dip * 0.5 * scale;
+    let pivot_y_px = if bottom_anchored {
+        CANVAS_H_DIP * scale
+    } else {
+        0.0
+    };
+    let sx = bar.win_left as f32 + cx_px + (local_x * scale - cx_px) * sc_eff;
+    let sy = bar.win_top as f32 + pivot_y_px + (local_y * scale - pivot_y_px) * sc_eff;
+    (sx, sy)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +753,13 @@ pub enum MascotMood {
     Starry,
     LowBattery,
     Hush,
+    Typing,
+    Coding,
+    Listening,
+    CameraOn,
+    Drowsy,
+    Dizzy,
+    Excited,
 }
 
 impl MascotMood {
@@ -200,6 +778,13 @@ impl MascotMood {
             Self::Starry => "starry",
             Self::LowBattery => "low-battery",
             Self::Hush => "hush",
+            Self::Typing => "typing",
+            Self::Coding => "coding",
+            Self::Listening => "listening",
+            Self::CameraOn => "camera",
+            Self::Drowsy => "drowsy",
+            Self::Dizzy => "dizzy",
+            Self::Excited => "excited",
         }
     }
 }
@@ -301,489 +886,11 @@ fn winmm_time_period_fns() -> Option<(TimePeriodFn, TimePeriodFn)> {
     })
 }
 
-#[repr(C)]
-struct DispatcherQueueOptions {
-    dw_size: u32,
-    thread_type: i32,
-    apartment_type: i32,
-}
-
-type CreateDispatcherQueueControllerFn =
-    unsafe extern "system" fn(DispatcherQueueOptions, *mut *mut c_void) -> HRESULT;
-
-thread_local! {
-    static DISPATCHER_QUEUE: RefCell<Option<usize>> = const { RefCell::new(None) };
-}
-
-fn ensure_dispatcher_queue() -> bool {
-    DISPATCHER_QUEUE.with(|cell| {
-        if cell.borrow().is_some() {
-            return true;
-        }
-        unsafe {
-            let Ok(hmod) = LoadLibraryW(windows::core::w!("CoreMessaging.dll")) else {
-                return false;
-            };
-            let Some(proc_addr) =
-                GetProcAddress(hmod, PCSTR(c"CreateDispatcherQueueController".as_ptr().cast()))
-            else {
-                return false;
-            };
-            let create_fn: CreateDispatcherQueueControllerFn =
-                std::mem::transmute(proc_addr as usize);
-            let opts = DispatcherQueueOptions {
-                dw_size: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-                thread_type: 2,    // DQTYPE_THREAD_CURRENT
-                apartment_type: 0, // DQTAT_COM_NONE
-            };
-            let mut out: *mut c_void = std::ptr::null_mut();
-            let hr = create_fn(opts, &mut out);
-            if hr.is_ok() && !out.is_null() {
-                *cell.borrow_mut() = Some(out as usize);
-                return true;
-            }
-            // Queue may already exist on this thread (e.g., RPC_E_CHANGED_MODE / E_FAIL); Compositor::new() will verify.
-            true
-        }
-    })
-}
-
-// ---------- Minimal COM helpers for WinRT Composition Effects & Clip Geometry ----------
-
-const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_C000_000000000046);
-const IID_IINSPECTABLE: GUID = GUID::from_u128(0xAF86E2E0_B12D_4C6A_9C5A_D7AA65101E90);
-const IID_IGRAPHICS_EFFECT_D2D1_INTEROP: GUID =
-    GUID::from_u128(0x2FC57384_A068_44D7_A331_30982FCF7177);
-const IID_IGEOMETRY_SOURCE_2D: GUID = GUID::from_u128(0xCAFF7902_670C_4181_A624_DA977203B845);
-const IID_IGEOMETRY_SOURCE_2D_INTEROP: GUID =
-    GUID::from_u128(0x0657AF73_53FD_47CF_84FF_C8492D2A80A3);
-const CLSID_D2D1_GAUSSIAN_BLUR: GUID = GUID::from_u128(0x1FEB6D69_2FE6_4AC9_8C58_1D7F93E7A6A5);
-const CLSID_D2D1_COLOR_MATRIX: GUID = GUID::from_u128(0x921F03D6_641C_47DF_852D_B4BB6153AE11);
-
-#[repr(C)]
-struct IUnknownVtbl {
-    query_interface:
-        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-#[repr(C)]
-struct IInspectableVtbl {
-    base: IUnknownVtbl,
-    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
-    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
-}
-
-#[repr(C)]
-struct IGraphicsEffectVtbl {
-    base: IInspectableVtbl,
-    get_name: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    put_name: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-struct IGraphicsEffectD2D1InteropVtbl {
-    base: IUnknownVtbl,
-    get_effect_id: unsafe extern "system" fn(*mut c_void, *mut GUID) -> HRESULT,
-    get_named_property_mapping:
-        unsafe extern "system" fn(*mut c_void, PCWSTR, *mut u32, *mut u32) -> HRESULT,
-    get_property_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    get_property: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
-    get_source: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
-    get_source_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-}
-
-#[repr(C)]
-struct IGeometrySource2DInteropVtbl {
-    base: IUnknownVtbl,
-    get_geometry: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    try_get_geometry_using_factory:
-        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
-}
-
-unsafe fn com_add_ref(ptr: *mut c_void) {
-    if !ptr.is_null() {
-        let vtbl = &**(ptr as *const *const IUnknownVtbl);
-        (vtbl.add_ref)(ptr);
-    }
-}
-
-unsafe fn com_release(ptr: *mut c_void) {
-    if !ptr.is_null() {
-        let vtbl = &**(ptr as *const *const IUnknownVtbl);
-        (vtbl.release)(ptr);
-    }
-}
-
-#[repr(C)]
-struct D2dEffectNode {
-    effect_vtbl: *const IGraphicsEffectVtbl,
-    interop_vtbl: *const IGraphicsEffectD2D1InteropVtbl,
-    refs: AtomicU32,
-    clsid: GUID,
-    props: Vec<*mut c_void>,
-    sources: Vec<*mut c_void>,
-}
-
-impl Drop for D2dEffectNode {
-    fn drop(&mut self) {
-        unsafe {
-            for &p in &self.props {
-                com_release(p);
-            }
-            for &s in &self.sources {
-                com_release(s);
-            }
-        }
-    }
-}
-
-static D2D_EFFECT_VTBL: IGraphicsEffectVtbl = IGraphicsEffectVtbl {
-    base: IInspectableVtbl {
-        base: IUnknownVtbl {
-            query_interface: d2d_effect_qi,
-            add_ref: d2d_effect_add_ref,
-            release: d2d_effect_release,
-        },
-        get_iids: insp_get_iids,
-        get_runtime_class_name: insp_get_class_name,
-        get_trust_level: insp_get_trust_level,
-    },
-    get_name: d2d_effect_get_name,
-    put_name: d2d_effect_put_name,
-};
-
-static D2D_INTEROP_VTBL: IGraphicsEffectD2D1InteropVtbl = IGraphicsEffectD2D1InteropVtbl {
-    base: IUnknownVtbl {
-        query_interface: d2d_interop_qi,
-        add_ref: d2d_interop_add_ref,
-        release: d2d_interop_release,
-    },
-    get_effect_id: d2d_interop_get_effect_id,
-    get_named_property_mapping: d2d_interop_get_named_property_mapping,
-    get_property_count: d2d_interop_get_property_count,
-    get_property: d2d_interop_get_property,
-    get_source: d2d_interop_get_source,
-    get_source_count: d2d_interop_get_source_count,
-};
-
-impl D2dEffectNode {
-    unsafe fn create(clsid: GUID, props: Vec<*mut c_void>, borrowed_sources: &[*mut c_void]) -> *mut c_void {
-        let mut sources = Vec::with_capacity(borrowed_sources.len());
-        for &src in borrowed_sources {
-            if !src.is_null() {
-                com_add_ref(src);
-                sources.push(src);
-            }
-        }
-        Box::into_raw(Box::new(Self {
-            effect_vtbl: &D2D_EFFECT_VTBL,
-            interop_vtbl: &D2D_INTEROP_VTBL,
-            refs: AtomicU32::new(1),
-            clsid,
-            props,
-            sources,
-        })) as *mut c_void
-    }
-
-    unsafe fn from_interop<'a>(this: *mut c_void) -> &'a D2dEffectNode {
-        let base = (this as *mut u8).sub(std::mem::offset_of!(D2dEffectNode, interop_vtbl));
-        &*(base as *const D2dEffectNode)
-    }
-}
-
-unsafe extern "system" fn insp_get_iids(_: *mut c_void, c: *mut u32, i: *mut *mut GUID) -> HRESULT {
-    if !c.is_null() {
-        *c = 0;
-    }
-    if !i.is_null() {
-        *i = std::ptr::null_mut();
-    }
-    S_OK
-}
-unsafe extern "system" fn insp_get_class_name(_: *mut c_void, n: *mut *mut c_void) -> HRESULT {
-    if !n.is_null() {
-        *n = std::ptr::null_mut();
-    }
-    S_OK
-}
-unsafe extern "system" fn insp_get_trust_level(_: *mut c_void, t: *mut i32) -> HRESULT {
-    if !t.is_null() {
-        *t = 0;
-    }
-    S_OK
-}
-unsafe extern "system" fn d2d_effect_get_name(_: *mut c_void, n: *mut *mut c_void) -> HRESULT {
-    if !n.is_null() {
-        *n = std::ptr::null_mut();
-    }
-    S_OK
-}
-unsafe extern "system" fn d2d_effect_put_name(_: *mut c_void, _: *mut c_void) -> HRESULT {
-    S_OK
-}
-
-unsafe extern "system" fn d2d_effect_qi(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() || riid.is_null() {
-        return E_POINTER;
-    }
-    let id = *riid;
-    if id == IID_IUNKNOWN
-        || id == IID_IINSPECTABLE
-        || id == IGraphicsEffect::IID
-        || id == IGraphicsEffectSource::IID
-    {
-        d2d_effect_add_ref(this);
-        *ppv = this;
-        S_OK
-    } else if id == IID_IGRAPHICS_EFFECT_D2D1_INTEROP {
-        d2d_effect_add_ref(this);
-        let node = this as *mut D2dEffectNode;
-        *ppv = std::ptr::addr_of_mut!((*node).interop_vtbl).cast();
-        S_OK
-    } else {
-        *ppv = std::ptr::null_mut();
-        E_NOINTERFACE
-    }
-}
-unsafe extern "system" fn d2d_effect_add_ref(this: *mut c_void) -> u32 {
-    (&*(this as *const D2dEffectNode)).refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-unsafe extern "system" fn d2d_effect_release(this: *mut c_void) -> u32 {
-    let prev = (&*(this as *const D2dEffectNode)).refs.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this as *mut D2dEffectNode));
-    }
-    prev - 1
-}
-unsafe extern "system" fn d2d_interop_qi(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dEffectNode, interop_vtbl));
-    d2d_effect_qi(base.cast(), riid, ppv)
-}
-unsafe extern "system" fn d2d_interop_add_ref(this: *mut c_void) -> u32 {
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dEffectNode, interop_vtbl));
-    d2d_effect_add_ref(base.cast())
-}
-unsafe extern "system" fn d2d_interop_release(this: *mut c_void) -> u32 {
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dEffectNode, interop_vtbl));
-    d2d_effect_release(base.cast())
-}
-unsafe extern "system" fn d2d_interop_get_effect_id(this: *mut c_void, id: *mut GUID) -> HRESULT {
-    if id.is_null() {
-        return E_POINTER;
-    }
-    *id = D2dEffectNode::from_interop(this).clsid;
-    S_OK
-}
-unsafe extern "system" fn d2d_interop_get_named_property_mapping(
-    _: *mut c_void,
-    _: PCWSTR,
-    index: *mut u32,
-    mapping: *mut u32,
-) -> HRESULT {
-    if !index.is_null() {
-        *index = 0;
-    }
-    if !mapping.is_null() {
-        *mapping = 0;
-    }
-    E_INVALIDARG
-}
-unsafe extern "system" fn d2d_interop_get_property_count(this: *mut c_void, c: *mut u32) -> HRESULT {
-    if c.is_null() {
-        return E_POINTER;
-    }
-    *c = D2dEffectNode::from_interop(this).props.len() as u32;
-    S_OK
-}
-unsafe extern "system" fn d2d_interop_get_property(
-    this: *mut c_void,
-    index: u32,
-    value: *mut *mut c_void,
-) -> HRESULT {
-    if value.is_null() {
-        return E_POINTER;
-    }
-    let Some(&p) = D2dEffectNode::from_interop(this).props.get(index as usize) else {
-        *value = std::ptr::null_mut();
-        return E_INVALIDARG;
-    };
-    com_add_ref(p);
-    *value = p;
-    S_OK
-}
-unsafe extern "system" fn d2d_interop_get_source(
-    this: *mut c_void,
-    index: u32,
-    source: *mut *mut c_void,
-) -> HRESULT {
-    if source.is_null() {
-        return E_POINTER;
-    }
-    let Some(&s) = D2dEffectNode::from_interop(this).sources.get(index as usize) else {
-        *source = std::ptr::null_mut();
-        return E_INVALIDARG;
-    };
-    com_add_ref(s);
-    *source = s;
-    S_OK
-}
-unsafe extern "system" fn d2d_interop_get_source_count(this: *mut c_void, c: *mut u32) -> HRESULT {
-    if c.is_null() {
-        return E_POINTER;
-    }
-    *c = D2dEffectNode::from_interop(this).sources.len() as u32;
-    S_OK
-}
-
-#[repr(C)]
-struct D2dGeometrySource {
-    src_vtbl: *const IInspectableVtbl,
-    interop_vtbl: *const IGeometrySource2DInteropVtbl,
-    refs: AtomicU32,
-    geometry: ID2D1Geometry,
-}
-
-static GEOM_SRC_VTBL: IInspectableVtbl = IInspectableVtbl {
-    base: IUnknownVtbl {
-        query_interface: geom_src_qi,
-        add_ref: geom_src_add_ref,
-        release: geom_src_release,
-    },
-    get_iids: insp_get_iids,
-    get_runtime_class_name: insp_get_class_name,
-    get_trust_level: insp_get_trust_level,
-};
-
-static GEOM_INTEROP_VTBL: IGeometrySource2DInteropVtbl = IGeometrySource2DInteropVtbl {
-    base: IUnknownVtbl {
-        query_interface: geom_interop_qi,
-        add_ref: geom_interop_add_ref,
-        release: geom_interop_release,
-    },
-    get_geometry: geom_interop_get_geometry,
-    try_get_geometry_using_factory: geom_interop_try_get_geometry,
-};
-
-impl D2dGeometrySource {
-    unsafe fn create(geometry: ID2D1Geometry) -> IGeometrySource2D {
-        let raw = Box::into_raw(Box::new(Self {
-            src_vtbl: &GEOM_SRC_VTBL,
-            interop_vtbl: &GEOM_INTEROP_VTBL,
-            refs: AtomicU32::new(1),
-            geometry,
-        }));
-        IGeometrySource2D::from_raw(raw.cast())
-    }
-}
-
-unsafe extern "system" fn geom_src_qi(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    if ppv.is_null() || riid.is_null() {
-        return E_POINTER;
-    }
-    let id = *riid;
-    if id == IID_IUNKNOWN || id == IID_IINSPECTABLE || id == IID_IGEOMETRY_SOURCE_2D {
-        geom_src_add_ref(this);
-        *ppv = this;
-        S_OK
-    } else if id == IID_IGEOMETRY_SOURCE_2D_INTEROP {
-        geom_src_add_ref(this);
-        let obj = this as *mut D2dGeometrySource;
-        *ppv = std::ptr::addr_of_mut!((*obj).interop_vtbl).cast();
-        S_OK
-    } else {
-        *ppv = std::ptr::null_mut();
-        E_NOINTERFACE
-    }
-}
-unsafe extern "system" fn geom_src_add_ref(this: *mut c_void) -> u32 {
-    (&*(this as *const D2dGeometrySource)).refs.fetch_add(1, Ordering::Relaxed) + 1
-}
-unsafe extern "system" fn geom_src_release(this: *mut c_void) -> u32 {
-    let prev = (&*(this as *const D2dGeometrySource)).refs.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this as *mut D2dGeometrySource));
-    }
-    prev - 1
-}
-unsafe extern "system" fn geom_interop_qi(
-    this: *mut c_void,
-    riid: *const GUID,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dGeometrySource, interop_vtbl));
-    geom_src_qi(base.cast(), riid, ppv)
-}
-unsafe extern "system" fn geom_interop_add_ref(this: *mut c_void) -> u32 {
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dGeometrySource, interop_vtbl));
-    geom_src_add_ref(base.cast())
-}
-unsafe extern "system" fn geom_interop_release(this: *mut c_void) -> u32 {
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dGeometrySource, interop_vtbl));
-    geom_src_release(base.cast())
-}
-unsafe extern "system" fn geom_interop_get_geometry(
-    this: *mut c_void,
-    out: *mut *mut c_void,
-) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let base = (this as *mut u8).sub(std::mem::offset_of!(D2dGeometrySource, interop_vtbl));
-    let obj = &*(base as *const D2dGeometrySource);
-    *out = obj.geometry.clone().into_raw();
-    S_OK
-}
-unsafe extern "system" fn geom_interop_try_get_geometry(
-    this: *mut c_void,
-    _factory: *mut c_void,
-    out: *mut *mut c_void,
-) -> HRESULT {
-    geom_interop_get_geometry(this, out)
-}
-
-unsafe fn pv_f32(v: f32) -> Option<*mut c_void> {
-    let insp = PropertyValue::CreateSingle(v).ok()?;
-    let pv: IPropertyValue = insp.cast().ok()?;
-    Some(pv.into_raw())
-}
-unsafe fn pv_u32(v: u32) -> Option<*mut c_void> {
-    let insp = PropertyValue::CreateUInt32(v).ok()?;
-    let pv: IPropertyValue = insp.cast().ok()?;
-    Some(pv.into_raw())
-}
-unsafe fn pv_bool(v: bool) -> Option<*mut c_void> {
-    let insp = PropertyValue::CreateBoolean(v).ok()?;
-    let pv: IPropertyValue = insp.cast().ok()?;
-    Some(pv.into_raw())
-}
-unsafe fn pv_f32_array(vals: &[f32]) -> Option<*mut c_void> {
-    let insp = PropertyValue::CreateSingleArray(vals).ok()?;
-    let pv: IPropertyValue = insp.cast().ok()?;
-    Some(pv.into_raw())
-}
-
-// ---------- GPU Windows.UI.Composition runtime ----------
+// ---------- GPU Windows.UI.Composition runtime (dedicated UI-only D3D11 device) ----------
 
 struct TopBarCompRuntime {
-    shared_gpu: Arc<crate::gpu_shared::SharedD3dDevice>,
-    _d2d_device: ID2D1Device,
+    _base: Arc<crate::comp_glass::SharedUiCompBase>,
+    shared_gpu: Arc<UiCompD3dDevice>,
     d2d_factory: ID2D1Factory1,
     compositor: Compositor,
     gfx_device: CompositionGraphicsDevice,
@@ -794,109 +901,30 @@ struct TopBarCompRuntime {
 
 impl TopBarCompRuntime {
     fn new(generation: u64) -> Option<Self> {
-        if !ensure_dispatcher_queue() {
-            return None;
-        }
-        let shared_gpu = crate::gpu_shared::acquire_primary_hardware()?;
+        let base = crate::comp_glass::acquire_shared_ui_comp()?;
         unsafe {
-            let dxgi_dev: IDXGIDevice = shared_gpu.device.cast().ok()?;
-            // Multi-threaded D2D factory coordinates cleanly with the shared ID3D10Multithread device.
-            let d2d_factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).ok()?;
-            let d2d_device = d2d_factory.CreateDevice(&dxgi_dev).ok()?;
-            let compositor = Compositor::new().ok()?;
-            let comp_interop: ICompositorInterop = compositor.cast().ok()?;
-            let gfx_device = comp_interop.CreateGraphicsDevice(&d2d_device).ok()?;
-            let host_bd = compositor.CreateHostBackdropBrush().ok()?;
+            let bd = base.compositor.CreateBackdropBrush().ok()?;
             let (effect_factory, backdrop_brush) =
-                match build_host_blur_brush(&compositor, &host_bd, 24.0, 1.38) {
+                match build_host_blur_brush(&base.compositor, &bd, 24.0, 1.38) {
                     Some((fac, eb)) => (Some(fac), eb.cast::<CompositionBrush>().ok()?),
-                    None => (None, host_bd.cast::<CompositionBrush>().ok()?),
+                    None => (None, bd.cast::<CompositionBrush>().ok()?),
                 };
-            let rt = Self {
-                shared_gpu,
-                _d2d_device: d2d_device,
-                d2d_factory,
-                compositor,
-                gfx_device,
+            Some(Self {
+                shared_gpu: Arc::clone(&base.shared_gpu),
+                d2d_factory: base.d2d_factory.clone(),
+                compositor: base.compositor.clone(),
+                gfx_device: base.gfx_device.clone(),
+                _base: base,
                 _effect_factory: effect_factory,
                 backdrop_brush,
                 generation,
-            };
-            rt.trim();
-            Some(rt)
+            })
         }
     }
 
     fn trim(&self) {
-        // Never call ClearState() on the shared immediate context while video playback uses it.
         crate::gpu_shared::trim_device_only(&self.shared_gpu.device);
     }
-}
-
-unsafe fn build_host_blur_brush(
-    compositor: &Compositor,
-    host_bd: &impl Interface,
-    sigma: f32,
-    saturation: f32,
-) -> Option<(CompositionEffectFactory, CompositionEffectBrush)> {
-    let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("Backdrop")).ok()?;
-    let src_iface: IGraphicsEffectSource = src_param.cast().ok()?;
-    let src_ptr = src_iface.as_raw();
-
-    let p_sigma = pv_f32(sigma)?;
-    let p_opt = pv_u32(1)?; // BALANCED
-    let p_border = pv_u32(1)?; // HARD
-    let blur_node = D2dEffectNode::create(
-        CLSID_D2D1_GAUSSIAN_BLUR,
-        vec![p_sigma, p_opt, p_border],
-        &[src_ptr],
-    );
-
-    let s = saturation.max(0.0);
-    let inv = 1.0 - s;
-    let matrix: [f32; 20] = [
-        inv * 0.2126 + s, inv * 0.2126,     inv * 0.2126,     0.0,
-        inv * 0.7152,     inv * 0.7152 + s, inv * 0.7152,     0.0,
-        inv * 0.0722,     inv * 0.0722,     inv * 0.0722 + s, 0.0,
-        0.0,              0.0,              0.0,              1.0,
-        0.0,              0.0,              0.0,              0.0,
-    ];
-    let p_mat = pv_f32_array(&matrix);
-    let p_am = pv_u32(1); // PREMULTIPLIED
-    let p_clamp = pv_bool(false);
-    let (Some(p_mat), Some(p_am), Some(p_clamp)) = (p_mat, p_am, p_clamp) else {
-        if let Some(p) = p_mat { com_release(p); }
-        if let Some(p) = p_am { com_release(p); }
-        if let Some(p) = p_clamp { com_release(p); }
-        com_release(blur_node);
-        return None;
-    };
-    let sat_node = D2dEffectNode::create(
-        CLSID_D2D1_COLOR_MATRIX,
-        vec![p_mat, p_am, p_clamp],
-        &[blur_node],
-    );
-    com_release(blur_node);
-
-    let effect = IGraphicsEffect::from_raw(sat_node);
-    let factory = compositor.CreateEffectFactory(&effect).ok()?;
-    if let Ok(status) = factory.LoadStatus() {
-        if !matches!(
-            status,
-            CompositionEffectFactoryLoadStatus::Success
-                | CompositionEffectFactoryLoadStatus::Pending
-        ) {
-            return None;
-        }
-    }
-    let brush = factory.CreateBrush().ok()?;
-    let bd_brush: CompositionBrush = host_bd.cast().ok()?;
-    brush
-        .SetSourceParameter(&HSTRING::from("Backdrop"), &bd_brush)
-        .ok()?;
-    let _ = brush.cast::<ICompositionBrush>().ok()?;
-    Some((factory, brush))
 }
 
 struct CompBarVisuals {
@@ -911,69 +939,11 @@ struct CompBarVisuals {
     last_bd_opacity_q: i32,
 }
 
-fn enable_host_backdrop_for_hwnd(hwnd: HWND) {
-    #[repr(C)]
-    struct AccentPolicy {
-        accent_state: u32,
-        accent_flags: u32,
-        gradient_color: u32,
-        animation_id: u32,
-    }
-    #[repr(C)]
-    struct WinCompAttribData {
-        attrib: u32,
-        data: *mut c_void,
-        size: usize,
-    }
-    type SetWinCompAttribFn =
-        unsafe extern "system" fn(HWND, *mut WinCompAttribData) -> windows::core::BOOL;
-
-    unsafe {
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        let enable: i32 = 1;
-        let dwm_res = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_HOSTBACKDROPBRUSH,
-            (&enable as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-        if dwm_res.is_err() {
-            // Windows 10 fallback: opt into host backdrop via SetWindowCompositionAttribute.
-            if let Ok(user32) = LoadLibraryW(windows::core::w!("user32.dll")) {
-                if let Some(addr) = GetProcAddress(
-                    user32,
-                    PCSTR(c"SetWindowCompositionAttribute".as_ptr().cast()),
-                ) {
-                    let set_wca: SetWinCompAttribFn = std::mem::transmute(addr as usize);
-                    let mut policy = AccentPolicy {
-                        accent_state: 5, // ACCENT_ENABLE_HOSTBACKDROP
-                        accent_flags: 0,
-                        gradient_color: 0,
-                        animation_id: 0,
-                    };
-                    let mut data = WinCompAttribData {
-                        attrib: 19, // WCA_ACCENT_POLICY
-                        data: (&mut policy as *mut AccentPolicy).cast(),
-                        size: std::mem::size_of::<AccentPolicy>(),
-                    };
-                    let _ = set_wca(hwnd, &mut data);
-                }
-            }
-        }
-    }
-}
-
 impl CompBarVisuals {
     fn new(rt: &TopBarCompRuntime, hwnd: HWND, px_w: i32, px_h: i32) -> Option<Self> {
         unsafe {
             let desktop_interop: ICompositorDesktopInterop = rt.compositor.cast().ok()?;
-            let target = desktop_interop.CreateDesktopWindowTarget(hwnd, true).ok()?;
+            let target = desktop_interop.CreateDesktopWindowTarget(hwnd, false).ok()?;
             let root = rt.compositor.CreateContainerVisual().ok()?;
             root.SetSize(Vector2::new(px_w as f32, px_h as f32)).ok()?;
             target.SetRoot(&root).ok()?;
@@ -1233,73 +1203,80 @@ struct ShelfItem {
 fn compute_comp_rgn_px(
     mode: &str,
     state: IslandState,
-    animating: bool,
+    expand_p: f32,
     island_rect: Frect,
     expanded_rect: Frect,
     canvas_w_dip: f32,
     sc: f32,
     ear: f32,
+    extra_top_dip: f32,
     scale: f32,
     px_w: i32,
     px_h: i32,
     bottom_anchored: bool,
-) -> RECT {
-    let (left_dip, top_dip, right_dip, bottom_dip) =
-        if mode == "auto-reveal" && state == IslandState::Hidden && !animating {
+) -> (RECT, i32) {
+    let is_exp = state == IslandState::Expanded || expand_p > 0.02;
+    let (left_dip, top_dip, right_dip, bottom_dip, r_dip) =
+        if mode == "auto-reveal" && state == IslandState::Hidden && !is_exp {
             let sx0 = (canvas_w_dip - AUTO_REVEAL_STRIP_W_DIP) * 0.5 - 4.0;
             let (t, b) = if bottom_anchored {
                 (CANVAS_H_DIP - AUTO_REVEAL_STRIP_H_DIP - 6.0, CANVAS_H_DIP)
             } else {
                 (0.0, AUTO_REVEAL_STRIP_H_DIP + 6.0)
             };
-            (sx0, t, sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0, b)
+            (sx0, t, sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0, b, 6.0)
         } else {
             let cx = canvas_w_dip * 0.5;
             let pivot_y = if bottom_anchored { CANVAS_H_DIP } else { 0.0 };
-            let (pad_x, pad_b, env_l, env_r, env_t, env_b) =
-                if state == IslandState::Expanded || animating {
-                    (
-                        ear + 16.0,
-                        26.0,
-                        island_rect.x.min(expanded_rect.x),
-                        (island_rect.x + island_rect.w).max(expanded_rect.x + expanded_rect.w),
-                        island_rect.y.min(expanded_rect.y),
-                        (island_rect.y + island_rect.h).max(expanded_rect.y + expanded_rect.h),
-                    )
-                } else {
-                    (
-                        ear + 10.0,
-                        14.0,
-                        island_rect.x,
-                        island_rect.x + island_rect.w,
-                        island_rect.y,
-                        island_rect.y + island_rect.h,
-                    )
-                };
+            let (pad_x, pad_b, env_l, env_r, env_t, env_b, rad) = if is_exp {
+                (
+                    ear + 10.0,
+                    12.0,
+                    island_rect.x.min(expanded_rect.x),
+                    (island_rect.x + island_rect.w).max(expanded_rect.x + expanded_rect.w),
+                    island_rect.y.min(expanded_rect.y),
+                    (island_rect.y + island_rect.h).max(expanded_rect.y + expanded_rect.h),
+                    24.0,
+                )
+            } else {
+                (
+                    ear + 3.0,
+                    5.0,
+                    island_rect.x,
+                    island_rect.x + island_rect.w,
+                    (island_rect.y - extra_top_dip).max(0.0),
+                    island_rect.y + island_rect.h,
+                    (island_rect.h * 0.5 + 3.0).max(10.0),
+                )
+            };
             let sx0 = cx + (env_l - pad_x - cx) * sc;
             let sx1 = cx + (env_r + pad_x - cx) * sc;
             let sy0 = if bottom_anchored {
                 pivot_y + (env_t - pad_b - pivot_y) * sc
-            } else {
+            } else if mode == "notch" || (mode == "auto-reveal" && !is_exp) {
                 0.0
+            } else {
+                (env_t - 3.0) * sc
             };
             let sy1 = if bottom_anchored {
                 CANVAS_H_DIP
             } else {
                 (env_b + pad_b) * sc
             };
-            (sx0, sy0, sx1, sy1)
+            (sx0, sy0, sx1, sy1, rad * sc)
         };
     let left = (left_dip * scale).floor().clamp(0.0, px_w as f32) as i32;
     let top = (top_dip * scale).floor().clamp(0.0, px_h as f32) as i32;
     let right = (right_dip * scale).ceil().clamp(0.0, px_w as f32) as i32;
     let bottom = (bottom_dip * scale).ceil().clamp(0.0, px_h as f32) as i32;
-    RECT {
+    let rect = RECT {
         left,
         top: top.min(px_h - 1),
         right: right.max(left + 1).min(px_w),
         bottom: bottom.max(top + 1).min(px_h),
-    }
+    };
+    let diam = ((r_dip * 2.0 * scale).round() as i32).clamp(2, (rect.bottom - rect.top).max(2));
+    (rect, diam)
 }
 
 struct BarMonitor {
@@ -1311,14 +1288,11 @@ struct BarMonitor {
     work_bottom: i32,
     bar_hwnd: HWND,
     dpi: u32,
-    width_dip: f32,
     canvas_w_dip: f32,
     win_left: i32,
     win_top: i32,
     shown: bool,
     hidden_for_fs: bool,
-    appbar_registered: bool,
-    last_appbar_h: i32,
     has_painted: bool,
     last_dirty_px: RECT,
     last_rgn_px: RECT,
@@ -1328,7 +1302,6 @@ struct BarMonitor {
 
 #[derive(Clone, Copy, Debug)]
 struct HitShape {
-    is_full_mode: bool,
     is_auto_reveal: bool,
     is_island: bool,
     bottom_anchored: bool,
@@ -1546,9 +1519,6 @@ fn island_target_geom(
 }
 
 fn point_hits_island_shape(x_dip: f32, y_dip: f32, shape: HitShape) -> bool {
-    if shape.is_full_mode {
-        return true;
-    }
     if shape.is_auto_reveal {
         let sx = (shape.canvas_w_dip - AUTO_REVEAL_STRIP_W_DIP) * 0.5;
         let strip_hit = if shape.bottom_anchored {
@@ -1711,59 +1681,6 @@ fn reveal_in_explorer(path: &str) {
     }
 }
 
-fn appbar_register(bar: &mut BarMonitor, height_px: i32) {
-    if bar.bar_hwnd.0.is_null() {
-        return;
-    }
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: bar.bar_hwnd,
-        uCallbackMessage: 0,
-        uEdge: ABE_TOP,
-        rc: RECT {
-            left: bar.mon_left,
-            top: bar.mon_top,
-            right: bar.mon_right,
-            bottom: bar.mon_top + height_px.max(1),
-        },
-        lParam: LPARAM(0),
-    };
-    unsafe {
-        if !bar.appbar_registered {
-            if SHAppBarMessage(ABM_NEW, &mut abd) != 0 {
-                bar.appbar_registered = true;
-            } else {
-                return;
-            }
-        }
-        let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        abd.rc.left = bar.mon_left;
-        abd.rc.right = bar.mon_right;
-        abd.rc.top = abd.rc.top.max(bar.mon_top);
-        abd.rc.bottom = abd.rc.top + height_px.max(1);
-        let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
-        bar.last_appbar_h = height_px;
-    }
-}
-
-fn appbar_unregister(bar: &mut BarMonitor) {
-    if !bar.appbar_registered || bar.bar_hwnd.0.is_null() {
-        bar.appbar_registered = false;
-        bar.last_appbar_h = 0;
-        return;
-    }
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: bar.bar_hwnd,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
-    }
-    bar.appbar_registered = false;
-    bar.last_appbar_h = 0;
-}
-
 fn greeting_and_date(hour: u8) -> (&'static str, String) {
     let greet = if hour < 12 {
         "Good morning"
@@ -1811,6 +1728,49 @@ fn hash_bytes_fast(bytes: &[u8]) -> u64 {
     h ^ bytes.len() as u64
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_notch_dirty_rect_px(
+    island_rect: Frect,
+    sc: f32,
+    ear: f32,
+    cat_ear_top_dip: f32,
+    bottom_anchored: bool,
+    collapsed: bool,
+    scale: f32,
+    px_w: i32,
+    px_h: i32,
+) -> RECT {
+    let cx = CANVAS_W_DIP * 0.5;
+    let pivot_y = if bottom_anchored { CANVAS_H_DIP } else { 0.0 };
+    let (pad_x, pad_top, pad_bot) = if collapsed {
+        (ear + 22.0, cat_ear_top_dip + 14.0, 22.0)
+    } else {
+        (ear + 36.0, cat_ear_top_dip + 20.0, 32.0)
+    };
+    let sx0 = cx + (island_rect.x - pad_x - cx) * sc;
+    let sx1 = cx + (island_rect.x + island_rect.w + pad_x - cx) * sc;
+    let sy0 = if bottom_anchored {
+        pivot_y + (island_rect.y - pad_bot - pivot_y) * sc
+    } else {
+        (island_rect.y - pad_top).max(0.0)
+    };
+    let sy1 = if bottom_anchored {
+        CANVAS_H_DIP
+    } else {
+        (island_rect.y + island_rect.h + pad_bot) * sc
+    };
+    let left = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
+    let top = (sy0 * scale).floor().clamp(0.0, px_h as f32) as i32;
+    let right = (sx1 * scale).ceil().clamp(0.0, px_w as f32) as i32;
+    let bottom = (sy1 * scale).ceil().clamp(0.0, px_h as f32) as i32;
+    RECT {
+        left,
+        top,
+        right: right.max(left + 1).min(px_w),
+        bottom: bottom.max(top + 1).min(px_h),
+    }
+}
+
 pub struct TopBarController {
     settings: TopBarSettings,
     bars: Vec<BarMonitor>,
@@ -1854,6 +1814,12 @@ pub struct TopBarController {
     beat_env: AudioBeatEnvelope,
     gaze_x: f32,
     gaze_y: f32,
+    spring_gaze_x: SpringVal,
+    spring_gaze_y: SpringVal,
+    spring_ear_perk: SpringVal,
+    spring_eye_open: SpringVal,
+    activity: CursorActivityState,
+    privacy: PrivacyActivityWatcher,
     blink_next_at: Instant,
     blink_until: Option<Instant>,
     blink_seq: u32,
@@ -1919,6 +1885,7 @@ pub struct TopBarController {
     bottom_anchored: bool,
     fs_hidden_since: Option<Instant>,
     comp_suspended: bool,
+    low_end_mode: bool,
     actions: VecDeque<TopBarAction>,
     hit_zones: Vec<(isize, Frect, HitZone)>,
     fmt_cache: HashMap<(i32, bool, i32), IDWriteTextFormat>,
@@ -1987,6 +1954,12 @@ impl TopBarController {
             beat_env: AudioBeatEnvelope::new(),
             gaze_x: 0.0,
             gaze_y: 0.0,
+            spring_gaze_x: SpringVal::new(0.0),
+            spring_gaze_y: SpringVal::new(0.0),
+            spring_ear_perk: SpringVal::new(0.0),
+            spring_eye_open: SpringVal::new(1.0),
+            activity: CursorActivityState::new(),
+            privacy: PrivacyActivityWatcher::new(),
             blink_next_at: now + Duration::from_secs(4),
             blink_until: None,
             blink_seq: 0,
@@ -2052,6 +2025,7 @@ impl TopBarController {
             bottom_anchored: false,
             fs_hidden_since: None,
             comp_suspended: false,
+            low_end_mode: false,
             actions: VecDeque::new(),
             hit_zones: Vec::new(),
             fmt_cache: HashMap::new(),
@@ -2069,9 +2043,7 @@ impl TopBarController {
     }
 
     fn all_comp_mode(&self) -> bool {
-        self.settings.mode != "full"
-            && !self.bars.is_empty()
-            && self.bars.iter().all(|b| b.comp.is_some())
+        !self.bars.is_empty() && self.bars.iter().all(|b| b.comp.is_some())
     }
 
     /// Drops GPU Composition surfaces, software DIBs, and bitmaps during sustained fullscreen or session lock.
@@ -2097,7 +2069,7 @@ impl TopBarController {
         self.comp_suspended = true;
     }
 
-    pub fn set_notify_target(&self, hwnd: HWND, msg: u32) {
+    pub fn set_notify_target(&mut self, hwnd: HWND, msg: u32) {
         TOP_BAR_INPUT.with(|cell| {
             let mut s = cell.borrow_mut();
             s.notify_hwnd = hwnd.0 as isize;
@@ -2105,6 +2077,7 @@ impl TopBarController {
         });
         self.vol_watcher.set_wake_target(hwnd, msg);
         self.brightness.set_wake_target(hwnd, msg);
+        self.privacy.set_wake_target(hwnd, msg);
     }
 
     /// Updates the Dynamic Island immediately when Windows broadcasts a display brightness change.
@@ -2120,7 +2093,7 @@ impl TopBarController {
             self.brightness_pct = clamped;
             self.brightness_fill_p.snap(f32::from(clamped));
             self.brightness_initialized = true;
-            if self.settings.enabled && (self.settings.mode == "full" || self.expanded) {
+            if self.settings.enabled && self.expanded {
                 self.dirty = true;
             }
             return;
@@ -2140,7 +2113,7 @@ impl TopBarController {
         self.brightness_pct = clamped;
         self.brightness_fill_p.set_target(f32::from(clamped));
         if self.settings.enabled && self.settings.show_brightness && !self.effectively_hidden() {
-            if self.settings.mode != "full" && !self.expanded && self.dragging.is_none() {
+            if !self.expanded && self.dragging.is_none() {
                 self.trigger_osd(OsdKind::Brightness, clamped, false, now);
             } else {
                 if self.last_anim_step.is_none() {
@@ -2351,7 +2324,7 @@ impl TopBarController {
     }
 
     pub fn toggle_by_hotkey(&mut self) {
-        if !self.settings.enabled || self.hidden_for_fs || self.settings.mode == "full" {
+        if !self.settings.enabled || self.hidden_for_fs {
             return;
         }
         let now = Instant::now();
@@ -2386,6 +2359,11 @@ impl TopBarController {
         if !self.settings.enabled {
             return;
         }
+        let next_cat = exe_name.map_or("general", classify_app_activity);
+        if next_cat != self.activity.fg_category {
+            self.activity.fg_category = next_cat;
+            self.dirty = true;
+        }
         let next_hide = exe_name
             .is_some_and(|exe| top_bar_app_matches(&self.settings.hide_apps, exe));
         let next_repo = exe_name
@@ -2413,7 +2391,7 @@ impl TopBarController {
     }
 
     fn reposition_bars(&mut self) {
-        if self.settings.mode == "full" || self.bars.is_empty() {
+        if self.bars.is_empty() {
             return;
         }
         let pos = self.effective_pos_spec().to_string();
@@ -2510,14 +2488,10 @@ impl TopBarController {
             || self.settings.reposition_position != settings.reposition_position
             || self.settings.scale_pct != settings.scale_pct;
         let was_enabled = self.settings.enabled;
-        let old_wants_bd = self.settings.mode != "full"
-            && matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
-        let new_wants_bd = settings.mode != "full"
-            && matches!(settings.surface.as_str(), "glass" | "adaptive" | "clear");
-        let mode_full_changed = (self.settings.mode == "full") != (settings.mode == "full");
+        let old_wants_bd = matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
+        let new_wants_bd = matches!(settings.surface.as_str(), "glass" | "adaptive" | "clear");
         let need_rebuild = !was_enabled
             || self.bars.is_empty()
-            || mode_full_changed
             || old_wants_bd != new_wants_bd
             || self.settings.all_monitors != settings.all_monitors;
         self.settings = settings.clone();
@@ -2525,9 +2499,14 @@ impl TopBarController {
             self.restore();
             return;
         }
+        if settings.reactive_eyes && settings.mascot != "off" {
+            self.privacy.ensure_started();
+        } else {
+            self.privacy.stop();
+        }
         self.active_position = self.effective_pos_spec().to_string();
         self.bottom_anchored =
-            self.settings.mode != "full" && is_bottom_position(&self.active_position, self.settings.custom_y_pct);
+            is_bottom_position(&self.active_position, self.settings.custom_y_pct);
         self.load_persistent_state();
         self.media_worker
             .set_enabled_for(WorkerConsumer::TopBar, settings.show_media && !self.effectively_hidden());
@@ -2564,7 +2543,10 @@ impl TopBarController {
         }
     }
 
+    pub fn on_taskbar_created(&mut self) {}
+
     pub fn restore(&mut self) {
+        self.privacy.stop();
         self.media_worker
             .set_enabled_for(WorkerConsumer::TopBar, false);
         self.set_hi_res_timer(false);
@@ -2582,6 +2564,13 @@ impl TopBarController {
         self.last_wave_step = None;
         self.last_telemetry_push = None;
         self.last_gaze_redraw = None;
+        self.activity.reset();
+        self.gaze_x = 0.0;
+        self.gaze_y = 0.0;
+        self.spring_gaze_x.snap(0.0);
+        self.spring_gaze_y.snap(0.0);
+        self.spring_ear_perk.snap(0.0);
+        self.spring_eye_open.snap(1.0);
         self.expanded_at = None;
         self.auto_reveal_peek_until = None;
         self.collapsed_by_click = false;
@@ -2630,7 +2619,7 @@ impl TopBarController {
         if self.effectively_hidden() {
             return IslandState::Hidden;
         }
-        if self.expanded || self.pinned || self.dragging.is_some() {
+        if self.expanded || self.pinned {
             return IslandState::Expanded;
         }
         if self.osd.is_some() {
@@ -2662,7 +2651,11 @@ impl TopBarController {
         self.settings.mode == "notch" && !self.bottom_anchored && self.active_position != "custom"
     }
 
-    pub fn is_animating(&self) -> bool {
+    pub fn set_low_end_mode(&mut self, low_end: bool) {
+        self.low_end_mode = low_end;
+    }
+
+    pub fn is_interactive_animating(&self) -> bool {
         self.spring_w.is_moving()
             || self.spring_h.is_moving()
             || self.spring_r.is_moving()
@@ -2678,7 +2671,15 @@ impl TopBarController {
             || self.dots_p.is_moving()
             || self.hover_lift.is_moving()
             || self.page_slide.is_moving()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.is_interactive_animating()
             || self.squiggle_amp.is_moving()
+            || self.spring_gaze_x.is_moving()
+            || self.spring_gaze_y.is_moving()
+            || self.spring_ear_perk.is_moving()
+            || self.spring_eye_open.is_moving()
     }
 
     fn compute_mood(&self, now: Instant) -> MascotMood {
@@ -2687,16 +2688,55 @@ impl TopBarController {
                 return tm;
             }
         }
-        if self.cached_idle_secs >= 45 && !self.pointer_inside && !self.expanded {
-            return MascotMood::Sleepy;
+        if self.activity.cam_active {
+            return MascotMood::CameraOn;
         }
-        if self.telemetry.cpu_pct >= 75.0 || (self.telemetry.gpu_available && self.telemetry.gpu_pct >= 75.0) {
+        if self.activity.mic_active {
+            return MascotMood::Listening;
+        }
+        if self.telemetry.cpu_pct >= 75.0
+            || (self.telemetry.gpu_available && self.telemetry.gpu_pct >= 75.0)
+        {
             return MascotMood::Straining;
         }
         if self.pointer_inside || self.expanded {
             return MascotMood::Happy;
         }
-        if self.timer_end.is_some() {
+        let (is_typing, typing_hz) = self.activity.typing_state(now);
+        if is_typing && self.settings.reactive_eyes {
+            return if self.activity.fg_category == "coding" || typing_hz >= 3.8 {
+                MascotMood::Coding
+            } else {
+                MascotMood::Typing
+            };
+        }
+        if self.settings.reactive_eyes
+            && self.activity.tracking
+            && (self.activity.cursor_velocity >= FAST_CURSOR_SPEED_PX_S
+                || self.activity.cursor_proximity >= 0.72)
+        {
+            return MascotMood::Excited;
+        }
+        // Keep eyes open and actively tracking whenever the cursor moved within the last 5s,
+        // overriding passive states like Sleepy, Drowsy, and Starry (100% battery).
+        if self.settings.reactive_eyes && self.activity.tracking {
+            return if self.timer_end.is_some() {
+                MascotMood::Focused
+            } else if self.settings.show_media && self.media_info.playing {
+                MascotMood::Vibing
+            } else {
+                MascotMood::Calm
+            };
+        }
+        if self.cached_idle_secs >= 45 && !self.pointer_inside && !self.expanded {
+            return MascotMood::Sleepy;
+        }
+        if self.cached_idle_secs >= 20 && !self.pointer_inside && !self.expanded {
+            return MascotMood::Drowsy;
+        }
+        if self.timer_end.is_some()
+            || (self.telemetry.gpu_available && self.telemetry.gpu_pct >= 40.0)
+        {
             return MascotMood::Focused;
         }
         if self.settings.show_media && self.media_info.playing {
@@ -2717,6 +2757,280 @@ impl TopBarController {
             1 => MascotMood::Curious,
             2 => MascotMood::Wink,
             _ => MascotMood::Calm,
+        }
+    }
+
+    fn compute_activity_kind(&self, now: Instant) -> UserActivityKind {
+        if let Some((tm, until)) = self.transient_mood {
+            if now < until {
+                return match tm {
+                    MascotMood::Love => UserActivityKind::Petting,
+                    MascotMood::Dizzy => UserActivityKind::Alert,
+                    MascotMood::Wink => UserActivityKind::Copied,
+                    MascotMood::Surprised => UserActivityKind::Alert,
+                    _ => UserActivityKind::Idle,
+                };
+            }
+        }
+        if self.activity.cam_active {
+            return UserActivityKind::Camera;
+        }
+        if self.activity.mic_active {
+            return UserActivityKind::Listening;
+        }
+        let (is_typing, typing_hz) = self.activity.typing_state(now);
+        if is_typing {
+            return if self.activity.fg_category == "coding" || typing_hz >= 3.8 {
+                UserActivityKind::Coding
+            } else {
+                UserActivityKind::Typing
+            };
+        }
+        if self.activity.tracking {
+            return if self.activity.cursor_velocity >= FAST_CURSOR_SPEED_PX_S {
+                UserActivityKind::MouseFast
+            } else {
+                UserActivityKind::Tracking
+            };
+        }
+        if self.telemetry.gpu_available && self.telemetry.gpu_pct >= 40.0 {
+            return UserActivityKind::Gaming;
+        }
+        if self.settings.show_media && self.media_info.playing {
+            return UserActivityKind::Media;
+        }
+        if self.cached_idle_secs >= 45 {
+            return UserActivityKind::Sleepy;
+        }
+        if self.cached_idle_secs >= 20 {
+            return UserActivityKind::Drowsy;
+        }
+        UserActivityKind::Idle
+    }
+
+    fn reactive_tracking_eligible(&self) -> bool {
+        self.settings.enabled
+            && self.settings.reactive_eyes
+            && !self.effectively_hidden()
+            && !self.expanded
+            && self.spring_expand.val < 0.08
+            && !self.bars.is_empty()
+            && matches!(self.settings.mascot.as_str(), "eyes" | "cat" | "pulse")
+            && matches!(
+                self.last_island_state,
+                IslandState::Idle | IslandState::Media | IslandState::Timer
+            )
+    }
+
+    fn target_bar_for_cursor(&self, cursor: (i32, i32)) -> Option<&BarMonitor> {
+        if let Some(b) = self.bars.iter().find(|b| {
+            !b.hidden_for_fs
+                && cursor.0 >= b.mon_left
+                && cursor.0 < b.mon_right
+                && cursor.1 >= b.mon_top
+                && cursor.1 < b.mon_bottom
+        }) {
+            return Some(b);
+        }
+        self.bars
+            .iter()
+            .filter(|b| !b.hidden_for_fs)
+            .min_by_key(|b| {
+                let cx = (b.mon_left + b.mon_right) / 2;
+                let cy = (b.mon_top + b.mon_bottom) / 2;
+                let dx = i64::from(cursor.0 - cx);
+                let dy = i64::from(cursor.1 - cy);
+                dx * dx + dy * dy
+            })
+    }
+
+    fn sync_mascot_springs_for_mood(&mut self, mood: MascotMood, now: Instant) {
+        let ear_target = match mood {
+            MascotMood::Listening => -2.1,
+            MascotMood::Excited | MascotMood::Surprised => -1.7,
+            MascotMood::Happy | MascotMood::Love => -1.2,
+            MascotMood::Coding => -0.9,
+            MascotMood::Typing => -0.5,
+            MascotMood::Drowsy => 0.9,
+            MascotMood::Sleepy | MascotMood::LowBattery => 1.6,
+            _ => 0.0,
+        };
+        let eye_target = match mood {
+            MascotMood::Excited | MascotMood::Surprised | MascotMood::CameraOn => 1.24,
+            MascotMood::Listening => 1.12,
+            MascotMood::Focused | MascotMood::Coding => 0.86,
+            MascotMood::Typing => 0.90,
+            MascotMood::Drowsy => 0.56,
+            MascotMood::Sleepy => 0.25,
+            _ => 1.0,
+        };
+        if (self.spring_ear_perk.target - ear_target).abs() > 0.02 {
+            self.spring_ear_perk.set_target(ear_target);
+            if self.last_anim_step.is_none() {
+                self.last_anim_step = Some(now);
+            }
+        }
+        if (self.spring_eye_open.target - eye_target).abs() > 0.02 {
+            self.spring_eye_open.set_target(eye_target);
+            if self.last_anim_step.is_none() {
+                self.last_anim_step = Some(now);
+            }
+        }
+    }
+
+    fn poll_global_activity(&mut self, now: Instant) {
+        let (mic, cam) = self.privacy.state();
+        if mic != self.activity.mic_active || cam != self.activity.cam_active {
+            self.activity.mic_active = mic;
+            self.activity.cam_active = cam;
+            self.dirty = true;
+        }
+        let clip_seq = unsafe {
+            windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        };
+        if self.activity.observe_clipboard(clip_seq)
+            && self.settings.reactive_eyes
+            && matches!(self.settings.mascot.as_str(), "eyes" | "cat" | "pulse")
+            && !self.effectively_hidden()
+        {
+            self.transient_mood = Some((MascotMood::Wink, now + Duration::from_millis(1600)));
+            self.dirty = true;
+        }
+
+        if !self.reactive_tracking_eligible() {
+            return;
+        }
+        let (is_typing, _) = self.activity.typing_state(now);
+        let poll_iv = if self.activity.tracking
+            || is_typing
+            || self.pointer_inside
+            || self.spring_gaze_x.is_moving()
+            || self.spring_gaze_y.is_moving()
+        {
+            if self.low_end_mode {
+                CURSOR_ACTIVE_POLL_LOW_END
+            } else {
+                CURSOR_ACTIVE_POLL_INTERVAL
+            }
+        } else if self.cached_idle_secs >= 5 {
+            Duration::from_millis(1500)
+        } else {
+            CURSOR_IDLE_POLL_INTERVAL
+        };
+        if self
+            .activity
+            .last_poll_at
+            .is_some_and(|t| now.saturating_duration_since(t) < poll_iv)
+        {
+            return;
+        }
+
+        let mut pt = POINT::default();
+        let got_cursor = unsafe { GetCursorPos(&mut pt) }.is_ok();
+        let cursor = (pt.x, pt.y);
+        let cur_res = if got_cursor {
+            self.activity.observe_cursor(cursor, now)
+        } else {
+            CursorObserveResult {
+                moved: false,
+                started: false,
+                became_idle: false,
+                shook: false,
+            }
+        };
+        if cur_res.shook {
+            self.transient_mood = Some((MascotMood::Dizzy, now + Duration::from_millis(1900)));
+            self.dirty = true;
+        }
+
+        let (idle_s, input_tick) = user_idle_info();
+        let btn_down = unsafe {
+            GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+        };
+        let tick_changed = self.activity.last_input_tick.is_some_and(|p| p != input_tick);
+        let caret = if tick_changed && !cur_res.moved && !btn_down {
+            current_caret_screen_pos()
+        } else {
+            None
+        };
+        let _ = self
+            .activity
+            .observe_input_tick(input_tick, cur_res.moved, btn_down, caret, now);
+        if idle_s != self.cached_idle_secs {
+            let sleepy_now = idle_s >= 45 && !self.pointer_inside && !self.expanded;
+            if self.was_sleepy && !sleepy_now && idle_s < 5 {
+                self.transient_mood =
+                    Some((MascotMood::Surprised, now + Duration::from_millis(1700)));
+                self.dirty = true;
+            }
+            self.was_sleepy = sleepy_now;
+            self.cached_idle_secs = idle_s;
+        }
+
+        let (typing_now, _) = self.activity.typing_state(now);
+        let target_gaze = if self.pointer_inside {
+            // Let local hover tracking handle direct pointer interaction over the island.
+            (self.spring_gaze_x.target, self.spring_gaze_y.target)
+        } else if cur_res.became_idle && !typing_now {
+            self.activity.cursor_proximity = 0.0;
+            (0.0, 0.0)
+        } else if got_cursor {
+            let look_pt = if typing_now && !self.activity.tracking {
+                self.activity
+                    .active_caret(now)
+                    .unwrap_or((cursor.0 as f32, cursor.1 as f32))
+            } else {
+                (cursor.0 as f32, cursor.1 as f32)
+            };
+            if let Some(bar) = self.target_bar_for_cursor(cursor) {
+                let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+                let island_rect = Frect::new(
+                    (bar.canvas_w_dip - self.spring_w.val) * 0.5,
+                    self.spring_y.val,
+                    self.spring_w.val,
+                    self.spring_h.val,
+                );
+                let eye_center = bar_mascot_screen_center(
+                    bar,
+                    island_rect,
+                    sc,
+                    &self.settings,
+                    self.bottom_anchored,
+                    self.last_island_state == IslandState::Media,
+                );
+                let (gx, gy, prox) = compute_cursor_eye_gaze(
+                    eye_center,
+                    look_pt,
+                    CURSOR_GAZE_RANGE_X,
+                    CURSOR_GAZE_RANGE_Y,
+                    CURSOR_GAZE_FALLOFF_PX,
+                );
+                self.activity.cursor_proximity = prox;
+                if self.activity.tracking || typing_now {
+                    (gx, gy)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let gaze_eps = if self.low_end_mode { 0.40 } else { 0.22 };
+        if (target_gaze.0 - self.spring_gaze_x.target).abs() > gaze_eps
+            || (target_gaze.1 - self.spring_gaze_y.target).abs() > gaze_eps
+        {
+            self.spring_gaze_x.set_target(target_gaze.0);
+            self.spring_gaze_y.set_target(target_gaze.1);
+            if self.last_anim_step.is_none() {
+                self.last_anim_step = Some(now);
+            }
+        }
+        if cur_res.started || cur_res.became_idle {
+            self.dirty = true;
         }
     }
 
@@ -2821,26 +3135,85 @@ impl TopBarController {
     }
 
     fn wave_interval(&self) -> Option<Duration> {
-        if self.effectively_hidden() || self.settings.mode == "full" {
+        if self.effectively_hidden() {
             return None;
         }
         if self.settings.show_media && self.media_info.playing {
             let comp = self.all_comp_mode();
             if self.spring_expand.val > 0.5 && self.page == NotchPage::Media {
-                return Some(Duration::from_millis(if comp { 16 } else { 20 }));
+                return Some(Duration::from_millis(if self.low_end_mode {
+                    33
+                } else if comp {
+                    16
+                } else {
+                    20
+                }));
             }
             if (self.last_island_state == IslandState::Media
                 || (self.last_island_state == IslandState::Idle && self.settings.mode == "split"))
                 && self.spring_expand.val <= 0.1
             {
-                return Some(Duration::from_millis(if comp { 33 } else { 40 }));
+                return Some(Duration::from_millis(if self.low_end_mode {
+                    85
+                } else if comp {
+                    33
+                } else {
+                    50
+                }));
             }
         }
-        if self.current_mood == MascotMood::Love
-            && self.spring_expand.val <= 0.08
-            && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
+        if matches!(
+            self.current_mood,
+            MascotMood::Love
+                | MascotMood::Typing
+                | MascotMood::Coding
+                | MascotMood::Listening
+                | MascotMood::CameraOn
+                | MascotMood::Dizzy
+                | MascotMood::Excited
+                | MascotMood::Drowsy
+        ) && self.spring_expand.val <= 0.08
+            && matches!(self.settings.mascot.as_str(), "eyes" | "cat" | "pulse")
         {
-            return Some(Duration::from_millis(180));
+            return Some(Duration::from_millis(match self.current_mood {
+                MascotMood::Dizzy => {
+                    if self.low_end_mode {
+                        66
+                    } else {
+                        40
+                    }
+                }
+                MascotMood::Typing | MascotMood::Coding | MascotMood::Listening => {
+                    if self.low_end_mode {
+                        280
+                    } else if self.all_comp_mode() {
+                        140
+                    } else {
+                        160
+                    }
+                }
+                MascotMood::Excited | MascotMood::CameraOn => {
+                    if self.low_end_mode {
+                        220
+                    } else {
+                        120
+                    }
+                }
+                MascotMood::Drowsy => {
+                    if self.low_end_mode {
+                        320
+                    } else {
+                        180
+                    }
+                }
+                _ => {
+                    if self.low_end_mode {
+                        320
+                    } else {
+                        160
+                    }
+                }
+            }));
         }
         None
     }
@@ -2933,9 +3306,8 @@ impl TopBarController {
             self.squiggle_amp
                 .set_target(if self.media_info.playing { 3.0 } else { 0.0 });
             if meta_changed
-                || (self.settings.mode != "full"
-                    && ((self.expanded && self.page == NotchPage::Media)
-                        || self.spring_expand.val > 0.05))
+                || (self.expanded && self.page == NotchPage::Media)
+                || self.spring_expand.val > 0.05
             {
                 self.dirty = true;
             }
@@ -2995,14 +3367,29 @@ impl TopBarController {
         let mut take = |t: Instant| {
             due = Some(due.map_or(t, |cur| cur.min(t)));
         };
-        if self.is_animating() {
-            let step_ms = if self.all_comp_mode() { 12 } else { 16 };
+        if self.is_animating() && !self.effectively_hidden() {
+            let interactive = self.is_interactive_animating();
+            let step_ms = if !interactive {
+                if self.low_end_mode {
+                    80
+                } else if self.all_comp_mode() {
+                    33
+                } else {
+                    50
+                }
+            } else if self.all_comp_mode() {
+                12
+            } else {
+                16
+            };
             take(self.last_anim_step.map_or(now, |t| t + Duration::from_millis(step_ms)));
         }
         if let Some(iv) = self.wave_interval() {
             take(self.last_wave_step.map_or(now, |t| t + iv));
         }
         if !self.hidden_for_fs
+            && !self.was_sleepy
+            && self.cached_idle_secs < 45
             && matches!(self.settings.mascot.as_str(), "eyes" | "cat")
             && self.spring_expand.val < 0.05
             && self.last_island_state == IslandState::Idle
@@ -3019,7 +3406,22 @@ impl TopBarController {
         if let Some((_, until)) = self.transient_mood {
             take(until);
         }
-        if !self.hidden_for_fs && self.settings.mode != "full" {
+        if self.reactive_tracking_eligible() {
+            let (is_typing, _) = self.activity.typing_state(now);
+            let iv = if self.activity.tracking || is_typing || self.pointer_inside {
+                if self.low_end_mode {
+                    CURSOR_ACTIVE_POLL_LOW_END
+                } else {
+                    CURSOR_ACTIVE_POLL_INTERVAL
+                }
+            } else if self.cached_idle_secs >= 5 {
+                Duration::from_millis(1500)
+            } else {
+                CURSOR_IDLE_POLL_INTERVAL
+            };
+            take(self.activity.last_poll_at.map_or(now, |t| t + iv));
+        }
+        if !self.hidden_for_fs && !self.is_busy_animating() {
             take(self.last_idle_check.map_or(now, |t| t + Duration::from_secs(5)));
         }
         if let Some(hd) = self.hover_expand_at {
@@ -3054,13 +3456,7 @@ impl TopBarController {
             take(until);
         }
         if self.should_poll_media() && !self.is_busy_animating() {
-            if self.settings.show_volume {
-                take(
-                    self.last_sys_poll
-                        .map_or(now, |t| t + Duration::from_millis(3500)),
-                );
-            }
-            if self.settings.show_media {
+            if self.settings.show_media && !matches!(self.dragging, Some((_, DragTarget::Seek(..)))) {
                 take(
                     self.last_media_poll
                         .map_or(now, |t| t + MEDIA_REFRESH_INTERVAL),
@@ -3115,7 +3511,7 @@ impl TopBarController {
                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
         {
             self.last_idle_check = Some(now);
-            let idle_s = user_idle_secs();
+            let (idle_s, _) = user_idle_info();
             let sleepy_now = idle_s >= 45 && !self.pointer_inside && !self.expanded;
             if self.was_sleepy && !sleepy_now && idle_s < 5 {
                 self.transient_mood =
@@ -3127,17 +3523,14 @@ impl TopBarController {
                 self.cached_idle_secs = idle_s;
             }
         }
+        self.poll_global_activity(now);
         if now >= self.mood_cycle_next_at {
             if matches!(self.settings.mascot.as_str(), "eyes" | "cat")
                 && self.spring_expand.val < 0.05
                 && self.last_island_state == IslandState::Idle
+                && !self.activity.tracking
             {
-                let next_idx = (self.idle_variety_idx + 1) % 5;
-                self.idle_variety_idx = match next_idx {
-                    1 => 1, // Curious glance
-                    3 => 2, // Playful wink
-                    _ => 0, // Calm
-                };
+                self.idle_variety_idx = next_idle_variety(self.idle_variety_idx);
                 let hold_secs = if self.idle_variety_idx == 2 {
                     2
                 } else if self.idle_variety_idx == 1 {
@@ -3148,7 +3541,7 @@ impl TopBarController {
                 self.mood_cycle_next_at = now + Duration::from_secs(hold_secs);
                 self.dirty = true;
             } else {
-                self.mood_cycle_next_at = now + Duration::from_secs(9);
+                self.mood_cycle_next_at = now + Duration::from_secs(5);
             }
         }
         let next_mood = self.compute_mood(now);
@@ -3156,6 +3549,8 @@ impl TopBarController {
             self.current_mood = next_mood;
             self.dirty = true;
         }
+        self.activity.activity = self.compute_activity_kind(now);
+        self.sync_mascot_springs_for_mood(self.current_mood, now);
 
         if let Some(end) = self.timer_end {
             if now >= end {
@@ -3193,7 +3588,6 @@ impl TopBarController {
             }
         }
         if self.pointer_inside
-            && self.settings.mode != "full"
             && !self.expanded
             && !self.collapsed_by_click
             && !self.effectively_hidden()
@@ -3215,7 +3609,6 @@ impl TopBarController {
             if now >= hd {
                 self.hover_expand_at = None;
                 if self.pointer_inside
-                    && self.settings.mode != "full"
                     && !self.expanded
                     && self.trigger_allows_hover()
                 {
@@ -3238,6 +3631,8 @@ impl TopBarController {
                     self.hover_zone = HitZone::None;
                     self.gaze_x = 0.0;
                     self.gaze_y = 0.0;
+                    self.spring_gaze_x.set_target(0.0);
+                    self.spring_gaze_y.set_target(0.0);
                     self.pet_wiggle_count = 0;
                     self.pet_last_dir = 0;
                     self.hover_lift.set_target(0.0);
@@ -3367,7 +3762,7 @@ impl TopBarController {
                     self.vol_fill_p.snap(f32::from(vp));
                     self.osd_fill_p.snap(f32::from(vp));
                     self.vol_initialized = true;
-                    if self.settings.mode == "full" || self.expanded {
+                    if self.expanded {
                         self.dirty = true;
                     }
                 } else if vp != self.volume_pct || vm != self.volume_muted {
@@ -3376,7 +3771,7 @@ impl TopBarController {
                     if !matches!(self.dragging, Some((_, DragTarget::Volume(_, _)))) {
                         self.vol_fill_p.set_target(f32::from(vp));
                     }
-                    if self.settings.mode != "full" && !self.expanded && self.dragging.is_none() {
+                    if !self.expanded && self.dragging.is_none() {
                         self.trigger_osd(OsdKind::Volume, vp, vm, now);
                     } else {
                         if self.last_anim_step.is_none() {
@@ -3398,7 +3793,7 @@ impl TopBarController {
             self.refresh_system_state(false);
         }
 
-        if self.settings.mode != "full" {
+        {
             let desired = self.desired_island_state();
             if desired != self.last_island_state {
                 self.sync_island_targets(false);
@@ -3408,7 +3803,8 @@ impl TopBarController {
                 && self.spring_expand.val > 0.5
                 && self.page == NotchPage::Media;
             if self.is_animating() && !self.effectively_hidden() {
-                self.set_hi_res_timer(self.all_comp_mode());
+                let interactive = self.is_interactive_animating();
+                self.set_hi_res_timer(interactive && self.all_comp_mode());
                 let dt = self
                     .last_anim_step
                     .map_or(1.0 / 60.0, |p| now.saturating_duration_since(p).as_secs_f32())
@@ -3437,6 +3833,12 @@ impl TopBarController {
                 moved |= self.hover_lift.step_unit(dt, 380.0, 35.0);
                 moved |= self.page_slide.step(dt, 410.0, 38.0);
                 moved |= self.squiggle_amp.step_unit(dt, 240.0, 26.0);
+                moved |= self.spring_gaze_x.step(dt, 360.0, 30.0);
+                moved |= self.spring_gaze_y.step(dt, 360.0, 30.0);
+                moved |= self.spring_ear_perk.step(dt, 320.0, 26.0);
+                moved |= self.spring_eye_open.step(dt, 340.0, 28.0);
+                self.gaze_x = self.spring_gaze_x.val;
+                self.gaze_y = self.spring_gaze_y.val;
                 if self.osd.is_none() && self.osd_p.val < 0.02 {
                     self.last_osd = None;
                 }
@@ -3449,6 +3851,29 @@ impl TopBarController {
                     self.trim_gpu_throttled();
                 }
             } else {
+                if self.is_animating() && self.effectively_hidden() {
+                    self.spring_w.snap(self.spring_w.target);
+                    self.spring_h.snap(self.spring_h.target);
+                    self.spring_r.snap(self.spring_r.target);
+                    self.spring_y.snap(self.spring_y.target);
+                    self.spring_alpha.snap(self.spring_alpha.target);
+                    self.spring_expand.snap(self.spring_expand.target);
+                    self.spring_split_gap.snap(self.spring_split_gap.target);
+                    self.vol_slider_p.snap(self.vol_slider_p.target);
+                    self.osd_p.snap(self.osd_p.target);
+                    self.osd_fill_p.snap(self.osd_fill_p.target);
+                    self.vol_fill_p.snap(self.vol_fill_p.target);
+                    self.brightness_fill_p.snap(self.brightness_fill_p.target);
+                    self.dots_p.snap(self.dots_p.target);
+                    self.hover_lift.snap(self.hover_lift.target);
+                    self.page_slide.snap(self.page_slide.target);
+                    self.squiggle_amp.snap(self.squiggle_amp.target);
+                    self.spring_gaze_x.snap(self.spring_gaze_x.target);
+                    self.spring_gaze_y.snap(self.spring_gaze_y.target);
+                    self.spring_ear_perk.snap(self.spring_ear_perk.target);
+                    self.spring_eye_open.snap(self.spring_eye_open.target);
+                    self.last_anim_step = None;
+                }
                 self.set_hi_res_timer(
                     self.all_comp_mode() && !self.effectively_hidden() && media_wave_hi_res,
                 );
@@ -3490,18 +3915,14 @@ impl TopBarController {
     }
 
     pub fn status_json(&self) -> Json {
-        let state_label = if self.settings.mode == "full" {
-            "full"
-        } else {
-            match self.last_island_state {
-                IslandState::Hidden => "hidden",
-                IslandState::Idle => "idle",
-                IslandState::Media => "media",
-                IslandState::Timer => "timer",
-                IslandState::Osd => "osd",
-                IslandState::Toast => "toast",
-                IslandState::Expanded => "expanded",
-            }
+        let state_label = match self.last_island_state {
+            IslandState::Hidden => "hidden",
+            IslandState::Idle => "idle",
+            IslandState::Media => "media",
+            IslandState::Timer => "timer",
+            IslandState::Osd => "osd",
+            IslandState::Toast => "toast",
+            IslandState::Expanded => "expanded",
         };
         let gpu_backdrop = self.bars.iter().any(|b| b.comp.is_some());
         let (media_progress, media_elapsed_sec, media_duration_sec) =
@@ -3522,6 +3943,13 @@ impl TopBarController {
             .set("repositioned_for_app", self.repositioned_for_app)
             .set("state", state_label)
             .set("mood", self.current_mood.as_str())
+            .set("activity", self.activity.activity.as_str())
+            .set("reactive_eyes", self.settings.reactive_eyes)
+            .set("gaze_x", f64::from((self.gaze_x * 100.0).round() / 100.0))
+            .set("gaze_y", f64::from((self.gaze_y * 100.0).round() / 100.0))
+            .set("mic_active", self.activity.mic_active)
+            .set("cam_active", self.activity.cam_active)
+            .set("typing", self.activity.typing_state(Instant::now()).0)
             .set("page", f64::from(self.page as u32))
             .set("shelf_count", f64::from(self.shelf_items.len() as u32))
             .set("gpu_backdrop", gpu_backdrop)
@@ -3573,15 +4001,7 @@ impl TopBarController {
                     let lx = local.x as f32 / scale;
                     let ly = local.y as f32 / scale;
                     if let Some((_, shape)) = s.hit_shapes.iter().find(|(m, _)| *m == bar.monitor) {
-                        if shape.is_full_mode {
-                            if lx >= 0.0
-                                && lx <= bar.width_dip
-                                && ly >= 0.0
-                                && ly <= f32::from(self.settings.height_px)
-                            {
-                                return true;
-                            }
-                        } else if !shape.auto_reveal_hidden {
+                        if !shape.auto_reveal_hidden {
                             let (bx, by) = scale_to_base_dip_anchored(
                                 lx,
                                 ly,
@@ -3676,7 +4096,6 @@ impl TopBarController {
             TOP_BAR_INPUT.with(|cell| cell.borrow_mut().pending_events.drain(..).collect());
         let now = Instant::now();
         let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
-        let is_full = self.settings.mode == "full";
         for ev in events {
             match ev {
                 BarEvent::MouseMove(mon, raw_px, raw_py) => {
@@ -3685,11 +4104,7 @@ impl TopBarController {
                         .iter()
                         .find(|b| b.monitor == mon)
                         .map_or(CANVAS_W_DIP, |b| b.canvas_w_dip);
-                    let (px, py) = if is_full {
-                        (raw_px, raw_py)
-                    } else {
-                        scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored)
-                    };
+                    let (px, py) = scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored);
                     let was_inside = self.pointer_inside;
                     self.hovered_monitor = Some(mon);
                     self.pointer_inside = true;
@@ -3731,9 +4146,14 @@ impl TopBarController {
                         }
                     }
                     let cx = canvas_w * 0.5;
-                    let ngx = ((px - cx) / 55.0).clamp(-1.0, 1.0) * 4.2;
-                    let ngy = ((py - (self.spring_y.val + 16.0)) / 36.0).clamp(-1.0, 1.0) * 2.2;
-                    if (ngx - self.gaze_x).abs() > 0.25 || (ngy - self.gaze_y).abs() > 0.25 {
+                    let ngx = ((px - cx) / 55.0).clamp(-1.0, 1.0) * CURSOR_GAZE_RANGE_X;
+                    let ngy = ((py - (self.spring_y.val + 16.0)) / 36.0).clamp(-1.0, 1.0)
+                        * CURSOR_GAZE_RANGE_Y;
+                    if (ngx - self.spring_gaze_x.target).abs() > 0.15
+                        || (ngy - self.spring_gaze_y.target).abs() > 0.15
+                    {
+                        self.spring_gaze_x.set_target(ngx);
+                        self.spring_gaze_y.set_target(ngy);
                         self.gaze_x = ngx;
                         self.gaze_y = ngy;
                         if matches!(self.settings.mascot.as_str(), "eyes" | "cat")
@@ -3741,9 +4161,12 @@ impl TopBarController {
                             && self.last_island_state == IslandState::Idle
                             && self
                                 .last_gaze_redraw
-                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(50))
+                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(33))
                         {
                             self.last_gaze_redraw = Some(now);
+                            if self.last_anim_step.is_none() {
+                                self.last_anim_step = Some(now);
+                            }
                             self.dirty = true;
                         }
                     }
@@ -3828,8 +4251,9 @@ impl TopBarController {
                         GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
                             || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
                     };
-                    if self.settings.mode != "full"
-                        && !self.expanded
+                    let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+                    if !self.expanded
+                        && !alt_held
                         && !self.collapsed_by_click
                         && !mouse_btn_held
                         && self.hover_expand_at.is_none()
@@ -3913,11 +4337,7 @@ impl TopBarController {
                         .iter()
                         .find(|b| b.monitor == mon)
                         .map_or(CANVAS_W_DIP, |b| b.canvas_w_dip);
-                    let (px, py) = if is_full {
-                        (raw_px, raw_py)
-                    } else {
-                        scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored)
-                    };
+                    let (px, py) = scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored);
                     if let HitZone::ShelfOpen(idx) = self.hit_test(mon, px, py) {
                         if let Some(it) = self.shelf_items.get(idx) {
                             reveal_in_explorer(&it.path);
@@ -3930,17 +4350,26 @@ impl TopBarController {
                         .iter()
                         .find(|b| b.monitor == mon)
                         .map_or(CANVAS_W_DIP, |b| b.canvas_w_dip);
-                    let (px, py) = if is_full {
-                        (raw_px, raw_py)
-                    } else {
-                        scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored)
-                    };
+                    let (px, py) = scale_to_base_dip_anchored(raw_px, raw_py, canvas_w, sc, self.bottom_anchored);
                     self.hovered_monitor = Some(mon);
                     self.pointer_inside = true;
                     self.leave_deadline = None;
                     self.hover_expand_at = None;
                     let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
-                    if alt_held && !is_full && !self.expanded {
+                    if alt_held {
+                        // Alt+drag repositions the pill even after hover-expand or pin (issue #65).
+                        if self.expanded || self.pinned || self.hotkey_open {
+                            self.expanded = false;
+                            self.pinned = false;
+                            self.hotkey_open = false;
+                            self.expanded_at = None;
+                            self.dots_expanded = false;
+                            self.vol_slider_open = false;
+                            self.user_picked_page = false;
+                            self.hover_expand_at = None;
+                            self.sync_island_targets(false);
+                            self.dirty = true;
+                        }
                         let mut pt = POINT::default();
                         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                             if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
@@ -4097,7 +4526,7 @@ impl TopBarController {
                         HitZone::VolumeIcon => {
                             if let Some(m) = self.vol_watcher.toggle_mute(now) {
                                 self.volume_muted = m;
-                                if !self.expanded && self.settings.mode != "full" {
+                                if !self.expanded {
                                     self.trigger_osd(OsdKind::Volume, self.volume_pct, m, now);
                                 } else {
                                     self.dirty = true;
@@ -4134,7 +4563,7 @@ impl TopBarController {
                             self.dirty = true;
                         }
                         HitZone::None => {
-                            if self.settings.mode != "full" && !self.expanded {
+                            if !self.expanded {
                                 self.open_expanded(now);
                             }
                         }
@@ -4146,11 +4575,7 @@ impl TopBarController {
                         .iter()
                         .find(|b| b.monitor == mon)
                         .map_or(CANVAS_W_DIP, |b| b.canvas_w_dip);
-                    let (px, _) = if is_full {
-                        (raw_px, 0.0)
-                    } else {
-                        scale_to_base_dip_anchored(raw_px, 0.0, canvas_w, sc, self.bottom_anchored)
-                    };
+                    let (px, _) = scale_to_base_dip_anchored(raw_px, 0.0, canvas_w, sc, self.bottom_anchored);
                     if let Some((dmon, drag)) = self.dragging.take() {
                         unsafe {
                             let _ = ReleaseCapture();
@@ -4219,7 +4644,7 @@ impl TopBarController {
                         self.brightness_fill_p.set_target(f32::from(next));
                         self.last_local_brightness_set = Some(now);
                         self.brightness.set_pct(next);
-                        if self.settings.mode != "full" && !self.expanded {
+                        if !self.expanded {
                             self.trigger_osd(OsdKind::Brightness, next, false, now);
                         } else {
                             if self.last_anim_step.is_none() {
@@ -4233,7 +4658,7 @@ impl TopBarController {
                         self.volume_muted = next == 0;
                         self.vol_fill_p.set_target(f32::from(next));
                         let _ = self.vol_watcher.set_pct(now, next);
-                        if self.settings.mode != "full" && !self.expanded {
+                        if !self.expanded {
                             self.trigger_osd(OsdKind::Volume, next, self.volume_muted, now);
                         } else {
                             if self.last_anim_step.is_none() {
@@ -4288,7 +4713,6 @@ impl TopBarController {
 
     fn destroy_windows(&mut self) {
         for mut bar in self.bars.drain(..) {
-            appbar_unregister(&mut bar);
             bar.comp = None;
             bar.dib = None;
             unsafe {
@@ -4302,9 +4726,7 @@ impl TopBarController {
     fn rebuild_windows(&mut self) {
         self.destroy_windows();
         self.ensure_classes();
-        let is_full = self.settings.mode == "full";
-        let wants_backdrop = !is_full
-            && matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
+        let wants_backdrop = matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
         if wants_backdrop {
             if self.comp_rt.is_none() {
                 self.comp_gen_seq = self.comp_gen_seq.wrapping_add(1).max(1);
@@ -4328,7 +4750,11 @@ impl TopBarController {
         let mut any_bot = false;
         for (mon, rect, work_rect, _is_primary) in monitors {
             let ex = if use_comp {
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+                WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_LAYERED
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
             } else {
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
             };
@@ -4358,25 +4784,21 @@ impl TopBarController {
             }
             let dpi = dpi_for_window(bar_hwnd).max(96);
             let scale = dpi as f32 / 96.0;
-            let mon_w_dip = (rect.right - rect.left).max(1) as f32 / scale;
-            let (canvas_w_dip, canvas_h_dip, win_left, win_top, bot_anch) = if is_full {
-                (mon_w_dip, f32::from(self.settings.height_px), rect.left, rect.top, false)
-            } else {
-                let (wl, wt, bot) = compute_anchor_window_rect(
-                    (rect.left, rect.top, rect.right, rect.bottom),
-                    (work_rect.left, work_rect.top, work_rect.right, work_rect.bottom),
-                    &pos_spec,
-                    self.settings.custom_x_pct,
-                    self.settings.custom_y_pct,
-                    scale,
-                    sc,
-                    CANVAS_W_DIP,
-                    CANVAS_H_DIP,
-                    EXP_W,
-                    EXP_H,
-                );
-                (CANVAS_W_DIP, CANVAS_H_DIP, wl, wt, bot)
-            };
+            let (wl, wt, bot) = compute_anchor_window_rect(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (work_rect.left, work_rect.top, work_rect.right, work_rect.bottom),
+                &pos_spec,
+                self.settings.custom_x_pct,
+                self.settings.custom_y_pct,
+                scale,
+                sc,
+                CANVAS_W_DIP,
+                CANVAS_H_DIP,
+                EXP_W,
+                EXP_H,
+            );
+            let (canvas_w_dip, canvas_h_dip, win_left, win_top, bot_anch) =
+                (CANVAS_W_DIP, CANVAS_H_DIP, wl, wt, bot);
             any_bot = bot_anch;
             let px_w = (canvas_w_dip * scale).round().max(1.0) as i32;
             let px_h = (canvas_h_dip * scale).round().max(1.0) as i32;
@@ -4435,14 +4857,11 @@ impl TopBarController {
                 work_bottom: work_rect.bottom,
                 bar_hwnd: final_hwnd,
                 dpi,
-                width_dip: mon_w_dip,
                 canvas_w_dip,
                 win_left,
                 win_top,
                 shown: false,
                 hidden_for_fs: false,
-                appbar_registered: false,
-                last_appbar_h: 0,
                 has_painted: false,
                 last_dirty_px: RECT {
                     left: 0,
@@ -4467,19 +4886,15 @@ impl TopBarController {
                 let _ = ShowWindow(final_hwnd, SW_SHOWNOACTIVATE);
                 bm.shown = true;
             }
-            if is_full {
-                appbar_register(&mut bm, px_h);
-            }
             self.bars.push(bm);
         }
         self.active_position = pos_spec;
-        self.bottom_anchored = !is_full && any_bot;
+        self.bottom_anchored = any_bot;
     }
 
     fn render_all(&mut self) {
         self.dirty = false;
-        let is_full = self.settings.mode == "full";
-        let all_comp = !is_full && !self.bars.is_empty() && self.bars.iter().all(|b| b.comp.is_some());
+        let all_comp = !self.bars.is_empty() && self.bars.iter().all(|b| b.comp.is_some());
         let (sw_bundle, dwrite, comp_fac_opt, comp_gen) = if all_comp {
             let Some(dw) = d2d_shared::dwrite_factory() else {
                 return;
@@ -4535,14 +4950,26 @@ impl TopBarController {
         };
         let live_media = self.media_info.with_live_timeline(Instant::now());
         let glow_rgb = resolve_glow_rgb(&self.settings, &live_media, self.adaptive_tint_rgb);
-        let light_mode = self.settings.surface == "adaptive" && self.wallpaper_is_light;
+        let light_mode = matches!(self.settings.surface.as_str(), "adaptive" | "clear")
+            && self.wallpaper_is_light;
         let blinking = self.blink_until.is_some();
         let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        let is_cat_form = !is_notch
+            && !is_split
+            && self.settings.mascot == "cat"
+            && self.spring_expand.val < 0.15
+            && !matches!(self.last_island_state, IslandState::Osd | IslandState::Toast | IslandState::Expanded);
         let rect_x = (CANVAS_W_DIP - self.spring_w.val) * 0.5;
-        let island_rect = Frect::new(rect_x, self.spring_y.val, self.spring_w.val, self.spring_h.val);
+        let base_y = if is_cat_form && !self.bottom_anchored {
+            self.spring_y.val.max(11.0)
+        } else {
+            self.spring_y.val
+        };
+        let island_rect = Frect::new(rect_x, base_y, self.spring_w.val, self.spring_h.val);
+        let cat_ear_top_dip = if is_cat_form { 10.5 } else { 0.0 };
         let ear = if is_notch { CONCAVE_EAR_DIP } else { 0.0 };
         if let Some((ref factory, _, _, _)) = sw_bundle {
-            if !is_full && (is_notch || (is_split && split_gap > 0.8)) {
+            if is_notch || (is_split && split_gap > 0.8) {
                 let geom_key = [
                     (island_rect.x * 10.0) as i32,
                     (island_rect.y * 10.0) as i32,
@@ -4579,20 +5006,19 @@ impl TopBarController {
                 }
             }
         }
-        let cached_fill_geo = if !is_full && (is_notch || (is_split && split_gap > 0.8)) && sw_bundle.is_some() {
+        let cached_fill_geo = if (is_notch || (is_split && split_gap > 0.8)) && sw_bundle.is_some() {
             self.cached_notch_fill.as_ref().map(|(_, g)| g)
         } else {
             None
         };
-        let cached_rim_geo = if !is_full && is_notch && sw_bundle.is_some() {
+        let cached_rim_geo = if is_notch && sw_bundle.is_some() {
             self.cached_notch_rim.as_ref().map(|(_, g)| g)
         } else {
             None
         };
         let round_stroke = self.cached_round_stroke.as_ref();
-        let auto_hidden = !is_full
-            && (self.effectively_hidden()
-                || (self.settings.mode == "auto-reveal" && self.spring_alpha.val < 0.08));
+        let auto_hidden = self.effectively_hidden()
+            || (self.settings.mode == "auto-reveal" && self.spring_alpha.val < 0.08);
         let wants_backdrop = matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
 
         let mut new_hits: Vec<(isize, Frect, HitZone)> = Vec::new();
@@ -4623,11 +5049,7 @@ impl TopBarController {
             }
             if bar.comp.is_none() && bar.dib.is_none() {
                 let px_w = (bar.canvas_w_dip * scale).round().max(1.0) as i32;
-                let px_h = if is_full {
-                    (f32::from(self.settings.height_px) * scale).round().max(1.0) as i32
-                } else {
-                    (CANVAS_H_DIP * scale).round().max(1.0) as i32
-                };
+                let px_h = (CANVAS_H_DIP * scale).round().max(1.0) as i32;
                 bar.dib = WidgetDib::new(px_w, px_h);
                 bar.has_painted = false;
             }
@@ -4659,37 +5081,26 @@ impl TopBarController {
                 right: px_w,
                 bottom: px_h,
             };
-            let mut cur_dirty_px = if is_full || !bar.has_painted || !is_anim {
+            let mut cur_dirty_px = if !bar.has_painted {
                 full_px
             } else {
-                let cx = CANVAS_W_DIP * 0.5;
-                let pivot_y = if self.bottom_anchored { CANVAS_H_DIP } else { 0.0 };
-                let pad_x = ear + 56.0;
-                let pad_b = 56.0;
-                let sx0 = cx + (island_rect.x - pad_x - cx) * sc;
-                let sx1 = cx + (island_rect.x + island_rect.w + pad_x - cx) * sc;
-                let sy0 = if self.bottom_anchored {
-                    pivot_y + (island_rect.y - pad_b - pivot_y) * sc
-                } else {
-                    0.0
-                };
-                let sy1 = if self.bottom_anchored {
-                    CANVAS_H_DIP
-                } else {
-                    (island_rect.y + island_rect.h + pad_b) * sc
-                };
-                let left = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
-                let top = (sy0 * scale).floor().clamp(0.0, px_h as f32) as i32;
-                let right = (sx1 * scale).ceil().clamp(0.0, px_w as f32) as i32;
-                let bottom = (sy1 * scale).ceil().clamp(0.0, px_h as f32) as i32;
-                RECT {
-                    left,
-                    top,
-                    right: right.max(left + 1).min(px_w),
-                    bottom: bottom.max(top + 1).min(px_h),
-                }
+                compute_notch_dirty_rect_px(
+                    island_rect,
+                    sc,
+                    ear,
+                    cat_ear_top_dip,
+                    self.bottom_anchored,
+                    self.spring_expand.val < 0.05
+                        && !matches!(
+                            self.last_island_state,
+                            IslandState::Expanded | IslandState::Toast
+                        ),
+                    scale,
+                    px_w,
+                    px_h,
+                )
             };
-            if !is_full && self.settings.mode == "auto-reveal" {
+            if self.settings.mode == "auto-reveal" {
                 let sx0 = (CANVAS_W_DIP - AUTO_REVEAL_STRIP_W_DIP) * 0.5 - 4.0;
                 let sx1 = sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0;
                 let strip_l = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
@@ -4724,70 +5135,20 @@ impl TopBarController {
             };
             let has_live_backdrop = bar.comp.is_some() && wants_backdrop;
 
-            let bar_hits = if is_full {
-                let Some((ref factory, ref sw_rt, ref sw_brush, _gen)) = sw_bundle else { continue };
-                let Some(ref dib) = bar.dib else { continue };
-                let hits = paint_full_bar(
-                    factory,
-                    &dwrite,
-                    sw_rt,
-                    sw_brush,
-                    &mut self.fmt_cache,
-                    dib.dc,
-                    dib.width,
-                    dib.height,
-                    scale,
-                    bar.width_dip,
-                    f32::from(self.settings.height_px),
-                    &self.settings,
-                    &live_media,
-                    timer_rem,
-                    self.brightness_pct,
-                    self.volume_pct,
-                    self.volume_muted,
-                    self.battery_pct,
-                    &clock_text,
-                    self.wallpaper_playing,
-                    glow_rgb,
-                    light_mode,
-                    self.hover_zone,
-                );
-                let src_pt = POINT { x: 0, y: 0 };
-                let dst_pt = POINT { x: bar.win_left, y: bar.win_top };
-                let sz = SIZE { cx: dib.width, cy: dib.height };
-                let blend = BLENDFUNCTION {
-                    BlendOp: 0,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: 1,
-                };
-                unsafe {
-                    let _ = UpdateLayeredWindow(
-                        bar.bar_hwnd,
-                        None,
-                        Some(&dst_pt),
-                        Some(&sz),
-                        Some(dib.dc),
-                        Some(&src_pt),
-                        COLORREF(0),
-                        Some(&blend),
-                        ULW_ALPHA,
-                    );
-                }
-                bar.has_painted = true;
-                hits
-            } else if let Some(ref mut comp) = bar.comp {
-                // Clamp the WS_EX_NOREDIRECTIONBITMAP HWND window region so clicks outside the
-                // notch/island pass through cross-process (HTTRANSPARENT only covers same-thread).
-                let rgn_px = compute_comp_rgn_px(
+            let bar_hits = if let Some(ref mut comp) = bar.comp {
+                // Clamp the WS_EX_NOREDIRECTIONBITMAP HWND window region strictly to the live
+                // shape (never expanding to EXP_H on idle/media gaze animations) so cross-process
+                // clicks in browsers/apps pass straight through outside the pill.
+                let (rgn_px, rgn_diam) = compute_comp_rgn_px(
                     &self.settings.mode,
                     self.last_island_state,
-                    is_anim,
+                    self.spring_expand.val,
                     island_rect,
                     exp_rect,
                     bar.canvas_w_dip,
                     sc,
                     ear,
+                    cat_ear_top_dip,
                     scale,
                     px_w,
                     px_h,
@@ -4795,7 +5156,14 @@ impl TopBarController {
                 );
                 if rgn_px != bar.last_rgn_px {
                     unsafe {
-                        let hrgn = CreateRectRgn(rgn_px.left, rgn_px.top, rgn_px.right, rgn_px.bottom);
+                        let hrgn = CreateRoundRectRgn(
+                            rgn_px.left,
+                            rgn_px.top,
+                            rgn_px.right + 1,
+                            rgn_px.bottom + 1,
+                            rgn_diam,
+                            rgn_diam,
+                        );
                         if !hrgn.is_invalid() {
                             if SetWindowRgn(bar.bar_hwnd, Some(hrgn), false) == 0 {
                                 let _ = DeleteObject(hrgn.into());
@@ -4824,7 +5192,10 @@ impl TopBarController {
                         (island_rect.h * 10.0) as i32,
                         (self.spring_r.val * 10.0) as i32,
                         (sc * 100.0) as i32,
-                        if is_notch {
+                        if is_cat_form {
+                            9000 + (self.spring_ear_perk.val * 10.0) as i32
+                                + ((self.gaze_x * 10.0).round() as i32 * 64)
+                        } else if is_notch {
                             1
                         } else if is_split {
                             2 + (split_gap * 10.0) as i32
@@ -4849,7 +5220,16 @@ impl TopBarController {
                                 M32: pivot_y_px * (1.0 - sc),
                             };
                             unsafe {
-                                let base_geo: Option<ID2D1Geometry> = if is_notch {
+                                let base_geo: Option<ID2D1Geometry> = if is_cat_form {
+                                    build_cat_island_fill_path(
+                                        cfac,
+                                        island_rect,
+                                        self.spring_r.val,
+                                        self.spring_ear_perk.val,
+                                        (self.gaze_x / CURSOR_GAZE_RANGE_X).clamp(-1.0, 1.0) * 0.9,
+                                    )
+                                    .map(Into::into)
+                                } else if is_notch {
                                     build_concave_notch_fill_path(
                                         cfac,
                                         island_rect,
@@ -4877,7 +5257,7 @@ impl TopBarController {
                                 };
                                 if let Some(bg) = base_geo {
                                     if let Ok(tgeo) = cfac.CreateTransformedGeometry(&bg, &px_xform) {
-                                        let src = D2dGeometrySource::create(tgeo.into());
+                                        let src = create_d2d_geometry_source(tgeo.into());
                                         if let Ok(cpath) = CompositionPath::Create(&src) {
                                             let _ = comp.clip_geo.SetPath(&cpath);
                                             comp.last_clip_key = clip_key;
@@ -4888,146 +5268,155 @@ impl TopBarController {
                         }
                     }
                 }
-                // Draw Layer 1 directly on GPU via ID2D1DeviceContext.
-                let mut offset = POINT::default();
-                let update_rect = if bar.has_painted { union_px } else { full_px };
-                let dc_res: windows::core::Result<ID2D1DeviceContext> = unsafe {
-                    comp.surface_interop
-                        .BeginDraw(Some(&update_rect), &mut offset)
-                };
-                if let Ok(dc) = dc_res {
-                    let rt_base: ID2D1RenderTarget = match dc.cast() {
-                        Ok(r) => r,
-                        Err(_) => {
+                // Hold the dedicated UI-device context guard and redraw full surface (`None`)
+                // so partial atlas dirty rects can never leave stale white/green VRAM tiles.
+                let ui_alive = self
+                    .comp_rt
+                    .as_ref()
+                    .is_some_and(|rt| rt.shared_gpu.is_alive());
+                if !ui_alive {
+                    if let Some(ref rt) = self.comp_rt {
+                        device_lost_luid = Some(rt.shared_gpu.adapter_luid);
+                    }
+                    Vec::new()
+                } else {
+                    let _ctx_guard = self
+                        .comp_rt
+                        .as_ref()
+                        .map(|rt| rt.shared_gpu.lock_context());
+                    let mut offset = POINT::default();
+                    let dc_res: windows::core::Result<ID2D1DeviceContext> = unsafe {
+                        comp.surface_interop.BeginDraw(None, &mut offset)
+                    };
+                    if let Ok(dc) = dc_res {
+                        let rt_base: ID2D1RenderTarget = match dc.cast() {
+                            Ok(r) => r,
+                            Err(_) => {
+                                unsafe { let _ = comp.surface_interop.EndDraw(); }
+                                continue;
+                            }
+                        };
+                        let Ok(gpu_brush) = (unsafe {
+                            dc.CreateSolidColorBrush(&mono(255, 1.0), None)
+                        }) else {
                             unsafe { let _ = comp.surface_interop.EndDraw(); }
                             continue;
+                        };
+                        let Some(gpu_fac) = comp_factory
+                            .as_ref()
+                            .and_then(|f| f.cast::<ID2D1Factory>().ok())
+                            .or_else(|| sw_bundle.as_ref().map(|(f, _, _, _)| f.clone()))
+                        else {
+                            unsafe { let _ = comp.surface_interop.EndDraw(); }
+                            continue;
+                        };
+                        let off_x = offset.x as f32;
+                        let off_y = offset.y as f32;
+                        unsafe {
+                            dc.SetDpi(96.0, 96.0);
                         }
-                    };
-                    let Ok(gpu_brush) = (unsafe {
-                        dc.CreateSolidColorBrush(&mono(255, 1.0), None)
-                    }) else {
-                        unsafe { let _ = comp.surface_interop.EndDraw(); }
-                        continue;
-                    };
-                    let Some(gpu_fac) = comp_factory
-                        .as_ref()
-                        .and_then(|f| f.cast::<ID2D1Factory>().ok())
-                        .or_else(|| sw_bundle.as_ref().map(|(f, _, _, _)| f.clone()))
-                    else {
-                        unsafe { let _ = comp.surface_interop.EndDraw(); }
-                        continue;
-                    };
-                    let off_x = (offset.x - update_rect.left) as f32;
-                    let off_y = (offset.y - update_rect.top) as f32;
-                    unsafe {
-                        dc.SetDpi(96.0, 96.0);
-                    }
-                    let ctx = NotchDrawCtx {
-                        rect: island_rect,
-                        radius: self.spring_r.val,
-                        scale_factor: sc,
-                        alpha_scale: self.spring_alpha.val.clamp(0.0, 1.0),
-                        expand_p: self.spring_expand.val.clamp(0.0, 1.2),
-                        vol_slider_p: self.vol_slider_p.val.clamp(0.0, 1.0),
-                        osd_p: self.osd_p.val.clamp(0.0, 1.0),
-                        osd_fill_p: self.osd_fill_p.val.clamp(0.0, 100.0),
-                        vol_fill_p: self.vol_fill_p.val.clamp(0.0, 100.0),
-                        dots_p: self.dots_p.val.clamp(0.0, 1.0),
-                        hover_lift: self.hover_lift.val.clamp(0.0, 1.0),
-                        page_slide: self.page_slide.val,
-                        state: self.last_island_state,
-                        compact_state: self.last_compact_state,
-                        is_notch,
-                        bottom_anchored: self.bottom_anchored,
-                        has_live_backdrop,
-                        light_mode,
-                        glow_rgb,
-                        settings: &self.settings,
-                        media: &live_media,
-                        toast: self.toast.as_ref(),
-                        osd: self.osd.as_ref().or(self.last_osd.as_ref()),
-                        page: self.page,
-                        timer_rem,
-                        timer_total_secs: self.timer_total_secs,
-                        timer_running,
-                        pinned: self.pinned,
-                        date_label: &date_label,
-                        clock_text: &clock_text,
-                        battery_pct: self.battery_pct,
-                        brightness_pct: self.brightness_pct,
-                        brightness_fill_p: self.brightness_fill_p.val.clamp(0.0, 100.0),
-                        volume_pct: self.volume_pct,
-                        volume_muted: self.volume_muted,
-                        wallpaper_playing: self.wallpaper_playing,
-                        eq_time_sec: self.eq_time_sec,
-                        eq_bars: self.beat_env.bars(),
-                        beat_energy: self.beat_env.beat_energy(),
-                        squiggle_beat_scale: self.beat_env.squiggle_scale(),
-                        squiggle_amp: self.squiggle_amp.val,
-                        gaze_x: self.gaze_x,
-                        gaze_y: self.gaze_y,
-                        blinking,
-                        happy_smile: self.pointer_inside,
-                        mood: self.current_mood,
-                        split_gap,
-                        sessions_done: self.sessions_done,
-                        goals_done: self.goals_done,
-                        shelf_items: &self.shelf_items,
-                        telemetry: &self.telemetry,
-                        cpu_history: &self.cpu_history,
-                        hover_zone: self.hover_zone,
-                    };
-                    let clip_local = if bar.has_painted {
-                        Some(RECT {
-                            left: offset.x,
-                            top: offset.y,
-                            right: offset.x + (update_rect.right - update_rect.left),
-                            bottom: offset.y + (update_rect.bottom - update_rect.top),
-                        })
-                    } else {
-                        None
-                    };
-                    let hits = paint_living_notch_rt(
-                        &gpu_fac,
-                        &dwrite,
-                        &rt_base,
-                        &gpu_brush,
-                        &mut self.fmt_cache,
-                        &mut self.cached_art_bmp,
-                        &mut self.cached_shelf_bmps,
-                        comp_gen,
-                        scale,
-                        (off_x, off_y),
-                        &ctx,
-                        clip_local,
-                        None,
-                        None,
-                        None,
-                        false,
-                    );
-                    let end_res = unsafe { comp.surface_interop.EndDraw() };
-                    if end_res.is_err() {
-                        if let Some(ref rt) = self.comp_rt {
-                            if !rt.shared_gpu.is_alive() {
+                        let ctx = NotchDrawCtx {
+                            rect: island_rect,
+                            radius: self.spring_r.val,
+                            scale_factor: sc,
+                            alpha_scale: self.spring_alpha.val.clamp(0.0, 1.0),
+                            expand_p: self.spring_expand.val.clamp(0.0, 1.2),
+                            vol_slider_p: self.vol_slider_p.val.clamp(0.0, 1.0),
+                            osd_p: self.osd_p.val.clamp(0.0, 1.0),
+                            osd_fill_p: self.osd_fill_p.val.clamp(0.0, 100.0),
+                            vol_fill_p: self.vol_fill_p.val.clamp(0.0, 100.0),
+                            dots_p: self.dots_p.val.clamp(0.0, 1.0),
+                            hover_lift: self.hover_lift.val.clamp(0.0, 1.0),
+                            page_slide: self.page_slide.val,
+                            state: self.last_island_state,
+                            compact_state: self.last_compact_state,
+                            is_notch,
+                            bottom_anchored: self.bottom_anchored,
+                            has_live_backdrop,
+                            light_mode,
+                            glow_rgb,
+                            settings: &self.settings,
+                            media: &live_media,
+                            toast: self.toast.as_ref(),
+                            osd: self.osd.as_ref().or(self.last_osd.as_ref()),
+                            page: self.page,
+                            timer_rem,
+                            timer_total_secs: self.timer_total_secs,
+                            timer_running,
+                            pinned: self.pinned,
+                            date_label: &date_label,
+                            clock_text: &clock_text,
+                            battery_pct: self.battery_pct,
+                            brightness_pct: self.brightness_pct,
+                            brightness_fill_p: self.brightness_fill_p.val.clamp(0.0, 100.0),
+                            volume_pct: self.volume_pct,
+                            volume_muted: self.volume_muted,
+                            wallpaper_playing: self.wallpaper_playing,
+                            eq_time_sec: self.eq_time_sec,
+                            eq_bars: self.beat_env.bars(),
+                            beat_energy: self.beat_env.beat_energy(),
+                            squiggle_beat_scale: self.beat_env.squiggle_scale(),
+                            squiggle_amp: self.squiggle_amp.val,
+                            gaze_x: self.gaze_x,
+                            gaze_y: self.gaze_y,
+                            ear_perk: self.spring_ear_perk.val,
+                            eye_open: self.spring_eye_open.val.clamp(0.2, 1.35),
+                            blinking,
+                            happy_smile: self.pointer_inside,
+                            mood: self.current_mood,
+                            split_gap,
+                            sessions_done: self.sessions_done,
+                            goals_done: self.goals_done,
+                            shelf_items: &self.shelf_items,
+                            telemetry: &self.telemetry,
+                            cpu_history: &self.cpu_history,
+                            hover_zone: self.hover_zone,
+                        };
+                        let hits = paint_living_notch_rt(
+                            &gpu_fac,
+                            &dwrite,
+                            &rt_base,
+                            &gpu_brush,
+                            &mut self.fmt_cache,
+                            &mut self.cached_art_bmp,
+                            &mut self.cached_shelf_bmps,
+                            comp_gen,
+                            scale,
+                            (off_x, off_y),
+                            &ctx,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                        );
+                        let end_res = unsafe { comp.surface_interop.EndDraw() };
+                        if end_res.is_err() {
+                            if let Some(ref rt) = self.comp_rt {
                                 device_lost_luid = Some(rt.shared_gpu.adapter_luid);
                             }
                         }
-                    }
-                    bar.has_painted = true;
-                    bar.last_dirty_px = cur_dirty_px;
-                    hits
-                } else {
-                    if let Some(ref rt) = self.comp_rt {
-                        if !rt.shared_gpu.is_alive() {
+                        bar.has_painted = true;
+                        bar.last_dirty_px = full_px;
+                        hits
+                    } else {
+                        if let Some(ref rt) = self.comp_rt {
                             device_lost_luid = Some(rt.shared_gpu.adapter_luid);
                         }
+                        Vec::new()
                     }
-                    Vec::new()
                 }
             } else {
                 let Some((ref factory, ref sw_rt, ref sw_brush, gen)) = sw_bundle else { continue };
                 let Some(ref dib) = bar.dib else { continue };
-                let bind_rect = RECT { left: 0, top: 0, right: dib.width, bottom: dib.height };
+                let bind_rect = if bar.has_painted
+                    && union_px.right > union_px.left
+                    && union_px.bottom > union_px.top
+                {
+                    union_px
+                } else {
+                    full_px
+                };
                 if !d2d_shared::prepare_dc_target(sw_rt, dib.dc, &bind_rect, scale) {
                     continue;
                 }
@@ -5079,6 +5468,8 @@ impl TopBarController {
                     squiggle_amp: self.squiggle_amp.val,
                     gaze_x: self.gaze_x,
                     gaze_y: self.gaze_y,
+                    ear_perk: self.spring_ear_perk.val,
+                    eye_open: self.spring_eye_open.val.clamp(0.2, 1.35),
                     blinking,
                     happy_smile: self.pointer_inside,
                     mood: self.current_mood,
@@ -5090,7 +5481,7 @@ impl TopBarController {
                     cpu_history: &self.cpu_history,
                     hover_zone: self.hover_zone,
                 };
-                let clip_arg = if bar.has_painted { Some(union_px) } else { None };
+                let sub_offset = (-(bind_rect.left as f32), -(bind_rect.top as f32));
                 let hits = paint_living_notch_rt(
                     factory,
                     &dwrite,
@@ -5101,14 +5492,48 @@ impl TopBarController {
                     &mut self.cached_shelf_bmps,
                     gen,
                     scale,
-                    (0.0, 0.0),
+                    sub_offset,
                     &ctx,
-                    clip_arg,
+                    None,
                     round_stroke,
                     cached_fill_geo,
                     cached_rim_geo,
                     true,
                 );
+                let (rgn_px, rgn_diam) = compute_comp_rgn_px(
+                    &self.settings.mode,
+                    self.last_island_state,
+                    self.spring_expand.val,
+                    island_rect,
+                    exp_rect,
+                    bar.canvas_w_dip,
+                    sc,
+                    ear,
+                    cat_ear_top_dip,
+                    scale,
+                    px_w,
+                    px_h,
+                    self.bottom_anchored,
+                );
+                if rgn_px != bar.last_rgn_px {
+                    unsafe {
+                        let hrgn = CreateRoundRectRgn(
+                            rgn_px.left,
+                            rgn_px.top,
+                            rgn_px.right + 1,
+                            rgn_px.bottom + 1,
+                            rgn_diam,
+                            rgn_diam,
+                        );
+                        if !hrgn.is_invalid() {
+                            if SetWindowRgn(bar.bar_hwnd, Some(hrgn), false) == 0 {
+                                let _ = DeleteObject(hrgn.into());
+                            } else {
+                                bar.last_rgn_px = rgn_px;
+                            }
+                        }
+                    }
+                }
                 let src_pt = POINT { x: 0, y: 0 };
                 let dst_pt = POINT { x: bar.win_left, y: bar.win_top };
                 let sz = SIZE { cx: dib.width, cy: dib.height };
@@ -5173,7 +5598,7 @@ impl TopBarController {
                 self.settings.minimal_notch,
                 self.settings.scale_pct,
             );
-            let expanded_rect_dip = if !is_full && (self.expanded || self.pinned) {
+            let expanded_rect_dip = if self.expanded || self.pinned {
                 Frect::new((bar.canvas_w_dip - ew) * 0.5, exp_y, ew, eh)
             } else {
                 Frect::default()
@@ -5182,7 +5607,6 @@ impl TopBarController {
             new_shapes.push((
                 bar.monitor,
                 HitShape {
-                    is_full_mode: is_full,
                     is_auto_reveal: self.settings.mode == "auto-reveal",
                     is_island: matches!(self.settings.mode.as_str(), "island" | "split" | "orb")
                         || self.bottom_anchored
@@ -5199,7 +5623,7 @@ impl TopBarController {
             ));
         }
         if let Some(luid) = device_lost_luid {
-            crate::gpu_shared::invalidate(luid);
+            invalidate_ui_comp_device(luid);
             self.comp_rt = None;
             self.cached_art_bmp = None;
             self.cached_shelf_bmps.clear();
@@ -5267,6 +5691,8 @@ struct NotchDrawCtx<'a> {
     squiggle_amp: f32,
     gaze_x: f32,
     gaze_y: f32,
+    ear_perk: f32,
+    eye_open: f32,
     blinking: bool,
     happy_smile: bool,
     mood: MascotMood,
@@ -5470,6 +5896,76 @@ unsafe fn add_notch_contour(
         point2: Vector2::new(x1 + ear * 0.34, y0),
         point3: Vector2::new(x1 + ear, y0),
     });
+}
+
+/// Sculpted floating Cat-form island silhouette (#46 item 6): the pill/orb body itself sprouts
+/// sleek curved cat ears along the upper shoulders reacting to `ear_perk` and gaze `ear_tilt`.
+unsafe fn build_cat_island_fill_path(
+    factory: &ID2D1Factory,
+    rect: Frect,
+    br: f32,
+    ear_perk: f32,
+    ear_tilt: f32,
+) -> Option<ID2D1PathGeometry> {
+    let x0 = rect.x;
+    let x1 = rect.x + rect.w;
+    let y0 = rect.y;
+    let y1 = rect.y + rect.h;
+    let br = br.clamp(4.0, rect.h * 0.5).min(rect.w * 0.45);
+    let ear_h = (8.5 - ear_perk * 1.1).clamp(5.5, 11.0);
+    let ear_w = 12.5_f32.min(rect.w * 0.28);
+    let l_base = x0 + (br * 0.55).clamp(4.0, rect.w * 0.18);
+    let r_base = x1 - (br * 0.55).clamp(4.0, rect.w * 0.18);
+    let l_tip_x = l_base + 1.5 + ear_tilt * 0.7;
+    let r_tip_x = r_base - 1.5 + ear_tilt * 0.7;
+    let l_tip_y = (y0 - ear_h).max(0.5);
+    let r_tip_y = (y0 - ear_h - ear_tilt * 0.35).max(0.5);
+
+    let geom = factory.CreatePathGeometry().ok()?;
+    let sink = geom.Open().ok()?;
+    // Start on bottom-left arc end -> left wall -> left ear -> crown -> right ear -> right wall -> bottom.
+    sink.BeginFigure(Vector2::new(x0, y1 - br), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLine(Vector2::new(x0, y0 + br * 0.75));
+    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+        point1: Vector2::new(x0, y0 + br * 0.15),
+        point2: Vector2::new(l_base - 1.2, y0 - ear_h * 0.35),
+        point3: Vector2::new(l_tip_x, l_tip_y),
+    });
+    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+        point1: Vector2::new(l_tip_x + 2.6, l_tip_y - 1.1),
+        point2: Vector2::new(l_base + ear_w * 0.75, y0 - ear_h * 0.15),
+        point3: Vector2::new(l_base + ear_w, y0),
+    });
+    sink.AddLine(Vector2::new(r_base - ear_w, y0));
+    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+        point1: Vector2::new(r_base - ear_w * 0.75, y0 - ear_h * 0.15),
+        point2: Vector2::new(r_tip_x - 2.6, r_tip_y - 1.1),
+        point3: Vector2::new(r_tip_x, r_tip_y),
+    });
+    sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+        point1: Vector2::new(r_base + 1.2, y0 - ear_h * 0.35),
+        point2: Vector2::new(x1, y0 + br * 0.15),
+        point3: Vector2::new(x1, y0 + br * 0.75),
+    });
+    sink.AddLine(Vector2::new(x1, y1 - br));
+    sink.AddArc(&D2D1_ARC_SEGMENT {
+        point: Vector2::new(x1 - br, y1),
+        size: D2D_SIZE_F { width: br, height: br },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    });
+    sink.AddLine(Vector2::new(x0 + br, y1));
+    sink.AddArc(&D2D1_ARC_SEGMENT {
+        point: Vector2::new(x0, y1 - br),
+        size: D2D_SIZE_F { width: br, height: br },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close().ok()?;
+    Some(geom)
 }
 
 unsafe fn create_d2d_bitmap(
@@ -5689,6 +6185,8 @@ unsafe fn draw_mascot(
     glow_rgb: u32,
     gaze_x: f32,
     gaze_y: f32,
+    ear_perk: f32,
+    eye_open: f32,
     blinking: bool,
     happy_smile: bool,
     mood: MascotMood,
@@ -5696,6 +6194,34 @@ unsafe fn draw_mascot(
     beat_energy: f32,
     light_mode: bool,
     alpha: f32,
+) {
+    draw_mascot_ex(
+        factory, rt, brush, cx, cy, mascot, glow_rgb, gaze_x, gaze_y, ear_perk, eye_open,
+        blinking, happy_smile, mood, t_sec, beat_energy, light_mode, alpha, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_mascot_ex(
+    factory: &ID2D1Factory,
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    mascot: &str,
+    glow_rgb: u32,
+    gaze_x: f32,
+    gaze_y: f32,
+    ear_perk: f32,
+    eye_open: f32,
+    blinking: bool,
+    happy_smile: bool,
+    mood: MascotMood,
+    t_sec: f64,
+    beat_energy: f32,
+    light_mode: bool,
+    alpha: f32,
+    integrated_cat_face: bool,
 ) {
     let eff_mood = if happy_smile && mood == MascotMood::Calm {
         MascotMood::Happy
@@ -5709,6 +6235,7 @@ unsafe fn draw_mascot(
     } else {
         0xF5F7FF
     };
+    let is_cat = mascot == "cat";
     match mascot {
         "off" => {}
         "pulse" => {
@@ -5716,7 +6243,11 @@ unsafe fn draw_mascot(
                 MascotMood::Vibing => {
                     1.0 + 0.06 * phase_sin(t_sec, 4.8, 0.0).abs() + 0.22 * beat_energy.clamp(0.0, 1.0)
                 }
+                MascotMood::Listening => 1.12 + 0.14 * phase_sin(t_sec, 7.2, 0.0).abs(),
+                MascotMood::Typing | MascotMood::Coding => 1.04 + 0.09 * phase_sin(t_sec, 9.0, 0.0).abs(),
+                MascotMood::CameraOn | MascotMood::Excited => 1.18,
                 MascotMood::Love | MascotMood::Starry => 1.15,
+                MascotMood::Drowsy => 0.84,
                 MascotMood::Sleepy | MascotMood::Hush => 0.72,
                 _ => 1.0,
             };
@@ -5726,12 +6257,15 @@ unsafe fn draw_mascot(
                 MascotMood::LowBattery => 0xFF5A65,
                 MascotMood::Straining => 0xFFB020,
                 MascotMood::Starry => 0xFFE27A,
+                MascotMood::CameraOn => 0xE8F6FF,
+                MascotMood::Listening => 0x4CE4A8,
+                MascotMood::Coding => 0x67C8FF,
                 _ => glow_rgb,
             };
             if let Some(halo) = rgrad_brush(
                 rt,
-                cx,
-                cy,
+                cx + gaze_x * 0.22,
+                cy + gaze_y * 0.22,
                 pr,
                 pr,
                 &[
@@ -5755,7 +6289,11 @@ unsafe fn draw_mascot(
             );
             brush.SetColor(&rgb_c(blend_rgb(pcol, 0xFFFFFF, 0.55), 0.96 * alpha));
             rt.FillEllipse(
-                &D2D1_ELLIPSE { point: Vector2::new(cx, cy), radiusX: 2.9 * pulse_boost, radiusY: 2.9 * pulse_boost },
+                &D2D1_ELLIPSE {
+                    point: Vector2::new(cx + gaze_x * 0.32, cy + gaze_y * 0.32),
+                    radiusX: 2.9 * pulse_boost,
+                    radiusY: 2.9 * pulse_boost,
+                },
                 brush,
             );
         }
@@ -5764,16 +6302,37 @@ unsafe fn draw_mascot(
                 MascotMood::Vibing => {
                     phase_sin(t_sec, 4.8, 0.0) * (0.45 + 0.95 * beat_energy.clamp(0.0, 1.0))
                 }
+                MascotMood::Typing | MascotMood::Coding => {
+                    phase_sin(t_sec, 9.5, 0.0) * 0.35
+                }
+                MascotMood::Listening => phase_sin(t_sec, 6.2, 0.0) * 0.40,
+                MascotMood::Excited => phase_sin(t_sec, 10.0, 0.0).abs() * -0.9,
+                MascotMood::Drowsy => 0.45 + phase_sin(t_sec, 1.8, 0.0) * 0.25,
                 MascotMood::Sleepy => 0.8 + phase_sin(t_sec, 1.4, 0.0) * 0.4,
                 _ => 0.0,
             };
             let cy = cy + bob_y;
-            let ear_perk = match eff_mood {
-                MascotMood::Surprised | MascotMood::Happy | MascotMood::Love => -1.3,
-                MascotMood::Sleepy | MascotMood::LowBattery => 1.5,
-                _ => 0.0,
+            let ear_twitch = if eff_mood == MascotMood::Listening {
+                phase_sin(t_sec, 9.5, 0.4) * 0.75
+            } else {
+                0.0
             };
-            if mascot == "cat" {
+            let ear_perk = if ear_perk.abs() > 0.05 {
+                ear_perk + ear_twitch
+            } else {
+                match eff_mood {
+                    MascotMood::Listening => -2.0 + ear_twitch,
+                    MascotMood::Excited | MascotMood::Surprised => -1.7,
+                    MascotMood::Happy | MascotMood::Love => -1.3,
+                    MascotMood::Coding => -0.9,
+                    MascotMood::Typing => -0.5,
+                    MascotMood::Drowsy => 0.9,
+                    MascotMood::Sleepy | MascotMood::LowBattery => 1.5,
+                    _ => 0.0,
+                }
+            };
+            let ear_tilt = (gaze_x / CURSOR_GAZE_RANGE_X).clamp(-1.0, 1.0) * 0.9;
+            if is_cat && !integrated_cat_face {
                 let cap_rgb = if light_mode { 0x1D222B } else { 0x050507 };
                 let rim_rgb = if light_mode {
                     0xFFFFFF
@@ -5782,16 +6341,18 @@ unsafe fn draw_mascot(
                 };
                 if let Ok(g) = factory.CreatePathGeometry() {
                     if let Ok(s) = g.Open() {
+                        let l_perk = ear_perk - ear_tilt * 0.45;
+                        let r_perk = ear_perk + ear_tilt * 0.45;
                         s.BeginFigure(Vector2::new(cx - 11.4, cy + 5.8), D2D1_FIGURE_BEGIN_FILLED);
                         s.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
                             point1: Vector2::new(cx - 11.8, cy + 1.0),
-                            point2: Vector2::new(cx - 11.6, cy - 3.6 + ear_perk * 0.5),
-                            point3: Vector2::new(cx - 10.6, cy - 8.2 + ear_perk),
+                            point2: Vector2::new(cx - 11.6, cy - 3.6 + l_perk * 0.5),
+                            point3: Vector2::new(cx - 10.6 + ear_tilt * 0.5, cy - 8.2 + l_perk),
                         });
                         s.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
-                            point1: Vector2::new(cx - 10.2, cy - 10.2 + ear_perk),
-                            point2: Vector2::new(cx - 8.4, cy - 10.2 + ear_perk),
-                            point3: Vector2::new(cx - 7.1, cy - 8.5 + ear_perk * 0.7),
+                            point1: Vector2::new(cx - 10.2 + ear_tilt * 0.5, cy - 10.2 + l_perk),
+                            point2: Vector2::new(cx - 8.4 + ear_tilt * 0.4, cy - 10.2 + l_perk),
+                            point3: Vector2::new(cx - 7.1, cy - 8.5 + l_perk * 0.7),
                         });
                         s.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
                             point1: Vector2::new(cx - 5.9, cy - 7.0),
@@ -5806,15 +6367,15 @@ unsafe fn draw_mascot(
                         s.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
                             point1: Vector2::new(cx + 4.7, cy - 6.3),
                             point2: Vector2::new(cx + 5.9, cy - 7.0),
-                            point3: Vector2::new(cx + 7.1, cy - 8.5 + ear_perk * 0.7),
+                            point3: Vector2::new(cx + 7.1, cy - 8.5 + r_perk * 0.7),
                         });
                         s.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
-                            point1: Vector2::new(cx + 8.4, cy - 10.2 + ear_perk),
-                            point2: Vector2::new(cx + 10.2, cy - 10.2 + ear_perk),
-                            point3: Vector2::new(cx + 10.6, cy - 8.2 + ear_perk),
+                            point1: Vector2::new(cx + 8.4 + ear_tilt * 0.4, cy - 10.2 + r_perk),
+                            point2: Vector2::new(cx + 10.2 + ear_tilt * 0.5, cy - 10.2 + r_perk),
+                            point3: Vector2::new(cx + 10.6 + ear_tilt * 0.5, cy - 8.2 + r_perk),
                         });
                         s.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
-                            point1: Vector2::new(cx + 11.6, cy - 3.6 + ear_perk * 0.5),
+                            point1: Vector2::new(cx + 11.6, cy - 3.6 + r_perk * 0.5),
                             point2: Vector2::new(cx + 11.8, cy + 1.0),
                             point3: Vector2::new(cx + 11.4, cy + 5.8),
                         });
@@ -5832,19 +6393,65 @@ unsafe fn draw_mascot(
                         }
                     }
                 }
+                if matches!(
+                    eff_mood,
+                    MascotMood::Happy | MascotMood::Love | MascotMood::Typing | MascotMood::Coding
+                ) {
+                    brush.SetColor(&rgb_c(rim_rgb, 0.28 * alpha));
+                    rt.DrawLine(Vector2::new(cx - 11.8, cy + 1.8), Vector2::new(cx - 14.2, cy + 1.2), brush, 0.75, None);
+                    rt.DrawLine(Vector2::new(cx - 11.8, cy + 3.4), Vector2::new(cx - 14.0, cy + 3.8), brush, 0.75, None);
+                    rt.DrawLine(Vector2::new(cx + 11.8, cy + 1.8), Vector2::new(cx + 14.2, cy + 1.2), brush, 0.75, None);
+                    rt.DrawLine(Vector2::new(cx + 11.8, cy + 3.4), Vector2::new(cx + 14.0, cy + 3.8), brush, 0.75, None);
+                }
             }
-            // Cute soft rosy blush cheeks on Happy / Love / Starry!
-            if matches!(eff_mood, MascotMood::Happy | MascotMood::Love | MascotMood::Starry) {
-                brush.SetColor(&rgb_c(0xFF7CA3, 0.38 * alpha));
+            if is_cat && integrated_cat_face {
+                let rim_rgb = if light_mode {
+                    0x14171D
+                } else {
+                    blend_rgb(glow_rgb, 0xFFFFFF, 0.55)
+                };
+                brush.SetColor(&rgb_c(rim_rgb, 0.34 * alpha));
+                rt.DrawLine(Vector2::new(cx - 12.0, cy + 2.0), Vector2::new(cx - 16.0, cy + 1.0), brush, 0.85, None);
+                rt.DrawLine(Vector2::new(cx - 12.0, cy + 4.0), Vector2::new(cx - 15.6, cy + 4.8), brush, 0.85, None);
+                rt.DrawLine(Vector2::new(cx + 12.0, cy + 2.0), Vector2::new(cx + 16.0, cy + 1.0), brush, 0.85, None);
+                rt.DrawLine(Vector2::new(cx + 12.0, cy + 4.0), Vector2::new(cx + 15.6, cy + 4.8), brush, 0.85, None);
+                // Tiny cat nose triangle centered between the cheeks.
+                brush.SetColor(&rgb_c(0xFF8AA8, 0.78 * alpha));
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(cx + gaze_x * 0.25, cy + 3.6 + gaze_y * 0.2),
+                        radiusX: 1.5,
+                        radiusY: 1.0,
+                    },
+                    brush,
+                );
+            }
+            if matches!(
+                eff_mood,
+                MascotMood::Happy | MascotMood::Love | MascotMood::Starry | MascotMood::Excited
+            ) {
+                brush.SetColor(&rgb_c(0xFF7CA3, 0.36 * alpha));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx - 9.2, cy + 4.5), radiusX: 2.0, radiusY: 1.0 }, brush);
                 rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 9.2, cy + 4.5), radiusX: 2.0, radiusY: 1.0 }, brush);
             }
             let ex_off = 5.8;
+            let typing_scan = if matches!(eff_mood, MascotMood::Typing | MascotMood::Coding) {
+                phase_sin(t_sec, 7.2, 0.0) * 1.15
+            } else {
+                0.0
+            };
             let (ox, oy) = match eff_mood {
                 MascotMood::Curious => (2.4, -0.8),
                 MascotMood::Sleepy | MascotMood::Hush => (0.0, 0.9),
-                _ => (gaze_x * 0.50, gaze_y * 0.50),
+                MascotMood::Typing | MascotMood::Coding => (
+                    (gaze_x * 0.40 + typing_scan).clamp(-2.8, 2.8),
+                    (gaze_y * 0.45 + 0.55).clamp(-1.0, 2.2),
+                ),
+                MascotMood::CameraOn => (gaze_x * 0.18, gaze_y * 0.18),
+                _ => (gaze_x * 0.55, gaze_y * 0.55),
             };
+            let pupil_dx = (gaze_x / CURSOR_GAZE_RANGE_X).clamp(-1.0, 1.0) * 0.95;
+            let pupil_dy = (gaze_y / CURSOR_GAZE_RANGE_Y).clamp(-1.0, 1.0) * 1.05;
             let draw_arc_smile = |ex: f32, ey: f32, rx: f32, ry: f32, col: u32, stroke: f32| {
                 if let Ok(g) = factory.CreatePathGeometry() {
                     if let Ok(s) = g.Open() {
@@ -5864,14 +6471,15 @@ unsafe fn draw_mascot(
                     }
                 }
             };
-            let draw_pill_eye = |ex: f32, ey: f32, w: f32, h: f32, col: u32, glow: bool| {
+            let draw_pill_eye = |ex: f32, ey: f32, w: f32, h: f32, col: u32, glow: bool, show_pupil: bool, slit: bool| {
+                let h_eff = h * eye_open.clamp(0.45, 1.25);
                 if glow {
                     if let Some(eg) = rgrad_brush(
                         rt,
                         ex,
                         ey,
                         w * 1.15,
-                        h * 0.85,
+                        h_eff * 0.85,
                         &[
                             (0.0, rgb_c(glow_rgb, 0.36 * alpha)),
                             (1.0, rgb_c(glow_rgb, 0.0)),
@@ -5879,7 +6487,7 @@ unsafe fn draw_mascot(
                     ) {
                         let eb: ID2D1Brush = eg.into();
                         rt.FillEllipse(
-                            &D2D1_ELLIPSE { point: Vector2::new(ex, ey), radiusX: w * 1.15, radiusY: h * 0.85 },
+                            &D2D1_ELLIPSE { point: Vector2::new(ex, ey), radiusX: w * 1.15, radiusY: h_eff * 0.85 },
                             &eb,
                         );
                     }
@@ -5889,29 +6497,50 @@ unsafe fn draw_mascot(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: ex - w * 0.5,
-                            top: ey - h * 0.5,
+                            top: ey - h_eff * 0.5,
                             right: ex + w * 0.5,
-                            bottom: ey + h * 0.5,
+                            bottom: ey + h_eff * 0.5,
                         },
-                        radiusX: (w * 0.5).min(h * 0.5),
-                        radiusY: (w * 0.5).min(h * 0.5),
+                        radiusX: (w * 0.5).min(h_eff * 0.5),
+                        radiusY: (w * 0.5).min(h_eff * 0.5),
                     },
                     brush,
                 );
+                if show_pupil && h_eff >= 4.2 {
+                    let prx = if slit { 0.85 } else { (w * 0.25).max(1.05) };
+                    let pry = (h_eff * if slit { 0.30 } else { 0.22 }).max(1.25);
+                    let px_c = ex + pupil_dx;
+                    let py_c = ey + pupil_dy;
+                    let pupil_col = if light_mode && !is_cat { 0xEEF1FA } else { 0x0B0C12 };
+                    brush.SetColor(&rgb_c(pupil_col, 0.72 * alpha));
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: Vector2::new(px_c, py_c), radiusX: prx, radiusY: pry },
+                        brush,
+                    );
+                    let glint_col = if light_mode && !is_cat { 0x0E1016 } else { 0xFFFFFF };
+                    brush.SetColor(&rgb_c(glint_col, 0.92 * alpha));
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE { point: Vector2::new(px_c - 0.65, py_c - pry * 0.45), radiusX: 0.72, radiusY: 0.72 },
+                        brush,
+                    );
+                }
             };
             for (idx, side) in [-1.0f32, 1.0].into_iter().enumerate() {
                 let ex = cx + side * ex_off + ox;
                 let ey = cy + oy;
                 match eff_mood {
                     MascotMood::Happy | MascotMood::Vibing => {
-                        draw_arc_smile(ex, ey, 3.3, 3.0, eye_rgb, 1.85);
+                        if eff_mood == MascotMood::Vibing && (gaze_x.abs() > 0.4 || gaze_y.abs() > 0.3) {
+                            draw_pill_eye(ex, ey, 4.5, 7.6, eye_rgb, true, true, is_cat);
+                        } else {
+                            draw_arc_smile(ex, ey, 3.3, 3.0, eye_rgb, 1.85);
+                        }
                     }
                     MascotMood::Love => {
                         let hsz = 3.2 + 0.45 * phase_sin(t_sec, 5.2, 0.0).abs();
                         draw_heart(factory, rt, brush, ex, ey, hsz, 0xFF6B9A, 0.98 * alpha);
                     }
                     MascotMood::Sleepy => {
-                        // Gentle droopy closed curve + floating tiny z above right ear
                         if let Ok(g) = factory.CreatePathGeometry() {
                             if let Ok(s) = g.Open() {
                                 s.BeginFigure(Vector2::new(ex - 2.9, ey - 0.5), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -5930,29 +6559,67 @@ unsafe fn draw_mascot(
                             }
                         }
                     }
+                    MascotMood::Drowsy => {
+                        let lid = 0.55 + 0.12 * phase_sin(t_sec, 1.6, 0.0);
+                        draw_pill_eye(ex, ey + 0.8, 4.7, 4.6 * lid + 2.0, eye_rgb, false, true, false);
+                        brush.SetColor(&rgb_c(eye_rgb, 0.86 * alpha));
+                        rt.DrawLine(
+                            Vector2::new(ex - 2.7, ey - 0.6),
+                            Vector2::new(ex + 2.7, ey - 0.6),
+                            brush,
+                            1.25,
+                            None,
+                        );
+                    }
                     MascotMood::Surprised => {
-                        draw_pill_eye(ex, ey - 0.3, 5.4, 8.8, eye_rgb, true);
-                        brush.SetColor(&rgb_c(0x0B0C10, 0.85 * alpha));
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ex + 0.4, ey - 1.2), radiusX: 1.5, radiusY: 1.8 }, brush);
+                        draw_pill_eye(ex, ey - 0.3, 5.4, 8.8, eye_rgb, true, true, false);
+                    }
+                    MascotMood::Excited => {
+                        draw_pill_eye(ex, ey - 0.3, 5.4, 9.0, eye_rgb, true, true, is_cat);
                         brush.SetColor(&rgb_c(0xFFFFFF, 0.96 * alpha));
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ex - 0.6, ey - 2.1), radiusX: 0.85, radiusY: 0.85 }, brush);
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(ex + 1.0, ey + 1.2), radiusX: 0.55, radiusY: 0.55 }, brush);
+                    }
+                    MascotMood::CameraOn => {
+                        draw_pill_eye(ex, ey - 0.1, 5.2, 8.4, eye_rgb, true, true, false);
+                        brush.SetColor(&rgb_c(0xFFFFFF, 0.50 * alpha));
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: Vector2::new(ex, ey - 0.1), radiusX: 3.1, radiusY: 4.5 }, brush, 0.8, None);
+                    }
+                    MascotMood::Listening => {
+                        draw_pill_eye(ex, ey, 4.8, 8.2, eye_rgb, true, true, is_cat);
                     }
                     MascotMood::Wink => {
                         if idx == 0 {
-                            draw_pill_eye(ex, ey, 4.6, 8.2, eye_rgb, true);
+                            draw_pill_eye(ex, ey, 4.6, 8.2, eye_rgb, true, true, is_cat);
                         } else {
                             draw_arc_smile(ex, ey + 0.5, 3.1, 2.4, eye_rgb, 1.85);
                         }
                     }
                     MascotMood::Curious => {
                         if idx == 0 {
-                            draw_pill_eye(ex, ey + 0.4, 4.2, 6.2, eye_rgb, true);
+                            draw_pill_eye(ex, ey + 0.4, 4.2, 6.2, eye_rgb, true, true, is_cat);
                         } else {
-                            draw_pill_eye(ex, ey - 0.4, 5.2, 9.2, eye_rgb, true);
+                            draw_pill_eye(ex, ey - 0.4, 5.2, 9.2, eye_rgb, true, true, is_cat);
                         }
                     }
+                    MascotMood::Typing => {
+                        draw_pill_eye(ex, ey + 0.4, 4.6, 6.8, eye_rgb, true, true, is_cat);
+                    }
+                    MascotMood::Coding => {
+                        draw_pill_eye(ex, ey + 0.5, 4.8, 6.4, eye_rgb, true, true, is_cat);
+                        brush.SetColor(&rgb_c(eye_rgb, 0.94 * alpha));
+                        rt.DrawLine(
+                            Vector2::new(ex - side * 2.8, ey - 3.6),
+                            Vector2::new(ex + side * 2.6, ey - 4.7),
+                            brush,
+                            1.35,
+                            None,
+                        );
+                        let gx = ex - 1.6 + 3.2 * (0.5 + 0.5 * phase_sin(t_sec, 6.0, 0.0));
+                        brush.SetColor(&rgb_c(0xFFFFFF, 0.85 * alpha));
+                        rt.DrawLine(Vector2::new(gx - 0.9, ey - 0.8), Vector2::new(gx + 0.9, ey - 0.8), brush, 0.9, None);
+                    }
                     MascotMood::Focused => {
-                        draw_pill_eye(ex, ey + 0.6, 4.8, 6.8, eye_rgb, true);
+                        draw_pill_eye(ex, ey + 0.6, 4.8, 6.8, eye_rgb, true, true, is_cat);
                         brush.SetColor(&rgb_c(eye_rgb, 0.94 * alpha));
                         rt.DrawLine(
                             Vector2::new(ex - side * 2.8, ey - 3.6),
@@ -5968,12 +6635,35 @@ unsafe fn draw_mascot(
                         rt.DrawLine(Vector2::new(ex - sx * 2.6, ey - 2.5), Vector2::new(ex + sx * 2.2, ey), brush, 1.65, None);
                         rt.DrawLine(Vector2::new(ex + sx * 2.2, ey), Vector2::new(ex - sx * 2.6, ey + 2.5), brush, 1.65, None);
                     }
+                    MascotMood::Dizzy => {
+                        if let Ok(g) = factory.CreatePathGeometry() {
+                            if let Ok(s) = g.Open() {
+                                let base = t_sec * 11.0 * if idx == 0 { 1.0 } else { -1.0 };
+                                for k in 0..=10 {
+                                    let ang = base + k as f64 * 0.58;
+                                    let rad = 0.4 + k as f32 * 0.30;
+                                    let px_s = ex + ang.cos() as f32 * rad;
+                                    let py_s = ey + ang.sin() as f32 * rad;
+                                    if k == 0 {
+                                        s.BeginFigure(Vector2::new(px_s, py_s), D2D1_FIGURE_BEGIN_HOLLOW);
+                                    } else {
+                                        s.AddLine(Vector2::new(px_s, py_s));
+                                    }
+                                }
+                                s.EndFigure(D2D1_FIGURE_END_OPEN);
+                                if s.Close().is_ok() {
+                                    brush.SetColor(&rgb_c(eye_rgb, 0.96 * alpha));
+                                    rt.DrawGeometry(&g, brush, 1.15, None);
+                                }
+                            }
+                        }
+                    }
                     MascotMood::Starry => {
                         let sr = 4.6 + 0.5 * phase_sin(t_sec, 4.4, 0.0).abs();
                         draw_four_star(factory, rt, brush, ex, ey, sr, 0xFFE99A, 0.98 * alpha);
                     }
                     MascotMood::LowBattery => {
-                        draw_pill_eye(ex, ey + 0.8, 4.6, 5.6, 0xFFB5BC, false);
+                        draw_pill_eye(ex, ey + 0.8, 4.6, 5.6, 0xFFB5BC, false, false, false);
                         brush.SetColor(&rgb_c(0xFF6B78, 0.92 * alpha));
                         rt.DrawLine(
                             Vector2::new(ex - side * 2.4, ey - 4.2),
@@ -5989,18 +6679,43 @@ unsafe fn draw_mascot(
                     }
                     MascotMood::Calm => {
                         if blinking {
-                            draw_pill_eye(ex, ey, 5.4, 1.35, eye_rgb, false);
+                            draw_pill_eye(ex, ey, 5.4, 1.35, eye_rgb, false, false, false);
                         } else {
-                            draw_pill_eye(ex, ey, 4.7, 8.4, eye_rgb, true);
+                            draw_pill_eye(ex, ey, 4.7, 8.4, eye_rgb, true, true, is_cat);
                         }
                     }
                 }
             }
-            // Tiny micro-props for extra personality (sweat drop, floating z, tiny music note).
             match eff_mood {
                 MascotMood::Straining => {
                     brush.SetColor(&rgb_c(0x5BD4FF, 0.95 * alpha));
                     rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 11.6, cy - 3.0), radiusX: 1.4, radiusY: 2.2 }, brush);
+                }
+                MascotMood::Typing | MascotMood::Coding => {
+                    for i in 0..3 {
+                        let pulse = 0.35 + 0.65 * (0.5 + 0.5 * phase_sin(t_sec, 10.5, i as f64 * 1.1));
+                        brush.SetColor(&rgb_c(eye_rgb, pulse * 0.85 * alpha));
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2::new(cx - 3.6 + i as f32 * 3.6, cy + 7.2 - pulse * 0.8),
+                                radiusX: 0.95,
+                                radiusY: 0.95,
+                            },
+                            brush,
+                        );
+                    }
+                }
+                MascotMood::Listening => {
+                    let wave = 0.5 + 0.5 * phase_sin(t_sec, 8.0, 0.0);
+                    brush.SetColor(&rgb_c(0x4CE4A8, (0.55 + 0.40 * wave) * alpha));
+                    rt.DrawLine(Vector2::new(cx + 12.2, cy - 2.0 - wave * 1.8), Vector2::new(cx + 12.2, cy + 2.0 + wave * 1.8), brush, 1.15, None);
+                    rt.DrawLine(Vector2::new(cx + 14.3, cy - 1.2 - (1.0 - wave) * 2.2), Vector2::new(cx + 14.3, cy + 1.2 + (1.0 - wave) * 2.2), brush, 1.15, None);
+                }
+                MascotMood::CameraOn => {
+                    brush.SetColor(&rgb_c(0xFFFFFF, 0.92 * alpha));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 11.8, cy - 5.2), radiusX: 1.9, radiusY: 1.9 }, brush);
+                    brush.SetColor(&rgb_c(0x0A0A0D, 0.85 * alpha));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(cx + 11.8, cy - 5.2), radiusX: 0.9, radiusY: 0.9 }, brush);
                 }
                 MascotMood::Sleepy => {
                     let drift = phase_sin(t_sec, 2.0, 0.0) * 1.2;
@@ -6537,12 +7252,24 @@ fn draw_compact_content(
         }
         IslandState::Media => {
             let art_r = Frect::new(cr.x + 12.0, ccy - 11.0, 22.0, 22.0);
+            let show_media_mascot = ctx.settings.mascot != "off" && cr.w >= 190.0;
             unsafe {
                 let dot_bars = [ctx.eq_bars[0], ctx.eq_bars[2], ctx.eq_bars[4]];
                 draw_album_art_tile(factory, rt, brush, art_r, 6.0, ctx.media.album_art.as_deref(), art_cache, cache_gen, glow_rgb, alpha);
+                if show_media_mascot {
+                    draw_mascot(
+                        factory, rt, brush,
+                        cr.x + cr.w - 58.0,
+                        ccy + 0.5,
+                        &ctx.settings.mascot, glow_rgb,
+                        ctx.gaze_x, ctx.gaze_y, ctx.ear_perk, ctx.eye_open, ctx.blinking, ctx.happy_smile,
+                        ctx.mood, ctx.eq_time_sec, ctx.beat_energy, ctx.light_mode, alpha,
+                    );
+                }
                 draw_dot_eq(rt, brush, cr.x + cr.w - 28.0, ccy, dot_bars, ctx.media.playing, glow_rgb, alpha);
             }
-            text(&ctx.media.title, Frect::new(cr.x + 42.0, cr.y, cr.w - 78.0, cr.h), 10.8, true, 0, ink_rgb, 0.96);
+            let title_w = if show_media_mascot { cr.w - 114.0 } else { cr.w - 78.0 };
+            text(&ctx.media.title, Frect::new(cr.x + 42.0, cr.y, title_w, cr.h), 10.8, true, 0, ink_rgb, 0.96);
             if emit_hits {
                 hits.push((expand_rect, HitZone::ExpandToggle));
             }
@@ -6574,7 +7301,7 @@ fn draw_compact_content(
                             l_cx - if ctx.media.playing { 10.0 } else { 0.0 },
                             ccy + 0.5,
                             &ctx.settings.mascot, glow_rgb,
-                            ctx.gaze_x, ctx.gaze_y, ctx.blinking, ctx.happy_smile,
+                            ctx.gaze_x, ctx.gaze_y, ctx.ear_perk, ctx.eye_open, ctx.blinking, ctx.happy_smile,
                             ctx.mood, ctx.eq_time_sec, ctx.beat_energy, ctx.light_mode, alpha,
                         );
                         if ctx.media.playing {
@@ -6610,23 +7337,27 @@ fn draw_compact_content(
                 if ctx.settings.mascot == "off" {
                     text(ctx.clock_text, cr, 10.6, true, 1, ink_rgb, 0.96);
                 } else if ctx.settings.minimal_notch {
+                    let integrated = !ctx.is_notch && ctx.settings.mascot == "cat" && ctx.expand_p < 0.15;
                     unsafe {
-                        draw_mascot(
+                        draw_mascot_ex(
                             factory, rt, brush,
                             cr.x + cr.w * 0.5, ccy + 0.5,
                             &ctx.settings.mascot, glow_rgb,
-                            ctx.gaze_x, ctx.gaze_y, ctx.blinking, ctx.happy_smile,
+                            ctx.gaze_x, ctx.gaze_y, ctx.ear_perk, ctx.eye_open, ctx.blinking, ctx.happy_smile,
                             ctx.mood, ctx.eq_time_sec, ctx.beat_energy, ctx.light_mode, alpha,
+                            integrated,
                         );
                     }
                 } else {
+                    let integrated = !ctx.is_notch && ctx.settings.mascot == "cat" && ctx.expand_p < 0.15;
                     unsafe {
-                        draw_mascot(
+                        draw_mascot_ex(
                             factory, rt, brush,
                             cr.x + 22.0, ccy + 0.5,
                             &ctx.settings.mascot, glow_rgb,
-                            ctx.gaze_x, ctx.gaze_y, ctx.blinking, ctx.happy_smile,
+                            ctx.gaze_x, ctx.gaze_y, ctx.ear_perk, ctx.eye_open, ctx.blinking, ctx.happy_smile,
                             ctx.mood, ctx.eq_time_sec, ctx.beat_energy, ctx.light_mode, alpha,
+                            integrated,
                         );
                     }
                     text(ctx.clock_text, Frect::new(cr.x + 36.0, cr.y, cr.w - 44.0, cr.h), 10.2, true, 1, ink_rgb, 0.92);
@@ -6635,25 +7366,29 @@ fn draw_compact_content(
                 if ctx.settings.mascot == "off" {
                     text(ctx.clock_text, cr, 11.2, true, 1, ink_rgb, 0.96);
                 } else {
+                    let integrated = !ctx.is_notch && ctx.settings.mascot == "cat" && ctx.expand_p < 0.15;
                     unsafe {
-                        draw_mascot(
+                        draw_mascot_ex(
                             factory, rt, brush,
                             cr.x + cr.w * 0.5, ccy + 0.5,
                             &ctx.settings.mascot, glow_rgb,
-                            ctx.gaze_x, ctx.gaze_y, ctx.blinking, ctx.happy_smile,
+                            ctx.gaze_x, ctx.gaze_y, ctx.ear_perk, ctx.eye_open, ctx.blinking, ctx.happy_smile,
                             ctx.mood, ctx.eq_time_sec, ctx.beat_energy, ctx.light_mode, alpha,
+                            integrated,
                         );
                     }
                 }
             } else {
                 let left_end = if ctx.settings.mascot != "off" {
+                    let integrated = !ctx.is_notch && ctx.settings.mascot == "cat" && ctx.expand_p < 0.15;
                     unsafe {
-                        draw_mascot(
+                        draw_mascot_ex(
                             factory, rt, brush,
                             cr.x + 25.0, ccy + 0.5,
                             &ctx.settings.mascot, glow_rgb,
-                            ctx.gaze_x, ctx.gaze_y, ctx.blinking, ctx.happy_smile,
+                            ctx.gaze_x, ctx.gaze_y, ctx.ear_perk, ctx.eye_open, ctx.blinking, ctx.happy_smile,
                             ctx.mood, ctx.eq_time_sec, ctx.beat_energy, ctx.light_mode, alpha,
+                            integrated,
                         );
                     }
                     cr.x + 44.0
@@ -6800,8 +7535,23 @@ fn paint_living_notch_rt(
     // 1. Ambient bottom underglow + surface veil + open-top specular rim (ZERO white top line at y=0!)
     let rr = D2D1_ROUNDED_RECT { rect: geom_rect.d2d(), radiusX: r, radiusY: r };
     let is_split_active = ctx.settings.mode == "split" && ctx.split_gap > 0.8;
+    let is_cat_form = !ctx.is_notch
+        && !is_split_active
+        && ctx.settings.mascot == "cat"
+        && ctx.expand_p < 0.15
+        && !matches!(ctx.state, IslandState::Osd | IslandState::Toast | IslandState::Expanded);
     let owned_fill = if cached_fill_geo.is_none() {
-        if ctx.is_notch {
+        if is_cat_form {
+            unsafe {
+                build_cat_island_fill_path(
+                    factory,
+                    geom_rect,
+                    r,
+                    ctx.ear_perk,
+                    (ctx.gaze_x / CURSOR_GAZE_RANGE_X).clamp(-1.0, 1.0) * 0.9,
+                )
+            }
+        } else if ctx.is_notch {
             unsafe { build_concave_notch_fill_path(factory, geom_rect, r, ear) }
         } else if is_split_active {
             unsafe { build_split_pills_path(factory, geom_rect, r, ctx.split_gap) }
@@ -6859,9 +7609,10 @@ fn paint_living_notch_rt(
         // Translucent frosted veil when backed by live GPU HostBackdropBrush; solid fallback otherwise.
         let (top_rgb, bot_rgb, base_a, rim_top_a, rim_bot_a, rim_w) = if ctx.has_live_backdrop {
             match ctx.settings.surface.as_str() {
-                "adaptive" if ctx.light_mode => (0xF6F8FCu32, 0xE2E8F2u32, 0.26 + 0.22 * op, 0.66, 0.38, 1.0),
+                "adaptive" if ctx.light_mode => (0xF6F8FCu32, 0xE2E8F2u32, (0.58 + 0.20 * op).min(0.82), 0.66, 0.38, 1.0),
                 "adaptive" => (blend_rgb(0x161922, glow_rgb, 0.16), 0x0B0E14u32, 0.14 + 0.24 * op, 0.48, 0.24, 1.0),
-                "clear" => (0x12151Cu32, 0x0A0C10u32, 0.04 + 0.10 * op, 0.30, 0.16, 0.9),
+                "clear" if ctx.light_mode => (0xF6F8FCu32, 0xE4E9F2u32, (0.56 + 0.20 * op).min(0.80), 0.56, 0.28, 0.9),
+                "clear" => (0x12151Cu32, 0x0A0C10u32, 0.08 + 0.12 * op, 0.30, 0.16, 0.9),
                 _ => (blend_rgb(0x1E222E, glow_rgb, 0.22), 0x0C0F16u32, 0.10 + 0.24 * op, 0.56, 0.28, 1.05),
             }
         } else {
@@ -6870,6 +7621,7 @@ fn paint_living_notch_rt(
                 "adaptive" => (blend_rgb(0x151822, glow_rgb, 0.18), 0x090B10u32, (0.88 + 0.08 * op).min(0.96), 0.50, 0.24, 1.0),
                 "obsidian" => (0x000000u32, 0x030306u32, 0.992, 0.0, 0.14, 0.85),
                 "frame" => (0x0D0E12u32, 0x07080Au32, (0.76 + 0.16 * op).min(0.93), 0.86, 0.68, 1.25),
+                "clear" if ctx.light_mode => (0xF4F7FCu32, 0xDCE3EEu32, (0.58 + 0.20 * op).min(0.80), 0.56, 0.28, 0.9),
                 "clear" => (0x12151Au32, 0x0B0C10u32, (0.34 + 0.24 * op).min(0.58), 0.30, 0.14, 0.9),
                 _ => (blend_rgb(0x161922, glow_rgb, 0.20), 0x090B10u32, (0.86 + 0.08 * op).min(0.94), 0.52, 0.24, 1.0),
             }
@@ -6930,10 +7682,10 @@ fn paint_living_notch_rt(
                     rt.FillGeometry(geo, &sb, None);
                 }
             }
-            // Stroke the OPEN rim geometry for concave notch; closed subtle rim for split twin pills.
+            // Stroke the OPEN rim geometry for concave notch; closed subtle rim for split/cat-form pills.
             if let (Some(rgeo), Some(ref rb)) = (rim_geo, &rim_b) {
                 rt.DrawGeometry(rgeo, rb, rim_w, None);
-            } else if is_split_active {
+            } else if is_split_active || is_cat_form {
                 if let Some(ref rb) = rim_b {
                     rt.DrawGeometry(geo, rb, rim_w, None);
                 }
@@ -7747,167 +8499,6 @@ fn paint_living_notch_rt(
     hits
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_full_bar(
-    factory: &ID2D1Factory,
-    dwrite: &IDWriteFactory,
-    rt: &windows::Win32::Graphics::Direct2D::ID2D1DCRenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    fmt_cache: &mut HashMap<(i32, bool, i32), IDWriteTextFormat>,
-    dc: HDC,
-    px_w: i32,
-    px_h: i32,
-    scale: f32,
-    w: f32,
-    h: f32,
-    settings: &TopBarSettings,
-    media: &MediaSessionInfo,
-    timer_rem: Option<Duration>,
-    brightness_pct: u8,
-    volume_pct: u8,
-    volume_muted: bool,
-    battery_pct: Option<u8>,
-    clock_text: &str,
-    wallpaper_playing: bool,
-    glow_rgb: u32,
-    light_mode: bool,
-    hover_zone: HitZone,
-) -> Vec<(Frect, HitZone)> {
-    let mut hits = Vec::new();
-    let bind_rect = RECT { left: 0, top: 0, right: px_w, bottom: px_h };
-    if !d2d_shared::prepare_dc_target(rt, dc, &bind_rect, scale) {
-        return hits;
-    }
-    let Ok(rt_base) = rt.cast::<ID2D1RenderTarget>() else {
-        return hits;
-    };
-    let ink_rgb = if light_mode { 0x14171D } else { 0xF5F7FC };
-    let sub_rgb = if light_mode { 0x4A5260 } else { 0xC0C8D4 };
-    unsafe {
-        rt_base.BeginDraw();
-        rt_base.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        rt_base.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        rt_base.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let op = f32::from(settings.opacity.min(100)) / 100.0;
-        let bg = if light_mode {
-            rgb_c(0xEDF1F7, (0.78 + 0.14 * op).min(0.94))
-        } else if settings.surface == "obsidian" {
-            mono(7, 0.96)
-        } else if settings.surface == "clear" {
-            mono(12, 0.25 + 0.25 * op)
-        } else {
-            rgb_c(blend_rgb(0x14161D, glow_rgb, 0.14), (0.74 + 0.20 * op).min(0.95))
-        };
-        brush.SetColor(&bg);
-        rt_base.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h }, brush);
-        brush.SetColor(&rgb_c(if settings.surface == "frame" { 0xFFFFFF } else { glow_rgb }, if settings.surface == "frame" { 0.80 } else { 0.30 }));
-        rt_base.DrawLine(Vector2::new(0.0, h - 0.6), Vector2::new(w, h - 0.6), brush, 1.0, None);
-    }
-
-    let cy = h * 0.5;
-    let mut text = |s: &str, frect: Frect, size: f32, bold: bool, align: i32, rgb: u32, alpha: f32| {
-        if let Some(fmt) = get_cached_fmt(dwrite, fmt_cache, size, bold, align) {
-            let wide: Vec<u16> = s.encode_utf16().collect();
-            unsafe {
-                brush.SetColor(&rgb_c(rgb, alpha));
-                rt_base.DrawText(&wide, &fmt, &frect.d2d(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            }
-        }
-    };
-
-    if settings.show_quick_actions {
-        let mut lx = 12.0;
-        for (lbl, zone) in [
-            (if wallpaper_playing { "❚❚" } else { "▶" }, HitZone::QuickPlayPause),
-            ("⏭", HitZone::QuickNext),
-            ("Lock", HitZone::QuickLock),
-            ("Shot", HitZone::QuickShot),
-            ("Studio", HitZone::QuickStudio),
-        ] {
-            let zw = if lbl.len() > 3 { 40.0 } else { 24.0 };
-            let zr = Frect::new(lx, 4.0, zw, h - 8.0);
-            if hover_zone == zone {
-                unsafe {
-                    brush.SetColor(&rgb_c(ink_rgb, 0.14));
-                    rt_base.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: zr.d2d(), radiusX: 6.0, radiusY: 6.0 }, brush);
-                }
-            }
-            text(lbl, zr, 9.6, false, 1, ink_rgb, 0.90);
-            hits.push((zr, zone));
-            lx += zw + 4.0;
-        }
-    }
-
-    let mid_x = w * 0.5;
-    if let Some(rem) = timer_rem {
-        text(&format_timer_mmss(rem), Frect::new(mid_x - 60.0, 0.0, 120.0, h), 11.0, true, 1, ink_rgb, 0.96);
-    } else if settings.show_media && !media.title.is_empty() {
-        let m_lbl = if media.artist.is_empty() { media.title.clone() } else { format!("{} — {}", media.title, media.artist) };
-        text(&m_lbl, Frect::new(mid_x - 190.0, 0.0, 380.0, h), 10.2, true, 1, ink_rgb, 0.92);
-        let pr = Frect::new(mid_x - 224.0, 4.0, 26.0, h - 8.0);
-        unsafe {
-            brush.SetColor(&rgb_c(ink_rgb, 0.90));
-            if media.playing {
-                draw_icon_pause(&rt_base, brush, pr.x + 13.0, cy, 4.6);
-            } else {
-                draw_icon_play(factory, &rt_base, brush, pr.x + 13.0, cy, 5.0);
-            }
-        }
-        hits.push((pr, HitZone::MediaPlayPause));
-    }
-
-    let mut rx = w - 14.0;
-    if settings.show_clock {
-        let cw_full = if clock_text.len() > 5 { 72.0 } else { 52.0 };
-        rx -= cw_full;
-        text(clock_text, Frect::new(rx, 0.0, cw_full, h), 11.0, true, 2, ink_rgb, 0.96);
-    }
-    if settings.show_battery {
-        if let Some(pct) = battery_pct {
-            rx -= 56.0;
-            unsafe {
-                brush.SetColor(&rgb_c(ink_rgb, 0.88));
-                draw_icon_battery(&rt_base, brush, rx, cy, pct);
-            }
-            text(&format!("{pct}%"), Frect::new(rx + 18.0, 0.0, 34.0, h), 9.6, false, 0, sub_rgb, 0.88);
-        }
-    }
-    if settings.show_volume {
-        rx -= 84.0;
-        let vx0 = rx + 18.0;
-        let vx1 = rx + 76.0;
-        unsafe {
-            brush.SetColor(&rgb_c(ink_rgb, 0.88));
-            draw_icon_speaker(factory, &rt_base, brush, rx + 8.0, cy, volume_muted);
-            brush.SetColor(&rgb_c(ink_rgb, 0.22));
-            rt_base.DrawLine(Vector2::new(vx0, cy), Vector2::new(vx1, cy), brush, 2.2, None);
-            brush.SetColor(&rgb_c(ink_rgb, 0.95));
-            rt_base.DrawLine(Vector2::new(vx0, cy), Vector2::new(vx0 + (vx1 - vx0) * f32::from(volume_pct.min(100)) / 100.0, cy), brush, 2.2, None);
-        }
-        hits.push((Frect::new(rx, 0.0, 16.0, h), HitZone::VolumeIcon));
-        hits.push((Frect::new(vx0 - 2.0, 0.0, vx1 - vx0 + 4.0, h), HitZone::VolumeSlider(vx0, vx1)));
-    }
-    if settings.show_brightness {
-        rx -= 86.0;
-        let bx0 = rx + 18.0;
-        let bx1 = rx + 76.0;
-        unsafe {
-            brush.SetColor(&rgb_c(ink_rgb, 0.88));
-            draw_icon_sun(&rt_base, brush, rx + 8.0, cy);
-            brush.SetColor(&rgb_c(ink_rgb, 0.22));
-            rt_base.DrawLine(Vector2::new(bx0, cy), Vector2::new(bx1, cy), brush, 2.2, None);
-            brush.SetColor(&rgb_c(ink_rgb, 0.95));
-            rt_base.DrawLine(Vector2::new(bx0, cy), Vector2::new(bx0 + (bx1 - bx0) * f32::from(brightness_pct.min(100)) / 100.0, cy), brush, 2.2, None);
-        }
-        hits.push((Frect::new(bx0 - 2.0, 0.0, bx1 - bx0 + 4.0, h), HitZone::BrightnessSlider(bx0, bx1)));
-    }
-
-    unsafe {
-        let _ = rt_base.EndDraw(None, None);
-    }
-    hits
-}
-
 fn enum_monitors(all_monitors: bool) -> Vec<(isize, RECT, RECT, bool)> {
     struct Ctx {
         all: bool,
@@ -8058,7 +8649,6 @@ mod tests {
 
         // Floating `island` mode extends upward to y=0 so top bezel never drops hover.
         let shape_island = HitShape {
-            is_full_mode: false,
             is_auto_reveal: false,
             is_island: true,
             bottom_anchored: false,
@@ -8080,7 +8670,6 @@ mod tests {
     fn auto_reveal_hit_stability_and_clean_header() {
         let strip_cx = CANVAS_W_DIP * 0.5;
         let hidden = HitShape {
-            is_full_mode: false,
             is_auto_reveal: true,
             is_island: false,
             bottom_anchored: false,
@@ -8173,6 +8762,8 @@ mod tests {
             squiggle_amp: 0.0,
             gaze_x: 0.0,
             gaze_y: 0.0,
+            ear_perk: 0.0,
+            eye_open: 1.0,
             blinking: false,
             happy_smile: false,
             mood: MascotMood::Calm,
@@ -8451,6 +9042,8 @@ mod tests {
                 squiggle_amp: 2.8,
                 gaze_x: 1.6,
                 gaze_y: 0.4,
+                ear_perk: 0.0,
+                eye_open: 1.0,
                 blinking: false,
                 happy_smile: false,
                 mood,
@@ -8485,7 +9078,7 @@ mod tests {
 
         ctrl.last_island_state = IslandState::Media;
         let collapsed_iv = ctrl.wave_interval().expect("collapsed media wave");
-        assert!(collapsed_iv <= Duration::from_millis(40));
+        assert!(collapsed_iv <= Duration::from_millis(50));
 
         ctrl.spring_expand.snap(1.0);
         ctrl.last_island_state = IslandState::Expanded;
@@ -8510,21 +9103,58 @@ mod tests {
         ctrl.hidden_for_fs = false;
         ctrl.media_info.playing = false;
         assert_eq!(ctrl.wave_interval(), None);
+
+        // Low-end mode throttles wave & mood cadence cleanly without disabling animations.
+        ctrl.media_info.playing = true;
+        ctrl.low_end_mode = true;
+        assert_eq!(ctrl.wave_interval(), Some(Duration::from_millis(85)));
+        ctrl.spring_expand.snap(1.0);
+        ctrl.last_island_state = IslandState::Expanded;
+        ctrl.page = NotchPage::Media;
+        assert_eq!(ctrl.wave_interval(), Some(Duration::from_millis(33)));
+        ctrl.media_info.playing = false;
+        ctrl.spring_expand.snap(0.0);
+        ctrl.last_island_state = IslandState::Idle;
+        ctrl.current_mood = MascotMood::Coding;
+        ctrl.settings.mascot = "cat".into();
+        assert_eq!(ctrl.wave_interval(), Some(Duration::from_millis(280)));
+    }
+
+    #[test]
+    fn collapsed_dirty_rect_is_tight_under_25_pct_of_full_canvas() {
+        let scale = 1.5f32;
+        let px_w = (CANVAS_W_DIP * scale).round() as i32;
+        let px_h = (CANVAS_H_DIP * scale).round() as i32;
+        let full_area = (px_w as i64) * (px_h as i64);
+        let pill = Frect::new((CANVAS_W_DIP - 148.0) * 0.5, 11.0, 148.0, 29.0);
+        let r = compute_notch_dirty_rect_px(pill, 1.0, 0.0, 10.5, false, true, scale, px_w, px_h);
+        let area = ((r.right - r.left) as i64) * ((r.bottom - r.top) as i64);
+        assert!(
+            area * 4 < full_area,
+            "dirty rect too large: {area} / {full_area} ({}%)",
+            area * 100 / full_area
+        );
+        // Pill interior + cat ears + shadow margin remain fully covered.
+        assert!(r.left <= ((pill.x - 20.0) * scale) as i32);
+        assert!(r.right >= ((pill.x + pill.w + 20.0) * scale) as i32);
+        assert_eq!(r.top, 0);
+        assert!(r.bottom >= ((pill.y + pill.h + 22.0) * scale) as i32);
     }
 
     #[test]
     fn comp_window_region_bounds_collapsed_and_auto_reveal_tightly() {
         let collapsed = Frect::new((CANVAS_W_DIP - 196.0) * 0.5, 0.0, 196.0, 32.0);
         let expanded = Frect::new((CANVAS_W_DIP - 520.0) * 0.5, 0.0, 520.0, 224.0);
-        let r_col = compute_comp_rgn_px(
+        let (r_col, d_col) = compute_comp_rgn_px(
             "notch",
             IslandState::Idle,
-            false,
+            0.0,
             collapsed,
             expanded,
             CANVAS_W_DIP,
             1.0,
             CONCAVE_EAR_DIP,
+            0.0,
             1.0,
             CANVAS_W_DIP as i32,
             CANVAS_H_DIP as i32,
@@ -8532,16 +9162,36 @@ mod tests {
         );
         assert!(r_col.right - r_col.left < 320, "collapsed width={}", r_col.right - r_col.left);
         assert!(r_col.bottom < 60, "collapsed height={}", r_col.bottom);
+        assert!(d_col >= 2);
 
-        let r_hidden = compute_comp_rgn_px(
+        // Even while Media EQ/gaze animations run, expand_p == 0.0 must NEVER grow region to EXP_H.
+        let (r_media, _) = compute_comp_rgn_px(
+            "island",
+            IslandState::Media,
+            0.0,
+            Frect::new((CANVAS_W_DIP - 312.0) * 0.5, 8.0, 312.0, 36.0),
+            expanded,
+            CANVAS_W_DIP,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            CANVAS_W_DIP as i32,
+            CANVAS_H_DIP as i32,
+            false,
+        );
+        assert!(r_media.bottom <= 60, "media collapsed height must not swallow clicks: {}", r_media.bottom);
+
+        let (r_hidden, _) = compute_comp_rgn_px(
             "auto-reveal",
             IslandState::Hidden,
-            false,
+            0.0,
             collapsed,
             expanded,
             CANVAS_W_DIP,
             1.0,
             CONCAVE_EAR_DIP,
+            0.0,
             1.0,
             CANVAS_W_DIP as i32,
             CANVAS_H_DIP as i32,
@@ -8549,15 +9199,16 @@ mod tests {
         );
         assert!(r_hidden.bottom <= 20, "hidden strip height={}", r_hidden.bottom);
 
-        let r_exp = compute_comp_rgn_px(
+        let (r_exp, _) = compute_comp_rgn_px(
             "notch",
             IslandState::Expanded,
-            false,
+            1.0,
             expanded,
             expanded,
             CANVAS_W_DIP,
             1.0,
             CONCAVE_EAR_DIP,
+            0.0,
             1.0,
             CANVAS_W_DIP as i32,
             CANVAS_H_DIP as i32,
@@ -8565,6 +9216,25 @@ mod tests {
         );
         assert!(r_exp.right - r_exp.left >= 520);
         assert!(r_exp.bottom >= 224);
+    }
+
+    #[test]
+    fn reposition_drag_does_not_force_expanded_state() {
+        let mut ctl = TopBarController::new();
+        ctl.settings.enabled = true;
+        ctl.settings.mode = "island".into();
+        ctl.expanded = false;
+        ctl.pinned = false;
+        ctl.dragging = Some((
+            0,
+            DragTarget::Reposition {
+                start_cursor: (500, 20),
+                start_win_left: 300,
+                start_win_top: 0,
+                moved: true,
+            },
+        ));
+        assert_ne!(ctl.desired_island_state(), IslandState::Expanded);
     }
 
     #[test]
@@ -8638,6 +9308,8 @@ mod tests {
                 squiggle_amp: 2.0,
                 gaze_x: 0.0,
                 gaze_y: 0.0,
+                ear_perk: 0.0,
+                eye_open: 1.0,
                 blinking: false,
                 happy_smile: false,
                 mood: MascotMood::Calm,
@@ -8698,14 +9370,11 @@ mod tests {
             work_bottom: 1032,
             bar_hwnd: HWND::default(),
             dpi: 96,
-            width_dip: 1920.0,
             canvas_w_dip: CANVAS_W_DIP,
             win_left: 0,
             win_top: 0,
             shown: false,
             hidden_for_fs: false,
-            appbar_registered: false,
-            last_appbar_h: 0,
             has_painted: false,
             last_dirty_px: RECT::default(),
             last_rgn_px: RECT::default(),
@@ -8755,14 +9424,15 @@ mod tests {
 
         let bot_rect = Frect::new((CANVAS_W_DIP - bw) * 0.5, by, bw, bh);
         let exp_rect = Frect::new((CANVAS_W_DIP - EXP_W) * 0.5, ey, EXP_W, eh);
-        let r_bot = compute_comp_rgn_px(
+        let (r_bot, _) = compute_comp_rgn_px(
             "island",
             IslandState::Idle,
-            false,
+            0.0,
             bot_rect,
             exp_rect,
             CANVAS_W_DIP,
             1.0,
+            0.0,
             0.0,
             1.0,
             CANVAS_W_DIP as i32,
@@ -8772,7 +9442,6 @@ mod tests {
         assert!(r_bot.top > 200 && r_bot.bottom == CANVAS_H_DIP as i32);
 
         let shape_bot = HitShape {
-            is_full_mode: false,
             is_auto_reveal: false,
             is_island: true,
             bottom_anchored: true,
@@ -8864,5 +9533,262 @@ mod tests {
         ctl.set_telemetry(&sample);
         assert!(ctl.dirty);
         assert_eq!(ctl.cpu_history.len(), 2);
+    }
+
+    #[test]
+    fn activity_tracker_typing_shake_clipboard_and_cursor_idle() {
+        let t0 = Instant::now();
+        let mut act = CursorActivityState::new();
+        assert!(!act.observe_cursor((500, 300), t0).moved);
+        let r1 = act.observe_cursor((620, 340), t0 + Duration::from_millis(50));
+        assert!(r1.moved && r1.started && act.tracking);
+        assert!(!act.observe_cursor((620, 340), t0 + Duration::from_secs(4)).became_idle);
+        assert!(act.observe_cursor((620, 340), t0 + Duration::from_secs(6)).became_idle);
+        assert!(!act.tracking);
+
+        let mut shook = false;
+        let base = t0 + Duration::from_secs(10);
+        for i in 0..8 {
+            let x = if i % 2 == 0 { 200 } else { 420 };
+            shook |= act.observe_cursor((x, 300), base + Duration::from_millis(i * 90)).shook;
+        }
+        assert!(shook, "rapid cursor shake must trigger dizzy");
+
+        let t_type = t0 + Duration::from_secs(20);
+        act.observe_input_tick(100, false, false, None, t_type);
+        for k in 1..=6 {
+            assert!(act.observe_input_tick(
+                100 + k * 50,
+                false,
+                false,
+                Some((700.0, 500.0)),
+                t_type + Duration::from_millis(u64::from(k) * 180),
+            ));
+        }
+        let (typing, hz) = act.typing_state(t_type + Duration::from_millis(1200));
+        assert!(typing && hz > 3.0);
+        assert!(act.active_caret(t_type + Duration::from_millis(1200)).is_some());
+        assert!(!act.typing_state(t_type + Duration::from_secs(4)).0);
+
+        assert!(!act.observe_clipboard(41));
+        assert!(!act.observe_clipboard(41));
+        assert!(act.observe_clipboard(42));
+    }
+
+    #[test]
+    fn compute_mood_prioritizes_active_tracking_typing_privacy_and_idle() {
+        let mut ctl = TopBarController::new();
+        let now = Instant::now();
+        ctl.settings.enabled = true;
+        ctl.settings.reactive_eyes = true;
+        ctl.battery_pct = Some(100);
+        ctl.battery_charging = true;
+        assert_eq!(ctl.compute_mood(now), MascotMood::Starry);
+        ctl.cached_idle_secs = 60;
+        ctl.activity.tracking = true;
+        assert_eq!(ctl.compute_mood(now), MascotMood::Calm);
+        ctl.activity.cursor_velocity = 2200.0;
+        assert_eq!(ctl.compute_mood(now), MascotMood::Excited);
+        ctl.activity.cursor_velocity = 0.0;
+        ctl.activity.key_times.push_back(now);
+        ctl.activity.fg_category = "general";
+        assert_eq!(ctl.compute_mood(now), MascotMood::Typing);
+        ctl.activity.fg_category = "coding";
+        assert_eq!(ctl.compute_mood(now), MascotMood::Coding);
+        ctl.activity.mic_active = true;
+        assert_eq!(ctl.compute_mood(now), MascotMood::Listening);
+        ctl.activity.cam_active = true;
+        assert_eq!(ctl.compute_mood(now), MascotMood::CameraOn);
+        ctl.activity.cam_active = false;
+        ctl.activity.mic_active = false;
+        ctl.activity.tracking = false;
+        ctl.activity.key_times.clear();
+        ctl.cached_idle_secs = 25;
+        assert_eq!(ctl.compute_mood(now), MascotMood::Drowsy);
+        ctl.cached_idle_secs = 50;
+        assert_eq!(ctl.compute_mood(now), MascotMood::Sleepy);
+    }
+
+    #[test]
+    fn draw_all_mascot_moods_for_eyes_and_cat() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let (factory, _, rt, brush, _) = d2d_shared::acquire().expect("d2d");
+        let rt_base: ID2D1RenderTarget = rt.cast().expect("rt cast");
+        let dib = WidgetDib::new(64, 48).expect("dib");
+        let bind = RECT { left: 0, top: 0, right: 64, bottom: 48 };
+        assert!(d2d_shared::prepare_dc_target(&rt, dib.dc, &bind, 1.0));
+        let all = [
+            MascotMood::Calm, MascotMood::Happy, MascotMood::Love, MascotMood::Sleepy,
+            MascotMood::Surprised, MascotMood::Vibing, MascotMood::Wink, MascotMood::Curious,
+            MascotMood::Focused, MascotMood::Straining, MascotMood::Starry, MascotMood::LowBattery,
+            MascotMood::Hush, MascotMood::Typing, MascotMood::Coding, MascotMood::Listening,
+            MascotMood::CameraOn, MascotMood::Drowsy, MascotMood::Dizzy, MascotMood::Excited,
+        ];
+        unsafe {
+            rt_base.BeginDraw();
+            for mascot in ["eyes", "cat", "pulse"] {
+                for mood in all {
+                    draw_mascot(
+                        &factory, &rt_base, &brush, 32.0, 24.0, mascot, 0x8899FF,
+                        2.5, 0.8, -1.0, 1.0, false, false, mood, 1.25, 0.5, false, 1.0,
+                    );
+                }
+            }
+            let _ = rt_base.EndDraw(None, None);
+        }
+    }
+
+    #[test]
+    fn subrect_bind_dc_matches_full_canvas_pixel_for_pixel() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let scale = 1.5f32;
+        let px_w = (CANVAS_W_DIP * scale).round() as i32;
+        let px_h = (CANVAS_H_DIP * scale).round() as i32;
+        let full_px = RECT { left: 0, top: 0, right: px_w, bottom: px_h };
+        let mut settings = TopBarSettings::default();
+        settings.mode = "split".into();
+        settings.surface = "obsidian".into();
+        settings.mascot = "cat".into();
+        let (tw, th, tr, ty) = island_target_geom_for_mode("split", IslandState::Idle, 29.0, false);
+        let rect = Frect::new((CANVAS_W_DIP - tw) * 0.5, ty, tw, th);
+        let dirty = compute_notch_dirty_rect_px(rect, 1.0, 0.0, 0.0, false, true, scale, px_w, px_h);
+        let full_area = (px_w as i64) * (px_h as i64);
+        let dirty_area = ((dirty.right - dirty.left) as i64) * ((dirty.bottom - dirty.top) as i64);
+        assert!(
+            dirty_area * 100 < full_area * 12,
+            "collapsed dirty rect too large: {dirty_area} / {full_area} ({}%)",
+            dirty_area * 100 / full_area
+        );
+
+        let (factory, dwrite, rt, brush, gen) = d2d_shared::acquire().expect("d2d");
+        let rt_base: ID2D1RenderTarget = rt.cast().expect("rt cast");
+        let media = MediaSessionInfo::default();
+        let telemetry = TelemetrySample::default();
+        let cpu_hist = VecDeque::new();
+        let shelf: Vec<ShelfItem> = Vec::new();
+        let ctx = NotchDrawCtx {
+            rect,
+            radius: tr,
+            scale_factor: 1.0,
+            alpha_scale: 1.0,
+            expand_p: 0.0,
+            vol_slider_p: 0.0,
+            osd_p: 0.0,
+            osd_fill_p: 0.0,
+            vol_fill_p: 0.0,
+            dots_p: 0.0,
+            hover_lift: 0.0,
+            page_slide: 0.0,
+            state: IslandState::Idle,
+            compact_state: IslandState::Idle,
+            is_notch: false,
+            bottom_anchored: false,
+            has_live_backdrop: false,
+            light_mode: false,
+            glow_rgb: 0x6E78FF,
+            settings: &settings,
+            media: &media,
+            toast: None,
+            osd: None,
+            page: NotchPage::Controls,
+            timer_rem: None,
+            timer_total_secs: 25 * 60,
+            timer_running: false,
+            pinned: false,
+            date_label: "Mon 28 Dec",
+            clock_text: "02:30",
+            battery_pct: Some(80),
+            brightness_pct: 100,
+            brightness_fill_p: 100.0,
+            volume_pct: 50,
+            volume_muted: false,
+            wallpaper_playing: true,
+            eq_time_sec: 0.0,
+            eq_bars: [0.0; 5],
+            beat_energy: 0.0,
+            squiggle_beat_scale: 1.0,
+            squiggle_amp: 0.0,
+            gaze_x: 0.0,
+            gaze_y: 0.0,
+            ear_perk: 0.0,
+            eye_open: 1.0,
+            blinking: false,
+            happy_smile: false,
+            mood: MascotMood::Calm,
+            split_gap: SPLIT_GAP_IDLE_DIP,
+            sessions_done: 0,
+            goals_done: [false; 3],
+            shelf_items: &shelf,
+            telemetry: &telemetry,
+            cpu_history: &cpu_hist,
+            hover_zone: HitZone::None,
+        };
+
+        let mut dib_full = WidgetDib::new(px_w, px_h).expect("dib_full");
+        let mut dib_sub = WidgetDib::new(px_w, px_h).expect("dib_sub");
+        dib_full.clear_transparent();
+        dib_sub.clear_transparent();
+
+        let mut fmt_a = HashMap::new();
+        let mut art_a = None;
+        let mut shelf_a = HashMap::new();
+        assert!(d2d_shared::prepare_dc_target(&rt, dib_full.dc, &full_px, scale));
+        paint_living_notch_rt(
+            &factory, &dwrite, &rt_base, &brush, &mut fmt_a, &mut art_a, &mut shelf_a,
+            gen, scale, (0.0, 0.0), &ctx, None, None, None, None, true,
+        );
+
+        let mut fmt_b = HashMap::new();
+        let mut art_b = None;
+        let mut shelf_b = HashMap::new();
+        assert!(d2d_shared::prepare_dc_target(&rt, dib_sub.dc, &dirty, scale));
+        let sub_offset = (-(dirty.left as f32), -(dirty.top as f32));
+        paint_living_notch_rt(
+            &factory, &dwrite, &rt_base, &brush, &mut fmt_b, &mut art_b, &mut shelf_b,
+            gen, scale, sub_offset, &ctx, None, None, None, None, true,
+        );
+
+        let full_px_bytes = dib_full.copy_bgra();
+        let sub_px_bytes = dib_sub.copy_bgra();
+        assert_eq!(full_px_bytes.len(), sub_px_bytes.len());
+        let nz_bbox = |buf: &[u8]| -> Option<(i32, i32, i32, i32)> {
+            let mut b: Option<(i32, i32, i32, i32)> = None;
+            for y in 0..px_h {
+                for x in 0..px_w {
+                    let i = ((y * px_w + x) * 4) as usize;
+                    if buf[i] | buf[i + 1] | buf[i + 2] | buf[i + 3] != 0 {
+                        b = Some(match b {
+                            None => (x, y, x + 1, y + 1),
+                            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)),
+                        });
+                    }
+                }
+            }
+            b
+        };
+        assert_eq!(nz_bbox(&full_px_bytes), nz_bbox(&sub_px_bytes), "non-zero bbox mismatch (clipping or offset error)");
+        let mut diff_pixels = 0usize;
+        let mut max_delta = 0u8;
+        for (a, b) in full_px_bytes.chunks_exact(4).zip(sub_px_bytes.chunks_exact(4)) {
+            let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+            if d > 0 {
+                diff_pixels += 1;
+                max_delta = max_delta.max(d);
+            }
+        }
+        assert!(
+            max_delta <= 1 && diff_pixels <= 128,
+            "subrect BindDC diverged: diff_pixels={diff_pixels}, max_delta={max_delta}"
+        );
     }
 }

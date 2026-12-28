@@ -422,6 +422,22 @@ mod tests {
             }),
             HardwareTier::Legacy
         );
+
+        // 15–20-year-old PC (FL 9_1, 1 CPU core, 1.5 GB RAM, 128 MB VRAM, no HW H.264) -> Legacy.
+        let vintage_pc = HardwareFacts {
+            logical_cpus: 1,
+            total_ram_mb: 1536,
+            dedicated_vram_mb: 128,
+            shared_mem_mb: 512,
+            feature_level_major: 9,
+            feature_level_minor: 1,
+            is_warp: false,
+            supports_dcomp_nv12: false,
+            supports_nv12_srv: false,
+            hw_h264_1080p: false,
+        };
+        assert_eq!(classify_hardware(&vintage_pc), HardwareTier::Legacy);
+        assert_eq!(optimizer_caps_for_tier(HardwareTier::Legacy), (1280, 720, 24.0, 0.055));
     }
 
     #[test]

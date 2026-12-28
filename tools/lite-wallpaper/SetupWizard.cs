@@ -1723,7 +1723,7 @@ internal sealed class SetupWizard : Form
                         var tbDefault = new Dictionary<string, object>();
                         tbDefault["schema"] = 1;
                         tbDefault["enabled"] = true;
-                        tbDefault["style"] = "clear";
+                        tbDefault["style"] = "tiles";
                         tbDefault["opacity"] = 0;
                         tbDefault["tint_rgb"] = 0;
                         tbDefault["use_accent_color"] = false;
@@ -1736,9 +1736,9 @@ internal sealed class SetupWizard : Form
                         tbDefault["start_menu_style"] = "same";
                         tbDefault["all_monitors"] = true;
                         tbDefault["win11_xaml_tap"] = true;
-                        tbDefault["rim_intensity"] = 50;
+                        tbDefault["rim_intensity"] = 100;
                         tbDefault["adaptive_frost"] = true;
-                        tbDefault["compact_height"] = false;
+                        tbDefault["compact_height"] = true;
                         WriteAtomicUtf8(tbFile, new JavaScriptSerializer().Serialize(tbDefault));
                     }
                     string hudFile = Path.Combine(storeDir, "taskbar-hud.json");
@@ -1768,9 +1768,9 @@ internal sealed class SetupWizard : Form
                     string smFile = Path.Combine(storeDir, "start-menu.json");
                     if (!File.Exists(smFile)) {
                         var smDefault = new Dictionary<string, object>();
-                        smDefault["schema"] = 1;
+                        smDefault["schema"] = 2;
                         smDefault["enabled"] = isWin11;
-                        smDefault["style"] = "glass";
+                        smDefault["style"] = "clear";
                         smDefault["opacity"] = 0;
                         smDefault["corner_radius"] = 28;
                         smDefault["size"] = "compact";
@@ -1782,22 +1782,64 @@ internal sealed class SetupWizard : Form
                         smDefault["float_gap"] = 0;
                         WriteAtomicUtf8(smFile, new JavaScriptSerializer().Serialize(smDefault));
                     }
+                    string spFile = Path.Combine(storeDir, "shell-panels.json");
+                    if (!File.Exists(spFile)) {
+                        var spDefault = new Dictionary<string, object>();
+                        spDefault["schema"] = 1;
+                        spDefault["enabled"] = isWin11;
+                        spDefault["style"] = "glass";
+                        spDefault["control_center_style"] = "match";
+                        spDefault["opacity"] = 100;
+                        spDefault["blur_amount"] = 40;
+                        spDefault["corner_radius"] = 28;
+                        spDefault["tile_shape"] = "pill";
+                        spDefault["style_notifications"] = true;
+                        spDefault["style_control_center"] = true;
+                        spDefault["style_toasts"] = true;
+                        spDefault["hide_focus_section"] = true;
+                        spDefault["hide_scrollbars"] = true;
+                        spDefault["hide_pipspager"] = true;
+                        spDefault["win11_xaml_tap"] = true;
+                        WriteAtomicUtf8(spFile, new JavaScriptSerializer().Serialize(spDefault));
+                    }
+                    string exFile = Path.Combine(storeDir, "explorer.json");
+                    if (!File.Exists(exFile)) {
+                        var exDefault = new Dictionary<string, object>();
+                        exDefault["schema"] = 1;
+                        exDefault["enabled"] = isWin11;
+                        exDefault["style"] = "clear";
+                        exDefault["blur_amount"] = 16;
+                        exDefault["opacity"] = 14;
+                        exDefault["corner_radius"] = 20;
+                        exDefault["drive_shape"] = "segmented";
+                        exDefault["icon_style"] = "pill";
+                        exDefault["clean_scrollbars"] = true;
+                        exDefault["hide_command_dividers"] = true;
+                        exDefault["compact_tabs"] = true;
+                        exDefault["win11_xaml_tap"] = true;
+                        WriteAtomicUtf8(exFile, new JavaScriptSerializer().Serialize(exDefault));
+                    }
                     string topBarFile = Path.Combine(storeDir, "top-bar.json");
                     if (!File.Exists(topBarFile)) {
                         var tb2 = new Dictionary<string, object>();
-                        tb2["schema"] = 1; tb2["enabled"] = true; tb2["mode"] = "notch"; tb2["surface"] = "frame";
+                        tb2["schema"] = 1; tb2["enabled"] = true; tb2["mode"] = "split"; tb2["surface"] = "obsidian";
                         tb2["opacity"] = 78; tb2["all_monitors"] = false; tb2["hide_in_fullscreen"] = true;
                         tb2["show_media"] = true; tb2["media_only_when_playing"] = true; tb2["show_brightness"] = true;
                         tb2["show_volume"] = true; tb2["show_clock"] = true; tb2["clock_24h"] = true; tb2["show_battery"] = true;
                         tb2["show_notifications"] = true; tb2["show_quick_actions"] = true; tb2["height_px"] = 29;
-                        tb2["mascot"] = "eyes"; tb2["glow_theme"] = "violet"; tb2["scale_pct"] = 100;
+                        tb2["mascot"] = "cat"; tb2["reactive_eyes"] = true; tb2["glow_theme"] = "violet"; tb2["scale_pct"] = 100;
                         tb2["minimal_notch"] = false; tb2["show_shelf"] = true;
+                        tb2["hover_delay_ms"] = 180; tb2["trigger_mode"] = "hover"; tb2["hotkey"] = "";
+                        tb2["position"] = "top-center"; tb2["custom_x_pct"] = 50; tb2["custom_y_pct"] = 0;
+                        tb2["hide_apps"] = new object[0]; tb2["reposition_apps"] = new object[0];
+                        tb2["reposition_position"] = "bottom-right";
                         WriteAtomicUtf8(topBarFile, new JavaScriptSerializer().Serialize(tb2));
                     }
                     string curFile = Path.Combine(storeDir, "cursor.json");
                     if (!File.Exists(curFile)) {
                         var cur = new Dictionary<string, object>();
                         cur["schema"] = 1; cur["enabled"] = true; cur["pack"] = "sakura_petal"; cur["size_px"] = 40;
+                        cur["text_size_pct"] = 75; cur["custom_dir"] = "";
                         cur["primary_rgb"] = 16777215; cur["accent_rgb"] = 3725823; cur["outline_width"] = 2;
                         cur["reactive_click_shapes"] = true; cur["click_ripple"] = true; cur["glow_pct"] = 45; cur["cursor_trail"] = false;
                         WriteAtomicUtf8(curFile, new JavaScriptSerializer().Serialize(cur));
@@ -1811,6 +1853,7 @@ internal sealed class SetupWizard : Form
                         lk["all_monitors"] = true; lk["show_clock"] = true; lk["show_date"] = true; lk["show_weather"] = true;
                         lk["show_media"] = true; lk["show_battery"] = true; lk["clock_style"] = "editorial";
                         lk["clock_24h"] = false; lk["weather_city"] = ""; lk["widget_surface"] = "clear"; lk["screensaver_mode"] = false;
+                        lk["native_live_lock_enabled"] = false; lk["native_pause_on_pin"] = false; lk["fast_boot_launch"] = true;
                         WriteAtomicUtf8(lockFile, new JavaScriptSerializer().Serialize(lk));
                     }
                     string setupFile = Path.Combine(storeDir, "setup-recommendations.json");
@@ -1869,15 +1912,26 @@ internal sealed class SetupWizard : Form
 
                 bool toolsEnabled = false;
                 if (!emptyStore) {
-                    foreach (string toolName in new[] { "taskbar.json", "start-menu.json", "taskbar-hud.json" }) {
+                    foreach (string toolName in new[] { "taskbar.json", "start-menu.json", "taskbar-hud.json", "shell-panels.json", "explorer.json", "top-bar.json", "widgets.json", "cursor.json", "radial-wheel.json", "lock-screen.json" }) {
                         string tp = Path.Combine(storeDir, toolName);
                         if (File.Exists(tp)) {
                             try {
                                 var toolCfg = ReadManifest(tp);
-                                object en;
-                                if (toolCfg != null && toolCfg.TryGetValue("enabled", out en) && en is bool && (bool)en) {
-                                    toolsEnabled = true;
-                                    break;
+                                if (toolCfg != null) {
+                                    object en;
+                                    if (toolCfg.TryGetValue("enabled", out en) && en is bool && (bool)en) {
+                                        toolsEnabled = true;
+                                        break;
+                                    }
+                                    if (toolName == "lock-screen.json") {
+                                        object s1, s2, s3;
+                                        if ((toolCfg.TryGetValue("sync_os_lock_wallpaper", out s1) && s1 is bool && (bool)s1)
+                                            || (toolCfg.TryGetValue("live_standby_enabled", out s2) && s2 is bool && (bool)s2)
+                                            || (toolCfg.TryGetValue("native_live_lock_enabled", out s3) && s3 is bool && (bool)s3)) {
+                                            toolsEnabled = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             } catch { }
                         }

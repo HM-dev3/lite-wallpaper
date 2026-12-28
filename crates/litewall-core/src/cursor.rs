@@ -45,6 +45,8 @@ pub struct CursorSettings {
     pub enabled: bool,
     pub pack: String,
     pub size_px: u16,
+    pub text_size_pct: u8,
+    pub custom_dir: String,
     pub primary_rgb: u32,
     pub accent_rgb: u32,
     pub outline_width: u8,
@@ -60,6 +62,8 @@ impl Default for CursorSettings {
             enabled: true,
             pack: "sakura_petal".into(),
             size_px: 40,
+            text_size_pct: 75,
+            custom_dir: String::new(),
             primary_rgb: 0xFFFFFF,
             accent_rgb: 0x38D9FF,
             outline_width: 2,
@@ -100,6 +104,8 @@ impl CursorSettings {
             .set("enabled", self.enabled)
             .set("pack", self.pack.clone())
             .set("size_px", f64::from(self.size_px.clamp(24, 64)))
+            .set("text_size_pct", f64::from(self.text_size_pct.clamp(50, 100)))
+            .set("custom_dir", self.custom_dir.clone())
             .set("primary_rgb", f64::from(self.primary_rgb & 0x00FF_FFFF))
             .set("accent_rgb", f64::from(self.accent_rgb & 0x00FF_FFFF))
             .set("outline_width", f64::from(self.outline_width.min(3)))
@@ -118,6 +124,8 @@ impl CursorSettings {
                 "enabled",
                 "pack",
                 "size_px",
+                "text_size_pct",
+                "custom_dir",
                 "primary_rgb",
                 "accent_rgb",
                 "outline_width",
@@ -136,10 +144,21 @@ impl CursorSettings {
         parse_bool(value, "enabled", &mut out.enabled)?;
         let raw_pack = field(value, "pack", &out.pack)?;
         out.pack = normalize_pack_id(&raw_pack).into();
-        if !CURSOR_PACKS.iter().any(|&(id, _, _)| id == out.pack) {
+        if out.pack != "native"
+            && out.pack != "custom"
+            && !CURSOR_PACKS.iter().any(|&(id, _, _)| id == out.pack)
+        {
             return Err(Error::new("invalid cursor pack"));
         }
         out.size_px = parse_u32_range(value, "size_px", 24, 64, u32::from(out.size_px))? as u16;
+        out.text_size_pct = parse_u32_range(
+            value,
+            "text_size_pct",
+            50,
+            100,
+            u32::from(out.text_size_pct),
+        )? as u8;
+        out.custom_dir = field(value, "custom_dir", &out.custom_dir)?;
         out.primary_rgb = parse_u32_range(value, "primary_rgb", 0, 0x00FF_FFFF, out.primary_rgb)?;
         out.accent_rgb = parse_u32_range(value, "accent_rgb", 0, 0x00FF_FFFF, out.accent_rgb)?;
         out.outline_width =
@@ -157,10 +176,14 @@ impl CursorSettings {
 
     pub fn pack_display_name(pack_id: &str) -> &'static str {
         let norm = normalize_pack_id(pack_id);
-        CURSOR_PACKS
-            .iter()
-            .find(|&&(id, _, _)| id == norm)
-            .map_or("Azure Chrome", |&(_, name, _)| name)
+        match norm {
+            "native" => "Windows Native",
+            "custom" => "Custom Folder",
+            _ => CURSOR_PACKS
+                .iter()
+                .find(|&&(id, _, _)| id == norm)
+                .map_or("Azure Chrome", |&(_, name, _)| name),
+        }
     }
 }
 
@@ -215,5 +238,42 @@ mod tests {
         let mut bad_glow = s.json();
         bad_glow.set("glow_pct", 101);
         assert!(CursorSettings::parse(&bad_glow).is_err());
+    }
+
+    #[test]
+    fn native_custom_and_text_size_settings_roundtrip() {
+        let mut s = CursorSettings::default();
+        assert_eq!(s.text_size_pct, 75);
+        assert!(s.custom_dir.is_empty());
+
+        s.pack = "native".into();
+        s.text_size_pct = 55;
+        assert_eq!(CursorSettings::parse(&s.json()).unwrap(), s);
+        assert_eq!(CursorSettings::pack_display_name("native"), "Windows Native");
+
+        s.pack = "custom".into();
+        s.custom_dir = r"C:\Cursors\Minimal".into();
+        s.text_size_pct = 100;
+        assert_eq!(CursorSettings::parse(&s.json()).unwrap(), s);
+        assert_eq!(CursorSettings::pack_display_name("custom"), "Custom Folder");
+
+        let mut bad_text_low = s.json();
+        bad_text_low.set("text_size_pct", 49);
+        assert!(CursorSettings::parse(&bad_text_low).is_err());
+
+        let mut bad_text_high = s.json();
+        bad_text_high.set("text_size_pct", 101);
+        assert!(CursorSettings::parse(&bad_text_high).is_err());
+
+        // Legacy JSON missing text_size_pct and custom_dir defaults cleanly.
+        let mut legacy = Json::object();
+        legacy
+            .set("schema", 1)
+            .set("enabled", true)
+            .set("pack", "matrix")
+            .set("size_px", 40);
+        let parsed = CursorSettings::parse(&legacy).unwrap();
+        assert_eq!(parsed.text_size_pct, 75);
+        assert_eq!(parsed.custom_dir, "");
     }
 }

@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.1.0 — Release Notes
+
+Liquid Glass File Explorer & Panels, 70x Lower Idle CPU, Reworked Taskbar & Instant Boot!
+
+## Highlights in 4.1.0
+
+- **Liquid Glass File Explorer:** Seamless frosted titlebar, adjustable blur, segmented drives & icon pills.
+- **Liquid Glass Panels:** Pure Liquid Glass Notification Center & Quick Settings with real 0-40px blur.
+- **70x Lower Idle CPU & 21 MB RAM:** Tightened Island redraws, PLM standby & 8.6x faster shell startup.
+- **Reworked Taskbar Glass (v43):** True concave Notch, frosted Tiles, zero-jitter SmoothIslands & dark ink.
+- **Instant Boot & Low-End Ready:** Locked curated defaults, hidden lock-svc launch & legacy PC support.
+- **Studio Polish:** Real vector social icons, Explorer & Panels tabs, overflow fix & deduped library.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime (`~0.31%` idle core CPU, `~20.6 MB` Working Set).
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v43` / Start `v30` / Panels `v6` / Explorer `v7`).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.1.0-Setup.exe` — Hardened monochrome Setup Wizard embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.0.6 — Release Notes
 
 Security Integrity Pinning, Live Island Telemetry, Win11 Taskbar & Win10 HUD Fixes!

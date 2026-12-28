@@ -824,16 +824,18 @@ impl CpuCoreGridProvider {
         }
         self.last_sample = Some(Instant::now());
         type NtQueryFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
-        let nt_w = to_wide("ntdll.dll");
-        let Ok(ntdll) = (unsafe { GetModuleHandleW(PCWSTR(nt_w.as_ptr())) }) else {
-            return &self.cores_pct;
-        };
-        let Some(proc) = (unsafe {
-            GetProcAddress(ntdll, PCSTR(c"NtQuerySystemInformation".as_ptr().cast()))
+        static NT_QUERY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let Some(fn_addr) = *NT_QUERY.get_or_init(|| {
+            let nt_w = to_wide("ntdll.dll");
+            let ntdll = unsafe { GetModuleHandleW(PCWSTR(nt_w.as_ptr())) }.ok()?;
+            let proc = unsafe {
+                GetProcAddress(ntdll, PCSTR(c"NtQuerySystemInformation".as_ptr().cast()))
+            }?;
+            Some(proc as usize)
         }) else {
             return &self.cores_pct;
         };
-        let nt_query: NtQueryFn = unsafe { std::mem::transmute::<usize, NtQueryFn>(proc as usize) };
+        let nt_query: NtQueryFn = unsafe { std::mem::transmute::<usize, NtQueryFn>(fn_addr) };
         let max_cores = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 64))
             .unwrap_or(8);
@@ -848,16 +850,15 @@ impl CpuCoreGridProvider {
         let n = (ret_len as usize / std::mem::size_of::<SysProcPerfInfo>()).min(buf.len());
         buf.truncate(n);
         if self.prev.len() == n {
-            let mut pcts = Vec::with_capacity(n.min(32));
+            self.cores_pct.clear();
             for i in 0..n.min(32) {
                 let di = (buf[i].idle_time - self.prev[i].idle_time).max(0) as f64;
                 let dk = (buf[i].kernel_time - self.prev[i].kernel_time).max(0) as f64;
                 let du = (buf[i].user_time - self.prev[i].user_time).max(0) as f64;
                 let total = (dk + du).max(1.0);
                 let busy = ((total - di).max(0.0) / total * 100.0).clamp(0.0, 100.0) as f32;
-                pcts.push(busy);
+                self.cores_pct.push(busy);
             }
-            self.cores_pct = pcts;
         }
         self.prev = buf;
         &self.cores_pct

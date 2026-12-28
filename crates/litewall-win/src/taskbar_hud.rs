@@ -75,6 +75,8 @@ pub struct HudTaskbarContext {
     pub all_monitors: bool,
     pub session_blocked: bool,
     pub bar_bounds: Vec<TaskbarLiveBounds>,
+    pub adaptive_frost: bool,
+    pub rim_intensity: u8,
 }
 
 impl Default for HudTaskbarContext {
@@ -90,6 +92,8 @@ impl Default for HudTaskbarContext {
             all_monitors: true,
             session_blocked: false,
             bar_bounds: Vec::new(),
+            adaptive_frost: true,
+            rim_intensity: 50,
         }
     }
 }
@@ -518,6 +522,143 @@ impl PremulHudCanvas {
         Some(geom)
     }
 
+    fn notch_body_geometry(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        ear: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let f = self.factory.as_ref()?;
+        let geom = unsafe { f.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geom.Open() }.ok()?;
+        let ear = ear.clamp(4.0, 18.0);
+        let x0 = x + ear;
+        let x1 = (x + w - ear).max(x0 + 8.0);
+        let y0 = y;
+        let y1 = y + h;
+        let r = rad.min((x1 - x0) * 0.42).min((h - ear * 0.45).max(4.0)).max(4.0);
+        unsafe {
+            sink.BeginFigure(Vector2 { X: x0 - ear, Y: y1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: x0 - ear * 0.34, Y: y1 },
+                point2: Vector2 { X: x0, Y: y1 - ear * 0.28 },
+                point3: Vector2 { X: x0, Y: y1 - ear },
+            });
+            sink.AddLine(Vector2 { X: x0, Y: (y0 + r).min(y1 - ear) });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x0 + r, Y: y0 },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 { X: x1 - r, Y: y0 });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x1, Y: (y0 + r).min(y1 - ear) },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 { X: x1, Y: y1 - ear });
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: x1, Y: y1 - ear * 0.28 },
+                point2: Vector2 { X: x1 + ear * 0.34, Y: y1 },
+                point3: Vector2 { X: x1 + ear, Y: y1 },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+        }
+        Some(geom)
+    }
+
+    fn notch_rim_geometry(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        ear: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let f = self.factory.as_ref()?;
+        let geom = unsafe { f.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geom.Open() }.ok()?;
+        let ear = ear.clamp(4.0, 18.0);
+        let x0 = x + ear;
+        let x1 = (x + w - ear).max(x0 + 8.0);
+        let y0 = y;
+        let y1 = y + h;
+        let r = rad.min((x1 - x0) * 0.42).min((h - ear * 0.45).max(4.0)).max(4.0);
+        unsafe {
+            sink.BeginFigure(Vector2 { X: x0 - ear, Y: y1 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: x0 - ear * 0.34, Y: y1 },
+                point2: Vector2 { X: x0, Y: y1 - ear * 0.28 },
+                point3: Vector2 { X: x0, Y: y1 - ear },
+            });
+            sink.AddLine(Vector2 { X: x0, Y: (y0 + r).min(y1 - ear) });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x0 + r, Y: y0 },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 { X: x1 - r, Y: y0 });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x1, Y: (y0 + r).min(y1 - ear) },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(Vector2 { X: x1, Y: y1 - ear });
+            sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: x1, Y: y1 - ear * 0.28 },
+                point2: Vector2 { X: x1 + ear * 0.34, Y: y1 },
+                point3: Vector2 { X: x1 + ear, Y: y1 },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+        }
+        Some(geom)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_notch_shell(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        ear: f32,
+        fill_stops: &[(f32, D2D1_COLOR_F)],
+        rim_stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        let Some(t) = &self.target else {
+            return;
+        };
+        if let (Some(geom), Some(fill)) = (
+            self.notch_body_geometry(x, y, w, h, rad, ear),
+            self.create_vgrad_brush(y, y + h, fill_stops),
+        ) {
+            let brush: ID2D1Brush = fill.into();
+            unsafe { t.FillGeometry(&geom, &brush, None::<&ID2D1Brush>) };
+        }
+        if let (Some(rim_geom), Some(rim)) = (
+            self.notch_rim_geometry(x + 0.5, y + 0.75, w - 1.0, h - 0.75, rad, ear),
+            self.create_vgrad_brush(y, y + h, rim_stops),
+        ) {
+            let brush: ID2D1Brush = rim.into();
+            unsafe { t.DrawGeometry(&rim_geom, &brush, 1.25, None::<&ID2D1StrokeStyle>) };
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_shelf_shell(
         &self,
@@ -795,6 +936,7 @@ struct RenderSignature {
     compact: bool,
     tight: bool,
     light_theme: bool,
+    wallpaper_is_light: bool,
     w_px: i32,
     h_px: i32,
     dpi: u32,
@@ -809,6 +951,7 @@ struct HudVisualExtras<'a> {
     clock_text: &'a str,
     battery_pct: Option<u8>,
     adaptive_tint_rgb: u32,
+    wallpaper_is_light: bool,
     cpu_history: &'a VecDeque<f32>,
 }
 
@@ -877,6 +1020,7 @@ pub struct TaskbarHudController {
     last_sample_us: u32,
     canvas: PremulHudCanvas,
     windows: HashMap<isize, HudMonitorWindow>,
+    smooth: crate::smooth_hud::SmoothHudManager,
     visible_monitors: u32,
     redraw_count: u64,
     last_enabled: bool,
@@ -893,6 +1037,8 @@ pub struct TaskbarHudController {
     last_power_poll: Option<Instant>,
     hidden_no_space: bool,
     win32_geoms: HashMap<isize, (Instant, Win32TaskbarGeometry)>,
+    last_live_bounds: HashMap<isize, (u8, TaskbarLiveBounds)>,
+    cached_taskbars: (Option<Instant>, bool, Vec<crate::taskbar::TaskbarWindow>),
 }
 
 impl Default for TaskbarHudController {
@@ -910,6 +1056,7 @@ impl TaskbarHudController {
             last_sample_us: 0,
             canvas: PremulHudCanvas::new(),
             windows: HashMap::new(),
+            smooth: crate::smooth_hud::SmoothHudManager::new(),
             visible_monitors: 0,
             redraw_count: 0,
             last_enabled: false,
@@ -926,6 +1073,8 @@ impl TaskbarHudController {
             last_power_poll: None,
             hidden_no_space: false,
             win32_geoms: HashMap::new(),
+            last_live_bounds: HashMap::new(),
+            cached_taskbars: (None, false, Vec::new()),
         }
     }
 
@@ -936,6 +1085,68 @@ impl TaskbarHudController {
     pub fn set_adaptive_tint(&mut self, rgb: u32, is_light: bool) {
         self.adaptive_tint_rgb = rgb;
         self.wallpaper_is_light = is_light;
+    }
+
+    /// Computes fixed invariant `(left_w_dip, right_w_dip)` reservations for Smooth multi-island
+    /// centering so the TAP centers `[Left HUD] 8px [App Dock] 8px [System Tray] 8px [Right Storage]`
+    /// with zero feedback oscillation.
+    pub fn desired_smooth_widths(
+        &self,
+        settings: &TaskbarHudSettings,
+        ctx: &HudTaskbarContext,
+    ) -> (f32, f32) {
+        if !settings.enabled || !settings.any_metric_enabled() || !ctx.taskbar_enabled || ctx.effective_style != "islands" {
+            return (0.0, 0.0);
+        }
+        let bar = ctx
+            .bar_bounds
+            .iter()
+            .filter(|b| b.bar_width_dip >= 240.0)
+            .max_by(|a, b| a.bar_width_dip.total_cmp(&b.bar_width_dip));
+        let (bar_w, core_w) = match bar {
+            Some(b) => {
+                let dock_w = (b.content_right_dip - b.content_left_dip).max(0.0);
+                let tray_w = if b.tray_right_dip > b.tray_left_dip {
+                    b.tray_right_dip - b.tray_left_dip
+                } else {
+                    0.0
+                };
+                let cw = if tray_w > 1.0 {
+                    dock_w + crate::smooth_hud::SMOOTH_GAP_DIP + tray_w
+                } else {
+                    dock_w
+                };
+                (b.bar_width_dip, cw)
+            }
+            None => (1707.0, 760.0),
+        };
+        let spare = (bar_w - core_w - 40.0).max(0.0);
+        let right_w = crate::smooth_hud::smooth_pill_width(
+            crate::smooth_hud::SmoothPillKind::StorageFree,
+            settings.compact,
+        );
+        let reserve_r = if spare >= right_w + crate::smooth_hud::SMOOTH_GAP_DIP + 150.0 {
+            right_w
+        } else {
+            0.0
+        };
+        let left_budget = (spare
+            - if reserve_r > 0.0 {
+                reserve_r + crate::smooth_hud::SMOOTH_GAP_DIP
+            } else {
+                0.0
+            }
+            - crate::smooth_hud::SMOOTH_GAP_DIP)
+            .max(0.0);
+        let (left_pills, right_pill) = crate::smooth_hud::compute_smooth_pill_specs(
+            settings,
+            left_budget,
+            reserve_r,
+            reserve_r > 0.0,
+        );
+        let lw = crate::smooth_hud::total_group_width(&left_pills);
+        let rw = right_pill.map_or(0.0, |p| p.w_dip);
+        (lw, rw)
     }
 
     pub fn last_sample(&self) -> TelemetrySample {
@@ -994,6 +1205,7 @@ impl TaskbarHudController {
 
     pub fn release_surface_caches(&mut self) {
         self.canvas.release_surface_caches();
+        self.smooth.release_caches();
         for win in self.windows.values_mut() {
             if !win.visible {
                 win.dib = None;
@@ -1002,8 +1214,18 @@ impl TaskbarHudController {
         }
     }
 
+    pub fn trim_smooth_gpu(&self) {
+        self.smooth.trim_gpu();
+    }
+
+    pub fn invalidate_smooth_surfaces(&mut self) {
+        self.smooth.invalidate_surfaces();
+        self.cached_taskbars = (None, false, Vec::new());
+    }
+
     pub fn restore(&mut self) {
         self.windows.clear();
+        self.smooth.restore();
         self.canvas.release_surface_caches();
         self.visible_monitors = 0;
         self.last_enabled = false;
@@ -1014,6 +1236,8 @@ impl TaskbarHudController {
         self.last_style = "normal".into();
         self.hidden_no_space = false;
         self.win32_geoms.clear();
+        self.last_live_bounds.clear();
+        self.cached_taskbars = (None, false, Vec::new());
     }
 
     pub fn status_json(&self) -> Json {
@@ -1064,11 +1288,30 @@ impl TaskbarHudController {
         self.last_enabled = settings.enabled;
 
         let own_pid = unsafe { GetCurrentProcessId() };
-        let bars = enum_taskbars(ctx.all_monitors);
+        let need_enum = self.cached_taskbars.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            || self.cached_taskbars.1 != ctx.all_monitors
+            || self.cached_taskbars.2.is_empty()
+            || self
+                .cached_taskbars
+                .2
+                .iter()
+                .any(|b| !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(b.hwnd)).as_bool() });
+        if need_enum {
+            self.cached_taskbars = (Some(Instant::now()), ctx.all_monitors, enum_taskbars(ctx.all_monitors));
+        } else {
+            for b in &mut self.cached_taskbars.2 {
+                let mut r = RECT::default();
+                if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(b.hwnd, &mut r) }.is_ok() {
+                    b.rect = r;
+                }
+            }
+        }
+        let bars = self.cached_taskbars.2.clone();
         let keep_keys: HashSet<isize> = bars.iter().map(|b| b.hwnd.0 as isize).collect();
         self.windows.retain(|k, _| keep_keys.contains(k));
 
         // Pre-filter visible bars so we skip DXGI/network/power telemetry when hidden in fullscreen/auto-hide.
+        let islands_mode = ctx.taskbar_enabled && ctx.effective_style == "islands";
         let mut active_bars = Vec::with_capacity(bars.len());
         for bar in bars {
             let key = bar.hwnd.0 as isize;
@@ -1076,7 +1319,13 @@ impl TaskbarHudController {
             let bar_h = bar.rect.bottom - bar.rect.top;
             let is_horizontal = bar_w >= bar_h && bar_h >= 24;
             let auto_hidden = taskbar_is_auto_hidden(bar.monitor, &bar.rect);
-            let is_fs = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
+            // Smooth Islands stays visible beside normal maximized/borderless apps (#56) and hides
+            // only for true exclusive D3D fullscreen.
+            let is_fs = if islands_mode {
+                crate::desktop::exclusive_d3d_fullscreen_active()
+            } else {
+                monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid)
+            };
             if !is_horizontal || auto_hidden || is_fs {
                 if let Some(win) = self.windows.get_mut(&key) {
                     if win.visible && !win.hwnd.0.is_null() {
@@ -1137,6 +1386,174 @@ impl TaskbarHudController {
         let light_theme = self.cached_light_theme;
         let search_mode = self.cached_search_mode;
 
+        if active_style == "islands" {
+            // Smooth multi-island mode: hide legacy single-bar windows and render real GPU
+            // modular micro-islands locked 8 DIP flanking the centered App Dock & System Tray.
+            self.windows.clear();
+            let keep_bars: Vec<isize> = active_bars.iter().map(|(_, k, _, _)| *k).collect();
+            self.smooth.retain_monitors(&keep_bars);
+            self.last_live_bounds.retain(|k, _| keep_bars.contains(k));
+            let mut visible_now = 0u32;
+            let mut any_hidden = false;
+            for (bar, key, bar_w, bar_h) in active_bars {
+                let dpi = dpi_for_window(bar.hwnd);
+                let scale = dpi as f32 / 96.0;
+                let bar_w_dip = bar_w as f32 / scale;
+                let bar_h_dip = bar_h as f32 / scale;
+                let pill_top_dip = 3.5f32;
+                let pill_h_dip = (bar_h_dip - 9.0).clamp(32.0, 40.0);
+
+                let valid_live = match_live_bar_bounds(&ctx.bar_bounds, key, bar_w_dip)
+                    .filter(|b| b.content_left_dip >= 1.0 && b.content_right_dip > b.content_left_dip)
+                    .cloned();
+                let live = match valid_live {
+                    Some(b) => {
+                        self.last_live_bounds.insert(key, (0, b.clone()));
+                        b
+                    }
+                    None => match self.last_live_bounds.get_mut(&key) {
+                        Some((misses, cached)) if *misses < 3 => {
+                            *misses += 1;
+                            cached.clone()
+                        }
+                        _ => {
+                            self.last_live_bounds.remove(&key);
+                            any_hidden = true;
+                            continue;
+                        }
+                    },
+                };
+                let avail_left =
+                    (live.content_left_dip - crate::smooth_hud::SMOOTH_GAP_DIP - 10.0).max(0.0);
+                let tray_end = if live.tray_right_dip > live.tray_left_dip {
+                    live.tray_right_dip
+                } else {
+                    0.0
+                };
+                let avail_right = if tray_end > 1.0 {
+                    (bar_w_dip - tray_end - crate::smooth_hud::SMOOTH_GAP_DIP - 10.0).max(0.0)
+                } else {
+                    0.0
+                };
+                let has_storage = self.smooth.storage_space().is_some();
+                let (left_pills, right_pill) = crate::smooth_hud::compute_smooth_pill_specs(
+                    settings,
+                    avail_left,
+                    avail_right,
+                    has_storage,
+                );
+                let mut showed = false;
+                if !left_pills.is_empty() {
+                    let lw = crate::smooth_hud::total_group_width(&left_pills);
+                    let gx = (live.content_left_dip - crate::smooth_hud::SMOOTH_GAP_DIP - lw)
+                        .max(8.0);
+                    let (vis, painted) = self.smooth.sync_group(
+                        bar.hwnd,
+                        false,
+                        &left_pills,
+                        bar.rect.left,
+                        bar.rect.top,
+                        bar_w,
+                        gx,
+                        pill_top_dip,
+                        pill_h_dip,
+                        scale,
+                        dpi,
+                        &self.last_sample,
+                        settings,
+                        &self.cpu_history,
+                        self.adaptive_tint_rgb,
+                        ctx.adaptive_frost,
+                        ctx.opacity,
+                        ctx.rim_intensity,
+                    );
+                    showed |= vis;
+                    if painted {
+                        self.redraw_count += 1;
+                    }
+                } else {
+                    let _ = self.smooth.sync_group(
+                        bar.hwnd,
+                        false,
+                        &[],
+                        bar.rect.left,
+                        bar.rect.top,
+                        bar_w,
+                        0.0,
+                        pill_top_dip,
+                        pill_h_dip,
+                        scale,
+                        dpi,
+                        &self.last_sample,
+                        settings,
+                        &self.cpu_history,
+                        self.adaptive_tint_rgb,
+                        ctx.adaptive_frost,
+                        ctx.opacity,
+                        ctx.rim_intensity,
+                    );
+                }
+                if let Some(rp) = right_pill {
+                    let rx = tray_end + crate::smooth_hud::SMOOTH_GAP_DIP;
+                    let (vis, painted) = self.smooth.sync_group(
+                        bar.hwnd,
+                        true,
+                        &[rp],
+                        bar.rect.left,
+                        bar.rect.top,
+                        bar_w,
+                        rx,
+                        pill_top_dip,
+                        pill_h_dip,
+                        scale,
+                        dpi,
+                        &self.last_sample,
+                        settings,
+                        &self.cpu_history,
+                        self.adaptive_tint_rgb,
+                        ctx.adaptive_frost,
+                        ctx.opacity,
+                        ctx.rim_intensity,
+                    );
+                    showed |= vis;
+                    if painted {
+                        self.redraw_count += 1;
+                    }
+                } else {
+                    let _ = self.smooth.sync_group(
+                        bar.hwnd,
+                        true,
+                        &[],
+                        bar.rect.left,
+                        bar.rect.top,
+                        bar_w,
+                        0.0,
+                        pill_top_dip,
+                        pill_h_dip,
+                        scale,
+                        dpi,
+                        &self.last_sample,
+                        settings,
+                        &self.cpu_history,
+                        self.adaptive_tint_rgb,
+                        ctx.adaptive_frost,
+                        ctx.opacity,
+                        ctx.rim_intensity,
+                    );
+                }
+                if showed {
+                    visible_now += 1;
+                } else {
+                    any_hidden = true;
+                }
+            }
+            self.smooth.visible_monitors = visible_now;
+            self.visible_monitors = visible_now;
+            self.hidden_no_space = visible_now == 0 && any_hidden;
+            return;
+        }
+        self.smooth.restore();
+
         let (normal_col_widths, tight_col_widths) =
             measure_hud_columns(&mut self.canvas, &cells, settings);
         let (hour, minute, _sec) = crate::session::local_hour_minute();
@@ -1174,6 +1591,7 @@ impl TaskbarHudController {
                 "islands" => (3.0f32, 5.0f32),
                 "shelf" | "notch" => (2.0f32, 0.0f32),
                 "dock" => (2.0f32, 7.0f32),
+                "tiles" => (5.0f32, 5.0f32),
                 "frame" => (3.0f32, 5.0f32),
                 "pill" => (
                     if ctx.margin_y > 4 {
@@ -1313,6 +1731,7 @@ impl TaskbarHudController {
                 compact: settings.compact,
                 tight: placement.tight,
                 light_theme,
+                wallpaper_is_light: self.wallpaper_is_light,
                 w_px: hud_w_px,
                 h_px: hud_h_px,
                 dpi,
@@ -1355,6 +1774,7 @@ impl TaskbarHudController {
                         clock_text: &clock_text,
                         battery_pct: self.battery_pct,
                         adaptive_tint_rgb: self.adaptive_tint_rgb,
+                        wallpaper_is_light: self.wallpaper_is_light,
                         cpu_history: &self.cpu_history,
                     };
                     draw_hud_scene(
@@ -1775,7 +2195,7 @@ fn hud_spacing(style: &str, style_preset: &str, compact: bool, tight: bool) -> (
     if matches!(style_preset, "bento" | "dot_matrix") {
         return (6.0, 0.0, 4.0);
     }
-    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "frame");
+    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "tiles" | "frame");
     let (inner_pad, gap) = if tight {
         (
             if has_shell { 8.0 } else { 3.0 },
@@ -2054,14 +2474,14 @@ fn solve_hud_placement_with_geom(
     normal_widths: &[f32],
     tight_widths: &[f32],
 ) -> Option<HudPlacement> {
-    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "frame")
+    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "tiles" | "frame")
         || matches!(style_preset, "bento" | "dot_matrix");
     let gap_to_cluster = if has_shell { 10.0 } else { 8.0 };
     let live = match_live_bar_bounds(&ctx.bar_bounds, bar_hwnd, bar_w_dip);
 
     if !left_aligned {
         let base_left_dip = match style {
-            "islands" | "shelf" | "notch" | "dock" | "frame" => 12.0,
+            "islands" | "shelf" | "notch" | "dock" | "tiles" | "frame" => 12.0,
             "pill" => f32::from(ctx.margin_x.clamp(12, 120)) + 16.0,
             "clear" => (if ctx.floating { f32::from(ctx.margin_x) } else { 0.0 }) + 14.0,
             _ => 14.0,
@@ -2194,6 +2614,19 @@ fn solve_hud_placement_with_geom(
         pocket_right_dip: safe_right,
         on_right_pocket: true,
     })
+}
+
+fn smooth_hud_obsidian_rgb(adaptive_rgb: u32, is_top: bool) -> u32 {
+    let base = if is_top { 0x12141Bu32 } else { 0x090A0Fu32 };
+    if adaptive_rgb == 0 {
+        return base;
+    }
+    let blend = |shift: u32| -> u32 {
+        let a = ((base >> shift) & 0xFF) as f32;
+        let b = ((adaptive_rgb >> shift) & 0xFF) as f32;
+        (a * 0.84 + b * 0.16).round().clamp(0.0, 34.0) as u32
+    };
+    (blend(16) << 16) | (blend(8) << 8) | blend(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2395,8 +2828,11 @@ fn draw_hud_scene(
                 20.0
             }
             .min(h * 0.49);
-            let top_a = (0.40 + 0.44 * t).clamp(0.36, 0.90);
-            let bot_a = (0.52 + 0.40 * t).clamp(0.46, 0.94);
+            let top_rgb = smooth_hud_obsidian_rgb(extras.adaptive_tint_rgb, true);
+            let bot_rgb = smooth_hud_obsidian_rgb(extras.adaptive_tint_rgb, false);
+            let top_a = (0.76 + 0.18 * t).clamp(0.74, 0.94);
+            let mid_a = (0.81 + 0.14 * t).clamp(0.79, 0.96);
+            let bot_a = (0.86 + 0.10 * t).clamp(0.84, 0.97);
             canvas.fill_rounded_rect_grad(
                 0.5,
                 0.5,
@@ -2404,9 +2840,20 @@ fn draw_hud_scene(
                 h - 1.0,
                 rad,
                 &[
-                    (0.0, PremulHudCanvas::rgba(0x202024, top_a)),
-                    (0.5, PremulHudCanvas::rgba(0x16161A, (top_a + bot_a) * 0.5)),
-                    (1.0, PremulHudCanvas::rgba(0x101014, bot_a)),
+                    (0.0, PremulHudCanvas::rgba(top_rgb, top_a)),
+                    (0.5, PremulHudCanvas::rgba(0x0C0E14, mid_a)),
+                    (1.0, PremulHudCanvas::rgba(bot_rgb, bot_a)),
+                ],
+            );
+            canvas.fill_rounded_rect_grad(
+                1.0,
+                1.0,
+                w - 2.0,
+                (h - 2.0).max(4.0),
+                (rad - 0.5).max(1.0),
+                &[
+                    (0.0, PremulHudCanvas::rgba(0xFFFFFF, 0.08)),
+                    (0.38, PremulHudCanvas::rgba(0xFFFFFF, 0.0)),
                 ],
             );
             canvas.stroke_rounded_rect_grad(
@@ -2417,10 +2864,10 @@ fn draw_hud_scene(
                 rad,
                 1.0,
                 &[
-                    (0.0, PremulHudCanvas::argb(0x88FF_FFFF, 1.0)),
-                    (0.45, PremulHudCanvas::argb(0x18FF_FFFF, 1.0)),
-                    (0.80, PremulHudCanvas::argb(0x12FF_FFFF, 1.0)),
-                    (1.0, PremulHudCanvas::argb(0x38FF_FFFF, 1.0)),
+                    (0.0, PremulHudCanvas::argb(0x58FF_FFFF, 1.0)),
+                    (0.42, PremulHudCanvas::argb(0x1CFF_FFFF, 1.0)),
+                    (0.78, PremulHudCanvas::argb(0x10FF_FFFF, 1.0)),
+                    (1.0, PremulHudCanvas::argb(0x2AFF_FFFF, 1.0)),
                 ],
             );
         }
@@ -2431,8 +2878,10 @@ fn draw_hud_scene(
                 20.0
             }
             .min(h - 2.0);
-            let top_a = (0.48 + 0.42 * t).clamp(0.42, 0.92);
-            let bot_a = (0.60 + 0.34 * t).clamp(0.52, 0.95);
+            let top_rgb = smooth_hud_obsidian_rgb(extras.adaptive_tint_rgb, true);
+            let bot_rgb = smooth_hud_obsidian_rgb(extras.adaptive_tint_rgb, false);
+            let top_a = (0.48 + 0.24 * t).clamp(0.46, 0.78);
+            let bot_a = (0.58 + 0.22 * t).clamp(0.56, 0.84);
             canvas.draw_shelf_shell(
                 0.5,
                 0.5,
@@ -2440,15 +2889,71 @@ fn draw_hud_scene(
                 h - 0.5,
                 rad,
                 &[
-                    (0.0, PremulHudCanvas::rgba(0x161616, top_a)),
-                    (0.55, PremulHudCanvas::rgba(0x101010, (top_a + bot_a) * 0.5)),
-                    (1.0, PremulHudCanvas::rgba(0x0A0A0A, bot_a)),
+                    (0.0, PremulHudCanvas::rgba(top_rgb, top_a)),
+                    (0.55, PremulHudCanvas::rgba(0x141720, (top_a + bot_a) * 0.5)),
+                    (1.0, PremulHudCanvas::rgba(bot_rgb, bot_a)),
                 ],
                 &[
-                    (0.0, PremulHudCanvas::argb(0xDCFF_FFFF, 1.0)),
-                    (0.40, PremulHudCanvas::argb(0x52FF_FFFF, 1.0)),
-                    (0.78, PremulHudCanvas::argb(0x1CFF_FFFF, 1.0)),
-                    (1.0, PremulHudCanvas::argb(0x08FF_FFFF, 1.0)),
+                    (0.0, PremulHudCanvas::argb(0x88FF_FFFF, 1.0)),
+                    (0.42, PremulHudCanvas::argb(0x2EFF_FFFF, 1.0)),
+                    (0.78, PremulHudCanvas::argb(0x14FF_FFFF, 1.0)),
+                    (1.0, PremulHudCanvas::argb(0x06FF_FFFF, 1.0)),
+                ],
+            );
+            canvas.fill_rounded_rect_grad(
+                1.0,
+                1.0,
+                w - 2.0,
+                (h - 1.5).max(4.0),
+                (rad - 0.5).max(1.0),
+                &[
+                    (0.0, PremulHudCanvas::rgba(0xFFFFFF, 0.11)),
+                    (0.38, PremulHudCanvas::rgba(0xFFFFFF, 0.0)),
+                ],
+            );
+        }
+        "tiles" => {
+            let rad = 9.0f32.min(h * 0.44);
+            let (top_rgb, bot_rgb, top_a, bot_a, rim_top, rim_bot) = if extras.wallpaper_is_light {
+                (
+                    0x9FA5AE,
+                    0x8B919B,
+                    (0.42 + 0.22 * t).clamp(0.40, 0.72),
+                    (0.52 + 0.22 * t).clamp(0.50, 0.80),
+                    0x6CFF_FFFFu32,
+                    0x2EFF_FFFFu32,
+                )
+            } else {
+                (
+                    0x1E222B,
+                    0x141720,
+                    (0.56 + 0.24 * t).clamp(0.54, 0.84),
+                    (0.66 + 0.22 * t).clamp(0.64, 0.90),
+                    0x4CFF_FFFFu32,
+                    0x1EFF_FFFFu32,
+                )
+            };
+            canvas.fill_rounded_rect_grad(
+                0.5,
+                0.5,
+                w - 1.0,
+                h - 1.0,
+                rad,
+                &[
+                    (0.0, PremulHudCanvas::rgba(top_rgb, top_a)),
+                    (1.0, PremulHudCanvas::rgba(bot_rgb, bot_a)),
+                ],
+            );
+            canvas.stroke_rounded_rect_grad(
+                0.5,
+                0.5,
+                w - 1.0,
+                h - 1.0,
+                rad,
+                1.0,
+                &[
+                    (0.0, PremulHudCanvas::argb(rim_top, 1.0)),
+                    (1.0, PremulHudCanvas::argb(rim_bot, 1.0)),
                 ],
             );
         }
@@ -2456,23 +2961,24 @@ fn draw_hud_scene(
             let rad = if ctx.corner_radius > 0 {
                 f32::from(ctx.corner_radius)
             } else {
-                18.0
+                14.0
             }
-            .min(h - 2.0);
-            canvas.draw_shelf_shell(
+            .min(h - 4.0);
+            canvas.draw_notch_shell(
                 0.5,
                 0.5,
                 w - 1.0,
                 h - 0.5,
                 rad,
+                12.0,
                 &[
-                    (0.0, PremulHudCanvas::rgba(0x080808, 0.94)),
-                    (1.0, PremulHudCanvas::rgba(0x060606, 0.97)),
+                    (0.0, PremulHudCanvas::rgba(0x060608, 0.95)),
+                    (1.0, PremulHudCanvas::rgba(0x030305, 0.98)),
                 ],
                 &[
-                    (0.0, PremulHudCanvas::argb(0xA8FF_FFFF, 1.0)),
-                    (0.45, PremulHudCanvas::argb(0x2CFF_FFFF, 1.0)),
-                    (1.0, PremulHudCanvas::argb(0x00FF_FFFF, 1.0)),
+                    (0.0, PremulHudCanvas::argb(0x76FF_FFFF, 1.0)),
+                    (0.45, PremulHudCanvas::argb(0x28FF_FFFF, 1.0)),
+                    (1.0, PremulHudCanvas::argb(0x06FF_FFFF, 1.0)),
                 ],
             );
         }
@@ -2483,8 +2989,10 @@ fn draw_hud_scene(
                 22.0
             }
             .min(h * 0.49);
-            let top_a = (0.48 + 0.36 * t).clamp(0.44, 0.88);
-            let bot_a = (0.58 + 0.32 * t).clamp(0.52, 0.92);
+            let top_rgb = smooth_hud_obsidian_rgb(extras.adaptive_tint_rgb, true);
+            let bot_rgb = smooth_hud_obsidian_rgb(extras.adaptive_tint_rgb, false);
+            let top_a = (0.80 + 0.14 * t).clamp(0.78, 0.94);
+            let bot_a = (0.86 + 0.08 * t).clamp(0.84, 0.95);
             canvas.fill_rounded_rect_grad(
                 0.5,
                 0.5,
@@ -2492,9 +3000,20 @@ fn draw_hud_scene(
                 h - 1.0,
                 rad,
                 &[
-                    (0.0, PremulHudCanvas::rgba(0x363636, top_a)),
-                    (0.5, PremulHudCanvas::rgba(0x2A2A2A, (top_a + bot_a) * 0.5)),
-                    (1.0, PremulHudCanvas::rgba(0x202020, bot_a)),
+                    (0.0, PremulHudCanvas::rgba(top_rgb, top_a)),
+                    (0.5, PremulHudCanvas::rgba(0x0C0E14, (top_a + bot_a) * 0.5)),
+                    (1.0, PremulHudCanvas::rgba(bot_rgb, bot_a)),
+                ],
+            );
+            canvas.fill_rounded_rect_grad(
+                1.0,
+                1.0,
+                w - 2.0,
+                (h - 2.0).max(4.0),
+                (rad - 0.5).max(1.0),
+                &[
+                    (0.0, PremulHudCanvas::rgba(0xFFFFFF, 0.07)),
+                    (0.38, PremulHudCanvas::rgba(0xFFFFFF, 0.0)),
                 ],
             );
             canvas.stroke_rounded_rect_grad(
@@ -2503,11 +3022,11 @@ fn draw_hud_scene(
                 w - 1.0,
                 h - 1.0,
                 rad,
-                1.6,
+                1.0,
                 &[
-                    (0.0, PremulHudCanvas::argb(0xE8FF_FFFF, 1.0)),
-                    (0.5, PremulHudCanvas::argb(0x64FF_FFFF, 1.0)),
-                    (1.0, PremulHudCanvas::argb(0x44FF_FFFF, 1.0)),
+                    (0.0, PremulHudCanvas::argb(0x58FF_FFFF, 1.0)),
+                    (0.45, PremulHudCanvas::argb(0x1EFF_FFFF, 1.0)),
+                    (1.0, PremulHudCanvas::argb(0x2AFF_FFFF, 1.0)),
                 ],
             );
         }
@@ -2546,38 +3065,43 @@ fn draw_hud_scene(
         _ => {}
     }
 
-    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "frame");
+    let has_shell = matches!(style, "islands" | "shelf" | "notch" | "dock" | "tiles" | "frame");
 
-    // Strictly monochrome palette (R == G == B) with light/dark theme contrast.
-    let (base_lbl_rgb, base_val_rgb, shadow_a, lbl_alpha) =
-        if matches!(style, "normal" | "opaque") && light_theme {
-            (0x4A4A4A, 0x161616, 0.0, 0.90)
-        } else if style == "clear" || style == "rail" {
-            (0xD8D8D8, 0xFFFFFF, 0.68, 0.90)
-        } else if style == "pill" || style == "dock" {
-            (0xCCCCCC, 0xFAFAFA, 0.48, 0.88)
-        } else {
-            (0xB4B4B4, 0xF5F5F5, 0.35, 0.88)
-        };
+    // Strictly high-contrast palette: flip to deep charcoal ink on light OS bars
+    // and on transparent Clear / Tiles HUDs sitting over bright wallpapers.
+    let dark_ink = (matches!(style, "normal" | "opaque") && light_theme)
+        || (matches!(style, "clear" | "tiles" | "rail") && extras.wallpaper_is_light);
+    let (base_lbl_rgb, base_val_rgb, shadow_a, lbl_alpha) = if dark_ink {
+        (0x3A3A3A, 0x101010, 0.0, 0.90)
+    } else if style == "clear" || style == "rail" {
+        (0xD8D8D8, 0xFFFFFF, 0.68, 0.90)
+    } else if has_shell {
+        (0xB8C0CC, 0xF8FAFC, 0.25, 0.90)
+    } else if style == "pill" {
+        (0xCCCCCC, 0xFAFAFA, 0.48, 0.88)
+    } else {
+        (0xB4B4B4, 0xF5F5F5, 0.35, 0.88)
+    };
 
     let mut cur_x = inner_pad + prism_stripe;
     let label_y = ((h - 26.0) * 0.5).max(2.0);
     let value_y = label_y + 10.5;
     let bar_y = (h - 4.5).max(value_y + 12.0);
     for (idx, (cell, &cw)) in cells.iter().zip(col_widths.iter()).enumerate() {
-        if idx > 0 && !has_shell {
+        if idx > 0 {
             let sep_x = cur_x - gap * 0.5;
-            let (sep_rgb, sep_a) = if light_theme && matches!(style, "normal" | "opaque") {
-                (0x000000, 0.14)
+            let (sep_rgb, sep_a, sep_y0, sep_y1) = if dark_ink {
+                (0x000000, 0.16, 8.0, (h - 8.0).max(10.0))
+            } else if has_shell {
+                (0xFFFFFF, 0.12, 9.0, (h - 9.0).max(11.0))
             } else {
-                (0xFFFFFF, 0.18)
+                (0xFFFFFF, 0.18, 8.0, (h - 8.0).max(10.0))
             };
-            canvas.line(sep_x, 8.0, sep_x, (h - 8.0).max(10.0), sep_rgb, sep_a, 0.8);
+            canvas.line(sep_x, sep_y0, sep_x, sep_y1, sep_rgb, sep_a, 0.8);
         }
 
-        // Pure monochrome intensity shift for high load (>= 80% / 92%).
         let val_rgb = if cell.load_ratio >= 0.92 {
-            if light_theme && matches!(style, "normal" | "opaque") {
+            if dark_ink {
                 0x000000
             } else {
                 0xFFFFFF
@@ -2602,8 +3126,8 @@ fn draw_hud_scene(
         } else {
             let is_split = cell.label.starts_with('↓') || cell.label.starts_with("R ");
             let top_rgb = if is_split { val_rgb } else { base_lbl_rgb };
-            let top_alpha = if is_split { 0.92 } else { lbl_alpha };
-            let top_size = if is_split { 9.2 } else { 8.4 };
+            let top_alpha = if is_split { 0.94 } else { lbl_alpha };
+            let top_size = if is_split { 9.2 } else { 8.2 };
             canvas.label(
                 &cell.label,
                 cur_x,
@@ -2622,20 +3146,20 @@ fn draw_hud_scene(
                 value_y,
                 cw,
                 14.0,
-                if is_split { 9.2 } else { 11.2 },
+                if is_split { 9.2 } else { 11.0 },
                 val_rgb,
-                0.98,
+                0.99,
                 if is_split { 1 } else { 2 },
                 shadow_a,
             );
-            // Sleek Smooth-style mini CPU live sparkline wave (or 2px micro-load bar on RAM/GPU/SSD).
+            // Sleek Smooth-style mini CPU live sparkline wave (or 1.8px micro-load bar on RAM/GPU/SSD).
             if !is_split && cell.accent_kind != 3 && h >= 30.0 && bar_y + 1.5 <= h - 1.5 {
                 let bx0 = cur_x + 4.0;
                 let bw = (cw - 8.0).max(8.0);
-                let (track_rgb, fill_rgb) = if light_theme && matches!(style, "normal" | "opaque") {
+                let (track_rgb, fill_rgb) = if dark_ink {
                     (0x000000, 0x222222)
                 } else {
-                    (0xFFFFFF, 0xFFFFFF)
+                    (0xFFFFFF, 0xE8EEF8)
                 };
                 if cell.accent_kind == 0 && cpu_history.len() >= 2 && bw >= 22.0 {
                     canvas.sparkline(
@@ -2645,19 +3169,26 @@ fn draw_hud_scene(
                         7.5,
                         cpu_history,
                         fill_rgb,
-                        0.72,
+                        0.85,
                     );
                 } else {
+                    let bar_fill_rgb = if dark_ink {
+                        0x222222
+                    } else if cell.load_ratio >= 0.85 {
+                        0xFFFFFF
+                    } else {
+                        0xE6ECF6
+                    };
                     let fill = (bw * cell.load_ratio.clamp(0.0, 1.0)).max(2.0);
-                    canvas.line(bx0, bar_y, bx0 + bw, bar_y, track_rgb, 0.16, 1.5);
+                    canvas.line(bx0, bar_y, bx0 + bw, bar_y, track_rgb, 0.16, 1.8);
                     canvas.line(
                         bx0,
                         bar_y,
                         bx0 + fill,
                         bar_y,
-                        fill_rgb,
-                        if cell.load_ratio >= 0.85 { 0.95 } else { 0.62 },
-                        1.5,
+                        bar_fill_rgb,
+                        if cell.load_ratio >= 0.85 { 0.98 } else { 0.80 },
+                        1.8,
                     );
                 }
             }
@@ -2840,6 +3371,7 @@ mod tests {
                 clock_text: "16:10",
                 battery_pct: Some(76),
                 adaptive_tint_rgb: 0x4A6B8A,
+                wallpaper_is_light: false,
                 cpu_history: &sample_hist,
             };
             draw_hud_scene(
@@ -2883,6 +3415,7 @@ mod tests {
                 clock_text: "16:10",
                 battery_pct: Some(76),
                 adaptive_tint_rgb: 0x5B86E5,
+                wallpaper_is_light: false,
                 cpu_history: &sample_hist,
             };
             draw_hud_scene(
@@ -2936,6 +3469,7 @@ mod tests {
                 content_right_dip: 820.0,
                 left_widget_right_dip: 0.0,
                 tray_left_dip: 930.0,
+                tray_right_dip: 0.0,
             }],
             ..HudTaskbarContext::default()
         };
@@ -2975,6 +3509,7 @@ mod tests {
                 content_right_dip: 1280.0,
                 left_widget_right_dip: 0.0,
                 tray_left_dip: 1680.0,
+                tray_right_dip: 0.0,
             }],
             ..HudTaskbarContext::default()
         };
@@ -3001,6 +3536,7 @@ mod tests {
                     content_right_dip: 1280.0,
                     left_widget_right_dip: 0.0,
                     tray_left_dip: 1680.0,
+                    tray_right_dip: 0.0,
                 },
                 TaskbarLiveBounds {
                     hwnd: 2,
@@ -3009,6 +3545,7 @@ mod tests {
                     content_right_dip: 820.0,
                     left_widget_right_dip: 0.0,
                     tray_left_dip: 930.0,
+                    tray_right_dip: 0.0,
                 },
             ],
             ..HudTaskbarContext::default()
@@ -3055,6 +3592,7 @@ mod tests {
                 content_right_dip: 720.0,
                 left_widget_right_dip: 0.0,
                 tray_left_dip: 930.0,
+                tray_right_dip: 0.0,
             }],
             ..HudTaskbarContext::default()
         };
@@ -3086,6 +3624,7 @@ mod tests {
                 content_right_dip: 910.0,
                 left_widget_right_dip: 0.0,
                 tray_left_dip: 930.0,
+                tray_right_dip: 0.0,
             }],
             ..HudTaskbarContext::default()
         };
@@ -3109,6 +3648,7 @@ mod tests {
                     content_right_dip: 540.0,
                     left_widget_right_dip: 0.0,
                     tray_left_dip: 1680.0,
+                    tray_right_dip: 0.0,
                 },
                 TaskbarLiveBounds {
                     hwnd: 2,
@@ -3117,6 +3657,7 @@ mod tests {
                     content_right_dip: 520.0,
                     left_widget_right_dip: 0.0,
                     tray_left_dip: 1160.0,
+                    tray_right_dip: 0.0,
                 },
             ],
             ..HudTaskbarContext::default()
@@ -3219,6 +3760,7 @@ mod tests {
                 content_right_dip: 900.0,
                 left_widget_right_dip: 0.0,
                 tray_left_dip: 1700.0,
+                tray_right_dip: 0.0,
             }],
             ..HudTaskbarContext::default()
         };
@@ -3242,6 +3784,7 @@ mod tests {
                 content_right_dip: 900.0,
                 left_widget_right_dip: 0.0,
                 tray_left_dip: 0.0,
+                tray_right_dip: 0.0,
             }],
             ..HudTaskbarContext::default()
         };
@@ -3332,6 +3875,7 @@ mod tests {
                 clock_text: "15:55",
                 battery_pct: None,
                 adaptive_tint_rgb: 0,
+                wallpaper_is_light: false,
                 cpu_history: &sample_hist,
             };
             draw_hud_scene(
@@ -3342,5 +3886,18 @@ mod tests {
             let px = unsafe { std::slice::from_raw_parts(dib.bits, len) };
             assert!(px.iter().skip(3).step_by(4).any(|&a| a > 0));
         }
+    }
+
+    #[test]
+    fn smooth_hud_obsidian_rgb_stays_deep_on_bright_white() {
+        for is_top in [true, false] {
+            let out = smooth_hud_obsidian_rgb(0xFFFFFF, is_top);
+            let r = (out >> 16) & 0xFF;
+            let g = (out >> 8) & 0xFF;
+            let b = out & 0xFF;
+            assert!(r <= 34 && g <= 34 && b <= 34, "unexpected bright tint 0x{out:06X}");
+        }
+        assert_eq!(smooth_hud_obsidian_rgb(0, true), 0x12141B);
+        assert_eq!(smooth_hud_obsidian_rgb(0, false), 0x090A0F);
     }
 }

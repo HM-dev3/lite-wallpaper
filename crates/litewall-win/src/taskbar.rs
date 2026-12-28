@@ -55,6 +55,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, GetExitCodeProcess, OpenEventW, OpenProcess, SetEvent,
     EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
 };
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
@@ -66,8 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 35;
-const TAP_SHARED_SIZE: usize = 512;
+const TAP_SHARED_VERSION: u32 = 43;
+const TAP_SHARED_SIZE: usize = 528;
 const TAP_BAR_SLOTS: usize = 8;
 pub(crate) const MAX_TAP_RETRIES: u32 = 6;
 const TAP_OK_TIMEOUT_MS: u64 = 2000;
@@ -104,7 +105,8 @@ struct TapBarMetricsSlot {
     hwnd_hi: AtomicU32,
     bg_key_lo: AtomicU32,
     bg_key_hi: AtomicU32,
-    _pad: [u32; 2],
+    tray_right_dip_x10: AtomicU32,
+    _pad: [u32; 1],
 }
 const _: () = assert!(std::mem::size_of::<TapBarMetricsSlot>() == 48);
 
@@ -143,6 +145,9 @@ struct TapSharedState {
     adaptive_tint_rgb: AtomicU32,
     wallpaper_is_light: AtomicU32,
     bars: [TapBarMetricsSlot; TAP_BAR_SLOTS],
+    smooth_hud_left_w_x10: AtomicU32,
+    smooth_hud_right_w_x10: AtomicU32,
+    _tail_pad: [u32; 2],
 }
 const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
 
@@ -154,6 +159,7 @@ pub struct TaskbarLiveBounds {
     pub content_right_dip: f32,
     pub left_widget_right_dip: f32,
     pub tray_left_dip: f32,
+    pub tray_right_dip: f32,
 }
 
 #[repr(C)]
@@ -636,6 +642,8 @@ struct TapConfigParams {
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
     paused_for_fullscreen: bool,
+    smooth_hud_left_w_x10: u32,
+    smooth_hud_right_w_x10: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -665,6 +673,7 @@ struct TapBridge {
     dll_missing: bool,
     retry_count: u32,
     next_retry_at: Option<Instant>,
+    last_retry_at: Option<Instant>,
     conflicting_styler: Option<&'static str>,
     conflict_checked: bool,
     seq: u32,
@@ -771,16 +780,44 @@ pub(crate) fn classify_tap_terminal_status(
     }
 }
 
-pub(crate) fn is_transient_xaml_attach_result(
+pub(crate) fn is_taskbar_auto_hide_enabled() -> bool {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    (state & (ABS_AUTOHIDE as usize)) != 0
+}
+
+pub(crate) fn effective_floating_for_auto_hide(floating: bool, auto_hide: bool) -> bool {
+    floating && !auto_hide
+}
+
+pub(crate) fn is_transient_xaml_attach_result_for(
     hr: HRESULT,
     completed_at: Instant,
     retry_count: u32,
+    auto_hide: bool,
+    vtc_calls: u32,
 ) -> bool {
     let code = hr.0;
     if code == -2147023728 || code == -2147467259 {
         return retry_count < MAX_TAP_RETRIES;
     }
+    // Issue #68: when Windows taskbar auto-hide is enabled, Explorer may return E_UNEXPECTED
+    // (0x8000FFFF) before delivering any VTC callbacks while the bar is tucked off-screen.
+    if code == -2147418113 && auto_hide && vtc_calls == 0 {
+        return retry_count < MAX_TAP_RETRIES;
+    }
     hr.is_ok() && retry_count < 2 && completed_at.elapsed() >= Duration::from_millis(1500)
+}
+
+pub(crate) fn is_transient_xaml_attach_result(
+    hr: HRESULT,
+    completed_at: Instant,
+    retry_count: u32,
+) -> bool {
+    is_transient_xaml_attach_result_for(hr, completed_at, retry_count, false, 0)
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -1096,6 +1133,7 @@ impl TapBridge {
             dll_missing: false,
             retry_count: 0,
             next_retry_at: None,
+            last_retry_at: None,
             conflicting_styler: None,
             conflict_checked: false,
             seq: 1,
@@ -1106,6 +1144,7 @@ impl TapBridge {
     fn reset_retries(&mut self) {
         self.retry_count = 0;
         self.next_retry_at = None;
+        self.last_retry_at = None;
         self.conflicting_styler = None;
         self.conflict_checked = false;
         if !self.init_active.load(Ordering::Acquire) {
@@ -1114,6 +1153,7 @@ impl TapBridge {
         }
     }
 
+    #[cfg(test)]
     fn is_transient_attach_result(hr: HRESULT, completed_at: Instant, retry_count: u32) -> bool {
         is_transient_xaml_attach_result(hr, completed_at, retry_count)
     }
@@ -1337,6 +1377,10 @@ impl TapBridge {
                             .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
                         s.paused_for_fullscreen
                             .store(u32::from(cfg.paused_for_fullscreen), Ordering::Release);
+                        s.smooth_hud_left_w_x10
+                            .store(cfg.smooth_hud_left_w_x10, Ordering::Release);
+                        s.smooth_hud_right_w_x10
+                            .store(cfg.smooth_hud_right_w_x10, Ordering::Release);
                         s.seq.store(next_seq, Ordering::Release);
                         if !self.config_event.0.is_null() {
                             unsafe {
@@ -1376,10 +1420,12 @@ impl TapBridge {
                     };
                     if !(hr.is_ok() && vtc_in_progress)
                         && !is_policy_block_hr(effective_hr)
-                        && Self::is_transient_attach_result(
+                        && is_transient_xaml_attach_result_for(
                             effective_hr,
                             completed_at,
                             self.retry_count,
+                            is_taskbar_auto_hide_enabled(),
+                            vtc_calls,
                         )
                         && self.retry_count < MAX_TAP_RETRIES
                     {
@@ -1413,10 +1459,12 @@ impl TapBridge {
                     return pushed;
                 }
                 if !is_policy_block_hr(effective_hr)
-                    && Self::is_transient_attach_result(
+                    && is_transient_xaml_attach_result_for(
                         effective_hr,
                         completed_at,
                         self.retry_count,
+                        is_taskbar_auto_hide_enabled(),
+                        vtc_calls,
                     )
                     && self.retry_count < MAX_TAP_RETRIES
                 {
@@ -1451,14 +1499,27 @@ impl TapBridge {
                         && completed_at.elapsed() >= Duration::from_millis(TAP_OK_TIMEOUT_MS);
                     let terminal_err = effective_hr.is_err()
                         && !is_policy_block_hr(effective_hr)
-                        && (!Self::is_transient_attach_result(
+                        && (!is_transient_xaml_attach_result_for(
                             effective_hr,
                             completed_at,
                             self.retry_count,
+                            is_taskbar_auto_hide_enabled(),
+                            vtc_calls,
                         ) || self.retry_count >= MAX_TAP_RETRIES);
                     if (terminal_err || timed_out_ok) && !self.conflict_checked {
                         self.conflicting_styler = detect_conflicting_taskbar_styler(shell_pid);
                         self.conflict_checked = true;
+                    }
+                    if !is_policy_block_hr(effective_hr)
+                        && self.retry_count >= MAX_TAP_RETRIES
+                        && (effective_hr.is_err() || timed_out_ok)
+                        && self
+                            .last_retry_at
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                    {
+                        self.retry_count = MAX_TAP_RETRIES.saturating_sub(1);
+                        *self.init_result.lock().unwrap() = None;
+                        self.next_retry_at = None;
                     }
                 }
             }
@@ -1468,6 +1529,7 @@ impl TapBridge {
             {
                 self.init_in_flight = true;
                 self.next_retry_at = None;
+                self.last_retry_at = Some(Instant::now());
                 let (max_endpoints, wait_ms) = if self.retry_count == 0 {
                     (64, 1200)
                 } else if self.retry_count == 1 {
@@ -1694,8 +1756,13 @@ impl TapBridge {
                 return out;
             }
             if (hr.is_ok() && vtc_in_progress)
-                || (Self::is_transient_attach_result(effective_hr, completed_at, self.retry_count)
-                    && self.retry_count < MAX_TAP_RETRIES)
+                || (is_transient_xaml_attach_result_for(
+                    effective_hr,
+                    completed_at,
+                    self.retry_count,
+                    is_taskbar_auto_hide_enabled(),
+                    out.vtc_calls,
+                ) && self.retry_count < MAX_TAP_RETRIES)
             {
                 out.status = TapStatus::Pending;
                 return out;
@@ -1767,7 +1834,7 @@ fn shutdown_legacy_taps(shell_pid: u32) {
         }
     }
     if shut_any {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(400));
     }
 }
 
@@ -1970,6 +2037,211 @@ pub(crate) fn invoke_initialize_xaml_diagnostics_wait(
         }
     }
 
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    for line in out.lines() {
+        if let Some(rest) = line.trim().strip_prefix("HR=") {
+            if let Ok(code) = rest.trim().parse::<i32>() {
+                return HRESULT(code);
+            }
+        }
+    }
+    HRESULT(E_FAIL_HR)
+}
+
+fn find_framework_udk_dll() -> Option<PathBuf> {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_apps = sys_root.join("SystemApps");
+    let entries = std::fs::read_dir(&sys_apps).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("microsoft.windowsappruntime") {
+                let p = e.path().join("Microsoft.Internal.FrameworkUdk.dll");
+                p.is_file().then_some(p)
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Prefer CBS.2 / newer sorted names first.
+    matches.sort();
+    matches.reverse();
+    matches.into_iter().next()
+}
+
+/// Invokes WinUI 3 `Microsoft.Internal.FrameworkUdk.dll::InitializeXamlDiagnosticsEx`
+/// on `WinUIVisualDiagConnection1..N` (used for Windows 11 File Explorer XAML).
+pub fn invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    max_endpoints: u32,
+    wait_ms: u64,
+) -> HRESULT {
+    const STILL_ACTIVE_CODE: u32 = 259;
+    unsafe {
+        let loaded = GetModuleHandleW(windows::core::w!("Microsoft.Internal.FrameworkUdk.dll"))
+            .or_else(|_| {
+                let p = find_framework_udk_dll()
+                    .ok_or_else(|| windows::core::Error::from(HRESULT(-1)))?;
+                let wp = to_wide(&p.to_string_lossy());
+                LoadLibraryW(PCWSTR(wp.as_ptr()))
+            });
+        let Ok(module) = loaded else {
+            return HRESULT(-1);
+        };
+        let Some(proc) = GetProcAddress(
+            module,
+            PCSTR(c"InitializeXamlDiagnosticsEx".as_ptr().cast()),
+        ) else {
+            return HRESULT(-1);
+        };
+        let init_fn: InitXamlDiagExFn = std::mem::transmute(proc);
+        let empty = to_wide("");
+        let tap_w = to_wide(&dll_path.to_string_lossy());
+        let data_w = to_wide(init_data);
+        let endpoints: Vec<Vec<u16>> = (1..=max_endpoints.max(1))
+            .map(|idx| to_wide(&format!("WinUIVisualDiagConnection{idx}")))
+            .collect();
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let mut best_hr = HRESULT(-2147023728);
+            let mut stop_now = false;
+            for endpoint in &endpoints {
+                let cur_hr = init_fn(
+                    PCWSTR(endpoint.as_ptr()),
+                    shell_pid,
+                    PCWSTR(empty.as_ptr()),
+                    PCWSTR(tap_w.as_ptr()),
+                    &CLSID_LITEWALL_TASKBAR_TAP,
+                    PCWSTR(data_w.as_ptr()),
+                );
+                if cur_hr.is_ok() || is_policy_block_hr(cur_hr) {
+                    best_hr = cur_hr;
+                    stop_now = true;
+                    break;
+                }
+                if cur_hr.0 != -2147023728 && best_hr.0 == -2147023728 {
+                    best_hr = cur_hr;
+                }
+            }
+            if stop_now || wait_ms == 0 || Instant::now() >= deadline {
+                return best_hr;
+            }
+            let alive = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
+                .ok()
+                .is_some_and(|h| {
+                    let mut code = 0u32;
+                    let ok = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE_CODE;
+                    let _ = CloseHandle(h);
+                    ok
+                });
+            if !alive {
+                return best_hr;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    max_endpoints: u32,
+    wait_ms: u64,
+) -> HRESULT {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const E_FAIL_HR: i32 = -2147467259;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+            shell_pid,
+            dll_path,
+            init_data,
+            max_endpoints,
+            wait_ms,
+        );
+    };
+    let is_runtime_exe = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("litewallpaper.runtime.exe")
+                || n.eq_ignore_ascii_case("litewallpaperruntime.exe")
+        });
+    if !is_runtime_exe {
+        return invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+            shell_pid,
+            dll_path,
+            init_data,
+            max_endpoints,
+            wait_ms,
+        );
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args([
+        "--tap-inject-winui",
+        &shell_pid.to_string(),
+        &dll_path.to_string_lossy(),
+        init_data,
+        &max_endpoints.to_string(),
+    ]);
+    if wait_ms > 0 {
+        cmd.arg(wait_ms.to_string());
+    }
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | 0x0000_0080)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+                shell_pid,
+                dll_path,
+                init_data,
+                max_endpoints,
+                wait_ms,
+            );
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(8_000u64.saturating_add(wait_ms));
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return HRESULT(E_FAIL_HR);
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HRESULT(E_FAIL_HR);
+            }
+        }
+    };
+    if let Some(code) = exit_status.code() {
+        if let Some(policy_hr) = policy_block_hr_from_win32(code as u32) {
+            return policy_hr;
+        }
+    }
     let mut out = String::new();
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.read_to_string(&mut out);
@@ -2242,6 +2514,8 @@ pub struct TaskbarController {
     checked_resident_restore: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    smooth_hud_left_w_x10: u32,
+    smooth_hud_right_w_x10: u32,
     last_swca_ok: bool,
     last_swca_err: u32,
     swca_missing: bool,
@@ -2268,6 +2542,8 @@ impl TaskbarController {
             checked_resident_restore: false,
             adaptive_tint_rgb: 0,
             wallpaper_is_light: false,
+            smooth_hud_left_w_x10: 0,
+            smooth_hud_right_w_x10: 0,
             last_swca_ok: true,
             last_swca_err: 0,
             swca_missing: false,
@@ -2280,6 +2556,28 @@ impl TaskbarController {
         if self.adaptive_tint_rgb != masked || self.wallpaper_is_light != is_light {
             self.adaptive_tint_rgb = masked;
             self.wallpaper_is_light = is_light;
+            self.force_reapply = true;
+        }
+    }
+
+    pub fn set_smooth_hud_widths(&mut self, left_w_dip: f32, right_w_dip: f32) {
+        let lw = if left_w_dip.is_finite() && left_w_dip > 0.0 {
+            (left_w_dip * 10.0).round().clamp(0.0, 20000.0) as u32
+        } else {
+            0
+        };
+        let rw = if right_w_dip.is_finite() && right_w_dip > 0.0 {
+            (right_w_dip * 10.0).round().clamp(0.0, 20000.0) as u32
+        } else {
+            0
+        };
+        if self.smooth_hud_left_w_x10.abs_diff(lw) >= 10
+            || self.smooth_hud_right_w_x10.abs_diff(rw) >= 10
+            || (lw == 0 && self.smooth_hud_left_w_x10 != 0)
+            || (rw == 0 && self.smooth_hud_right_w_x10 != 0)
+        {
+            self.smooth_hud_left_w_x10 = lw;
+            self.smooth_hud_right_w_x10 = rw;
             self.force_reapply = true;
         }
     }
@@ -2388,6 +2686,8 @@ impl TaskbarController {
                 wallpaper_is_light: self.wallpaper_is_light,
                 // Keep custom taskbar styling active in fullscreen (issue #56).
                 paused_for_fullscreen: false,
+                smooth_hud_left_w_x10: self.smooth_hud_left_w_x10,
+                smooth_hud_right_w_x10: self.smooth_hud_right_w_x10,
             };
             self.tap_wanted = settings.win11_xaml_tap;
             let tap_pushed = self.tap.sync(settings.win11_xaml_tap, &cfg, force);
@@ -2656,7 +2956,9 @@ impl TaskbarController {
         corner_radius: u16,
         dpi: u32,
     ) {
-        if !floating {
+        // Issue #68: never clip the taskbar HWND region while Windows auto-hide is enabled,
+        // otherwise the 2px bottom-edge hover trigger disappears.
+        if !effective_floating_for_auto_hide(floating, is_taskbar_auto_hide_enabled()) {
             unsafe {
                 let _ = SetWindowRgn(bar.hwnd, None, true);
             }
@@ -2707,6 +3009,12 @@ impl TaskbarController {
         }
     }
 
+    pub fn live_metrics_seq(&self) -> u32 {
+        self.tap
+            .shared()
+            .map_or(0, |s| s.metrics_seq.load(Ordering::Acquire))
+    }
+
     pub fn live_bar_bounds(&self) -> (u32, Vec<TaskbarLiveBounds>) {
         let Some(s) = self.tap.shared() else {
             return (0, Vec::new());
@@ -2727,6 +3035,7 @@ impl TaskbarController {
             let left_widget_right_dip =
                 slot.left_widget_right_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
             let tray_left_dip = slot.tray_left_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+            let tray_right_dip = slot.tray_right_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
             let hwnd = ((slot.hwnd_hi.load(Ordering::Relaxed) as u64) << 32)
                 | (slot.hwnd_lo.load(Ordering::Relaxed) as u64);
             out.push(TaskbarLiveBounds {
@@ -2736,6 +3045,7 @@ impl TaskbarController {
                 content_right_dip,
                 left_widget_right_dip,
                 tray_left_dip,
+                tray_right_dip,
             });
         }
         (seq, out)
@@ -2778,7 +3088,7 @@ impl TaskbarController {
                     format!("Clear ({}% tint)", self.last_opacity)
                 }
             }
-            "islands" => format!("Islands ({}%)", self.last_opacity),
+            "islands" => format!("Smooth ({}%)", self.last_opacity),
             "shelf" => format!("Shelf ({}%)", self.last_opacity),
             "dock" | "pill" | "rail" | "prism" => format!("Unified ({}%)", self.last_opacity),
             "tiles" | "frame" | "nothing" => format!("Tiles ({}%)", self.last_opacity),
@@ -2907,11 +3217,13 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 35);
+        assert_eq!(TAP_SHARED_VERSION, 43);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, shutdown), 40);
+        assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_left_w_x10), 512);
+        assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_right_w_x10), 516);
         assert_eq!(std::mem::offset_of!(TapSharedState, tap_attached), 44);
         assert_eq!(std::mem::offset_of!(TapSharedState, styled_bars), 48);
         assert_eq!(std::mem::offset_of!(TapSharedState, runtime_pid), 60);
@@ -3343,5 +3655,18 @@ mod tests {
         if windows_build() >= 22000 {
             assert_eq!(telem.status, TapStatus::Failed(e_fail.0));
         }
+    }
+
+    #[test]
+    fn auto_hide_suppresses_window_rgn_and_retries_e_unexpected() {
+        assert!(!effective_floating_for_auto_hide(true, true));
+        assert!(effective_floating_for_auto_hide(true, false));
+        assert!(!effective_floating_for_auto_hide(false, false));
+
+        let now = Instant::now();
+        let e_unexpected = HRESULT(-2147418113); // 0x8000FFFF
+        assert!(is_transient_xaml_attach_result_for(e_unexpected, now, 0, true, 0));
+        assert!(!is_transient_xaml_attach_result_for(e_unexpected, now, 0, false, 0));
+        assert!(!is_transient_xaml_attach_result_for(e_unexpected, now, 0, true, 12));
     }
 }

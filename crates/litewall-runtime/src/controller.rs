@@ -31,6 +31,8 @@ use litewall_core::radial::{parse_trigger_binding, RadialSettings};
 use litewall_core::resource_gate::ResourceGate;
 use litewall_core::session_gate::SessionGate;
 use litewall_core::settings::{auto_switch_signature, sync_global_behavior};
+use litewall_core::explorer::ExplorerSettings;
+use litewall_core::shell_panels::ShellPanelsSettings;
 use litewall_core::start_menu::StartMenuSettings;
 use litewall_core::startup_trace::{startup_trace, Stage};
 use litewall_core::taskbar::TaskbarSettings;
@@ -63,6 +65,8 @@ use litewall_win::radial::RadialOverlay;
 use litewall_win::session::{
     is_remote_session, local_hour_minute, power_snapshot, read_session, system_uses_light_theme,
 };
+use litewall_win::explorer::ExplorerController;
+use litewall_win::shell_panels::ShellPanelsController;
 use litewall_win::start_menu::StartMenuController;
 use litewall_win::strings::to_wide;
 use litewall_win::taskbar::{TapStatus, TaskbarController};
@@ -124,6 +128,7 @@ const WIDGETS_EVENT_MESSAGE: u32 = WM_APP + 46;
 const TOP_BAR_EVENT_MSG: u32 = WM_APP + 52;
 const CURSOR_EVENT_MSG: u32 = WM_APP + 53;
 const LOCK_SCREEN_SYNC_DONE_MESSAGE: u32 = WM_APP + 54;
+const EXPLORER_EVENT_MSG: u32 = WM_APP + 55;
 
 #[derive(Clone, Debug)]
 enum QueuedPower {
@@ -153,6 +158,7 @@ enum QueuedMsg {
     DeviceChange { event_type: u32 },
     WidgetsEvent,
     LockScreenSyncDone,
+    ExplorerEvent { is_cabinet_show: bool },
     UpdateCheckDone { info: Option<UpdateInfo> },
     Shutdown,
 }
@@ -331,6 +337,8 @@ pub struct Controller {
     taskbar_hud_settings: TaskbarHudSettings,
     taskbar_hud: TaskbarHudController,
     taskbar_hud_dirty: bool,
+    smooth_hud_settle_until: Option<Instant>,
+    smooth_hud_next_poll: Option<Instant>,
     top_bar_settings: TopBarSettings,
     top_bar: TopBarController,
     top_bar_fs_mons: Vec<isize>,
@@ -362,6 +370,14 @@ pub struct Controller {
     last_wallpaper_fps: f32,
     start_menu_settings: StartMenuSettings,
     start_menu: StartMenuController,
+    shell_panels_settings: ShellPanelsSettings,
+    shell_panels: ShellPanelsController,
+    shell_panels_dirty: bool,
+    shell_panels_last_eval: Option<Instant>,
+    explorer_settings: ExplorerSettings,
+    explorer: ExplorerController,
+    explorer_dirty: bool,
+    explorer_last_eval: Option<Instant>,
     radial_settings: RadialSettings,
     radial: RadialOverlay,
     radial_vis_dirty: bool,
@@ -373,6 +389,7 @@ pub struct Controller {
     taskbar_recheck_until: Option<Instant>,
     taskbar_status_sig: (bool, TapStatus, u32, u8),
     last_taskbar_metrics_seq: u32,
+    last_smooth_hud_widths: (f32, f32),
     taskbar_recreate_times: VecDeque<Instant>,
     start_menu_dirty: bool,
     start_menu_last_eval: Option<Instant>,
@@ -403,6 +420,25 @@ pub struct Controller {
     top_bar_loaded: bool,
     deferred_tools_due: Option<Instant>,
     deferred_tint_due: Option<Instant>,
+    tray_retry_at: Option<Instant>,
+    tray_retry_attempts: u32,
+    idle_trimmed: bool,
+    qos_deadline_until: Option<Instant>,
+    verbose_hooks_active: bool,
+    hibernation_dirty: bool,
+    last_hibernation_check: Option<Instant>,
+}
+
+fn should_run_idle_trim(
+    deep_idle: bool,
+    ui_animating: bool,
+    idle_trimmed: bool,
+    last_trim_elapsed_secs: Option<u64>,
+) -> bool {
+    deep_idle
+        && !ui_animating
+        && !idle_trimmed
+        && last_trim_elapsed_secs.is_none_or(|s| s >= 120)
 }
 
 impl Controller {
@@ -518,6 +554,8 @@ impl Controller {
             taskbar_hud_settings: TaskbarHudSettings::default(),
             taskbar_hud: TaskbarHudController::new(),
             taskbar_hud_dirty: false,
+            smooth_hud_settle_until: None,
+            smooth_hud_next_poll: None,
             top_bar_settings: TopBarSettings::default(),
             top_bar: TopBarController::with_shared_media(shared_media.clone()),
             top_bar_fs_mons: Vec::new(),
@@ -552,6 +590,14 @@ impl Controller {
             last_wallpaper_fps: 0.0,
             start_menu_settings: StartMenuSettings::default(),
             start_menu: StartMenuController::new(),
+            shell_panels_settings: ShellPanelsSettings::default(),
+            shell_panels: ShellPanelsController::new(),
+            shell_panels_dirty: false,
+            shell_panels_last_eval: None,
+            explorer_settings: ExplorerSettings::default(),
+            explorer: ExplorerController::new(),
+            explorer_dirty: false,
+            explorer_last_eval: None,
             radial_settings: RadialSettings::default(),
             radial: RadialOverlay::new(),
             radial_vis_dirty: false,
@@ -563,6 +609,7 @@ impl Controller {
             taskbar_recheck_until: None,
             taskbar_status_sig: (false, TapStatus::Disabled, 0, 0),
             last_taskbar_metrics_seq: 0,
+            last_smooth_hud_widths: (0.0, 0.0),
             taskbar_recreate_times: VecDeque::new(),
             start_menu_dirty: false,
             start_menu_last_eval: None,
@@ -593,6 +640,13 @@ impl Controller {
             top_bar_loaded: false,
             deferred_tools_due: None,
             deferred_tint_due: None,
+            tray_retry_at: None,
+            tray_retry_attempts: 0,
+            idle_trimmed: false,
+            qos_deadline_until: None,
+            verbose_hooks_active: true,
+            hibernation_dirty: true,
+            last_hibernation_check: None,
         });
         controller.initialize()?;
         Ok(controller)
@@ -773,9 +827,36 @@ impl Controller {
         self.top_bar
             .set_notify_target(self.window, TOP_BAR_EVENT_MSG);
         if self.top_bar_settings.enabled {
-            self.top_bar.apply(&self.top_bar_settings, true);
+            let playing = self.config.active && !self.policy.has(PAUSED);
+            self.top_bar.apply(&self.top_bar_settings, playing);
         }
         self.top_bar_loaded = true;
+        let sp_path = self.directory.join("shell-panels.json");
+        if sp_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&sp_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| ShellPanelsSettings::parse(&v))
+            {
+                self.shell_panels_settings = parsed;
+            }
+        }
+        if self.shell_panels_settings.enabled {
+            self.shell_panels.apply(&self.shell_panels_settings);
+            self.shell_panels_last_eval = Some(Instant::now());
+        }
+        let ex_path = self.directory.join("explorer.json");
+        if ex_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&ex_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| ExplorerSettings::parse(&v))
+            {
+                self.explorer_settings = parsed;
+            }
+        }
+        self.explorer
+            .set_cabinet_notify(self.window, EXPLORER_EVENT_MSG);
+        if self.explorer_settings.enabled {
+            self.explorer.apply(&self.explorer_settings);
+            self.explorer_last_eval = Some(Instant::now());
+        }
     }
 
     fn load_remaining_desktop_tools(&mut self) {
@@ -892,6 +973,8 @@ impl Controller {
             all_monitors: self.taskbar_settings.all_monitors,
             session_blocked: self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF),
             bar_bounds,
+            adaptive_frost: self.taskbar_settings.adaptive_frost,
+            rim_intensity: self.taskbar_settings.rim_intensity,
         }
     }
 
@@ -922,7 +1005,12 @@ impl Controller {
     }
 
     fn effective_hud_settings(&self) -> TaskbarHudSettings {
-        Self::effective_hud_settings_for(&self.taskbar_hud_settings, &self.adaptive_profile)
+        let mut out =
+            Self::effective_hud_settings_for(&self.taskbar_hud_settings, &self.adaptive_profile);
+        if self.hibernated {
+            out.refresh_ms = out.refresh_ms.max(2000);
+        }
+        out
     }
 
     fn recompute_adaptive_profile(&mut self, push_to_media: bool) {
@@ -938,12 +1026,17 @@ impl Controller {
         if mode == AdaptiveMode::Quality {
             self.adaptive_governor.reset();
         }
+        let conserving = self.conserving();
         let next = compute_adaptive_profile(
             self.adaptive_tier,
             mode,
             self.adaptive_governor.level(),
-            self.conserving(),
+            conserving,
         );
+        let low_end_policy =
+            self.adaptive_tier == HardwareTier::Legacy || mode == AdaptiveMode::Eco || conserving;
+        litewall_win::comp_glass::set_low_end_policy(low_end_policy);
+        self.top_bar.set_low_end_mode(low_end_policy);
         let threshold_changed =
             next.partial_occlusion_pct != self.adaptive_profile.partial_occlusion_pct;
         self.adaptive_profile = next;
@@ -1048,6 +1141,16 @@ impl Controller {
             &mut self.telemetry,
             poll,
         );
+        if self.taskbar_settings.enabled && self.taskbar_settings.style == "islands" {
+            let (sw_l, sw_r) = self.taskbar_hud.desired_smooth_widths(&effective, &ctx);
+            if (sw_l - self.last_smooth_hud_widths.0).abs() >= 1.0
+                || (sw_r - self.last_smooth_hud_widths.1).abs() >= 1.0
+            {
+                self.last_smooth_hud_widths = (sw_l, sw_r);
+                self.taskbar.set_smooth_hud_widths(sw_l, sw_r);
+                self.taskbar.apply(&self.taskbar_settings);
+            }
+        }
     }
 
     fn current_wallpaper_fps(&mut self) -> f32 {
@@ -1146,6 +1249,11 @@ impl Controller {
         if self.shutdown {
             return;
         }
+        let ctx = self.hud_context();
+        let eff_hud = self.effective_hud_settings();
+        let (sw_l, sw_r) = self.taskbar_hud.desired_smooth_widths(&eff_hud, &ctx);
+        self.last_smooth_hud_widths = (sw_l, sw_r);
+        self.taskbar.set_smooth_hud_widths(sw_l, sw_r);
         self.taskbar.apply(&self.taskbar_settings);
         self.taskbar_last_eval = Some(Instant::now());
         let sig = self.taskbar.status_signature();
@@ -1178,6 +1286,24 @@ impl Controller {
             self.notify_ui();
             self.persist_status_throttled();
         }
+    }
+
+    fn sync_shell_panels(&mut self) {
+        self.shell_panels_dirty = false;
+        if self.shutdown {
+            return;
+        }
+        self.shell_panels.apply(&self.shell_panels_settings);
+        self.shell_panels_last_eval = Some(Instant::now());
+    }
+
+    fn sync_explorer(&mut self) {
+        self.explorer_dirty = false;
+        if self.shutdown {
+            return;
+        }
+        self.explorer.apply(&self.explorer_settings);
+        self.explorer_last_eval = Some(Instant::now());
     }
 
     fn sync_radial_visibility(&mut self) {
@@ -2303,6 +2429,7 @@ impl Controller {
     }
 
     fn release_all_d2d_targets(&mut self) {
+        self.taskbar_hud.trim_smooth_gpu();
         self.taskbar_hud.release_surface_caches();
         self.widgets.release_surface_caches();
         if !self.radial.is_open() {
@@ -2417,6 +2544,37 @@ impl Controller {
         None
     }
 
+    fn sync_verbose_hooks(&mut self) {
+        let want_verbose = !self.hibernated || !self.targets.is_empty();
+        if want_verbose == self.verbose_hooks_active || self.hooks.len() < 6 {
+            return;
+        }
+        self.verbose_hooks_active = want_verbose;
+        for idx in [3usize, 4usize] {
+            if want_verbose {
+                if self.hooks[idx].0.is_null() {
+                    let range = litewall_win::event_hooks::BETA_SESSION_HOOKS[idx];
+                    self.hooks[idx] = unsafe {
+                        SetWinEventHook(
+                            range.first,
+                            range.last,
+                            None,
+                            Some(event_proc),
+                            0,
+                            0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        )
+                    };
+                }
+            } else if !self.hooks[idx].0.is_null() {
+                unsafe {
+                    let _ = UnhookWinEvent(self.hooks[idx]);
+                }
+                self.hooks[idx] = HWINEVENTHOOK::default();
+            }
+        }
+    }
+
     /// Stops GPU decoder/swapchain domains after sustained occlusion or fullscreen to drop VRAM to 0 MB.
     fn service_hibernation(&mut self) {
         if self.shutdown || self.policy.has(SUSPENDING | REMOTE | policy::RESOURCE_PRESSURE) {
@@ -2427,6 +2585,18 @@ impl Controller {
             self.hibernate_due_at = None;
             return;
         }
+        if self.hibernated
+            && self.targets.is_empty()
+            && !self.hibernation_dirty
+            && self.hibernate_due_at.is_none_or(|d| Instant::now() < d)
+            && self
+                .last_hibernation_check
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.hibernation_dirty = false;
+        self.last_hibernation_check = Some(Instant::now());
         if self.policy.has(LOCKED) {
             self.session_snapshot(true);
             if !self.policy.has(LOCKED) {
@@ -2475,8 +2645,14 @@ impl Controller {
                     self.state = "quiescent-hibernated".into();
                     self.top_bar.trim_gpu();
                     self.release_all_d2d_targets();
-                    litewall_win::process::trim_working_set();
-                    self.last_idle_trim = Some(Instant::now());
+                    if self
+                        .last_idle_trim
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                    {
+                        litewall_win::process::trim_working_set();
+                        self.last_idle_trim = Some(Instant::now());
+                    }
+                    self.idle_trimmed = true;
                     self.persist_status();
                     self.notify_ui();
                 }
@@ -3570,7 +3746,14 @@ impl Controller {
         self.rotations.clear();
         self.top_bar.trim_gpu();
         self.release_all_d2d_targets();
-        litewall_win::process::trim_working_set();
+        if self
+            .last_idle_trim
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            litewall_win::process::trim_working_set();
+            self.last_idle_trim = Some(Instant::now());
+            self.idle_trimmed = true;
+        }
     }
 
     fn fallback_internal(&mut self, reason: &str) {
@@ -3626,7 +3809,6 @@ impl Controller {
             Some(topology) => topology,
             None => inspect_topology(true),
         };
-        startup_trace().mark(Stage::Mapping);
         if !self.topology.qualified() || self.topology.outputs.is_empty() {
             let reason = Self::host_fallback_reason(
                 self.topology.qualified(),
@@ -3639,6 +3821,7 @@ impl Controller {
             let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
             return Ok(());
         }
+        startup_trace().mark(Stage::Mapping);
         let outputs_snapshot = self.topology.outputs.clone();
         let mut config_dirty = heal_config_assignments(&mut self.config, &outputs_snapshot);
         if self.heal_config_posters() {
@@ -4016,12 +4199,26 @@ impl Controller {
 
     fn attach_tray(&mut self) {
         if self.tray.registered() {
+            self.tray_retry_at = None;
+            self.tray_retry_attempts = 0;
             return;
         }
         let module = unsafe { GetModuleHandleW(None) };
         if let Ok(module) = module {
             self.tray
                 .attach_async(self.window, windows::Win32::Foundation::HINSTANCE(module.0));
+        }
+        if !self.tray.registered() && self.tray_retry_attempts < 6 {
+            let secs = match self.tray_retry_attempts {
+                0 => 2,
+                1 => 5,
+                2 => 10,
+                _ => 20,
+            };
+            self.tray_retry_attempts = self.tray_retry_attempts.saturating_add(1);
+            self.tray_retry_at = Some(Instant::now() + Duration::from_secs(secs));
+        } else {
+            self.tray_retry_at = None;
         }
     }
 
@@ -4157,8 +4354,8 @@ impl Controller {
         }
         if self.shutdown
             || !self.config.active
-            || !matches!(self.config.kind.as_str(), "video" | "gif" | "image")
-            || !self.has_existing_media_asset()
+            || !matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web")
+            || (self.config.kind != "web" && !self.has_existing_media_asset())
             || Self::is_terminal_media_reason(reason)
         {
             return false;
@@ -4260,7 +4457,7 @@ impl Controller {
     }
 
     fn check_terminate_gates(&mut self) {
-        let is_media_kind = matches!(self.config.kind.as_str(), "video" | "gif" | "image");
+        let is_media_kind = matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web");
         if self.media.is_some() {
             if self.policy.has(SUSPENDING | REMOTE) {
                 self.suspended_restore |= self.config.active && is_media_kind;
@@ -4348,13 +4545,13 @@ impl Controller {
     }
 
     fn sync_rotations_from_disk(&mut self) {
-        if self.rotations.is_empty() {
+        if self.rotations.is_empty() || self.hibernated || self.policy.has(PAUSED) {
             return;
         }
         let now = Instant::now();
         if self
             .last_playlists_check
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(15))
         {
             return;
         }
@@ -4721,7 +4918,7 @@ impl Controller {
 
     fn persist_status(&mut self) {
         let status = self.snapshot(false);
-        let _ = fileio::write_json(&self.directory.join("last-status.json"), &status);
+        let _ = fileio::write_json_relaxed(&self.directory.join("last-status.json"), &status);
         self.last_status_persist = Some(Instant::now());
     }
 
@@ -5206,7 +5403,7 @@ impl Controller {
                 self.clear_resource_restore();
                 self.session_snapshot(true);
                 if self.media.is_none()
-                    && matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+                    && matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web")
                     && self.config.active
                     && !self
                         .policy
@@ -5280,6 +5477,8 @@ impl Controller {
                     && !candidate.active
                     && !self.taskbar_settings.enabled
                     && !self.start_menu_settings.enabled
+                    && !self.shell_panels_settings.enabled
+                    && !self.explorer_settings.enabled
                     && !self.radial_settings.enabled
                     && !self.taskbar_hud_settings.enabled
                     && !self.widgets_settings.any_active()
@@ -5297,6 +5496,7 @@ impl Controller {
                 self.config = candidate;
                 if !has_media {
                     self.state = "desktop-tools".into();
+                    startup_trace().mark_desktop_tools_ready();
                     self.attach_tray();
                     self.sync_hotkeys();
                     if self.taskbar_settings.enabled {
@@ -5339,8 +5539,15 @@ impl Controller {
                     command.verb == "autostart",
                 )?;
                 if command.verb == "autostart" {
-                    self.deferred_tools_due = Some(Instant::now() + Duration::from_millis(60));
-                    self.deferred_tint_due = Some(Instant::now() + Duration::from_millis(1600));
+                    self.load_remaining_desktop_tools();
+                    self.deferred_tools_due = None;
+                    if !self.config.poster.is_empty() {
+                        self.sync_adaptive_wallpaper_tint();
+                        self.deferred_tint_due = None;
+                    } else {
+                        self.deferred_tint_due =
+                            Some(Instant::now() + Duration::from_millis(40));
+                    }
                 } else {
                     self.load_remaining_desktop_tools();
                 }
@@ -5385,6 +5592,11 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "taskbar-restore" => {
+                if command.payload.is_object() {
+                    if let Ok(parsed) = TaskbarSettings::parse(&command.payload) {
+                        self.taskbar_settings = parsed;
+                    }
+                }
                 self.taskbar_settings.enabled = false;
                 let _ = fileio::write_json(
                     &self.directory.join("taskbar.json"),
@@ -5419,6 +5631,11 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "top-bar-restore" => {
+                if command.payload.is_object() {
+                    if let Ok(parsed) = TopBarSettings::parse(&command.payload) {
+                        self.top_bar_settings = parsed;
+                    }
+                }
                 self.top_bar_settings.enabled = false;
                 let _ = fileio::write_json(
                     &self.directory.join("top-bar.json"),
@@ -5452,6 +5669,11 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "cursor-restore" => {
+                if command.payload.is_object() {
+                    if let Ok(parsed) = CursorSettings::parse(&command.payload) {
+                        self.cursor_settings = parsed;
+                    }
+                }
                 self.cursor_settings.enabled = false;
                 let _ = fileio::write_json(
                     &self.directory.join("cursor.json"),
@@ -5466,9 +5688,12 @@ impl Controller {
                 let _ = fileio::write_json(&self.directory.join("lock-screen.json"), &next.json());
                 self.lock_screen_settings = next;
                 self.lock_screen.apply_settings(&self.lock_screen_settings);
-        self.maybe_sync_lock_poster();
-        self.sync_native_lock_engine();
+                self.maybe_sync_lock_poster();
+                self.sync_native_lock_engine();
                 self.sync_hotkeys();
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
                 self.persist_status_throttled();
                 Ok(self.snapshot(false))
             }
@@ -5501,6 +5726,7 @@ impl Controller {
                     .parent()
                     .ok_or_else(|| Error::new("runtime directory unavailable"))?;
                 litewall_win::lock_service::install_service_elevated(install_dir, &exe)?;
+                litewall_win::lock_service::invalidate_service_status_cache();
                 self.lock_screen_settings.native_live_lock_enabled = true;
                 let _ = fileio::write_json(
                     &self.directory.join("lock-screen.json"),
@@ -5519,6 +5745,7 @@ impl Controller {
                     .parent()
                     .ok_or_else(|| Error::new("runtime directory unavailable"))?;
                 litewall_win::lock_service::uninstall_service_elevated(install_dir)?;
+                litewall_win::lock_service::invalidate_service_status_cache();
                 self.lock_screen_settings.native_live_lock_enabled = false;
                 let _ = fileio::write_json(
                     &self.directory.join("lock-screen.json"),
@@ -5529,6 +5756,7 @@ impl Controller {
             }
             "lock-screen-guard-reset" => {
                 litewall_win::lock_service::reset_crash_guard()?;
+                litewall_win::lock_service::invalidate_service_status_cache();
                 self.sync_native_lock_engine();
                 self.persist_status();
                 Ok(self.snapshot(false))
@@ -5538,6 +5766,9 @@ impl Controller {
                 let _ = fileio::write_json(&self.directory.join("taskbar-hud.json"), &next.json());
                 self.taskbar_hud_settings = next;
                 self.sync_taskbar_hud(true);
+                if self.taskbar_settings.enabled && self.taskbar.effective_style() == "islands" {
+                    self.sync_taskbar();
+                }
                 self.attach_tray();
                 if self.state == "starting" {
                     self.state = "desktop-tools".into();
@@ -5546,16 +5777,21 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "taskbar-hud-restore" => {
-                self.taskbar_hud_settings = TaskbarHudSettings {
-                    enabled: false,
-                    ..TaskbarHudSettings::default()
-                };
+                if command.payload.is_object() {
+                    if let Ok(parsed) = TaskbarHudSettings::parse(&command.payload) {
+                        self.taskbar_hud_settings = parsed;
+                    }
+                }
+                self.taskbar_hud_settings.enabled = false;
                 let _ = fileio::write_json(
                     &self.directory.join("taskbar-hud.json"),
                     &self.taskbar_hud_settings.json(),
                 );
                 self.taskbar_hud.restore();
                 self.taskbar_hud_dirty = false;
+                if self.taskbar_settings.enabled && self.taskbar.effective_style() == "islands" {
+                    self.sync_taskbar();
+                }
                 self.persist_status();
                 Ok(self.snapshot(false))
             }
@@ -5645,6 +5881,11 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "start-menu-restore" => {
+                if command.payload.is_object() {
+                    if let Ok(parsed) = StartMenuSettings::parse(&command.payload) {
+                        self.start_menu_settings = parsed;
+                    }
+                }
                 self.start_menu_settings.enabled = false;
                 let _ = fileio::write_json(
                     &self.directory.join("start-menu.json"),
@@ -5654,6 +5895,70 @@ impl Controller {
                 self.start_menu_dirty = false;
                 self.start_menu_recheck_until = None;
                 self.start_menu_status_sig = self.start_menu.status_signature();
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "shell-panels-config" => {
+                let next = ShellPanelsSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("shell-panels.json"), &next.json());
+                self.shell_panels_settings = next;
+                if self.shell_panels_settings.enabled {
+                    self.shell_panels.reset_retries();
+                }
+                self.shell_panels.apply(&self.shell_panels_settings);
+                self.shell_panels_last_eval = Some(Instant::now());
+                self.shell_panels_dirty = false;
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "shell-panels-restore" => {
+                if command.payload.is_object() {
+                    if let Ok(parsed) = ShellPanelsSettings::parse(&command.payload) {
+                        self.shell_panels_settings = parsed;
+                    }
+                }
+                self.shell_panels_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("shell-panels.json"),
+                    &self.shell_panels_settings.json(),
+                );
+                self.shell_panels.restore();
+                self.shell_panels_dirty = false;
+                self.persist_status();
+                Ok(self.snapshot(false))
+            }
+            "explorer-config" => {
+                let next = ExplorerSettings::parse(&command.payload)?;
+                let _ = fileio::write_json(&self.directory.join("explorer.json"), &next.json());
+                self.explorer_settings = next;
+                if self.explorer_settings.enabled {
+                    self.explorer.reset_retries();
+                }
+                self.explorer.apply(&self.explorer_settings);
+                self.explorer_last_eval = Some(Instant::now());
+                self.explorer_dirty = false;
+                if self.state == "starting" {
+                    self.state = "desktop-tools".into();
+                }
+                self.persist_status_throttled();
+                Ok(self.snapshot(false))
+            }
+            "explorer-restore" => {
+                if command.payload.is_object() {
+                    if let Ok(parsed) = ExplorerSettings::parse(&command.payload) {
+                        self.explorer_settings = parsed;
+                    }
+                }
+                self.explorer_settings.enabled = false;
+                let _ = fileio::write_json(
+                    &self.directory.join("explorer.json"),
+                    &self.explorer_settings.json(),
+                );
+                self.explorer.restore();
+                self.explorer_dirty = false;
                 self.persist_status();
                 Ok(self.snapshot(false))
             }
@@ -6101,13 +6406,25 @@ impl Controller {
         };
         self.taskbar.set_adaptive_tint(rgb, is_light);
         self.start_menu.set_adaptive_tint(rgb, is_light);
+        self.shell_panels.set_adaptive_tint(rgb, is_light);
+        self.explorer.set_adaptive_tint(rgb, is_light);
         self.top_bar.set_adaptive_tint(rgb, is_light);
         self.taskbar_hud.set_adaptive_tint(rgb, is_light);
+        self.widgets.set_wallpaper_is_light(is_light);
+        if self.widgets_settings.any_active() {
+            self.widgets_dirty = true;
+        }
         if self.taskbar_settings.enabled {
             self.taskbar_dirty = true;
         }
         if self.start_menu_settings.enabled {
             self.start_menu_dirty = true;
+        }
+        if self.shell_panels_settings.enabled {
+            self.shell_panels_dirty = true;
+        }
+        if self.explorer_settings.enabled {
+            self.explorer_dirty = true;
         }
     }
 
@@ -6334,7 +6651,7 @@ impl Controller {
                 }
             }
             let blocker = playback_blocker(&why);
-            if !eligible {
+            if !eligible && !(self.state == "desktop-tools" && self.error.is_empty()) {
                 value
                     .set("blocker", blocker.code)
                     .set("blocker_text", blocker.text);
@@ -6430,7 +6747,15 @@ impl Controller {
         value.set("coverage", cover);
         let video = match &self.media {
             Some(media) => media.snapshot(diagnostics),
-            None => self.last_video.clone(),
+            None => {
+                let mut v = self.last_video.clone();
+                if self.hibernated && v.is_object() {
+                    let mut mem = Json::object();
+                    mem.set("local_bytes", 0.0).set("nonlocal_bytes", 0.0);
+                    v.set("gpu_memory", mem);
+                }
+                v
+            }
         };
         let decoder_count = if self.media.is_some() {
             video.num_field("producer_count").unwrap_or(1.0)
@@ -6538,7 +6863,7 @@ impl Controller {
         value.set("top_bar", self.top_bar.status_json());
         value.set("cursor", self.cursor.status_json());
         let mut ls_json = self.lock_screen.status_json();
-        let svc_st = litewall_win::lock_service::query_service_status();
+        let svc_st = litewall_win::lock_service::query_service_status_cached();
         ls_json
             .set("native_service_installed", svc_st.installed)
             .set("native_service_running", svc_st.running)
@@ -6549,6 +6874,8 @@ impl Controller {
         value.set("lock_screen", ls_json);
         value.set("widgets", self.widgets.status_json());
         value.set("start_menu", self.start_menu.status_json());
+        value.set("shell_panels", self.shell_panels.status_json());
+        value.set("explorer", self.explorer.status_json());
         value.set("radial", self.radial.status_json());
         let mut adaptive = Json::object();
         adaptive
@@ -6635,6 +6962,12 @@ impl Controller {
             if self.start_menu_dirty {
                 self.sync_start_menu();
             }
+            if self.shell_panels_dirty {
+                self.sync_shell_panels();
+            }
+            if self.explorer_dirty {
+                self.sync_explorer();
+            }
             self.tray.poll_async_attach();
             if self
                 .deferred_tools_due
@@ -6660,10 +6993,21 @@ impl Controller {
                 self.sync_radial_visibility();
             }
             if self.taskbar_hud_settings.enabled && self.taskbar_settings.enabled {
-                let metrics_seq = self.taskbar.live_bar_bounds().0;
+                let metrics_seq = self.taskbar.live_metrics_seq();
                 if metrics_seq != self.last_taskbar_metrics_seq {
                     self.last_taskbar_metrics_seq = metrics_seq;
                     self.taskbar_hud_dirty = true;
+                }
+                let now = Instant::now();
+                if let Some(until) = self.smooth_hud_settle_until {
+                    if now >= until {
+                        self.smooth_hud_settle_until = None;
+                        self.smooth_hud_next_poll = None;
+                        self.taskbar_hud_dirty = true;
+                    } else if self.smooth_hud_next_poll.is_none_or(|at| now >= at) {
+                        self.taskbar_hud_dirty = true;
+                        self.smooth_hud_next_poll = Some(now + Duration::from_millis(16));
+                    }
                 }
             }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
@@ -6731,7 +7075,7 @@ impl Controller {
                     let due_fs = self.visibility_dirty
                         || self
                             .top_bar_fs_checked
-                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(2500));
                     if due_fs {
                         let own_pid =
                             unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
@@ -6848,6 +7192,7 @@ impl Controller {
             self.service_coverage();
             self.flush_pending_poster_sync(false);
             self.service_hibernation();
+            self.sync_verbose_hooks();
             self.service_rotations();
             self.service_auto_switch(AutoSwitchTrigger::Periodic);
             self.service_update_check();
@@ -7044,21 +7389,98 @@ impl Controller {
                     deadline = Some(Instant::now());
                 }
             }
+            if self.shell_panels_settings.enabled {
+                let sp_sig = self.shell_panels.status_signature();
+                let terminal = |st: TapStatus| {
+                    matches!(
+                        st,
+                        TapStatus::PolicyBlocked | TapStatus::DllMissing | TapStatus::NotNeeded
+                    )
+                };
+                if !terminal(sp_sig.1) || !terminal(sp_sig.2) {
+                    let wait_ms = if self.boot_boost_until.is_some() {
+                        80
+                    } else if sp_sig.1 == TapStatus::Pending
+                        && self.shell_panels.has_dormant_host()
+                        && sp_sig.2 != TapStatus::Pending
+                    {
+                        3000
+                    } else if sp_sig.1 == TapStatus::Pending || sp_sig.2 == TapStatus::Pending {
+                        350
+                    } else {
+                        3000
+                    };
+                    let poll = self
+                        .shell_panels_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(wait_ms);
+                    if Instant::now() >= poll {
+                        self.shell_panels_dirty = true;
+                    } else {
+                        deadline = Some(deadline.map_or(poll, |v| v.min(poll)));
+                    }
+                }
+                if self.shell_panels_dirty {
+                    deadline = Some(Instant::now());
+                }
+            }
+            if self.explorer_settings.enabled {
+                let ex_sig = self.explorer.status_signature();
+                let terminal = matches!(
+                    ex_sig.1,
+                    TapStatus::PolicyBlocked | TapStatus::DllMissing | TapStatus::NotNeeded
+                );
+                if !terminal {
+                    let wait_ms = if self.boot_boost_until.is_some() {
+                        80
+                    } else if ex_sig.1 == TapStatus::Disabled {
+                        30_000
+                    } else {
+                        5_000
+                    };
+                    let poll = self
+                        .explorer_last_eval
+                        .unwrap_or_else(Instant::now)
+                        + Duration::from_millis(wait_ms);
+                    if Instant::now() >= poll {
+                        if ex_sig.1 != TapStatus::Attached
+                            || self.explorer.has_unattached_or_new_cabinets()
+                        {
+                            self.explorer_dirty = true;
+                        } else {
+                            self.explorer_last_eval = Some(Instant::now());
+                        }
+                    } else {
+                        deadline = Some(deadline.map_or(poll, |v| v.min(poll)));
+                    }
+                }
+                if self.explorer_dirty {
+                    deadline = Some(Instant::now());
+                }
+            }
             if self.taskbar_hud_settings.enabled && self.taskbar_settings.enabled {
-                let metrics_seq = self.taskbar.live_bar_bounds().0;
+                let metrics_seq = self.taskbar.live_metrics_seq();
                 if metrics_seq != self.last_taskbar_metrics_seq {
                     self.last_taskbar_metrics_seq = metrics_seq;
                     self.taskbar_hud_dirty = true;
                 }
                 if self.taskbar_hud_dirty {
                     deadline = Some(Instant::now());
+                } else if let Some(at) = self.smooth_hud_next_poll {
+                    deadline = Some(deadline.map_or(at, |v| v.min(at)));
                 }
             }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
-            let suppress_idle = session_blocked
-                || self.all_outputs_true_fullscreen
-                || exclusive_d3d_fullscreen_active()
-                || self.user_busy_for_idle_lock();
+            let need_idle_lock = self.lock_screen_settings.live_standby_enabled
+                && self.lock_screen_settings.idle_minutes > 0;
+            let suppress_idle = if need_idle_lock {
+                session_blocked
+                    || self.all_outputs_true_fullscreen
+                    || exclusive_d3d_fullscreen_active()
+                    || self.user_busy_for_idle_lock()
+            } else {
+                true
+            };
             let outcome = self.lock_screen.tick(suppress_idle);
             if outcome.activate_idle {
                 self.activate_lock_screen(false);
@@ -7142,7 +7564,7 @@ impl Controller {
                 {
                     let fs_due = self
                         .top_bar_fs_checked
-                        .map_or_else(Instant::now, |t| t + Duration::from_millis(500));
+                        .map_or_else(Instant::now, |t| t + Duration::from_millis(2500));
                     deadline = Some(deadline.map_or(fs_due, |value| value.min(fs_due)));
                 }
                 if let Some(cur_due) = self.cursor.next_deadline() {
@@ -7182,6 +7604,17 @@ impl Controller {
                     + Duration::from_micros(resource_due.saturating_sub(now_us()).max(0) as u64);
                 deadline = Some(deadline.map_or(due, |value| value.min(due)));
             }
+            if let Some(boost_at) = self.boot_boost_until {
+                deadline = Some(deadline.map_or(boost_at, |value| value.min(boost_at)));
+            }
+            if !self.tray.registered() {
+                if self.tray_retry_at.is_some_and(|at| Instant::now() >= at) {
+                    self.attach_tray();
+                }
+                if let Some(tray_at) = self.tray_retry_at {
+                    deadline = Some(deadline.map_or(tray_at, |value| value.min(tray_at)));
+                }
+            }
             if self.governor_sampling_active() {
                 let gov_due = self
                     .last_gov_sample_at
@@ -7203,7 +7636,7 @@ impl Controller {
                 || self.start_menu_status_sig.1 != TapStatus::Pending
                 || self.start_menu_recheck_until.is_none();
             let wallpaper_settled = !self.config.active
-                || !matches!(self.config.kind.as_str(), "video" | "gif" | "image")
+                || !matches!(self.config.kind.as_str(), "video" | "gif" | "image" | "web")
                 || (!self.targets.is_empty()
                     && self
                         .targets
@@ -7232,26 +7665,38 @@ impl Controller {
             } else {
                 false
             };
-            let ui_animating = self.top_bar.is_animating()
-                || self.cursor.is_animating()
-                || self.radial.is_open();
-            if !ui_animating
-                && litewall_win::d2d_shared::is_target_idle_for(Duration::from_secs(15))
-            {
-                self.release_all_d2d_targets();
-            }
-            if !ui_animating
-                && (self.hibernated || self.policy.has(PAUSED) || self.state == "desktop-tools")
-                && self
-                    .last_idle_trim
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-            {
+            let ui_animating = self.top_bar.is_interactive_animating() || self.radial.is_open();
+            let deep_idle = self.hibernated
+                || self.policy.has(PAUSED | SUSPENDING | LOCKED | policy::DISPLAY_OFF)
+                || self.state == "desktop-tools";
+            if !deep_idle {
+                self.idle_trimmed = false;
+            } else if should_run_idle_trim(
+                deep_idle,
+                ui_animating,
+                self.idle_trimmed,
+                self.last_idle_trim.map(|t| t.elapsed().as_secs()),
+            ) {
+                self.idle_trimmed = true;
                 self.last_idle_trim = Some(Instant::now());
                 self.top_bar.trim_gpu();
-                self.release_all_d2d_targets();
+                if litewall_win::d2d_shared::is_target_idle_for(Duration::from_secs(10)) {
+                    self.release_all_d2d_targets();
+                }
                 litewall_win::process::trim_working_set();
             }
-            self.qos.set(if self.needs_rebuild || boot_boost_active || ui_animating {
+            let now_qos = Instant::now();
+            if self.needs_rebuild || boot_boost_active || ui_animating {
+                self.qos_deadline_until = Some(now_qos + Duration::from_millis(500));
+            }
+            let want_deadline = self.needs_rebuild
+                || boot_boost_active
+                || ui_animating
+                || self.qos_deadline_until.is_some_and(|u| now_qos < u);
+            if !want_deadline {
+                self.qos_deadline_until = None;
+            }
+            self.qos.set(if want_deadline {
                 QosMode::Deadline
             } else {
                 QosMode::Eco
@@ -7306,6 +7751,8 @@ impl Controller {
             self.widgets.restore();
             self.taskbar.restore();
             self.start_menu.restore();
+            self.shell_panels.restore();
+            self.explorer.restore();
             self.radial.destroy();
         }
         self.state = "stopped".into();
@@ -7357,19 +7804,22 @@ impl Controller {
                     self.attach_tray();
                 }
                 let now = Instant::now();
-                self.taskbar_recreate_times.push_back(now);
-                while self
-                    .taskbar_recreate_times
-                    .front()
-                    .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(45))
-                {
-                    self.taskbar_recreate_times.pop_front();
+                let in_boot = self.boot_boost_until.is_some();
+                if !in_boot {
+                    self.taskbar_recreate_times.push_back(now);
+                    while self
+                        .taskbar_recreate_times
+                        .front()
+                        .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(45))
+                    {
+                        self.taskbar_recreate_times.pop_front();
+                    }
                 }
                 if self.taskbar_settings.enabled {
                     self.taskbar.reset_tap_retries();
                     self.taskbar.mark_force_reapply();
                     self.taskbar_recheck_until = Some(now + Duration::from_secs(15));
-                    if self.taskbar_recreate_times.len() >= 3 {
+                    if !in_boot && self.taskbar_recreate_times.len() >= 3 {
                         if self.taskbar_settings.style != "clear" || self.taskbar_settings.floating {
                             self.taskbar_settings.style = "clear".into();
                             self.taskbar_settings.floating = false;
@@ -7401,8 +7851,18 @@ impl Controller {
                     self.start_menu_recheck_until = Some(now + Duration::from_secs(15));
                     self.start_menu_dirty = true;
                 }
+                if self.shell_panels_settings.enabled {
+                    self.shell_panels_dirty = true;
+                }
+                if self.explorer_settings.enabled {
+                    self.explorer_dirty = true;
+                }
                 if self.taskbar_hud_settings.enabled {
+                    self.taskbar_hud.invalidate_smooth_surfaces();
                     self.taskbar_hud_dirty = true;
+                }
+                if self.top_bar_settings.enabled {
+                    self.top_bar.on_taskbar_created();
                 }
                 if self.widgets_settings.any_active() {
                     self.widgets_dirty = true;
@@ -7539,6 +7999,22 @@ impl Controller {
             QueuedMsg::VideoRetired => {}
             QueuedMsg::Visibility => {
                 self.visibility_dirty = true;
+                if self.shell_panels_settings.enabled {
+                    self.shell_panels
+                        .poll_aux_flyouts(&self.shell_panels_settings);
+                    if self.shell_panels.has_dormant_host() {
+                        self.shell_panels_dirty = true;
+                    }
+                }
+                if self.taskbar_settings.enabled
+                    && self.taskbar_settings.style == "islands"
+                    && self.taskbar_hud_settings.enabled
+                {
+                    let now = Instant::now();
+                    self.smooth_hud_settle_until = Some(now + Duration::from_millis(400));
+                    self.smooth_hud_next_poll = Some(now + Duration::from_millis(16));
+                    self.taskbar_hud_dirty = true;
+                }
             }
             QueuedMsg::Coverage => {
                 self.coverage_msg_posted = false;
@@ -7603,6 +8079,9 @@ impl Controller {
                 if self.taskbar_hud_settings.enabled {
                     self.taskbar_hud_dirty = true;
                 }
+                if self.top_bar_settings.enabled {
+                    self.top_bar.on_taskbar_created();
+                }
                 if self.widgets_settings.any_active() {
                     self.widgets_dirty = true;
                 }
@@ -7632,6 +8111,7 @@ impl Controller {
                         self.start_menu_dirty = true;
                     }
                     if self.taskbar_hud_settings.enabled {
+                        self.taskbar_hud.invalidate_smooth_surfaces();
                         self.taskbar_hud_dirty = true;
                     }
                     if self.widgets_settings.any_active() {
@@ -7782,6 +8262,7 @@ impl Controller {
                     self.radial_vis_dirty = true;
                 }
                 if self.taskbar_hud_settings.enabled {
+                    self.taskbar_hud.invalidate_smooth_surfaces();
                     self.taskbar_hud_dirty = true;
                 }
                 if self.widgets_settings.any_active() {
@@ -7816,12 +8297,16 @@ impl Controller {
                         self.radial_vis_dirty = true;
                     }
                     if self.taskbar_hud_settings.enabled {
+                        self.taskbar_hud.invalidate_smooth_surfaces();
                         self.taskbar_hud_dirty = true;
                     }
                     self.request_rebuild_after("display topology changed", Duration::from_millis(350));
                 }
             }
             QueuedMsg::WidgetsEvent => {
+                if self.top_bar_settings.enabled {
+                    self.top_bar.on_taskbar_created();
+                }
                 if self.widgets_settings.any_active() {
                     self.widgets_dirty = true;
                 }
@@ -7829,6 +8314,15 @@ impl Controller {
             QueuedMsg::LockScreenSyncDone => {
                 self.persist_status();
                 self.notify_ui();
+            }
+            QueuedMsg::ExplorerEvent { is_cabinet_show } => {
+                if self.explorer_settings.enabled {
+                    if is_cabinet_show || self.explorer.has_unattached_or_new_cabinets() {
+                        self.sync_explorer();
+                    } else {
+                        self.explorer.pulse_reassert();
+                    }
+                }
             }
             QueuedMsg::UpdateCheckDone { info } => {
                 self.update_check_in_flight = false;
@@ -7970,7 +8464,7 @@ impl Controller {
         let now = Instant::now();
         let has_override = std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some();
         let due = match self.last_update_spawn {
-            None => has_override || now.duration_since(self.started) >= Duration::from_secs(6),
+            None => has_override || now.duration_since(self.started) >= Duration::from_secs(90),
             Some(prev) => {
                 now.duration_since(prev)
                     >= Duration::from_secs(litewall_core::updates::CHECK_INTERVAL_SECS)
@@ -8027,14 +8521,18 @@ impl Drop for Controller {
             self.widgets.restore();
             self.taskbar.restore();
             self.start_menu.restore();
+            self.shell_panels.restore();
+            self.explorer.restore();
             self.radial.destroy();
         }
         self.tray.remove();
         self.policy.set(STOPPING, true);
         self.stop_domain();
         for hook in &self.hooks {
-            unsafe {
-                let _ = UnhookWinEvent(*hook);
+            if !hook.0.is_null() {
+                unsafe {
+                    let _ = UnhookWinEvent(*hook);
+                }
             }
         }
         self.hooks.clear();
@@ -8150,6 +8648,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         Some(QueuedMsg::WidgetsEvent)
     } else if message == LOCK_SCREEN_SYNC_DONE_MESSAGE {
         Some(QueuedMsg::LockScreenSyncDone)
+    } else if message == EXPLORER_EVENT_MSG {
+        Some(QueuedMsg::ExplorerEvent {
+            is_cabinet_show: w.0 != 0,
+        })
     } else if message == WM_QUERYENDSESSION || message == WM_ENDSESSION || message == WM_CLOSE {
         SHUTDOWN_SIGNALED.store(true, Ordering::Release);
         Some(QueuedMsg::Shutdown)
@@ -8286,6 +8788,16 @@ impl Controller {
         if self.start_menu_settings.enabled
             && event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
         {
+            let st = self.start_menu.status_signature().1;
+            if matches!(st, TapStatus::Failed(_) | TapStatus::SlotBusy) {
+                if let Some(exe) = foreground_process_name(hwnd) {
+                    if exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+                        || exe.eq_ignore_ascii_case("SearchHost.exe")
+                    {
+                        self.start_menu.reset_tap_retries();
+                    }
+                }
+            }
             self.start_menu_dirty = true;
         }
         if self.taskbar_hud_settings.enabled
@@ -8321,6 +8833,7 @@ impl Controller {
             self.visibility_dirty = true;
             self.visibility_dirty_at = None;
             self.top_bar_fs_checked = None;
+            self.hibernation_dirty = true;
         } else if !own_ui_hwnd
             && object == 0
             && (hwnd == self.foreground || hwnd == unsafe { GetForegroundWindow() })
@@ -9085,5 +9598,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn idle_trim_runs_once_and_respects_cooldown() {
+        use super::should_run_idle_trim;
+        // Fires once when entering deep idle with no active animation.
+        assert!(should_run_idle_trim(true, false, false, None));
+        // Does NOT fire while animating or when not in deep idle.
+        assert!(!should_run_idle_trim(true, true, false, None));
+        assert!(!should_run_idle_trim(false, false, false, None));
+        // Does NOT re-fire after animation flickers while already trimmed in deep idle.
+        assert!(!should_run_idle_trim(true, false, true, Some(500)));
+        // Enforces 120s cooldown even after leaving and re-entering deep idle.
+        assert!(!should_run_idle_trim(true, false, false, Some(0)));
+        assert!(!should_run_idle_trim(true, false, false, Some(119)));
+        assert!(should_run_idle_trim(true, false, false, Some(120)));
     }
 }

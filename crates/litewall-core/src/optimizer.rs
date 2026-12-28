@@ -379,6 +379,68 @@ pub fn optimizer_actions(
     actions
 }
 
+/// Removes duplicate uncompressed library entries whenever an optimized copy references
+/// them via `original_path`. Transfers `favorite` / `pinned` flags onto the optimized copy
+/// and clears its `original_path` link so it stands on its own. Original files on disk
+/// are never deleted. Returns the number of duplicate entries removed.
+pub fn deduplicate_optimized_entries(entries: &mut Vec<Json>) -> usize {
+    let mut to_remove = vec![false; entries.len()];
+    let mut flag_transfers: Vec<(usize, bool, bool)> = Vec::new();
+    let mut unlink_indices: Vec<usize> = Vec::new();
+
+    for (copy_idx, copy) in entries.iter().enumerate() {
+        let copy_path = text(copy, "path");
+        let orig_path = text(copy, "original_path");
+        if copy_path.is_empty() || orig_path.is_empty() || copy_path == orig_path {
+            continue;
+        }
+        let Some(orig_idx) = entries
+            .iter()
+            .position(|e| text(e, "path") == orig_path)
+        else {
+            continue;
+        };
+        if orig_idx == copy_idx || to_remove[orig_idx] {
+            continue;
+        }
+        let fav = entries[orig_idx]
+            .get("favorite")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let pin = entries[orig_idx]
+            .get("pinned")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        to_remove[orig_idx] = true;
+        flag_transfers.push((copy_idx, fav, pin));
+        unlink_indices.push(copy_idx);
+    }
+
+    for (copy_idx, fav, pin) in flag_transfers {
+        if fav {
+            entries[copy_idx].set("favorite", true);
+        }
+        if pin {
+            entries[copy_idx].set("pinned", true);
+        }
+    }
+    for copy_idx in unlink_indices {
+        entries[copy_idx].set("original_path", "");
+    }
+
+    let mut removed = 0usize;
+    let mut idx = 0usize;
+    entries.retain(|_| {
+        let drop = to_remove[idx];
+        idx += 1;
+        if drop {
+            removed += 1;
+        }
+        !drop
+    });
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +474,32 @@ mod tests {
             "quality",
             true
         ));
+    }
+
+    #[test]
+    fn deduplicate_optimized_entries_removes_originals_and_preserves_flags() {
+        let mut orig = Json::object();
+        orig.set("path", r"C:\Walls\4k.mp4")
+            .set("favorite", true)
+            .set("pinned", true)
+            .set("prepared_path", r"C:\Cache\4k-opt.mp4");
+        let mut copy = Json::object();
+        copy.set("path", r"C:\Cache\4k-opt.mp4")
+            .set("original_path", r"C:\Walls\4k.mp4");
+        let mut standalone = Json::object();
+        standalone.set("path", r"C:\Walls\solo.mp4");
+
+        let mut entries = vec![orig, copy, standalone];
+        let removed = deduplicate_optimized_entries(&mut entries);
+        assert_eq!(removed, 1);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(text(&entries[0], "path"), r"C:\Cache\4k-opt.mp4");
+        assert_eq!(text(&entries[0], "original_path"), "");
+        assert_eq!(entries[0].get("favorite").and_then(Json::as_bool), Some(true));
+        assert_eq!(entries[0].get("pinned").and_then(Json::as_bool), Some(true));
+        assert_eq!(text(&entries[1], "path"), r"C:\Walls\solo.mp4");
+
+        // Second pass is idempotent.
+        assert_eq!(deduplicate_optimized_entries(&mut entries), 0);
     }
 }

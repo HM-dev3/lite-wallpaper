@@ -70,6 +70,16 @@ pub fn read_json(path: &Path, maximum: usize) -> Result<Json> {
 }
 
 pub fn write_json(path: &Path, value: &Json) -> Result<()> {
+    write_json_impl(path, value, true)
+}
+
+/// Atomic temp-file rename without `FlushFileBuffers` / `MOVEFILE_WRITE_THROUGH`,
+/// suitable for ephemeral status snapshots and caches (`last-status.json`, `widget-cache.json`).
+pub fn write_json_relaxed(path: &Path, value: &Json) -> Result<()> {
+    write_json_impl(path, value, false)
+}
+
+fn write_json_impl(path: &Path, value: &Json, durable: bool) -> Result<()> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let pid = unsafe { GetCurrentProcessId() };
     let tid = unsafe { GetCurrentThreadId() };
@@ -98,17 +108,24 @@ pub fn write_json(path: &Path, value: &Json) -> Result<()> {
         text.push('\n');
         file.write_all(text.as_bytes())
             .map_err(|_| Error::new("save config"))?;
-        file.sync_all().map_err(|_| Error::new("save config"))?;
+        if durable {
+            file.sync_all().map_err(|_| Error::new("save config"))?;
+        }
     }
     let from = crate::strings::to_wide(&pending.to_string_lossy());
     let to = crate::strings::to_wide(&path.to_string_lossy());
+    let move_flags = if durable {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
+    };
     let mut moved = false;
     for attempt in 0..6u32 {
         match unsafe {
             MoveFileExW(
                 windows::core::PCWSTR(from.as_ptr()),
                 windows::core::PCWSTR(to.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                move_flags,
             )
         } {
             Ok(()) => {

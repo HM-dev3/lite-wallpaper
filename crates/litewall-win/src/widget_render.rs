@@ -263,6 +263,7 @@ pub struct WidgetRenderData<'a> {
     pub spotlight_results: &'a [SpotlightResult],
     pub spotlight_sel: usize,
     pub light_theme: bool,
+    pub wallpaper_is_light: bool,
     pub is_hovered: bool,
     pub is_dragging: bool,
     pub effective_locked: bool,
@@ -1188,7 +1189,7 @@ fn resolve_palette(inst: &WidgetInstance, data: &WidgetRenderData<'_>) -> Palett
         "light" => true,
         _ => match surf {
             "nothing" | "obsidian" => true,
-            "glass" => !data.light_theme,
+            "clear" | "glass" => !data.wallpaper_is_light,
             _ => !data.light_theme,
         },
     };
@@ -3482,6 +3483,36 @@ fn render_app_dock(
 
 // ---------- Music & Audio (#25-#27) ----------
 
+fn vis_bubble_spoke_color(idx: usize, total: usize, accent_rgb: u32) -> u32 {
+    const SPECTRUM: [u32; 5] = [0x38D9FF, 0x9C6BFF, 0xFF55A3, 0xFFB020, 0x2CE69B];
+    let t = if total > 0 {
+        (idx as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lerp_rgb = |a: u32, b: u32, f: f32| -> u32 {
+        let ar = ((a >> 16) & 0xFF) as f32;
+        let ag = ((a >> 8) & 0xFF) as f32;
+        let ab = (a & 0xFF) as f32;
+        let br = ((b >> 16) & 0xFF) as f32;
+        let bg = ((b >> 8) & 0xFF) as f32;
+        let bb = (b & 0xFF) as f32;
+        let r = (ar + (br - ar) * f).round().clamp(0.0, 255.0) as u32;
+        let g = (ag + (bg - ag) * f).round().clamp(0.0, 255.0) as u32;
+        let bl = (ab + (bb - ab) * f).round().clamp(0.0, 255.0) as u32;
+        (r << 16) | (g << 8) | bl
+    };
+    if accent_rgb == 0xF5F5F7 || accent_rgb == 0xFFFFFF {
+        let scaled = t * (SPECTRUM.len() as f32);
+        let seg = (scaled.floor() as usize) % SPECTRUM.len();
+        let next = (seg + 1) % SPECTRUM.len();
+        lerp_rgb(SPECTRUM[seg], SPECTRUM[next], scaled.fract())
+    } else {
+        let partner = SPECTRUM[idx % SPECTRUM.len()];
+        lerp_rgb(accent_rgb, partner, 0.25 + 0.35 * (t * 2.0 * PI).sin().abs())
+    }
+}
+
 fn render_vis_bubble(
     c: &mut PremulWidgetCanvas,
     inst: &WidgetInstance,
@@ -3491,6 +3522,7 @@ fn render_vis_bubble(
     pal: &Palette,
 ) {
     let surf = inst.effective_surface();
+    let is_clear = surf == "clear";
     if surf == "nothing" || surf == "obsidian" {
         draw_surface(c, inst, w, h, w * 0.5, data);
     } else if !data.effective_locked {
@@ -3506,14 +3538,27 @@ fn render_vis_bubble(
     let cy = h * 0.5;
     let base_r = (w.min(h) * 0.28).max(42.0);
     let max_spoke = (w.min(h) * 0.18).max(20.0);
-    let scol = signal_col(pal);
 
-    // Subtle outer horizon reference ring + tight smoked central lens
-    c.stroke_circle(cx, cy, base_r + max_spoke * 0.55, pal.ink, 0.06, 0.9);
-    let lens_rgb = if data.light_theme && surf == "glass" { 0xF5F5F7 } else { 0x0A0A0D };
-    let lens_a = if surf == "glass" { 0.72 } else { 0.52 };
+    // Subtle outer horizon reference ring + inner lens border only on boxed surfaces
+    if !is_clear {
+        c.stroke_circle(cx, cy, base_r + max_spoke * 0.55, pal.ink, 0.06, 0.9);
+    }
+    let lens_rgb = if data.wallpaper_is_light && (surf == "glass" || is_clear) {
+        0xF5F5F7
+    } else {
+        0x0A0A0D
+    };
+    let lens_a = if surf == "glass" {
+        0.72
+    } else if is_clear {
+        0.38
+    } else {
+        0.52
+    };
     c.fill_circle(cx, cy, base_r, lens_rgb, lens_a);
-    c.stroke_circle(cx, cy, base_r, pal.ink, 0.18, 1.1);
+    if !is_clear {
+        c.stroke_circle(cx, cy, base_r, pal.ink, 0.18, 1.1);
+    }
 
     for (i, &mag) in data.spectrum.iter().enumerate() {
         let ang = (i as f32 / SPECTRUM_BANDS as f32) * 2.0 * PI - PI * 0.5;
@@ -3525,10 +3570,11 @@ fn render_vis_bubble(
         let r0 = base_r + 4.0;
         let r1 = r0 + val * max_spoke;
         let sa = if data.spectrum_active {
-            (0.32 + val * 0.66).clamp(0.30, 0.98)
+            (0.42 + val * 0.56).clamp(0.36, 0.98)
         } else {
-            0.22
+            0.28
         };
+        let scol = vis_bubble_spoke_color(i, SPECTRUM_BANDS, pal.accent);
         c.line(
             cx + ang.cos() * r0,
             cy + ang.sin() * r0,
@@ -4896,7 +4942,17 @@ fn render_lyrics_card(
     data: &WidgetRenderData<'_>,
     pal: &Palette,
 ) {
-    draw_surface(c, inst, w, h, 14.0, data);
+    let surf = inst.effective_surface();
+    if surf == "clear" && inst.opacity_pct <= 2 {
+        if !data.effective_locked {
+            c.fill_rr(0.5, 0.5, w - 1.0, h - 1.0, 14.0, 0x000000, 1.5 / 255.0);
+            if data.is_hovered || data.is_dragging {
+                c.stroke_rr(0.5, 0.5, w - 1.0, h - 1.0, 14.0, 0xFFFFFF, 0.36, 1.0);
+            }
+        }
+    } else {
+        draw_surface(c, inst, w, h, 14.0, data);
+    }
     let dur_s = if data.media.duration_exact_sec > 0.0 {
         data.media.duration_exact_sec as f32
     } else if data.media.duration_sec > 0 {
@@ -6341,7 +6397,7 @@ fn render_vinyl_glass_player(
                         bottom: cy + label_r,
                     };
                     unsafe {
-                        let params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+                        let mut params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
                             contentBounds: dst,
                             geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
                             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -6353,6 +6409,8 @@ fn render_vinyl_glass_player(
                         t.PushLayer(&params, &layer);
                         t.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                         t.PopLayer();
+                        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                        std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
                     }
                     drew_art = true;
                 }
@@ -6503,5 +6561,127 @@ fn render_glass_rings_pill(
             0.80,
             false,
         );
+    }
+}
+
+#[cfg(test)]
+mod adaptive_and_bubble_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_palette_flips_ink_for_light_wallpaper_on_clear_and_glass() {
+        let mut inst = WidgetInstance::from_catalog(
+            &litewall_core::widgets::WIDGET_CATALOG[0],
+            "t1".into(),
+            0,
+            0,
+        );
+        inst.text_mode = "auto".into();
+        let sample = TelemetrySample::default();
+        let spark = SparklineHistory::default();
+        let hw = HardwareSpecs::default();
+        let net = NetAdapterInfo::default();
+        let disp = DisplayInfo::default();
+        let pwr = PowerAndBtSnapshot::default();
+        let audio = AudioState::default();
+        let media = MediaSessionInfo::default();
+        let spec = [0.0f32; SPECTRUM_BANDS];
+
+        let mk_data = |wallpaper_is_light: bool| WidgetRenderData {
+            year: 2026,
+            month: 12,
+            day: 28,
+            dow: 1,
+            hour24: 10,
+            minute: 0,
+            second: 0,
+            utc_hour24: 10,
+            utc_minute: 0,
+            flip_anim_t: 1.0,
+            sample: &sample,
+            sparkline: &spark,
+            hw_specs: &hw,
+            uptime_secs: 0,
+            net_info: &net,
+            ping_ms: None,
+            drives: &[],
+            display: &disp,
+            wallpaper_fps: 0.0,
+            wallpaper_state: "",
+            power: &pwr,
+            audio: &audio,
+            weather: None,
+            tickers: &[],
+            media: &media,
+            spectrum: &spec,
+            spectrum_active: false,
+            focus_elapsed_sec: 0,
+            focus_running: false,
+            cal_year: 2026,
+            cal_month: 12,
+            photo_caption: "",
+            photo_still: None,
+            dock_icons: &[],
+            spotlight_active: false,
+            spotlight_query: "",
+            spotlight_results: &[],
+            spotlight_sel: 0,
+            light_theme: false,
+            wallpaper_is_light,
+            is_hovered: false,
+            is_dragging: false,
+            effective_locked: true,
+            hover_pt: None,
+            todo_items: &[],
+            sticky_text: "",
+            note_editing: false,
+            note_draft: "",
+            habit_masks: &[],
+            pomo_remaining_s: 0,
+            pomo_running: false,
+            pomo_is_break: false,
+            quote_index: 0,
+            lyrics_lines: &[],
+            app_sessions: &[],
+            audio_outputs: &[],
+            clips: &[],
+            clip_copied_flash: false,
+            clip_masked: false,
+            clip_paused: false,
+            processes: &[],
+            github_cells: &[],
+            cpu_cores: &[],
+            drawer_title: "",
+            drawer_items: &[],
+            ambient_levels: (0, 0, 0),
+            fx_rates: &[],
+        };
+
+        for surf in ["clear", "glass"] {
+            inst.surface = surf.into();
+            let on_dark = resolve_palette(&inst, &mk_data(false));
+            let on_light = resolve_palette(&inst, &mk_data(true));
+            assert_eq!(on_dark.ink, 0xF5F5F7, "surf={surf} dark bg");
+            assert_eq!(on_light.ink, 0x0B0B0D, "surf={surf} light bg");
+        }
+        inst.surface = "obsidian".into();
+        assert_eq!(resolve_palette(&inst, &mk_data(true)).ink, 0xF5F5F7);
+    }
+
+    #[test]
+    fn vis_bubble_spoke_color_is_vivid_spectrum() {
+        let mut colors = std::collections::HashSet::new();
+        for i in 0..SPECTRUM_BANDS {
+            let col = vis_bubble_spoke_color(i, SPECTRUM_BANDS, 0xF5F5F7);
+            let r = (col >> 16) & 0xFF;
+            let g = (col >> 8) & 0xFF;
+            let b = col & 0xFF;
+            assert!(
+                r != g || g != b,
+                "band {i} color #{col:06X} should be chromatic"
+            );
+            colors.insert(col);
+        }
+        assert!(colors.len() >= 12);
     }
 }

@@ -8,20 +8,22 @@ use std::collections::HashMap;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+    D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory,
-    ID2D1GradientStopCollection, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1GeometrySink,
+    ID2D1GradientStopCollection, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_QUADRATIC_BEZIER_SEGMENT,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -53,6 +55,7 @@ pub struct Canvas {
     formats: HashMap<(i32, bool, bool), IDWriteTextFormat>,
     stops: HashMap<[(u32, u16); 3], ID2D1GradientStopCollection>,
     images: HashMap<u64, ID2D1Bitmap>,
+    svg_cache: HashMap<&'static str, ID2D1PathGeometry>,
     scale: f32,
     pub failures: u32,
 }
@@ -77,6 +80,7 @@ impl Canvas {
             formats: HashMap::new(),
             stops: HashMap::new(),
             images: HashMap::new(),
+            svg_cache: HashMap::new(),
             scale: 1.0,
             failures: 0,
         }
@@ -1049,12 +1053,382 @@ impl Canvas {
         self.hwnd_size = (0, 0);
     }
 
+    /// Fills a cached monochrome vector SVG path (`M/m, L/l, H/h, V/v, C/c, S/s, Q/q, Z/z`)
+    /// using `D2D1_FILL_MODE_ALTERNATE` (even-odd) so hollow cutouts render sharply at every DPI.
+    pub fn fill_svg_path(&mut self, rect: Rect, path: &'static str, viewbox: f32, rgb: u32, alpha: f32) {
+        if alpha <= 0.001 || viewbox <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let geom = if let Some(cached) = self.svg_cache.get(path) {
+            cached.clone()
+        } else {
+            let Some(factory) = &self.factory else {
+                return;
+            };
+            let Some(built) = build_svg_path_geometry(factory, path) else {
+                return;
+            };
+            if self.svg_cache.len() < 128 {
+                self.svg_cache.insert(path, built.clone());
+            }
+            built
+        };
+        let Some(target) = &self.active_rt else {
+            return;
+        };
+        let Some(brush) = &self.brush else {
+            return;
+        };
+        self.set_rgba(rgb, alpha);
+        let fit = (rect.w / viewbox).min(rect.h / viewbox);
+        let ox = rect.x + (rect.w - viewbox * fit) * 0.5;
+        let oy = rect.y + (rect.h - viewbox * fit) * 0.5;
+        let mut prev = Matrix3x2::default();
+        unsafe {
+            target.GetTransform(&mut prev);
+            let local = Matrix3x2 {
+                M11: fit,
+                M12: 0.0,
+                M21: 0.0,
+                M22: fit,
+                M31: ox,
+                M32: oy,
+            };
+            let combined = Matrix3x2 {
+                M11: local.M11 * prev.M11 + local.M12 * prev.M21,
+                M12: local.M11 * prev.M12 + local.M12 * prev.M22,
+                M21: local.M21 * prev.M11 + local.M22 * prev.M21,
+                M22: local.M21 * prev.M12 + local.M22 * prev.M22,
+                M31: local.M31 * prev.M11 + local.M32 * prev.M21 + prev.M31,
+                M32: local.M31 * prev.M12 + local.M32 * prev.M22 + prev.M32,
+            };
+            target.SetTransform(&combined);
+            target.FillGeometry(&geom, brush, None);
+            target.SetTransform(&prev);
+        }
+    }
+
     pub fn release_all(&mut self) {
         self.release_render_target();
+        self.svg_cache.clear();
         self.formats.clear();
         self.text = None;
         self.factory = None;
     }
+}
+
+struct SvgCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SvgCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws_comma(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' | b',' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek_cmd(&mut self) -> Option<u8> {
+        self.skip_ws_comma();
+        let b = *self.bytes.get(self.pos)?;
+        if b.is_ascii_alphabetic() {
+            self.pos += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn next_num(&mut self) -> Option<f32> {
+        self.skip_ws_comma();
+        let start = self.pos;
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+            self.pos += 1;
+        }
+        let mut saw_digit = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let exp_start = self.pos;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let mut exp_digits = false;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                exp_digits = true;
+                self.pos += 1;
+            }
+            if !exp_digits {
+                self.pos = exp_start;
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<f32>()
+            .ok()
+    }
+}
+
+fn build_svg_path_geometry(factory: &ID2D1Factory, d: &str) -> Option<ID2D1PathGeometry> {
+    let geom = unsafe { factory.CreatePathGeometry() }.ok()?;
+    let sink: ID2D1GeometrySink = unsafe { geom.Open() }.ok()?;
+    let ok = parse_svg_path_into_sink(d, &sink);
+    let close_ok = unsafe { sink.Close() }.is_ok();
+    (ok && close_ok).then_some(geom)
+}
+
+fn parse_svg_path_into_sink(d: &str, sink: &ID2D1GeometrySink) -> bool {
+    unsafe {
+        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    }
+    let mut cur = SvgCursor::new(d);
+    let mut cmd = 0u8;
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut last_cx = 0.0f32;
+    let mut last_cy = 0.0f32;
+    let mut last_cmd = 0u8;
+    let mut in_figure = false;
+
+    loop {
+        if let Some(next_cmd) = cur.peek_cmd() {
+            cmd = next_cmd;
+        } else {
+            cur.skip_ws_comma();
+            if cur.pos >= cur.bytes.len() {
+                break;
+            }
+            if cmd == 0 {
+                return false;
+            }
+        }
+        match cmd {
+            b'M' | b'm' => {
+                let Some(nx) = cur.next_num() else { return false };
+                let Some(ny) = cur.next_num() else { return false };
+                if in_figure {
+                    unsafe {
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                }
+                if cmd == b'm' {
+                    x += nx;
+                    y += ny;
+                    cmd = b'l';
+                } else {
+                    x = nx;
+                    y = ny;
+                    cmd = b'L';
+                }
+                sx = x;
+                sy = y;
+                unsafe {
+                    sink.BeginFigure(Vector2 { X: x, Y: y }, D2D1_FIGURE_BEGIN_FILLED);
+                }
+                in_figure = true;
+                last_cmd = b'M';
+            }
+            b'L' | b'l' => {
+                let Some(nx) = cur.next_num() else { return false };
+                let Some(ny) = cur.next_num() else { return false };
+                if !in_figure {
+                    return false;
+                }
+                if cmd == b'l' {
+                    x += nx;
+                    y += ny;
+                } else {
+                    x = nx;
+                    y = ny;
+                }
+                unsafe {
+                    sink.AddLine(Vector2 { X: x, Y: y });
+                }
+                last_cmd = b'L';
+            }
+            b'H' | b'h' => {
+                let Some(nx) = cur.next_num() else { return false };
+                if !in_figure {
+                    return false;
+                }
+                x = if cmd == b'h' { x + nx } else { nx };
+                unsafe {
+                    sink.AddLine(Vector2 { X: x, Y: y });
+                }
+                last_cmd = b'H';
+            }
+            b'V' | b'v' => {
+                let Some(ny) = cur.next_num() else { return false };
+                if !in_figure {
+                    return false;
+                }
+                y = if cmd == b'v' { y + ny } else { ny };
+                unsafe {
+                    sink.AddLine(Vector2 { X: x, Y: y });
+                }
+                last_cmd = b'V';
+            }
+            b'C' | b'c' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                ) else {
+                    return false;
+                };
+                if !in_figure {
+                    return false;
+                }
+                let (p1, p2, p3) = if cmd == b'c' {
+                    (
+                        Vector2 { X: x + x1, Y: y + y1 },
+                        Vector2 { X: x + x2, Y: y + y2 },
+                        Vector2 { X: x + x3, Y: y + y3 },
+                    )
+                } else {
+                    (
+                        Vector2 { X: x1, Y: y1 },
+                        Vector2 { X: x2, Y: y2 },
+                        Vector2 { X: x3, Y: y3 },
+                    )
+                };
+                unsafe {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: p1,
+                        point2: p2,
+                        point3: p3,
+                    });
+                }
+                last_cx = p2.X;
+                last_cy = p2.Y;
+                x = p3.X;
+                y = p3.Y;
+                last_cmd = b'C';
+            }
+            b'S' | b's' => {
+                let (Some(x2), Some(y2), Some(x3), Some(y3)) = (
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                ) else {
+                    return false;
+                };
+                if !in_figure {
+                    return false;
+                }
+                let p1 = if matches!(last_cmd, b'C' | b'S') {
+                    Vector2 {
+                        X: 2.0 * x - last_cx,
+                        Y: 2.0 * y - last_cy,
+                    }
+                } else {
+                    Vector2 { X: x, Y: y }
+                };
+                let (p2, p3) = if cmd == b's' {
+                    (
+                        Vector2 { X: x + x2, Y: y + y2 },
+                        Vector2 { X: x + x3, Y: y + y3 },
+                    )
+                } else {
+                    (Vector2 { X: x2, Y: y2 }, Vector2 { X: x3, Y: y3 })
+                };
+                unsafe {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: p1,
+                        point2: p2,
+                        point3: p3,
+                    });
+                }
+                last_cx = p2.X;
+                last_cy = p2.Y;
+                x = p3.X;
+                y = p3.Y;
+                last_cmd = b'S';
+            }
+            b'Q' | b'q' => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                    cur.next_num(),
+                ) else {
+                    return false;
+                };
+                if !in_figure {
+                    return false;
+                }
+                let (p1, p2) = if cmd == b'q' {
+                    (
+                        Vector2 { X: x + x1, Y: y + y1 },
+                        Vector2 { X: x + x2, Y: y + y2 },
+                    )
+                } else {
+                    (Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 })
+                };
+                unsafe {
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                        point1: p1,
+                        point2: p2,
+                    });
+                }
+                last_cx = p1.X;
+                last_cy = p1.Y;
+                x = p2.X;
+                y = p2.Y;
+                last_cmd = b'Q';
+            }
+            b'Z' | b'z' => {
+                if in_figure {
+                    unsafe {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    }
+                    in_figure = false;
+                }
+                x = sx;
+                y = sy;
+                last_cmd = b'Z';
+                cmd = 0;
+            }
+            _ => return false,
+        }
+    }
+    if in_figure {
+        unsafe {
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+    }
+    true
 }
 
 impl Drop for Canvas {
@@ -1084,9 +1458,24 @@ mod tests {
         assert!(canvas.formats.is_empty());
         assert!(canvas.stops.is_empty());
         assert!(canvas.images.is_empty());
+        assert!(canvas.svg_cache.is_empty());
 
         // Idempotent second call before Drop.
         canvas.release_all();
         assert!(canvas.factory.is_none());
+    }
+
+    #[test]
+    fn svg_path_parser_builds_all_commands_and_releases_cleanly() {
+        let mut canvas = Canvas::new();
+        assert!(canvas.ensure_factories());
+        let factory = canvas.factory.as_ref().unwrap();
+        let sample = "M2 2h4v4H2z m8 0l4 4-4 4c-1-1-1-3 0-4s1-3 0-4q2 2 4 0Z";
+        let geom = super::build_svg_path_geometry(factory, sample);
+        assert!(geom.is_some());
+        canvas.svg_cache.insert(sample, geom.unwrap());
+        assert_eq!(canvas.svg_cache.len(), 1);
+        canvas.release_all();
+        assert!(canvas.svg_cache.is_empty());
     }
 }

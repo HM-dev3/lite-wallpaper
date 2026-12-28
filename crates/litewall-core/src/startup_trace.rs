@@ -39,12 +39,13 @@ pub const STAGE_NAMES: [&str; 13] = [
     "first_successful_present_us",
 ];
 
-const PHASES: [&str; 5] = [
+const PHASES: [&str; 6] = [
     "Starting",
     "WaitingForShell",
     "MappingDisplay",
     "PreparingPlayback",
     "FirstPresent",
+    "DesktopTools",
 ];
 
 pub struct StartupTrace {
@@ -135,6 +136,12 @@ impl StartupTrace {
     pub fn waiting_for_shell(&self) {
         if !self.presented() {
             self.phase.store(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_desktop_tools_ready(&self) {
+        if !self.presented() && self.times[Stage::Shell as usize].load(Ordering::Relaxed) == 0 {
+            self.phase.store(5, Ordering::Relaxed);
         }
     }
 

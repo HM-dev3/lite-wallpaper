@@ -216,6 +216,7 @@ pub struct DesktopWidgetsController {
     pending_positions: HashMap<String, (i32, i32)>,
     pending_params: HashMap<String, String>,
     last_enabled: bool,
+    wallpaper_is_light: bool,
     visible_count: u32,
     redraw_count: u64,
     last_fg_desktop: bool,
@@ -291,6 +292,7 @@ impl DesktopWidgetsController {
             pending_positions: HashMap::new(),
             pending_params: HashMap::new(),
             last_enabled: false,
+            wallpaper_is_light: false,
             visible_count: 0,
             redraw_count: 0,
             last_fg_desktop: false,
@@ -413,6 +415,10 @@ impl DesktopWidgetsController {
         self.last_sync_at = None;
         self.last_sync_hm = None;
         self.retry_render_at = None;
+    }
+
+    pub fn set_wallpaper_is_light(&mut self, is_light: bool) {
+        self.wallpaper_is_light = is_light;
     }
 
     pub fn status_json(&self) -> Json {
@@ -848,6 +854,11 @@ impl DesktopWidgetsController {
                 .unwrap_or((eff_inst.x, eff_inst.y));
 
             if !self.windows.contains_key(&eff_inst.uid) {
+                if desktop_owner_window().is_none() {
+                    // Defer creating widget HWNDs until Progman exists so widgets are always
+                    // owned by the desktop shell (preserves Win+D and prevents boot Z-order pops).
+                    continue;
+                }
                 if let Some(win) = create_widget_window(
                     &eff_inst.uid,
                     effective_locked,
@@ -1009,6 +1020,7 @@ impl DesktopWidgetsController {
                 spotlight_results: &win.spotlight_results,
                 spotlight_sel: win.spotlight_sel,
                 light_theme,
+                wallpaper_is_light: self.wallpaper_is_light,
                 is_hovered: win.hovered,
                 is_dragging: win.drag_start.is_some_and(|d| d.dragging),
                 effective_locked,
@@ -1169,9 +1181,13 @@ impl DesktopWidgetsController {
             visible_now += 1;
         }
 
-        // Release backing DIB RAM on settled widgets (DWM keeps the rendered layered surface).
+        // Release large backing DIB RAM on settled widgets (keep small <256 KB DIBs for
+        // minute-aligned clocks so they don't fault a fresh CreateDIBSection every 60 seconds).
         for win in self.windows.values_mut() {
-            if win.visible
+            let (dw, dh) = win.last_dib_size;
+            let dib_bytes = (dw.max(0) as u64) * (dh.max(0) as u64) * 4;
+            if dib_bytes >= 256 * 1024
+                && win.visible
                 && !win.hovered
                 && win.drag_start.is_none_or(|d| !d.dragging)
                 && win.flip_started_at.is_none()
@@ -1201,7 +1217,7 @@ impl DesktopWidgetsController {
             return Some(Instant::now());
         };
         if self.visible_count == 0 {
-            return Some(base + Duration::from_millis(1000));
+            return Some(base + Duration::from_millis(3000));
         }
 
         let mut min_periodic_ms: Option<u64> = None;
@@ -2329,6 +2345,7 @@ impl DesktopWidgetsController {
                 spotlight_results: if show_spot { &spot_res } else { &[] },
                 spotlight_sel: 0,
                 light_theme: false,
+                wallpaper_is_light: false,
                 is_hovered: false,
                 is_dragging: false,
                 effective_locked: true,
@@ -2703,6 +2720,7 @@ pub fn render_widget_preview_still(
         },
         spotlight_sel: 0,
         light_theme: false,
+        wallpaper_is_light: false,
         is_hovered: false,
         is_dragging: false,
         effective_locked: true,

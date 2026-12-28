@@ -15,7 +15,7 @@ fn valid_sha256_lower(val: &str) -> Option<String> {
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.ancestors().nth(2).unwrap().to_path_buf();
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "4.0.6".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "4.1.0".into());
     let mut parts = version
         .split('.')
         .map(|part| {
@@ -26,8 +26,8 @@ fn main() {
         .filter(|part| !part.is_empty())
         .map(|part| part.parse::<u16>().unwrap_or(0));
     let a = parts.next().unwrap_or(4);
-    let b = parts.next().unwrap_or(0);
-    let c = parts.next().unwrap_or(6);
+    let b = parts.next().unwrap_or(1);
+    let c = parts.next().unwrap_or(0);
     let csv = format!("{a},{b},{c},0");
     let commit = Command::new("git")
         .args(["rev-parse", "HEAD"])

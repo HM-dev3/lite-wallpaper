@@ -1079,6 +1079,11 @@ impl BrightnessController {
     }
 
     fn ensure_worker(&mut self) {
+        if let Some(ref handle) = self.worker {
+            if handle.is_finished() {
+                self.worker = None;
+            }
+        }
         if self.worker.is_some() {
             return;
         }
@@ -1090,13 +1095,21 @@ impl BrightnessController {
         self.worker = std::thread::Builder::new()
             .name("litewall-brightness".into())
             .spawn(move || {
-                let mut dxva2_failed = false;
+                let mut dxva2_fail_streak = 0u8;
                 loop {
-                    let (next_pct, do_refresh) = {
+                    let (mut next_pct, do_refresh) = {
                         let (lock, cvar) = &*shared;
                         let mut st = lock.lock().unwrap();
                         while st.pending_pct.is_none() && !st.refresh_requested && !st.stop {
-                            st = cvar.wait(st).unwrap();
+                            let (guard, timeout_res) =
+                                cvar.wait_timeout(st, Duration::from_secs(45)).unwrap();
+                            st = guard;
+                            if timeout_res.timed_out()
+                                && st.pending_pct.is_none()
+                                && !st.refresh_requested
+                            {
+                                return;
+                            }
                         }
                         if st.stop {
                             return;
@@ -1105,14 +1118,39 @@ impl BrightnessController {
                         let r = std::mem::take(&mut st.refresh_requested);
                         (p, r)
                     };
+                    if next_pct.is_some() && !has_lcd_panel() {
+                        // Coalesce rapid slider drags so DDC/CI monitors never queue slow I2C stalls.
+                        let (lock, cvar) = &*shared;
+                        let mut st = lock.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(28);
+                        while !st.stop {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (guard, timeout_res) = cvar.wait_timeout(st, rem).unwrap();
+                            st = guard;
+                            if let Some(newer) = st.pending_pct.take() {
+                                next_pct = Some(newer);
+                            }
+                            if timeout_res.timed_out() {
+                                break;
+                            }
+                        }
+                        if st.stop {
+                            return;
+                        }
+                    }
                     if let Some(target) = next_pct {
                         let set_ok = if has_lcd_panel() {
                             set_power_policy_brightness(target) || set_lcd_brightness(target)
                         } else {
-                            !dxva2_failed && {
+                            dxva2_fail_streak < 3 && {
                                 let ok = set_dxva2_brightness(target);
-                                if !ok {
-                                    dxva2_failed = true;
+                                if ok {
+                                    dxva2_fail_streak = 0;
+                                } else {
+                                    dxva2_fail_streak = dxva2_fail_streak.saturating_add(1);
                                 }
                                 ok
                             }
@@ -1125,12 +1163,14 @@ impl BrightnessController {
                     } else if do_refresh {
                         let got = if has_lcd_panel() {
                             query_lcd_brightness().or_else(query_power_policy_brightness)
-                        } else if dxva2_failed {
+                        } else if dxva2_fail_streak >= 3 {
                             None
                         } else {
                             let v = query_dxva2_brightness();
-                            if v.is_none() {
-                                dxva2_failed = true;
+                            if v.is_some() {
+                                dxva2_fail_streak = 0;
+                            } else {
+                                dxva2_fail_streak = dxva2_fail_streak.saturating_add(1);
                             }
                             v
                         };
@@ -2383,6 +2423,11 @@ impl PingWorker {
                 self.shared.1.notify_one();
             }
         }
+        if let Some(ref th) = self.thread {
+            if th.is_finished() {
+                self.thread = None;
+            }
+        }
         if enabled && self.thread.is_none() {
             let shared_bg = self.shared.clone();
             let gen_bg = self.gen.clone();
@@ -2468,9 +2513,10 @@ fn ping_loop(shared: Arc<(Mutex<PingShared>, Condvar)>, gen: Arc<AtomicU64>) {
                 return;
             }
             if !s.enabled {
-                let (guard, _) = shared.1.wait_timeout(s, Duration::from_secs(60)).unwrap();
+                let (guard, timeout_res) =
+                    shared.1.wait_timeout(s, Duration::from_secs(45)).unwrap();
                 s = guard;
-                if s.stop {
+                if s.stop || (timeout_res.timed_out() && !s.enabled) {
                     return;
                 }
             }

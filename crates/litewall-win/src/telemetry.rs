@@ -143,11 +143,14 @@ pub struct GpuHardwareInfo {
 struct CachedGpuAdapter {
     luid: LUID,
     name: String,
-    segment_count: u32,
     node_count: u32,
     dedicated_vram: u64,
+    dedicated_segments: Vec<u32>,
+    shared_segments: Vec<u32>,
     active_nodes: Vec<bool>,
+    node_idle_streak: Vec<u8>,
     prev_node_rt: Vec<Option<(i64, Instant)>>,
+    has_output: bool,
     idle_streak: u8,
     skip_ticks: u8,
 }
@@ -162,13 +165,16 @@ struct CachedDiskHandle {
 }
 
 pub struct SystemTelemetry {
-    cpu_count: usize,
+    cpu_power_buf: Vec<ProcessorPowerInformation>,
     prev_cpu: Option<(u64, u64, u64)>,
     last_cpu_pct: f32,
 
     gpus: Vec<CachedGpuAdapter>,
     gpu_probed: bool,
     gpu_node_scan_tick: u32,
+    gpu_vram_tick: u32,
+    last_vram_used: u64,
+    last_vram_total: u64,
     gpu_fail_streak: u32,
     gpu_reprobe_at: Option<Instant>,
     last_gpu_pct: f32,
@@ -200,12 +206,15 @@ impl SystemTelemetry {
         unsafe { GetSystemInfo(&mut info) };
         let cpu_count = (info.dwNumberOfProcessors as usize).clamp(1, 256);
         Self {
-            cpu_count,
+            cpu_power_buf: vec![ProcessorPowerInformation::default(); cpu_count],
             prev_cpu: None,
             last_cpu_pct: 0.0,
             gpus: Vec::new(),
             gpu_probed: false,
             gpu_node_scan_tick: 0,
+            gpu_vram_tick: 0,
+            last_vram_used: 0,
+            last_vram_total: 0,
             gpu_fail_streak: 0,
             gpu_reprobe_at: None,
             last_gpu_pct: 0.0,
@@ -318,14 +327,14 @@ impl SystemTelemetry {
 
         if want_ghz {
             if let Some(call) = call_nt_power_info_fn() {
-                let mut rows = vec![ProcessorPowerInformation::default(); self.cpu_count];
-                let bytes = (rows.len() * std::mem::size_of::<ProcessorPowerInformation>()) as u32;
+                let bytes = (self.cpu_power_buf.len()
+                    * std::mem::size_of::<ProcessorPowerInformation>()) as u32;
                 let st = unsafe {
                     call(
                         PROCESSOR_INFORMATION_LEVEL,
                         std::ptr::null(),
                         0,
-                        rows.as_mut_ptr().cast(),
+                        self.cpu_power_buf.as_mut_ptr().cast(),
                         bytes,
                     )
                 };
@@ -333,7 +342,7 @@ impl SystemTelemetry {
                     let mut sum = 0u64;
                     let mut cnt = 0u64;
                     let mut fallback_max = 0u32;
-                    for row in &rows {
+                    for row in &self.cpu_power_buf {
                         fallback_max = fallback_max.max(row.max_mhz);
                         if row.current_mhz > 0 {
                             sum += u64::from(row.current_mhz);
@@ -394,6 +403,8 @@ impl SystemTelemetry {
             }
             let mut segment_count = 0u32;
             let mut node_count = 0u32;
+            let mut dedicated_segments = Vec::new();
+            let mut shared_segments = Vec::new();
             #[cfg(target_pointer_width = "64")]
             if let Some(qfn) = query_fn {
                 let mut buf = [0u8; 1024];
@@ -404,9 +415,31 @@ impl SystemTelemetry {
                 if st == 0 {
                     segment_count = read_u32_le(&buf, 24).min(MAX_GPU_SEGMENTS);
                     node_count = read_u32_le(&buf, 28).min(MAX_GPU_NODES);
+                    for seg in 0..segment_count {
+                        let mut sbuf = [0u8; 1024];
+                        sbuf[0..4].copy_from_slice(&D3DKMT_QUERYSTATISTICS_SEGMENT.to_le_bytes());
+                        sbuf[4..8].copy_from_slice(&desc.AdapterLuid.LowPart.to_le_bytes());
+                        sbuf[8..12].copy_from_slice(&desc.AdapterLuid.HighPart.to_le_bytes());
+                        sbuf[800..804].copy_from_slice(&seg.to_le_bytes());
+                        if unsafe { qfn(sbuf.as_mut_ptr().cast()) } != 0 {
+                            continue;
+                        }
+                        let aperture = read_u32_le(&sbuf, 64);
+                        let limit = read_u64_le(&sbuf, 24);
+                        if limit == 0 {
+                            continue;
+                        }
+                        if aperture == 0 {
+                            dedicated_segments.push(seg);
+                        } else {
+                            shared_segments.push(seg);
+                        }
+                    }
                 }
             }
+            let _ = segment_count;
             let active_nodes = vec![false; node_count as usize];
+            let node_idle_streak = vec![0u8; node_count as usize];
             let prev_node_rt = vec![None; node_count as usize];
             let end = desc
                 .Description
@@ -416,16 +449,26 @@ impl SystemTelemetry {
             let name = String::from_utf16_lossy(&desc.Description[..end])
                 .trim()
                 .to_string();
+            let has_output = unsafe { adapter.EnumOutputs(0).is_ok() };
+            let dedicated_vram = desc.DedicatedVideoMemory as u64;
+            let initial_skip = if !has_output && dedicated_vram >= 512 * 1024 * 1024 {
+                10
+            } else {
+                0
+            };
             self.gpus.push(CachedGpuAdapter {
                 luid: desc.AdapterLuid,
                 name,
-                segment_count,
                 node_count,
-                dedicated_vram: desc.DedicatedVideoMemory as u64,
+                dedicated_vram,
+                dedicated_segments,
+                shared_segments,
                 active_nodes,
+                node_idle_streak,
                 prev_node_rt,
+                has_output,
                 idle_streak: 0,
-                skip_ticks: 0,
+                skip_ticks: initial_skip,
             });
         }
         self.gpu_reprobe_at = if self.gpus.is_empty() {
@@ -453,95 +496,104 @@ impl SystemTelemetry {
         if let Some(qfn) = d3dkmt_query_stats_fn() {
             let multi_gpu = self.gpus.len() > 1;
             if want_vram {
-                // System-wide Dedicated VRAM via D3DKMTQueryStatistics(Type=3 / Segment):
-                // CommitLimit @ 24, BytesCommitted @ 32, Aperture @ 64 (0 = Dedicated VRAM).
-                let query_gpu_vram = |gpu: &CachedGpuAdapter| -> (u64, u64, u64, u64) {
-                    let mut ded_used = 0u64;
-                    let mut ded_limit = 0u64;
-                    let mut shared_used = 0u64;
-                    let mut shared_limit = 0u64;
-                    for seg in 0..gpu.segment_count {
-                        let mut buf = [0u8; 1024];
-                        buf[0..4].copy_from_slice(&D3DKMT_QUERYSTATISTICS_SEGMENT.to_le_bytes());
-                        buf[4..8].copy_from_slice(&gpu.luid.LowPart.to_le_bytes());
-                        buf[8..12].copy_from_slice(&gpu.luid.HighPart.to_le_bytes());
-                        buf[800..804].copy_from_slice(&seg.to_le_bytes());
-                        if unsafe { qfn(buf.as_mut_ptr().cast()) } != 0 {
-                            continue;
+                let do_vram = (self.gpu_vram_tick % 2) == 0 || self.last_vram_total == 0;
+                self.gpu_vram_tick = self.gpu_vram_tick.wrapping_add(1);
+                if do_vram {
+                    let query_gpu_vram = |gpu: &CachedGpuAdapter| -> (u64, u64, u64, u64) {
+                        let mut ded_used = 0u64;
+                        let mut ded_limit = 0u64;
+                        let mut shared_used = 0u64;
+                        let mut shared_limit = 0u64;
+                        for &seg in &gpu.dedicated_segments {
+                            let mut buf = [0u8; 1024];
+                            buf[0..4].copy_from_slice(&D3DKMT_QUERYSTATISTICS_SEGMENT.to_le_bytes());
+                            buf[4..8].copy_from_slice(&gpu.luid.LowPart.to_le_bytes());
+                            buf[8..12].copy_from_slice(&gpu.luid.HighPart.to_le_bytes());
+                            buf[800..804].copy_from_slice(&seg.to_le_bytes());
+                            if unsafe { qfn(buf.as_mut_ptr().cast()) } != 0 {
+                                continue;
+                            }
+                            ded_limit = ded_limit.saturating_add(read_u64_le(&buf, 24));
+                            ded_used = ded_used.saturating_add(read_u64_le(&buf, 32));
                         }
-                        let aperture = read_u32_le(&buf, 64);
-                        let limit = read_u64_le(&buf, 24);
-                        let committed = read_u64_le(&buf, 32);
-                        if aperture == 0 {
-                            ded_used = ded_used.saturating_add(committed);
-                            ded_limit = ded_limit.saturating_add(limit);
-                        } else {
-                            shared_used = shared_used.saturating_add(committed);
-                            shared_limit = shared_limit.saturating_add(limit);
+                        if ded_used == 0 {
+                            for &seg in &gpu.shared_segments {
+                                let mut buf = [0u8; 1024];
+                                buf[0..4].copy_from_slice(&D3DKMT_QUERYSTATISTICS_SEGMENT.to_le_bytes());
+                                buf[4..8].copy_from_slice(&gpu.luid.LowPart.to_le_bytes());
+                                buf[8..12].copy_from_slice(&gpu.luid.HighPart.to_le_bytes());
+                                buf[800..804].copy_from_slice(&seg.to_le_bytes());
+                                if unsafe { qfn(buf.as_mut_ptr().cast()) } != 0 {
+                                    continue;
+                                }
+                                shared_limit = shared_limit.saturating_add(read_u64_le(&buf, 24));
+                                shared_used = shared_used.saturating_add(read_u64_le(&buf, 32));
+                            }
                         }
-                    }
-                    (ded_used, ded_limit, shared_used, shared_limit)
-                };
+                        (ded_used, ded_limit, shared_used, shared_limit)
+                    };
 
-                let has_discrete = self.gpus.iter().any(|g| g.dedicated_vram >= 512 * 1024 * 1024);
-                let mut used_sum = 0u64;
-                let mut total_sum = 0u64;
-                let mut shared_used_sum = 0u64;
-                let mut shared_total_sum = 0u64;
-                for gpu in &self.gpus {
-                    if has_discrete && gpu.dedicated_vram < 512 * 1024 * 1024 {
-                        continue;
-                    }
-                    if multi_gpu && gpu.dedicated_vram >= 512 * 1024 * 1024 && gpu.skip_ticks > 0 {
-                        total_sum = total_sum.saturating_add(gpu.dedicated_vram);
-                        continue;
-                    }
-                    let (gpu_used, gpu_limit, sh_used, sh_limit) = query_gpu_vram(gpu);
-                    used_sum = used_sum.saturating_add(gpu_used);
-                    total_sum = total_sum.saturating_add(if gpu_limit > 0 {
-                        gpu_limit
-                    } else {
-                        gpu.dedicated_vram
-                    });
-                    shared_used_sum = shared_used_sum.saturating_add(sh_used);
-                    shared_total_sum = shared_total_sum.saturating_add(sh_limit);
-                }
-                if has_discrete && used_sum == 0 {
-                    // Discrete GPU is idle/asleep in D3cold: fall back to active integrated GPU(s).
-                    let mut igpu_ded_used = 0u64;
-                    let mut igpu_ded_total = 0u64;
-                    let mut igpu_shared_used = 0u64;
-                    let mut igpu_shared_total = 0u64;
+                    let has_discrete = self.gpus.iter().any(|g| g.dedicated_vram >= 512 * 1024 * 1024);
+                    let mut used_sum = 0u64;
+                    let mut total_sum = 0u64;
+                    let mut shared_used_sum = 0u64;
+                    let mut shared_total_sum = 0u64;
                     for gpu in &self.gpus {
-                        if gpu.dedicated_vram >= 512 * 1024 * 1024 {
+                        if has_discrete && gpu.dedicated_vram < 512 * 1024 * 1024 {
                             continue;
                         }
-                        let (ded_used, ded_limit, sh_used, sh_limit) = query_gpu_vram(gpu);
-                        igpu_ded_used = igpu_ded_used.saturating_add(ded_used);
-                        igpu_ded_total = igpu_ded_total.saturating_add(if ded_limit > 0 {
-                            ded_limit
+                        if multi_gpu && gpu.dedicated_vram >= 512 * 1024 * 1024 && gpu.skip_ticks > 0 {
+                            total_sum = total_sum.saturating_add(gpu.dedicated_vram);
+                            continue;
+                        }
+                        let (gpu_used, gpu_limit, sh_used, sh_limit) = query_gpu_vram(gpu);
+                        used_sum = used_sum.saturating_add(gpu_used);
+                        total_sum = total_sum.saturating_add(if gpu_limit > 0 {
+                            gpu_limit
                         } else {
                             gpu.dedicated_vram
                         });
-                        igpu_shared_used = igpu_shared_used.saturating_add(sh_used);
-                        igpu_shared_total = igpu_shared_total.saturating_add(sh_limit);
+                        shared_used_sum = shared_used_sum.saturating_add(sh_used);
+                        shared_total_sum = shared_total_sum.saturating_add(sh_limit);
                     }
-                    if igpu_ded_used > 0 {
-                        used_sum = igpu_ded_used;
-                        total_sum = igpu_ded_total.max(igpu_ded_used);
-                    } else if igpu_shared_used > 0 {
-                        used_sum = igpu_shared_used;
-                        total_sum = igpu_shared_total.max(igpu_shared_used);
+                    if has_discrete && used_sum == 0 {
+                        let mut igpu_ded_used = 0u64;
+                        let mut igpu_ded_total = 0u64;
+                        let mut igpu_shared_used = 0u64;
+                        let mut igpu_shared_total = 0u64;
+                        for gpu in &self.gpus {
+                            if gpu.dedicated_vram >= 512 * 1024 * 1024 {
+                                continue;
+                            }
+                            let (ded_used, ded_limit, sh_used, sh_limit) = query_gpu_vram(gpu);
+                            igpu_ded_used = igpu_ded_used.saturating_add(ded_used);
+                            igpu_ded_total = igpu_ded_total.saturating_add(if ded_limit > 0 {
+                                ded_limit
+                            } else {
+                                gpu.dedicated_vram
+                            });
+                            igpu_shared_used = igpu_shared_used.saturating_add(sh_used);
+                            igpu_shared_total = igpu_shared_total.saturating_add(sh_limit);
+                        }
+                        if igpu_ded_used > 0 {
+                            used_sum = igpu_ded_used;
+                            total_sum = igpu_ded_total.max(igpu_ded_used);
+                        } else if igpu_shared_used > 0 {
+                            used_sum = igpu_shared_used;
+                            total_sum = igpu_shared_total.max(igpu_shared_used);
+                        }
+                    } else if !has_discrete && used_sum == 0 && shared_used_sum > 0 {
+                        used_sum = shared_used_sum;
+                        total_sum = shared_total_sum.max(shared_used_sum);
                     }
-                } else if !has_discrete && used_sum == 0 && shared_used_sum > 0 {
-                    used_sum = shared_used_sum;
-                    total_sum = shared_total_sum.max(shared_used_sum);
+                    self.last_vram_used = used_sum;
+                    self.last_vram_total = total_sum;
                 }
-                out.gpu_vram_used_bytes = used_sum;
-                out.gpu_vram_total_bytes = total_sum;
+                out.gpu_vram_used_bytes = self.last_vram_used;
+                out.gpu_vram_total_bytes = self.last_vram_total;
             }
 
-            let full_scan = (self.gpu_node_scan_tick % 30) == 0;
+            let full_scan = (self.gpu_node_scan_tick % 60) == 0;
             self.gpu_node_scan_tick = self.gpu_node_scan_tick.wrapping_add(1);
             let mut max_pct = 0.0f64;
             let mut any_ok = false;
@@ -550,6 +602,7 @@ impl SystemTelemetry {
             for gpu in &mut self.gpus {
                 // On hybrid laptops, let an idle discrete GPU stay in D3cold rather than waking it every tick.
                 if multi_gpu
+                    && !gpu.has_output
                     && gpu.dedicated_vram >= 512 * 1024 * 1024
                     && gpu.skip_ticks > 0
                 {
@@ -575,17 +628,24 @@ impl SystemTelemetry {
                     }
                     any_ok = true;
                     let rt = read_i64_le(&buf, 24);
-                    if rt > 0 {
-                        gpu.active_nodes[idx] = true;
-                    }
                     if let Some((prev_rt, prev_at)) = gpu.prev_node_rt[idx] {
                         let dt_100ns = now.duration_since(prev_at).as_secs_f64() * 10_000_000.0;
                         if dt_100ns > 1_000.0 {
                             any_delta = true;
                             let d_rt = (rt - prev_rt).max(0) as f64;
                             let pct = (d_rt / dt_100ns) * 100.0;
-                            if d_rt > 0.0 && pct >= 0.05 {
-                                gpu_active_delta = true;
+                            if d_rt > 0.0 {
+                                gpu.active_nodes[idx] = true;
+                                gpu.node_idle_streak[idx] = 0;
+                                if pct >= 0.05 {
+                                    gpu_active_delta = true;
+                                }
+                            } else if node != 0 {
+                                gpu.node_idle_streak[idx] =
+                                    gpu.node_idle_streak[idx].saturating_add(1);
+                                if gpu.node_idle_streak[idx] >= 10 {
+                                    gpu.active_nodes[idx] = false;
+                                }
                             }
                             if pct > max_pct {
                                 max_pct = pct;
@@ -594,14 +654,14 @@ impl SystemTelemetry {
                     }
                     gpu.prev_node_rt[idx] = Some((rt, now));
                 }
-                if multi_gpu && gpu.dedicated_vram >= 512 * 1024 * 1024 {
+                if multi_gpu && !gpu.has_output && gpu.dedicated_vram >= 512 * 1024 * 1024 {
                     if gpu_active_delta {
                         gpu.idle_streak = 0;
                         gpu.skip_ticks = 0;
                     } else {
                         gpu.idle_streak = gpu.idle_streak.saturating_add(1);
-                        if gpu.idle_streak >= 5 {
-                            gpu.skip_ticks = 29;
+                        if gpu.idle_streak >= 3 {
+                            gpu.skip_ticks = 59;
                         }
                     }
                 }

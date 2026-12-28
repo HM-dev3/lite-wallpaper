@@ -1,19 +1,32 @@
 use crate::canvas::Canvas;
 use crate::layout::{
-    self, Pane, Rect, Scene, BTN_DESKTOP_TAB_WHEEL, BTN_FOOTER_AUTO_OPT, BTN_GUIDE,
-    BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
+    self, Pane, Rect, Scene, BTN_DESKTOP_TAB_EXPLORER, BTN_DESKTOP_TAB_PANELS,
+    BTN_DESKTOP_TAB_WHEEL, BTN_EXP_DRIVE_BASE, BTN_EXP_ICON_BASE, BTN_EXP_RESTORE,
+    BTN_FOOTER_AUTO_OPT, BTN_GUIDE, BTN_LS_CHOOSE_WALLPAPER,
+    BTN_LS_SOURCE_CURRENT, BTN_PNL_RESTORE, BTN_PNL_TILE_BASE,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
-    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_HOTKEY,
+    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_CURSOR_BROWSE,
+    BTN_CURSOR_PACK_CUSTOM, BTN_CURSOR_PACK_NATIVE, BTN_REMOVE_DUPLICATES, BTN_TOPBAR_HOTKEY,
     BTN_TOPBAR_HOTKEY_CLEAR, BTN_TOPBAR_MOVEPOS_BASE, BTN_TOPBAR_POS_BASE,
     BTN_TOPBAR_PREVIEW_MODE, BTN_TOPBAR_SUBTAB_BEHAVIOR, BTN_TOPBAR_SUBTAB_STYLE,
-    BTN_TOPBAR_TRIGGER_BASE, DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU,
-    DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_TOP_BAR_BEHAVIOR,
-    DESKTOP_TAB_WHEEL, EDT_TOPBAR_HIDE_APPS, EDT_TOPBAR_MOVE_APPS, INSPECTOR_TAB_PLAYBACK,
-    LBL_TOPBAR_APPS_TIP, LBL_TOPBAR_DELAY, LBL_TOPBAR_POS_HINT, LIBRARY_ROW_HEIGHT, PAGE_DESKTOP,
-    PAGE_PREFERENCES, PLAYLIST_ROW_HEIGHT, PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION,
-    PREFS_TAB_GENERAL, SLD_TOPBAR_DELAY, SNOW_BUTTON, SOCIAL_BUTTON_BASE, SUPPORT_BUTTON,
-    UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON, WGT_ACTIVE_ROW_HEIGHT,
-    WGT_CATALOG_ROW_HEIGHT, YT_HELP_BUTTON,
+    BTN_TOPBAR_TRIGGER_BASE, CHK_EXP_COMPACT_TABS, CHK_EXP_DIVIDERS, CHK_EXP_ENABLED,
+    CHK_EXP_SCROLL, CHK_PNL_CC, CHK_PNL_ENABLED, CHK_PNL_HIDE_FOCUS, CHK_PNL_HIDE_PIPS,
+    CHK_PNL_HIDE_SCROLL, CHK_PNL_NOTIFS, CHK_PNL_TOASTS, CHK_REPLACE_UNCOMPRESSED,
+    CHK_TOPBAR_REACTIVE_EYES,
+    DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_SHELL_PANELS,
+    DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR,
+    DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, EDT_TOPBAR_HIDE_APPS, EDT_TOPBAR_MOVE_APPS,
+    INSPECTOR_TAB_PLAYBACK, LBL_CURSOR_TEXT_SIZE, LBL_EXP_BLUR, LBL_EXP_OPACITY, LBL_EXP_RADIUS,
+    LBL_EXP_STATUS,
+    LBL_PNL_BLUR,
+    LBL_PNL_OPACITY, LBL_PNL_RADIUS, LBL_PNL_STATUS, LBL_TOPBAR_APPS_TIP, LBL_TOPBAR_DELAY,
+    LBL_TOPBAR_POS_HINT, LIBRARY_ROW_HEIGHT, PAGE_DESKTOP, PAGE_PREFERENCES, PLAYLIST_ROW_HEIGHT,
+    PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL, SLD_CURSOR_TEXT_SIZE, SLD_EXP_BLUR,
+    SLD_EXP_OPACITY,
+    SLD_EXP_RADIUS,
+    SLD_PNL_BLUR, SLD_PNL_OPACITY, SLD_PNL_RADIUS, SLD_TOPBAR_DELAY, SNOW_BUTTON,
+    SOCIAL_BUTTON_BASE, SUPPORT_BUTTON, UPDATE_BUTTON, WALLPAPER_SOURCE_BASE, WHEEL_BUTTON,
+    WGT_ACTIVE_ROW_HEIGHT, WGT_CATALOG_ROW_HEIGHT, YT_HELP_BUTTON,
 };
 use crate::library::{Library, LIMIT};
 use crate::media_jobs;
@@ -24,8 +37,9 @@ use litewall_core::build;
 use litewall_core::config::{Command, Config, OutputAssignment};
 use litewall_core::json::Json;
 use litewall_core::optimizer::{
-    auto_optimizes_on_apply_with_pref, optimizer_actions as compute_optimizer_actions,
-    original_of_automatic_copy, unlink_prepared_copy, OptimizerActions, KEEP_ORIGINAL,
+    auto_optimizes_on_apply_with_pref, deduplicate_optimized_entries,
+    optimizer_actions as compute_optimizer_actions, original_of_automatic_copy,
+    unlink_prepared_copy, OptimizerActions, KEEP_ORIGINAL,
 };
 use litewall_core::setup::{should_show_setup_recommendations, SetupRecommendations};
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
@@ -39,6 +53,8 @@ use litewall_core::settings::{
     format_pause_apps_csv, parse_hotkey_binding, parse_pause_apps_csv, performance_preset,
     sync_global_behavior, PlaybackSettings,
 };
+use litewall_core::explorer::{ExplorerSettings, EXPLORER_DRIVE_SHAPES, EXPLORER_ICON_STYLES};
+use litewall_core::shell_panels::{ShellPanelsSettings, SHELL_PANEL_TILE_SHAPES};
 use litewall_core::start_menu::{StartMenuSettings, START_MENU_SIZES, START_MENU_THEMES};
 use litewall_core::status::{format_control_error, output_status};
 use litewall_core::lock_screen::{
@@ -307,7 +323,6 @@ const BTN_CURSOR_COLOR_BASE: i32 = 718;
 const CHK_CURSOR_RIPPLE: i32 = 731;
 const CHK_CURSOR_TRAIL: i32 = 732;
 
-const BTN_TOPBAR_MODE_FULL: i32 = 733;
 const BTN_TOPBAR_SURFACE_FRAME: i32 = 734;
 const BTN_TOPBAR_MASCOT_BASE: i32 = 735;
 const BTN_TOPBAR_SCALE_BASE: i32 = 739;
@@ -316,13 +331,12 @@ const CHK_TOPBAR_SHELF: i32 = 751;
 const CHK_TOPBAR_MINIMAL: i32 = 752;
 const BTN_TOPBAR_MODE_SPLIT: i32 = 780;
 const BTN_TOPBAR_MODE_ORB: i32 = 781;
-const TOPBAR_MODE_IDS: [i32; 6] = [
+const TOPBAR_MODE_IDS: [i32; 5] = [
     BTN_TOPBAR_MODE_BASE,
     BTN_TOPBAR_MODE_BASE + 1,
     BTN_TOPBAR_MODE_SPLIT,
     BTN_TOPBAR_MODE_ORB,
     BTN_TOPBAR_MODE_BASE + 2,
-    BTN_TOPBAR_MODE_FULL,
 ];
 const TOPBAR_SURFACE_IDS: [i32; 5] = [
     BTN_TOPBAR_SURFACE_BASE,
@@ -623,6 +637,8 @@ struct JobContext {
     cursor: CursorSettings,
     lock_screen: LockScreenSettings,
     start_menu: StartMenuSettings,
+    shell_panels: ShellPanelsSettings,
+    explorer: ExplorerSettings,
     radial: RadialSettings,
     widgets: WidgetsSettings,
     startup_target: Option<bool>,
@@ -715,6 +731,8 @@ struct App {
     top_bar_pending: bool,
     cursor_pending: bool,
     sm_pending: bool,
+    panels_pending: bool,
+    explorer_pending: bool,
     radial_pending: bool,
     widgets_pending: bool,
     queued_taskbar_action: Option<&'static str>,
@@ -723,6 +741,8 @@ struct App {
     queued_lock_screen_action: Option<&'static str>,
     queued_hud_action: Option<&'static str>,
     queued_start_menu_action: Option<&'static str>,
+    queued_shell_panels_action: Option<&'static str>,
+    queued_explorer_action: Option<&'static str>,
     queued_radial_action: Option<&'static str>,
     queued_widgets_action: Option<&'static str>,
     queued_startup_target: Option<bool>,
@@ -744,6 +764,8 @@ struct App {
     cursor: CursorSettings,
     lock_screen: LockScreenSettings,
     start_menu: StartMenuSettings,
+    shell_panels: ShellPanelsSettings,
+    explorer: ExplorerSettings,
     radial: RadialSettings,
     widgets: WidgetsSettings,
     taskbar_status_text: String,
@@ -756,6 +778,8 @@ struct App {
     native_lock_inject_blocked: bool,
     taskbar_hud_status_text: String,
     start_menu_status_text: String,
+    shell_panels_status_text: String,
+    explorer_status_text: String,
     radial_status_text: String,
     widgets_status_text: String,
     recording_radial_trigger: bool,
@@ -823,6 +847,7 @@ struct App {
     welcome_modal_hover: i32,
     welcome_modal_pressed: i32,
     auto_optimize_wallpapers: bool,
+    replace_uncompressed_on_optimize: bool,
     setup_modal_open: bool,
     setup_draft: SetupRecommendations,
     setup_modal_hover: i32,
@@ -1139,6 +1164,8 @@ impl App {
             top_bar_pending: false,
             cursor_pending: false,
             sm_pending: false,
+            panels_pending: false,
+            explorer_pending: false,
             radial_pending: false,
             widgets_pending: false,
             queued_taskbar_action: None,
@@ -1147,6 +1174,8 @@ impl App {
             queued_lock_screen_action: None,
             queued_hud_action: None,
             queued_start_menu_action: None,
+            queued_shell_panels_action: None,
+            queued_explorer_action: None,
             queued_radial_action: None,
             queued_widgets_action: None,
             queued_startup_target: None,
@@ -1168,20 +1197,24 @@ impl App {
             cursor: CursorSettings::default(),
             lock_screen: LockScreenSettings::default(),
             start_menu: StartMenuSettings::default(),
+            shell_panels: ShellPanelsSettings::default(),
+            explorer: ExplorerSettings::default(),
             radial: RadialSettings::default(),
             widgets: WidgetsSettings::default(),
-            taskbar_status_text: "Default Windows taskbar".into(),
-            top_bar_status_text: "Dynamic Island off".into(),
-            cursor_status_text: "Default Windows cursor".into(),
+            taskbar_status_text: "Taskbar Glass · Ready".into(),
+            top_bar_status_text: "Dynamic Island · Ready".into(),
+            cursor_status_text: "Custom Cursor · Ready".into(),
             lock_screen_status_text: "Win+L static poster sync · Enable True Win+L Live Video (Admin) for real video".into(),
             native_lock_service_installed: false,
             native_lock_service_running: false,
             native_lock_crash_guard_tripped: false,
             native_lock_inject_blocked: false,
-            taskbar_hud_status_text: "Taskbar Live Stats active".into(),
+            taskbar_hud_status_text: "Taskbar Live Stats · Ready".into(),
             start_menu_status_text: default_start_menu_status(),
-            radial_status_text: "8 shortcuts · Ctrl+Alt+Space".into(),
-            widgets_status_text: "Desktop Widgets off · Pick a widget below".into(),
+            shell_panels_status_text: "Ready · Notification & Control Center".into(),
+            explorer_status_text: "Ready · Open File Explorer to attach".into(),
+            radial_status_text: "5 shortcuts · Ctrl+Alt+Space".into(),
+            widgets_status_text: "Desktop Widgets · Ready".into(),
             recording_radial_trigger: false,
             recording_top_bar_hotkey: false,
             wgt_category_filter: -1,
@@ -1247,6 +1280,7 @@ impl App {
             welcome_modal_hover: 0,
             welcome_modal_pressed: 0,
             auto_optimize_wallpapers: true,
+            replace_uncompressed_on_optimize: false,
             setup_modal_open: false,
             setup_draft: SetupRecommendations::defaults_for_platform(
                 litewall_win::session::windows_build(),
@@ -1593,7 +1627,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Clear", BTN_TB_STYLE_BASE),
         (Kind::Button, "Unified", BTN_TB_STYLE_BASE + 1),
         (Kind::Button, "Tiles", BTN_TB_STYLE_BASE + 2),
-        (Kind::Button, "Islands", BTN_TB_STYLE_ISLANDS),
+        (Kind::Button, "Smooth", BTN_TB_STYLE_ISLANDS),
         (Kind::Button, "Shelf", BTN_TB_STYLE_SHELF),
         (Kind::Button, "Notch", BTN_TB_STYLE_NOTCH),
         (Kind::Label, "Tint / Opacity · 0% (Crystal)", LBL_TB_OPACITY),
@@ -1646,8 +1680,15 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Black Cat", BTN_CURSOR_PACK_BASE + 5),
         (Kind::Button, "Floating Pixel", BTN_CURSOR_PACK_BASE + 6),
         (Kind::Button, "Old School", BTN_CURSOR_PACK_BASE + 7),
+        (Kind::Button, "Windows Native", BTN_CURSOR_PACK_NATIVE),
+        (Kind::Button, "Custom Folder", BTN_CURSOR_PACK_CUSTOM),
+        (Kind::Button, "Browse…", BTN_CURSOR_BROWSE),
         (Kind::Label, "Size · 44 px", LBL_CURSOR_SIZE),
         (Kind::Slider, "", SLD_CURSOR_SIZE),
+        (Kind::Label, "Text · 75%", LBL_CURSOR_TEXT_SIZE),
+        (Kind::Slider, "", SLD_CURSOR_TEXT_SIZE),
+        (Kind::Button, "[ ] Remove original entry after optimize", CHK_REPLACE_UNCOMPRESSED),
+        (Kind::Button, "Remove Uncompressed Duplicates", BTN_REMOVE_DUPLICATES),
         (Kind::Button, "", BTN_CURSOR_COLOR_BASE),
         (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 1),
         (Kind::Button, "", BTN_CURSOR_COLOR_BASE + 2),
@@ -1691,9 +1732,11 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Reset", BTN_LS_RESET),
         (Kind::Combo, "", CMB_LS_CLOCK_STYLE),
         (Kind::Combo, "", CMB_LS_SURFACE),
-        (Kind::Button, "Live Stats", BTN_DESKTOP_TAB_STATS),
-        (Kind::Button, "Start Menu", BTN_DESKTOP_TAB_SM),
-        (Kind::Button, "App Wheel", BTN_DESKTOP_TAB_WHEEL),
+        (Kind::Button, "Stats", BTN_DESKTOP_TAB_STATS),
+        (Kind::Button, "Start", BTN_DESKTOP_TAB_SM),
+        (Kind::Button, "Panels", BTN_DESKTOP_TAB_PANELS),
+        (Kind::Button, "Explorer", BTN_DESKTOP_TAB_EXPLORER),
+        (Kind::Button, "Wheel", BTN_DESKTOP_TAB_WHEEL),
         (Kind::Button, "[ ] Enable Dynamic Island", CHK_TOPBAR_ENABLED),
         (Kind::Button, "Reset", BTN_TOPBAR_RESTORE),
         (Kind::Label, "Dynamic Island off", LBL_TOPBAR_STATUS),
@@ -1702,7 +1745,6 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Twin", BTN_TOPBAR_MODE_SPLIT),
         (Kind::Button, "Orb", BTN_TOPBAR_MODE_ORB),
         (Kind::Button, "Edge", BTN_TOPBAR_MODE_BASE + 2),
-        (Kind::Button, "Menu Bar", BTN_TOPBAR_MODE_FULL),
         (Kind::Button, "Glass", BTN_TOPBAR_SURFACE_BASE),
         (Kind::Button, "Adaptive", BTN_TOPBAR_SURFACE_BASE + 1),
         (Kind::Button, "Obsidian", BTN_TOPBAR_SURFACE_BASE + 2),
@@ -1734,6 +1776,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Volume slider", CHK_TOPBAR_VOLUME),
         (Kind::Button, "[x] Clock", CHK_TOPBAR_CLOCK),
         (Kind::Button, "24h", CHK_TOPBAR_CLOCK_24H),
+        (Kind::Button, "[x] Reactive eyes & mood tracking", CHK_TOPBAR_REACTIVE_EYES),
         (Kind::Button, "[x] Battery", CHK_TOPBAR_BATTERY),
         (Kind::Button, "[x] Notifications", CHK_TOPBAR_NOTIFS),
         (Kind::Button, "[x] Quick actions", CHK_TOPBAR_QUICK),
@@ -1816,6 +1859,43 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Slider, "", SLD_SM_RADIUS),
         (Kind::Label, "Float gap · 0 px", LBL_SM_FLOAT_GAP),
         (Kind::Slider, "", SLD_SM_FLOAT_GAP),
+        (Kind::Button, "[x] Enable Panels", CHK_PNL_ENABLED),
+        (Kind::Button, "Reset", BTN_PNL_RESTORE),
+        (Kind::Label, "Ready · Notification & Control Center", LBL_PNL_STATUS),
+        (Kind::Label, "Tint · 24%", LBL_PNL_OPACITY),
+        (Kind::Slider, "", SLD_PNL_OPACITY),
+        (Kind::Label, "Blur · 18 px", LBL_PNL_BLUR),
+        (Kind::Slider, "", SLD_PNL_BLUR),
+        (Kind::Label, "Corners · 18 px", LBL_PNL_RADIUS),
+        (Kind::Slider, "", SLD_PNL_RADIUS),
+        (Kind::Button, "Rounded", BTN_PNL_TILE_BASE),
+        (Kind::Button, "Pill", BTN_PNL_TILE_BASE + 1),
+        (Kind::Button, "Sharp", BTN_PNL_TILE_BASE + 2),
+        (Kind::Button, "[x] Notifications & Cal.", CHK_PNL_NOTIFS),
+        (Kind::Button, "[x] Control Center", CHK_PNL_CC),
+        (Kind::Button, "[x] Toasts", CHK_PNL_TOASTS),
+        (Kind::Button, "[ ] Hide Focus bar", CHK_PNL_HIDE_FOCUS),
+        (Kind::Button, "[x] Clean scrollbars", CHK_PNL_HIDE_SCROLL),
+        (Kind::Button, "[ ] Hide pager dots", CHK_PNL_HIDE_PIPS),
+        (Kind::Button, "[x] Enable Explorer", CHK_EXP_ENABLED),
+        (Kind::Button, "Reset", BTN_EXP_RESTORE),
+        (Kind::Label, "Ready · Open File Explorer to attach", LBL_EXP_STATUS),
+        (Kind::Label, "Blur · 16 px", LBL_EXP_BLUR),
+        (Kind::Slider, "", SLD_EXP_BLUR),
+        (Kind::Label, "Tint · 14%", LBL_EXP_OPACITY),
+        (Kind::Slider, "", SLD_EXP_OPACITY),
+        (Kind::Label, "Corners · 10 px", LBL_EXP_RADIUS),
+        (Kind::Slider, "", SLD_EXP_RADIUS),
+        (Kind::Button, "Capsule", BTN_EXP_DRIVE_BASE),
+        (Kind::Button, "Segs", BTN_EXP_DRIVE_BASE + 1),
+        (Kind::Button, "Line", BTN_EXP_DRIVE_BASE + 2),
+        (Kind::Button, "Angled", BTN_EXP_DRIVE_BASE + 3),
+        (Kind::Button, "Classic", BTN_EXP_DRIVE_BASE + 4),
+        (Kind::Button, "Default", BTN_EXP_ICON_BASE),
+        (Kind::Button, "Pill", BTN_EXP_ICON_BASE + 1),
+        (Kind::Button, "[x] Clean scrollbars", CHK_EXP_SCROLL),
+        (Kind::Button, "[ ] Hide cmd dividers", CHK_EXP_DIVIDERS),
+        (Kind::Button, "[ ] Compact tabs", CHK_EXP_COMPACT_TABS),
         (Kind::Button, "[ ] Enable Desktop Widgets", CHK_WGT_ENABLED),
         (Kind::Button, "Lock All", BTN_WGT_LOCK_ALL),
         (Kind::Label, "Desktop Widgets off · Pick a widget below", LBL_WGT_STATUS),
@@ -2016,6 +2096,26 @@ impl App {
         let sm_opacity = i32::from(self.start_menu.opacity);
         let sm_radius = i32::from(self.start_menu.corner_radius);
         let sm_float_gap = i32::from(self.start_menu.float_gap);
+        let pnl_opacity = i32::from(self.shell_panels.opacity);
+        let pnl_blur = i32::from(self.shell_panels.blur_amount);
+        let pnl_radius = i32::from(self.shell_panels.corner_radius);
+        let exp_blur = i32::from(self.explorer.blur_amount);
+        let exp_opacity = i32::from(self.explorer.opacity);
+        let exp_radius = i32::from(self.explorer.corner_radius);
+        for (id, low, high, value) in [
+            (SLD_PNL_OPACITY, 0, 100, pnl_opacity),
+            (SLD_PNL_BLUR, 0, 40, pnl_blur),
+            (SLD_PNL_RADIUS, 0, 28, pnl_radius),
+            (SLD_EXP_BLUR, 0, 40, exp_blur),
+            (SLD_EXP_OPACITY, 0, 100, exp_opacity),
+            (SLD_EXP_RADIUS, 0, 20, exp_radius),
+        ] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.low = low;
+                widget.high = high;
+                widget.value = value;
+            }
+        }
         let rw_radius = i32::from(self.radial.radius_dip);
         let rw_dwell = i32::from(self.radial.dwell_ms);
         if let Some(widget) = self.control_mut(SLD_TB_OPACITY) {
@@ -2050,6 +2150,12 @@ impl App {
             widget.low = 24;
             widget.high = 64;
             widget.value = cursor_size;
+        }
+        let cursor_text_pct = i32::from(self.cursor.text_size_pct);
+        if let Some(widget) = self.control_mut(SLD_CURSOR_TEXT_SIZE) {
+            widget.low = 50;
+            widget.high = 100;
+            widget.value = cursor_text_pct;
         }
         if let Some(widget) = self.control_mut(SLD_SM_OPACITY) {
             widget.low = 0;
@@ -2236,7 +2342,7 @@ impl App {
             (BTN_TB_STYLE_BASE, "Clear transparent taskbar over your wallpaper"),
             (BTN_TB_STYLE_BASE + 1, "Unified center dock merging apps and system tray into one frosted pill"),
             (BTN_TB_STYLE_BASE + 2, "Individual floating frosted glass tiles for apps and system tray modules"),
-            (BTN_TB_STYLE_ISLANDS, "Split floating frosted app capsule and system tray capsule"),
+            (BTN_TB_STYLE_ISLANDS, "Smooth centered floating glass islands with 3D shadows and live telemetry pills"),
             (BTN_TB_STYLE_SHELF, "Bottom-anchored curved frosted glass shelf"),
             (BTN_TB_STYLE_NOTCH, "Bottom-anchored matte black OLED center notch"),
             (SLD_TB_OPACITY, "Taskbar tint strength"),
@@ -2269,7 +2375,13 @@ impl App {
             (BTN_DESKTOP_TAB_CURSORS, "8 animated custom mouse cursor packs"),
             (CHK_CURSOR_ENABLED, "Enable animated custom mouse cursor pack"),
             (BTN_CURSOR_RESTORE, "Restore default Windows cursors"),
+            (BTN_CURSOR_PACK_NATIVE, "Keep native Windows cursors while keeping ripple or trail FX"),
+            (BTN_CURSOR_PACK_CUSTOM, "Apply your own .cur/.ani cursor folder"),
+            (BTN_CURSOR_BROWSE, "Choose a folder containing .cur or .ani cursor files"),
             (SLD_CURSOR_SIZE, "Custom cursor size in pixels (24–64)"),
+            (SLD_CURSOR_TEXT_SIZE, "Text I-beam cursor scale relative to main cursor size (50–100%)"),
+            (CHK_REPLACE_UNCOMPRESSED, "Remove duplicate original library entry after optimization (source files on disk stay untouched)"),
+            (BTN_REMOVE_DUPLICATES, "Remove uncompressed duplicate entries from Library when an optimized copy exists (files on disk stay untouched)"),
             (CHK_CURSOR_RIPPLE, "Show lightweight click ripple FX overlay"),
             (CHK_CURSOR_TRAIL, "Show lightweight motion trail behind cursor"),
             (BTN_ADD_WEB_URL, "Add YouTube/web URL from clipboard (or pick local .html file)"),
@@ -2299,7 +2411,14 @@ impl App {
             (CMB_LS_SURFACE, "Lock Screen widget surface style"),
             (BTN_DESKTOP_TAB_STATS, "Left-side taskbar live hardware telemetry settings"),
             (BTN_DESKTOP_TAB_SM, "Start Menu transparency and layout settings"),
+            (BTN_DESKTOP_TAB_PANELS, "Notification Center, Calendar, Toasts & Quick Settings (Control Center) Liquid Glass"),
+            (BTN_DESKTOP_TAB_EXPLORER, "Deep File Explorer glass, drive storage shapes, typography & icon framing"),
             (BTN_DESKTOP_TAB_WHEEL, "Radial app and shortcut launcher wheel"),
+            (CHK_TOPBAR_REACTIVE_EYES, "Eyes & Cat follow your cursor everywhere and react to typing, coding, mic/cam, clipboard, shake & idle"),
+            (CHK_PNL_ENABLED, "Enable glass styling for Notification Center, Toasts & Quick Settings"),
+            (BTN_PNL_RESTORE, "Restore default Windows Notification & Control Center"),
+            (CHK_EXP_ENABLED, "Enable deep glass, drive bar, font & icon customization for File Explorer"),
+            (BTN_EXP_RESTORE, "Restore default Windows File Explorer"),
             (SNOW_BUTTON, "Toggle ambient winter snowfall effect"),
             (BTN_GUIDE, "Open animated section guide & performance tips"),
             (YT_HELP_BUTTON, "Need help? Watch setup & troubleshooting guides on YouTube (@Hasib_on)"),
@@ -2311,7 +2430,6 @@ impl App {
             (BTN_TOPBAR_MODE_SPLIT, "Dual floating twin pills that merge smoothly on hover"),
             (BTN_TOPBAR_MODE_ORB, "Minimal floating companion jewel with reactive mascot"),
             (BTN_TOPBAR_MODE_BASE + 2, "Whisper top-edge hairline revealed on top center hover"),
-            (BTN_TOPBAR_MODE_FULL, "Always-visible sleek frameless full-width menu bar"),
             (BTN_TOPBAR_SURFACE_BASE, "Tinted frosted liquid glass surface"),
             (BTN_TOPBAR_SURFACE_BASE + 1, "Auto light/dark glass adapting to your wallpaper"),
             (BTN_TOPBAR_SURFACE_BASE + 2, "Deep matte obsidian surface"),
@@ -3095,6 +3213,17 @@ impl App {
         );
     }
 
+    fn save_shell_panels(&self) {
+        let _ = fileio::write_json(
+            &self.directory.join("shell-panels.json"),
+            &self.shell_panels.json(),
+        );
+    }
+
+    fn save_explorer(&self) {
+        let _ = fileio::write_json(&self.directory.join("explorer.json"), &self.explorer.json());
+    }
+
     fn save_radial(&self) {
         let _ = fileio::write_json(&self.directory.join("radial-wheel.json"), &self.radial.json());
     }
@@ -3387,6 +3516,7 @@ impl App {
             .set("defaults_version", 1)
             .set("optimizer_preset", self.optimizer_choice.clone())
             .set("auto_optimize_wallpapers", self.auto_optimize_wallpapers)
+            .set("replace_uncompressed_on_optimize", self.replace_uncompressed_on_optimize)
             .set("path", self.path.clone())
             .set("output", self.selected_output.clone())
             .set("fit", self.fit.clone())
@@ -3450,6 +3580,10 @@ impl App {
                 .get("auto_optimize_wallpapers")
                 .and_then(Json::as_bool)
                 .unwrap_or(true);
+            self.replace_uncompressed_on_optimize = selection
+                .get("replace_uncompressed_on_optimize")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
             self.path = text(selection, "path", "");
             self.selected_output = text(selection, "output", "");
             self.fit = text(selection, "fit", "fill");
@@ -3550,6 +3684,7 @@ impl App {
                 }
             }
             self.save();
+            let is_win11 = litewall_win::session::windows_build() >= 22000;
             if !self.directory.join("taskbar.json").is_file() {
                 self.save_taskbar();
             }
@@ -3557,7 +3692,19 @@ impl App {
                 self.save_taskbar_hud();
             }
             if !self.directory.join("start-menu.json").is_file() {
+                self.start_menu.enabled = is_win11;
                 self.save_start_menu();
+            }
+            if !self.directory.join("shell-panels.json").is_file() {
+                self.shell_panels.enabled = is_win11;
+                self.save_shell_panels();
+            }
+            if !self.directory.join("explorer.json").is_file() {
+                self.explorer.enabled = is_win11;
+                self.save_explorer();
+            }
+            if !self.directory.join("top-bar.json").is_file() {
+                self.save_top_bar();
             }
         }
         if !matches!(self.fit.as_str(), "fill" | "fit" | "stretch" | "center") {
@@ -3621,6 +3768,22 @@ impl App {
                 .and_then(|v| StartMenuSettings::parse(&v))
             {
                 self.start_menu = parsed;
+            }
+        }
+        let pnl_path = self.directory.join("shell-panels.json");
+        if pnl_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&pnl_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| ShellPanelsSettings::parse(&v))
+            {
+                self.shell_panels = parsed;
+            }
+        }
+        let exp_path = self.directory.join("explorer.json");
+        if exp_path.is_file() {
+            if let Ok(parsed) = fileio::read_json(&exp_path, fileio::MESSAGE_LIMIT)
+                .and_then(|v| ExplorerSettings::parse(&v))
+            {
+                self.explorer = parsed;
             }
         }
         let rw_path = self.directory.join("radial-wheel.json");
@@ -3720,6 +3883,8 @@ impl App {
                 "status"
                     | "startup-query"
                     | "repair-preview"
+                    | "preview"
+                    | "preview-still"
                     | "settings"
                     | "live"
                     | "taskbar-config"
@@ -3740,6 +3905,10 @@ impl App {
                     | "taskbar-hud-restore"
                     | "start-menu-config"
                     | "start-menu-restore"
+                    | "shell-panels-config"
+                    | "shell-panels-restore"
+                    | "explorer-config"
+                    | "explorer-restore"
                     | "radial-config"
                     | "radial-config-commit"
                     | "radial-capture-on"
@@ -3767,6 +3936,8 @@ impl App {
                 "status"
                     | "startup-query"
                     | "repair-preview"
+                    | "preview"
+                    | "preview-still"
                     | "settings"
                     | "live"
                     | "taskbar-config"
@@ -3787,6 +3958,10 @@ impl App {
                     | "taskbar-hud-restore"
                     | "start-menu-config"
                     | "start-menu-restore"
+                    | "shell-panels-config"
+                    | "shell-panels-restore"
+                    | "explorer-config"
+                    | "explorer-restore"
                     | "radial-config"
                     | "radial-config-commit"
                     | "radial-capture-on"
@@ -3915,6 +4090,20 @@ impl App {
                 widget.enabled = enabled;
             }
         }
+        let has_opt_dups = self.library.entries.iter().any(|copy| {
+            let orig = text(copy, "original_path", "");
+            let cp = text(copy, "path", "");
+            !orig.is_empty()
+                && !cp.is_empty()
+                && orig != cp
+                && self.library.entries.iter().any(|e| text(e, "path", "") == orig)
+        });
+        if let Some(widget) = self.control_mut(CHK_REPLACE_UNCOMPRESSED) {
+            widget.enabled = available;
+        }
+        if let Some(widget) = self.control_mut(BTN_REMOVE_DUPLICATES) {
+            widget.enabled = available && has_opt_dups;
+        }
         let startup_enabled = self.queued_startup_target.unwrap_or(self.startup_enabled);
         let startup_queued = self.queued_startup_target.is_some();
         if let Some(widget) = self.control_mut(STARTUP_BUTTON) {
@@ -3976,6 +4165,8 @@ impl App {
             BTN_DESKTOP_TAB_LOCK_SCREEN,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
+            BTN_DESKTOP_TAB_PANELS,
+            BTN_DESKTOP_TAB_EXPLORER,
             BTN_DESKTOP_TAB_WHEEL,
             BTN_PREFS_TAB_GENERAL,
             BTN_PREFS_TAB_AUTOMATION,
@@ -4037,6 +4228,7 @@ impl App {
                 CHK_TOPBAR_VOLUME,
                 CHK_TOPBAR_CLOCK,
                 CHK_TOPBAR_CLOCK_24H,
+                CHK_TOPBAR_REACTIVE_EYES,
                 CHK_TOPBAR_BATTERY,
                 CHK_TOPBAR_NOTIFS,
                 CHK_TOPBAR_QUICK,
@@ -4074,7 +4266,15 @@ impl App {
         let cur_on = self.cursor.enabled;
         for id in (BTN_CURSOR_PACK_BASE..BTN_CURSOR_PACK_BASE + CURSOR_PACKS.len() as i32)
             .chain(BTN_CURSOR_COLOR_BASE..BTN_CURSOR_COLOR_BASE + CURSOR_COLOR_PRESETS.len() as i32)
-            .chain([SLD_CURSOR_SIZE, CHK_CURSOR_RIPPLE, CHK_CURSOR_TRAIL])
+            .chain([
+                BTN_CURSOR_PACK_NATIVE,
+                BTN_CURSOR_PACK_CUSTOM,
+                BTN_CURSOR_BROWSE,
+                SLD_CURSOR_SIZE,
+                SLD_CURSOR_TEXT_SIZE,
+                CHK_CURSOR_RIPPLE,
+                CHK_CURSOR_TRAIL,
+            ])
         {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && cur_on;
@@ -4083,6 +4283,49 @@ impl App {
         for id in [CHK_SM_ENABLED, BTN_SM_RESTORE] {
             if let Some(widget) = self.control_mut(id) {
                 widget.enabled = available && sm_supported;
+            }
+        }
+        let pnl_on = self.shell_panels.enabled;
+        for id in [CHK_PNL_ENABLED, BTN_PNL_RESTORE] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available;
+            }
+        }
+        for id in (BTN_PNL_TILE_BASE..=BTN_PNL_TILE_BASE + 2).chain([
+            SLD_PNL_OPACITY,
+            SLD_PNL_BLUR,
+            SLD_PNL_RADIUS,
+            CHK_PNL_NOTIFS,
+            CHK_PNL_CC,
+            CHK_PNL_TOASTS,
+            CHK_PNL_HIDE_FOCUS,
+            CHK_PNL_HIDE_SCROLL,
+            CHK_PNL_HIDE_PIPS,
+        ])
+        {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && pnl_on;
+            }
+        }
+        let exp_on = self.explorer.enabled;
+        for id in [CHK_EXP_ENABLED, BTN_EXP_RESTORE] {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available;
+            }
+        }
+        for id in (BTN_EXP_DRIVE_BASE..=BTN_EXP_DRIVE_BASE + 4)
+            .chain(BTN_EXP_ICON_BASE..=BTN_EXP_ICON_BASE + 1)
+            .chain([
+                SLD_EXP_BLUR,
+                SLD_EXP_OPACITY,
+                SLD_EXP_RADIUS,
+                CHK_EXP_SCROLL,
+                CHK_EXP_DIVIDERS,
+                CHK_EXP_COMPACT_TABS,
+            ])
+        {
+            if let Some(widget) = self.control_mut(id) {
+                widget.enabled = available && exp_on;
             }
         }
         let metric_flags = [
@@ -4810,6 +5053,9 @@ impl App {
         if let Some(widget) = self.control_mut(CHK_TOPBAR_CLOCK_24H) {
             widget.text = if bar.clock_24h { "24h" } else { "12h" }.into();
         }
+        if let Some(widget) = self.control_mut(CHK_TOPBAR_REACTIVE_EYES) {
+            widget.text = check_text(bar.reactive_eyes, "Reactive eyes & mood tracking");
+        }
         if let Some(widget) = self.control_mut(SLD_TOPBAR_OPACITY) {
             widget.value = i32::from(bar.opacity);
         }
@@ -4877,6 +5123,24 @@ impl App {
             widget.value = i32::from(cur.size_px);
         }
         self.set(LBL_CURSOR_SIZE, &format!("Size · {} px", cur.size_px));
+        if let Some(widget) = self.control_mut(SLD_CURSOR_TEXT_SIZE) {
+            widget.value = i32::from(cur.text_size_pct);
+        }
+        self.set(LBL_CURSOR_TEXT_SIZE, &format!("Text · {}%", cur.text_size_pct));
+        if let Some(widget) = self.control_mut(BTN_CURSOR_PACK_CUSTOM) {
+            widget.text = if cur.custom_dir.is_empty() {
+                "Custom Folder".into()
+            } else {
+                format!("Custom · {}", paths::file_name(&cur.custom_dir))
+            };
+        }
+        let replace_uncompressed = self.replace_uncompressed_on_optimize;
+        if let Some(widget) = self.control_mut(CHK_REPLACE_UNCOMPRESSED) {
+            widget.text = check_text(
+                replace_uncompressed,
+                "Remove original entry after optimize",
+            );
+        }
         let cur_status = self.cursor_status_text.clone();
         self.set(LBL_CURSOR_STATUS, &cur_status);
 
@@ -4987,6 +5251,80 @@ impl App {
         );
         let sm_status = self.start_menu_status_text.clone();
         self.set(LBL_SM_STATUS, &sm_status);
+
+        let pnl = self.shell_panels.clone();
+        if let Some(w) = self.control_mut(CHK_PNL_ENABLED) {
+            w.text = check_text(pnl.enabled, "Enable Panels");
+        }
+        for (id, v) in [
+            (SLD_PNL_OPACITY, i32::from(pnl.opacity)),
+            (SLD_PNL_BLUR, i32::from(pnl.blur_amount)),
+            (SLD_PNL_RADIUS, i32::from(pnl.corner_radius)),
+        ] {
+            if let Some(w) = self.control_mut(id) {
+                w.value = v;
+            }
+        }
+        self.set(LBL_PNL_OPACITY, &format!("Tint · {}%", pnl.opacity));
+        let pnl_blur_label = if pnl.blur_amount == 0 {
+            "Blur · Off".to_string()
+        } else {
+            format!("Blur · {} px", pnl.blur_amount)
+        };
+        self.set(LBL_PNL_BLUR, &pnl_blur_label);
+        self.set(LBL_PNL_RADIUS, &format!("Corners · {} px", pnl.corner_radius));
+        for (id, checked, lbl) in [
+            (CHK_PNL_NOTIFS, pnl.style_notifications, "Notifications & Cal."),
+            (CHK_PNL_CC, pnl.style_control_center, "Control Center"),
+            (CHK_PNL_TOASTS, pnl.style_toasts, "Toasts"),
+            (CHK_PNL_HIDE_FOCUS, pnl.hide_focus_section, "Hide Focus bar"),
+            (CHK_PNL_HIDE_SCROLL, pnl.hide_scrollbars, "Clean scrollbars"),
+            (CHK_PNL_HIDE_PIPS, pnl.hide_pipspager, "Hide pager dots"),
+        ] {
+            if let Some(w) = self.control_mut(id) {
+                w.text = check_text(checked, lbl);
+            }
+        }
+        let pnl_status = self.shell_panels_status_text.clone();
+        self.set(LBL_PNL_STATUS, &pnl_status);
+
+        let exp = self.explorer.clone();
+        if let Some(w) = self.control_mut(CHK_EXP_ENABLED) {
+            w.text = check_text(exp.enabled, "Enable Explorer");
+        }
+        for (id, v) in [
+            (SLD_EXP_BLUR, i32::from(exp.blur_amount)),
+            (SLD_EXP_OPACITY, i32::from(exp.opacity)),
+            (SLD_EXP_RADIUS, i32::from(exp.corner_radius)),
+        ] {
+            if let Some(w) = self.control_mut(id) {
+                w.value = v;
+            }
+        }
+        let blur_label = if exp.blur_amount == 0 {
+            "Blur · Off".to_string()
+        } else {
+            format!("Blur · {} px", exp.blur_amount)
+        };
+        self.set(LBL_EXP_BLUR, &blur_label);
+        let tint_label = if exp.opacity == 0 {
+            "Tint · 0% (Clear)".to_string()
+        } else {
+            format!("Tint · {}%", exp.opacity)
+        };
+        self.set(LBL_EXP_OPACITY, &tint_label);
+        self.set(LBL_EXP_RADIUS, &format!("Corners · {} px", exp.corner_radius));
+        for (id, checked, lbl) in [
+            (CHK_EXP_SCROLL, exp.clean_scrollbars, "Clean scrollbars"),
+            (CHK_EXP_DIVIDERS, exp.hide_command_dividers, "Hide cmd dividers"),
+            (CHK_EXP_COMPACT_TABS, exp.compact_tabs, "Compact tabs"),
+        ] {
+            if let Some(w) = self.control_mut(id) {
+                w.text = check_text(checked, lbl);
+            }
+        }
+        let exp_status = self.explorer_status_text.clone();
+        self.set(LBL_EXP_STATUS, &exp_status);
 
         let hud = self.taskbar_hud.clone();
         if let Some(widget) = self.control_mut(CHK_HUD_ENABLED) {
@@ -5654,6 +5992,21 @@ impl App {
         view.sm_hide_all_apps = self.start_menu.hide_all_apps;
         view.sm_hide_search = self.start_menu.hide_search;
         view.sm_hide_footer = self.start_menu.hide_footer;
+        view.pnl_enabled = self.shell_panels.enabled;
+        view.pnl_style = self.shell_panels.style.clone();
+        view.pnl_cc_style = self.shell_panels.control_center_style.clone();
+        view.pnl_opacity = self.shell_panels.opacity;
+        view.pnl_blur = self.shell_panels.blur_amount;
+        view.pnl_radius = self.shell_panels.corner_radius.min(255) as u8;
+        view.pnl_tile_shape = self.shell_panels.tile_shape.clone();
+        view.pnl_hide_focus = self.shell_panels.hide_focus_section;
+        view.exp_enabled = self.explorer.enabled;
+        view.exp_blur = self.explorer.blur_amount;
+        view.exp_opacity = self.explorer.opacity;
+        view.exp_radius = self.explorer.corner_radius.min(255) as u8;
+        view.exp_drive_shape = self.explorer.drive_shape.clone();
+        view.exp_icon_style = self.explorer.icon_style.clone();
+        view.exp_compact_tabs = self.explorer.compact_tabs;
         view.sm_username = std::env::var("USERNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -5682,7 +6035,17 @@ impl App {
         view.top_bar_show_quick = self.top_bar.show_quick_actions;
         view.top_bar_show_battery = self.top_bar.show_battery;
         view.cursor_enabled = self.cursor.enabled;
-        if let Some((idx, &(_, label, _))) = CURSOR_PACKS
+        if self.cursor.pack == "native" {
+            view.cursor_pack_idx = 0;
+            view.cursor_pack_label = "Windows Native".into();
+        } else if self.cursor.pack == "custom" {
+            view.cursor_pack_idx = 0;
+            view.cursor_pack_label = if self.cursor.custom_dir.is_empty() {
+                "Custom Folder".into()
+            } else {
+                format!("Custom · {}", paths::file_name(&self.cursor.custom_dir))
+            };
+        } else if let Some((idx, &(_, label, _))) = CURSOR_PACKS
             .iter()
             .enumerate()
             .find(|(_, &(pk, _, _))| pk == self.cursor.pack)
@@ -6254,6 +6617,8 @@ impl App {
                     || (widget.id == BTN_DESKTOP_TAB_LOCK_SCREEN && self.desktop_tab == DESKTOP_TAB_LOCK_SCREEN)
                     || (widget.id == BTN_DESKTOP_TAB_STATS && self.desktop_tab == DESKTOP_TAB_STATS)
                     || (widget.id == BTN_DESKTOP_TAB_SM && self.desktop_tab == DESKTOP_TAB_START_MENU)
+                    || (widget.id == BTN_DESKTOP_TAB_PANELS && self.desktop_tab == DESKTOP_TAB_SHELL_PANELS)
+                    || (widget.id == BTN_DESKTOP_TAB_EXPLORER && self.desktop_tab == DESKTOP_TAB_EXPLORER)
                     || (widget.id == BTN_DESKTOP_TAB_WHEEL && self.desktop_tab == DESKTOP_TAB_WHEEL)
                     || (widget.id == BTN_PREFS_TAB_GENERAL && self.prefs_tab == PREFS_TAB_GENERAL)
                     || (widget.id == BTN_PREFS_TAB_AUTOMATION && self.prefs_tab == PREFS_TAB_AUTOMATION)
@@ -6267,6 +6632,8 @@ impl App {
                     || (widget.id == BTN_LS_SOURCE_CURRENT && self.lock_screen.sync_source != "custom")
                     || (widget.id == BTN_LS_CHOOSE_WALLPAPER && self.lock_screen.sync_source == "custom")
                     || (widget.id == BTN_TOPBAR_PREVIEW_MODE && self.top_bar_preview_expanded)
+                    || (widget.id == BTN_CURSOR_PACK_NATIVE && self.cursor.pack == "native")
+                    || (widget.id == BTN_CURSOR_PACK_CUSTOM && self.cursor.pack == "custom")
                     || CURSOR_PACKS.iter().enumerate().any(|(i, &(pk, _, _))| {
                         widget.id == BTN_CURSOR_PACK_BASE + i as i32 && self.cursor.pack == pk
                     })
@@ -6323,7 +6690,7 @@ impl App {
                         && self.start_menu.hide_recommended
                         && self.start_menu.hide_all_apps
                         && !self.start_menu.hide_search
-                        && self.start_menu.hide_footer)
+                        && !self.start_menu.hide_footer)
                     || START_MENU_SIZES
                         .iter()
                         .enumerate()
@@ -6331,6 +6698,17 @@ impl App {
                             widget.id == BTN_SM_SIZE_BASE + i as i32
                                 && self.start_menu.size == size_id
                         })
+                    || SHELL_PANEL_TILE_SHAPES.iter().enumerate().any(|(i, &(s, _))| {
+                        widget.id == BTN_PNL_TILE_BASE + i as i32
+                            && self.shell_panels.tile_shape == s
+                    })
+                    || EXPLORER_DRIVE_SHAPES.iter().enumerate().any(|(i, &(s, _))| {
+                        widget.id == BTN_EXP_DRIVE_BASE + i as i32
+                            && self.explorer.drive_shape == s
+                    })
+                    || EXPLORER_ICON_STYLES.iter().enumerate().any(|(i, &(s, _))| {
+                        widget.id == BTN_EXP_ICON_BASE + i as i32 && self.explorer.icon_style == s
+                    })
                     || (widget.id == BTN_WGT_LOCK_ALL && self.widgets.global_locked)
                     || (widget.id == BTN_WGT_CAT_ALL && self.wgt_category_filter == -1)
                     || (0..WGT_CATEGORIES.len())
@@ -7015,6 +7393,8 @@ impl App {
                         || self.top_bar_pending
                         || self.cursor_pending
                         || self.sm_pending
+                        || self.panels_pending
+                        || self.explorer_pending
                         || self.radial_pending
                         || self.widgets_pending)
                 {
@@ -7061,6 +7441,8 @@ impl App {
                     || self.top_bar_pending
                     || self.cursor_pending
                     || self.sm_pending
+                    || self.panels_pending
+                    || self.explorer_pending
                     || self.radial_pending
                     || self.widgets_pending
                 {
@@ -7767,9 +8149,12 @@ impl App {
             }
             return;
         }
-        if id == SLD_CURSOR_SIZE {
+        if id == SLD_CURSOR_SIZE || id == SLD_CURSOR_TEXT_SIZE {
             if let Some(widget) = self.control(SLD_CURSOR_SIZE) {
                 self.cursor.size_px = widget.value.clamp(24, 64) as u16;
+            }
+            if let Some(widget) = self.control(SLD_CURSOR_TEXT_SIZE) {
+                self.cursor.text_size_pct = widget.value.clamp(50, 100) as u8;
             }
             self.set_controls();
             self.cursor_pending = true;
@@ -7807,6 +8192,40 @@ impl App {
             }
             self.set_controls();
             self.sm_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 90, None);
+            }
+            return;
+        }
+        if matches!(id, SLD_PNL_OPACITY | SLD_PNL_BLUR | SLD_PNL_RADIUS) {
+            if let Some(w) = self.control(SLD_PNL_OPACITY) {
+                self.shell_panels.opacity = w.value.clamp(0, 100) as u8;
+            }
+            if let Some(w) = self.control(SLD_PNL_BLUR) {
+                self.shell_panels.blur_amount = w.value.clamp(0, 40) as u8;
+            }
+            if let Some(w) = self.control(SLD_PNL_RADIUS) {
+                self.shell_panels.corner_radius = w.value.clamp(0, 28) as u16;
+            }
+            self.set_controls();
+            self.panels_pending = true;
+            unsafe {
+                let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 90, None);
+            }
+            return;
+        }
+        if matches!(id, SLD_EXP_BLUR | SLD_EXP_OPACITY | SLD_EXP_RADIUS) {
+            if let Some(w) = self.control(SLD_EXP_BLUR) {
+                self.explorer.blur_amount = w.value.clamp(0, 40) as u8;
+            }
+            if let Some(w) = self.control(SLD_EXP_OPACITY) {
+                self.explorer.opacity = w.value.clamp(0, 100) as u8;
+            }
+            if let Some(w) = self.control(SLD_EXP_RADIUS) {
+                self.explorer.corner_radius = w.value.clamp(0, 20) as u16;
+            }
+            self.set_controls();
+            self.explorer_pending = true;
             unsafe {
                 let _ = SetTimer(Some(self.window), TIMER_DESKTOP_DEBOUNCE, 90, None);
             }
@@ -8230,6 +8649,8 @@ impl App {
                 || id == BTN_DESKTOP_TAB_LOCK_SCREEN
                 || id == BTN_DESKTOP_TAB_STATS
                 || id == BTN_DESKTOP_TAB_SM
+                || id == BTN_DESKTOP_TAB_PANELS
+                || id == BTN_DESKTOP_TAB_EXPLORER
                 || id == BTN_DESKTOP_TAB_WHEEL
             {
                 if self.recording_top_bar_hotkey {
@@ -8237,6 +8658,10 @@ impl App {
                 }
                 self.desktop_tab = if id == BTN_DESKTOP_TAB_SM {
                     DESKTOP_TAB_START_MENU
+                } else if id == BTN_DESKTOP_TAB_PANELS {
+                    DESKTOP_TAB_SHELL_PANELS
+                } else if id == BTN_DESKTOP_TAB_EXPLORER {
+                    DESKTOP_TAB_EXPLORER
                 } else if id == BTN_DESKTOP_TAB_TOP_BAR {
                     DESKTOP_TAB_TOP_BAR
                 } else if id == BTN_DESKTOP_TAB_CURSORS {
@@ -9713,11 +10138,42 @@ impl App {
             return true;
         }
         if id == BTN_CURSOR_RESTORE {
-            self.cursor = CursorSettings::default();
+            self.cursor = CursorSettings {
+                enabled: false,
+                ..CursorSettings::default()
+            };
             self.save_cursor();
             self.set_controls();
             self.enabled();
             self.job("cursor-restore", false);
+            return true;
+        }
+        if id == BTN_CURSOR_PACK_NATIVE {
+            self.cursor.pack = "native".into();
+            self.save_cursor();
+            self.set_controls();
+            self.enabled();
+            self.job("cursor-config", false);
+            return true;
+        }
+        if id == BTN_CURSOR_PACK_CUSTOM || id == BTN_CURSOR_BROWSE {
+            let need_pick = id == BTN_CURSOR_BROWSE || self.cursor.custom_dir.is_empty();
+            if need_pick {
+                if let Some(folder) =
+                    self.choose_folder_with_title("Choose a folder containing .cur or .ani cursors")
+                {
+                    self.cursor.custom_dir = folder;
+                    self.cursor.pack = "custom".into();
+                } else if id == BTN_CURSOR_PACK_CUSTOM && self.cursor.custom_dir.is_empty() {
+                    return true;
+                }
+            } else {
+                self.cursor.pack = "custom".into();
+            }
+            self.save_cursor();
+            self.set_controls();
+            self.enabled();
+            self.job("cursor-config", false);
             return true;
         }
         if (BTN_CURSOR_PACK_BASE..BTN_CURSOR_PACK_BASE + CURSOR_PACKS.len() as i32).contains(&id) {
@@ -9845,7 +10301,10 @@ impl App {
             return true;
         }
         if id == BTN_TOPBAR_RESTORE {
-            self.top_bar = TopBarSettings::default();
+            self.top_bar = TopBarSettings {
+                enabled: false,
+                ..TopBarSettings::default()
+            };
             self.save_top_bar();
             self.set_controls();
             self.enabled();
@@ -9917,6 +10376,7 @@ impl App {
                 | CHK_TOPBAR_VOLUME
                 | CHK_TOPBAR_CLOCK
                 | CHK_TOPBAR_CLOCK_24H
+                | CHK_TOPBAR_REACTIVE_EYES
                 | CHK_TOPBAR_BATTERY
                 | CHK_TOPBAR_NOTIFS
                 | CHK_TOPBAR_QUICK
@@ -9936,6 +10396,9 @@ impl App {
                 CHK_TOPBAR_VOLUME => self.top_bar.show_volume = !self.top_bar.show_volume,
                 CHK_TOPBAR_CLOCK => self.top_bar.show_clock = !self.top_bar.show_clock,
                 CHK_TOPBAR_CLOCK_24H => self.top_bar.clock_24h = !self.top_bar.clock_24h,
+                CHK_TOPBAR_REACTIVE_EYES => {
+                    self.top_bar.reactive_eyes = !self.top_bar.reactive_eyes;
+                }
                 CHK_TOPBAR_BATTERY => self.top_bar.show_battery = !self.top_bar.show_battery,
                 CHK_TOPBAR_NOTIFS => {
                     self.top_bar.show_notifications = !self.top_bar.show_notifications;
@@ -10040,6 +10503,152 @@ impl App {
             self.set_controls();
             self.enabled();
             self.job("start-menu-config", false);
+            return true;
+        }
+        if id == CHK_PNL_ENABLED {
+            self.shell_panels.enabled = !self.shell_panels.enabled;
+            self.save_shell_panels();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.shell_panels.enabled {
+                    "shell-panels-config"
+                } else {
+                    "shell-panels-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_PNL_RESTORE {
+            self.shell_panels = ShellPanelsSettings {
+                enabled: false,
+                ..ShellPanelsSettings::default()
+            };
+            self.save_shell_panels();
+            self.set_controls();
+            self.enabled();
+            self.job("shell-panels-restore", false);
+            return true;
+        }
+        if (BTN_PNL_TILE_BASE..BTN_PNL_TILE_BASE + SHELL_PANEL_TILE_SHAPES.len() as i32)
+            .contains(&id)
+        {
+            let idx = (id - BTN_PNL_TILE_BASE) as usize;
+            if let Some(&(s, _)) = SHELL_PANEL_TILE_SHAPES.get(idx) {
+                self.shell_panels.tile_shape = s.into();
+                self.save_shell_panels();
+                self.set_controls();
+                self.enabled();
+                self.job("shell-panels-config", false);
+            }
+            return true;
+        }
+        if matches!(
+            id,
+            CHK_PNL_NOTIFS
+                | CHK_PNL_CC
+                | CHK_PNL_TOASTS
+                | CHK_PNL_HIDE_FOCUS
+                | CHK_PNL_HIDE_SCROLL
+                | CHK_PNL_HIDE_PIPS
+        ) {
+            match id {
+                CHK_PNL_NOTIFS => {
+                    self.shell_panels.style_notifications = !self.shell_panels.style_notifications;
+                }
+                CHK_PNL_CC => {
+                    self.shell_panels.style_control_center =
+                        !self.shell_panels.style_control_center;
+                }
+                CHK_PNL_TOASTS => {
+                    self.shell_panels.style_toasts = !self.shell_panels.style_toasts;
+                }
+                CHK_PNL_HIDE_FOCUS => {
+                    self.shell_panels.hide_focus_section = !self.shell_panels.hide_focus_section;
+                }
+                CHK_PNL_HIDE_SCROLL => {
+                    self.shell_panels.hide_scrollbars = !self.shell_panels.hide_scrollbars;
+                }
+                CHK_PNL_HIDE_PIPS => {
+                    self.shell_panels.hide_pipspager = !self.shell_panels.hide_pipspager;
+                }
+                _ => {}
+            }
+            self.save_shell_panels();
+            self.set_controls();
+            self.enabled();
+            self.job("shell-panels-config", false);
+            return true;
+        }
+        if id == CHK_EXP_ENABLED {
+            self.explorer.enabled = !self.explorer.enabled;
+            self.save_explorer();
+            self.set_controls();
+            self.enabled();
+            self.job(
+                if self.explorer.enabled {
+                    "explorer-config"
+                } else {
+                    "explorer-restore"
+                },
+                false,
+            );
+            return true;
+        }
+        if id == BTN_EXP_RESTORE {
+            self.explorer = ExplorerSettings {
+                enabled: false,
+                ..ExplorerSettings::default()
+            };
+            self.save_explorer();
+            self.set_controls();
+            self.enabled();
+            self.job("explorer-restore", false);
+            return true;
+        }
+        if (BTN_EXP_DRIVE_BASE..BTN_EXP_DRIVE_BASE + EXPLORER_DRIVE_SHAPES.len() as i32)
+            .contains(&id)
+        {
+            let idx = (id - BTN_EXP_DRIVE_BASE) as usize;
+            if let Some(&(s, _)) = EXPLORER_DRIVE_SHAPES.get(idx) {
+                self.explorer.drive_shape = s.into();
+                self.save_explorer();
+                self.set_controls();
+                self.enabled();
+                self.job("explorer-config", false);
+            }
+            return true;
+        }
+        if (BTN_EXP_ICON_BASE..BTN_EXP_ICON_BASE + EXPLORER_ICON_STYLES.len() as i32).contains(&id)
+        {
+            let idx = (id - BTN_EXP_ICON_BASE) as usize;
+            if let Some(&(s, _)) = EXPLORER_ICON_STYLES.get(idx) {
+                self.explorer.icon_style = s.into();
+                self.save_explorer();
+                self.set_controls();
+                self.enabled();
+                self.job("explorer-config", false);
+            }
+            return true;
+        }
+        if matches!(id, CHK_EXP_SCROLL | CHK_EXP_DIVIDERS | CHK_EXP_COMPACT_TABS) {
+            match id {
+                CHK_EXP_SCROLL => {
+                    self.explorer.clean_scrollbars = !self.explorer.clean_scrollbars;
+                }
+                CHK_EXP_DIVIDERS => {
+                    self.explorer.hide_command_dividers = !self.explorer.hide_command_dividers;
+                }
+                CHK_EXP_COMPACT_TABS => {
+                    self.explorer.compact_tabs = !self.explorer.compact_tabs;
+                }
+                _ => {}
+            }
+            self.save_explorer();
+            self.set_controls();
+            self.enabled();
+            self.job("explorer-config", false);
             return true;
         }
         if id == CHK_HUD_ENABLED {
@@ -10644,6 +11253,43 @@ impl App {
         }
         if id == AUTO_OPTIMIZE_TOGGLE {
             self.toggle_auto_optimize();
+            return true;
+        }
+        if id == CHK_REPLACE_UNCOMPRESSED {
+            self.replace_uncompressed_on_optimize = !self.replace_uncompressed_on_optimize;
+            self.save();
+            self.set_controls();
+            self.repaint();
+            return true;
+        }
+        if id == BTN_REMOVE_DUPLICATES {
+            let prev_path = self.path.clone();
+            let redirect = self
+                .library
+                .entries
+                .iter()
+                .find(|e| text(e, "original_path", "") == prev_path && !text(e, "path", "").is_empty())
+                .map(|e| text(e, "path", ""));
+            let removed = deduplicate_optimized_entries(&mut self.library.entries);
+            if removed > 0 {
+                if let Some(new_p) = redirect {
+                    self.path = new_p;
+                    self.save();
+                }
+                let _ = self.library.save();
+                self.refresh_library();
+                self.set(
+                    STATUS_DETAIL,
+                    &format!(
+                        "Removed {removed} uncompressed duplicate{} from Library (original files on disk untouched)",
+                        if removed == 1 { "" } else { "s" }
+                    ),
+                );
+            } else {
+                self.set(STATUS_DETAIL, "No uncompressed duplicate entries found in Library");
+            }
+            self.enabled();
+            self.repaint();
             return true;
         }
         if id == HOTKEYS_TOGGLE {
@@ -11365,7 +12011,7 @@ impl App {
         }
     }
 
-    fn choose_radial_folder(&self) -> Option<String> {
+    fn choose_folder_with_title(&self, dialog_title: &str) -> Option<String> {
         unsafe {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -11373,7 +12019,7 @@ impl App {
             dialog
                 .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
                 .ok()?;
-            let title = to_wide("Choose a folder for Radial Wheel");
+            let title = to_wide(dialog_title);
             let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
             if dialog.Show(Some(self.window)).is_err() {
                 return None;
@@ -11388,6 +12034,10 @@ impl App {
             CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
             (!path.is_empty()).then_some(path)
         }
+    }
+
+    fn choose_radial_folder(&self) -> Option<String> {
+        self.choose_folder_with_title("Choose a folder for Radial Wheel")
     }
 
     fn save_playlists(&mut self) {
@@ -11603,6 +12253,14 @@ impl App {
             self.save_start_menu();
             self.job("start-menu-config", false);
         }
+        if std::mem::take(&mut self.panels_pending) {
+            self.save_shell_panels();
+            self.job("shell-panels-config", false);
+        }
+        if std::mem::take(&mut self.explorer_pending) {
+            self.save_explorer();
+            self.job("explorer-config", false);
+        }
         if std::mem::take(&mut self.radial_pending) {
             self.save_radial();
             self.job("radial-config", false);
@@ -11701,6 +12359,18 @@ impl App {
                 "start-menu-restore" => {
                     self.queued_start_menu_action = Some("start-menu-restore");
                 }
+                "shell-panels-config" => {
+                    self.queued_shell_panels_action = Some("shell-panels-config");
+                }
+                "shell-panels-restore" => {
+                    self.queued_shell_panels_action = Some("shell-panels-restore");
+                }
+                "explorer-config" => {
+                    self.queued_explorer_action = Some("explorer-config");
+                }
+                "explorer-restore" => {
+                    self.queued_explorer_action = Some("explorer-restore");
+                }
                 "radial-config" => {
                     if !matches!(
                         self.queued_radial_action,
@@ -11731,7 +12401,17 @@ impl App {
                     self.queued_widgets_action = Some("widgets-restore");
                 }
                 _ => {
-                    if matches!(action, "apply" | "apply-playlist")
+                    let interrupting_preview = matches!(
+                        action,
+                        "preview" | "apply" | "apply-playlist"
+                    ) && matches!(
+                        self.active_job.as_str(),
+                        "preview" | "preview-still"
+                    );
+                    if interrupting_preview {
+                        self.cancel.store(true, Ordering::Relaxed);
+                        self.pending_action = action.to_string();
+                    } else if matches!(action, "apply" | "apply-playlist")
                         || action == "settings"
                         || (self.pending_action != "settings"
                             && !matches!(self.pending_action.as_str(), "apply" | "apply-playlist")
@@ -11741,6 +12421,7 @@ impl App {
                                     "status"
                                         | "startup-query"
                                         | "repair-preview"
+                                        | "preview"
                                         | "preview-still"
                                         | "live"
                                         | "taskbar-config"
@@ -11749,6 +12430,10 @@ impl App {
                                         | "taskbar-hud-restore"
                                         | "start-menu-config"
                                         | "start-menu-restore"
+                                        | "shell-panels-config"
+                                        | "shell-panels-restore"
+                                        | "explorer-config"
+                                        | "explorer-restore"
                                         | "radial-config"
                                         | "radial-config-commit"
                                         | "radial-capture-on"
@@ -11838,6 +12523,10 @@ impl App {
                     | "taskbar-hud-restore"
                     | "start-menu-config"
                     | "start-menu-restore"
+                    | "shell-panels-config"
+                    | "shell-panels-restore"
+                    | "explorer-config"
+                    | "explorer-restore"
                     | "radial-config"
                     | "radial-config-commit"
                     | "radial-capture-on"
@@ -11910,6 +12599,8 @@ impl App {
             cursor: self.cursor.clone(),
             lock_screen: self.lock_screen.clone(),
             start_menu: self.start_menu.clone(),
+            shell_panels: self.shell_panels.clone(),
+            explorer: self.explorer.clone(),
             radial: self.radial.clone(),
             widgets: self.widgets.clone(),
             startup_target,
@@ -12176,6 +12867,9 @@ impl App {
                 self.library.entries[entry].set("prepared_path", copy);
                 self.library.entries[entry].set("prepared_revision", revision);
                 self.library.entries[entry].set(KEEP_ORIGINAL, false);
+                if self.replace_uncompressed_on_optimize {
+                    deduplicate_optimized_entries(&mut self.library.entries);
+                }
                 let _ = self.library.save();
             }
             self.path = text(&result.preview, "path", "");
@@ -12203,6 +12897,11 @@ impl App {
                             .set("prepared_path", result.applied_path.clone());
                         self.library.entries[entry].set("prepared_revision", rev);
                     }
+                }
+                if self.replace_uncompressed_on_optimize
+                    && deduplicate_optimized_entries(&mut self.library.entries) > 0
+                {
+                    let _ = self.library.save();
                 }
                 self.path = result.applied_path.clone();
                 self.preview = item;
@@ -12595,6 +13294,26 @@ impl App {
                 "Default Windows Start Menu".into()
             };
         }
+        if let Some(sp) = status.get("shell_panels") {
+            let note = text(sp, "status_note", "");
+            self.shell_panels_status_text = if !self.shell_panels.enabled {
+                "Default Windows Panels".into()
+            } else if !note.is_empty() {
+                note
+            } else {
+                "Custom Panels active".into()
+            };
+        }
+        if let Some(ex) = status.get("explorer") {
+            let note = text(ex, "status_note", "");
+            self.explorer_status_text = if !self.explorer.enabled {
+                "Default Windows File Explorer".into()
+            } else if !note.is_empty() {
+                note
+            } else {
+                "Custom Explorer active".into()
+            };
+        }
         let trigger_label = if self.radial.hotkey.trim().is_empty() {
             "Edge tab only".to_string()
         } else {
@@ -12688,6 +13407,8 @@ impl App {
         let ls_status = self.lock_screen_status_text.clone();
         let hud_status = self.taskbar_hud_status_text.clone();
         let sm_status = self.start_menu_status_text.clone();
+        let pnl_status = self.shell_panels_status_text.clone();
+        let exp_status = self.explorer_status_text.clone();
         let rw_status = self.radial_status_text.clone();
         let wgt_status = self.widgets_status_text.clone();
         self.set(LBL_TB_STATUS, &tb_status);
@@ -12696,6 +13417,8 @@ impl App {
         self.set(LBL_LS_STATUS, &ls_status);
         self.set(LBL_HUD_STATUS, &hud_status);
         self.set(LBL_SM_STATUS, &sm_status);
+        self.set(LBL_PNL_STATUS, &pnl_status);
+        self.set(LBL_EXP_STATUS, &exp_status);
         self.set(LBL_RADIAL_STATUS, &rw_status);
         self.set(LBL_WGT_STATUS, &wgt_status);
         self.set(STATUS_TITLE, &title);
@@ -12731,6 +13454,14 @@ impl App {
         }
         if let Some(next_sm) = self.queued_start_menu_action.take() {
             self.job(next_sm, false);
+            return true;
+        }
+        if let Some(next_pnl) = self.queued_shell_panels_action.take() {
+            self.job(next_pnl, false);
+            return true;
+        }
+        if let Some(next_exp) = self.queued_explorer_action.take() {
+            self.job(next_exp, false);
             return true;
         }
         if let Some(next_rad) = self.queued_radial_action.take() {
@@ -12786,6 +13517,10 @@ fn is_desktop_tool_action(action: &str) -> bool {
             | "taskbar-hud-restore"
             | "start-menu-config"
             | "start-menu-restore"
+            | "shell-panels-config"
+            | "shell-panels-restore"
+            | "explorer-config"
+            | "explorer-restore"
             | "radial-config"
             | "radial-config-commit"
             | "radial-capture-on"
@@ -13479,6 +14214,7 @@ fn run_job(
                 fileio::write_json(&directory.join("taskbar.json"), &disabled.json())?;
                 let mut command = Command::default();
                 command.verb = "taskbar-restore".into();
+                command.payload = disabled.json();
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
                 } else {
@@ -13522,6 +14258,7 @@ fn run_job(
                 fileio::write_json(&directory.join("top-bar.json"), &disabled.json())?;
                 let mut command = Command::default();
                 command.verb = "top-bar-restore".into();
+                command.payload = disabled.json();
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
                 } else {
@@ -13576,6 +14313,7 @@ fn run_job(
                 fileio::write_json(&directory.join("cursor.json"), &disabled.json())?;
                 let mut command = Command::default();
                 command.verb = "cursor-restore".into();
+                command.payload = disabled.json();
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
                 } else {
@@ -13691,6 +14429,7 @@ fn run_job(
                 fileio::write_json(&directory.join("taskbar-hud.json"), &disabled.json())?;
                 let mut command = Command::default();
                 command.verb = "taskbar-hud-restore".into();
+                command.payload = disabled.json();
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
                 } else {
@@ -13738,10 +14477,104 @@ fn run_job(
                 fileio::write_json(&directory.join("start-menu.json"), &disabled.json())?;
                 let mut command = Command::default();
                 command.verb = "start-menu-restore".into();
+                command.payload = disabled.json();
                 if let Ok(reply) = send_command(identity, &command) {
                     result.reply = reply;
                 } else {
                     litewall_win::start_menu::StartMenuController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "shell-panels-config" => {
+                fileio::write_json(
+                    &directory.join("shell-panels.json"),
+                    &context.shell_panels.json(),
+                )?;
+                let mut command = Command::default();
+                command.verb = "shell-panels-config".into();
+                command.payload = context.shell_panels.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(&reply, "error", "Panels update failed")));
+                    }
+                    result.reply = reply;
+                } else if context.shell_panels.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    litewall_win::shell_panels::ShellPanelsController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "shell-panels-restore" => {
+                let mut disabled = context.shell_panels.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("shell-panels.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "shell-panels-restore".into();
+                command.payload = disabled.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    litewall_win::shell_panels::ShellPanelsController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "explorer-config" => {
+                fileio::write_json(&directory.join("explorer.json"), &context.explorer.json())?;
+                let mut command = Command::default();
+                command.verb = "explorer-config".into();
+                command.payload = context.explorer.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    if reply.bool_field("ok") == Some(false) {
+                        return Err(Error::new(text(&reply, "error", "Explorer update failed")));
+                    }
+                    result.reply = reply;
+                } else if context.explorer.enabled {
+                    let engine = runtime_executable()?;
+                    use std::os::windows::process::CommandExt;
+                    std::process::Command::new(&engine)
+                        .arg("--start")
+                        .creation_flags(0x08000000)
+                        .spawn()
+                        .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
+                    for _ in 0..200 {
+                        std::thread::sleep(Duration::from_millis(10));
+                        let current = status_value(identity);
+                        if text(&current, "state", "not-running") != "not-running" {
+                            break;
+                        }
+                    }
+                    result.reply = status_value(identity);
+                } else {
+                    litewall_win::explorer::ExplorerController::new().restore();
+                    result.reply = status_value(identity);
+                }
+            }
+            "explorer-restore" => {
+                let mut disabled = context.explorer.clone();
+                disabled.enabled = false;
+                fileio::write_json(&directory.join("explorer.json"), &disabled.json())?;
+                let mut command = Command::default();
+                command.verb = "explorer-restore".into();
+                command.payload = disabled.json();
+                if let Ok(reply) = send_command(identity, &command) {
+                    result.reply = reply;
+                } else {
+                    litewall_win::explorer::ExplorerController::new().restore();
                     result.reply = status_value(identity);
                 }
             }
@@ -13901,7 +14734,7 @@ impl App {
             self.desktop_tab = if tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR {
                 DESKTOP_TAB_TOP_BAR_BEHAVIOR
             } else {
-                tab.clamp(0, 6)
+                tab.clamp(0, 8)
             };
         }
         if std::env::var_os("LITEWALLPAPER_UPDATE_URL").is_some() {
@@ -14170,6 +15003,11 @@ mod wiring_tests {
             BTN_CURSOR_PACK_BASE + 5,
             BTN_CURSOR_PACK_BASE + 6,
             BTN_CURSOR_PACK_BASE + 7,
+            BTN_CURSOR_PACK_NATIVE,
+            BTN_CURSOR_PACK_CUSTOM,
+            BTN_CURSOR_BROWSE,
+            CHK_REPLACE_UNCOMPRESSED,
+            BTN_REMOVE_DUPLICATES,
             BTN_CURSOR_COLOR_BASE,
             BTN_CURSOR_COLOR_BASE + 1,
             BTN_CURSOR_COLOR_BASE + 2,
@@ -14202,6 +15040,8 @@ mod wiring_tests {
             BTN_LS_RESET,
             BTN_DESKTOP_TAB_STATS,
             BTN_DESKTOP_TAB_SM,
+            BTN_DESKTOP_TAB_PANELS,
+            BTN_DESKTOP_TAB_EXPLORER,
             BTN_DESKTOP_TAB_WHEEL,
             BTN_PREFS_TAB_GENERAL,
             BTN_PREFS_TAB_AUTOMATION,
@@ -14219,7 +15059,6 @@ mod wiring_tests {
             BTN_TOPBAR_MODE_SPLIT,
             BTN_TOPBAR_MODE_ORB,
             BTN_TOPBAR_MODE_BASE + 2,
-            BTN_TOPBAR_MODE_FULL,
             BTN_TOPBAR_SURFACE_BASE,
             BTN_TOPBAR_SURFACE_BASE + 1,
             BTN_TOPBAR_SURFACE_BASE + 2,
@@ -14249,6 +15088,7 @@ mod wiring_tests {
             CHK_TOPBAR_VOLUME,
             CHK_TOPBAR_CLOCK,
             CHK_TOPBAR_CLOCK_24H,
+            CHK_TOPBAR_REACTIVE_EYES,
             CHK_TOPBAR_BATTERY,
             CHK_TOPBAR_NOTIFS,
             CHK_TOPBAR_QUICK,
@@ -14310,6 +15150,29 @@ mod wiring_tests {
             CHK_SM_HIDE_ALL,
             CHK_SM_HIDE_SEARCH,
             CHK_SM_HIDE_FOOTER,
+            CHK_PNL_ENABLED,
+            BTN_PNL_RESTORE,
+            BTN_PNL_TILE_BASE,
+            BTN_PNL_TILE_BASE + 1,
+            BTN_PNL_TILE_BASE + 2,
+            CHK_PNL_NOTIFS,
+            CHK_PNL_CC,
+            CHK_PNL_TOASTS,
+            CHK_PNL_HIDE_FOCUS,
+            CHK_PNL_HIDE_SCROLL,
+            CHK_PNL_HIDE_PIPS,
+            CHK_EXP_ENABLED,
+            BTN_EXP_RESTORE,
+            BTN_EXP_DRIVE_BASE,
+            BTN_EXP_DRIVE_BASE + 1,
+            BTN_EXP_DRIVE_BASE + 2,
+            BTN_EXP_DRIVE_BASE + 3,
+            BTN_EXP_DRIVE_BASE + 4,
+            BTN_EXP_ICON_BASE,
+            BTN_EXP_ICON_BASE + 1,
+            CHK_EXP_SCROLL,
+            CHK_EXP_DIVIDERS,
+            CHK_EXP_COMPACT_TABS,
             CHK_RADIAL_ENABLED,
             BTN_RADIAL_OPEN,
             BTN_RADIAL_MODE_BASE,
@@ -14430,9 +15293,16 @@ mod wiring_tests {
             SLD_TOPBAR_HEIGHT,
             SLD_TOPBAR_DELAY,
             SLD_CURSOR_SIZE,
+            SLD_CURSOR_TEXT_SIZE,
             SLD_SM_OPACITY,
             SLD_SM_RADIUS,
             SLD_SM_FLOAT_GAP,
+            SLD_PNL_OPACITY,
+            SLD_PNL_BLUR,
+            SLD_PNL_RADIUS,
+            SLD_EXP_BLUR,
+            SLD_EXP_OPACITY,
+            SLD_EXP_RADIUS,
             SLD_RADIAL_RADIUS,
             SLD_RADIAL_DWELL,
             SLD_WGT_SCALE,
@@ -14463,6 +15333,8 @@ mod wiring_tests {
                     layout::DESKTOP_TAB_LOCK_SCREEN,
                     layout::DESKTOP_TAB_STATS,
                     layout::DESKTOP_TAB_START_MENU,
+                    layout::DESKTOP_TAB_SHELL_PANELS,
+                    layout::DESKTOP_TAB_EXPLORER,
                     layout::DESKTOP_TAB_WHEEL,
                 ][..]
             } else if page == layout::PAGE_PREFERENCES {

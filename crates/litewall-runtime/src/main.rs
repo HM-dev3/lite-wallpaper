@@ -127,7 +127,7 @@ fn load_json_file(path: &str) -> Result<Json> {
     )
 }
 
-fn any_desktop_tool_enabled(flags: [bool; 8]) -> bool {
+fn any_desktop_tool_enabled(flags: [bool; 10]) -> bool {
     flags.into_iter().any(|enabled| enabled)
 }
 
@@ -344,6 +344,46 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
         print_json(&value);
         return Ok(0);
     }
+    if command.verb == "shell-panels-restore" {
+        let _apartment = Apartment::new()?;
+        let dir = paths::data_directory()?;
+        let sp_path = dir.join("shell-panels.json");
+        let mut settings = if sp_path.is_file() {
+            read_json(&sp_path, litewall_win::fileio::MESSAGE_LIMIT)
+                .and_then(|v| litewall_core::shell_panels::ShellPanelsSettings::parse(&v))
+                .unwrap_or_default()
+        } else {
+            litewall_core::shell_panels::ShellPanelsSettings::default()
+        };
+        settings.enabled = false;
+        let _ = write_json(&sp_path, &settings.json());
+        let mut sp = litewall_win::shell_panels::ShellPanelsController::new();
+        sp.restore();
+        let mut value = Json::object();
+        value.set("ok", true).set("state", "shell-panels-restored");
+        print_json(&value);
+        return Ok(0);
+    }
+    if command.verb == "explorer-restore" {
+        let _apartment = Apartment::new()?;
+        let dir = paths::data_directory()?;
+        let ex_path = dir.join("explorer.json");
+        let mut settings = if ex_path.is_file() {
+            read_json(&ex_path, litewall_win::fileio::MESSAGE_LIMIT)
+                .and_then(|v| litewall_core::explorer::ExplorerSettings::parse(&v))
+                .unwrap_or_default()
+        } else {
+            litewall_core::explorer::ExplorerSettings::default()
+        };
+        settings.enabled = false;
+        let _ = write_json(&ex_path, &settings.json());
+        let mut ex = litewall_win::explorer::ExplorerController::new();
+        ex.restore();
+        let mut value = Json::object();
+        value.set("ok", true).set("state", "explorer-restored");
+        print_json(&value);
+        return Ok(0);
+    }
     if command.verb == "taskbar-hud-restore" {
         let _apartment = Apartment::new()?;
         let dir = paths::data_directory()?;
@@ -486,7 +526,28 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
                     })
             } else {
                 let d = litewall_core::lock_screen::LockScreenSettings::default();
-                d.sync_os_lock_wallpaper || d.live_standby_enabled
+                d.sync_os_lock_wallpaper || d.live_standby_enabled || d.native_live_lock_enabled
+            };
+            let shell_panels_on = if litewall_win::session::windows_build() < 22000 {
+                false
+            } else if dir.join("shell-panels.json").is_file() {
+                read_json(
+                    &dir.join("shell-panels.json"),
+                    litewall_win::fileio::MESSAGE_LIMIT,
+                )
+                .and_then(|v| litewall_core::shell_panels::ShellPanelsSettings::parse(&v))
+                .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::shell_panels::ShellPanelsSettings::default().enabled
+            };
+            let explorer_on = if litewall_win::session::windows_build() < 22000 {
+                false
+            } else if dir.join("explorer.json").is_file() {
+                read_json(&dir.join("explorer.json"), litewall_win::fileio::MESSAGE_LIMIT)
+                    .and_then(|v| litewall_core::explorer::ExplorerSettings::parse(&v))
+                    .is_ok_and(|s| s.enabled)
+            } else {
+                litewall_core::explorer::ExplorerSettings::default().enabled
             };
             let any_tool_on = any_desktop_tool_enabled([
                 taskbar_on,
@@ -497,6 +558,8 @@ fn run_cli(args: Vec<String>) -> Result<i32> {
                 top_bar_on,
                 cursor_on,
                 lock_screen_on,
+                shell_panels_on,
+                explorer_on,
             ]);
             if !any_tool_on {
                 record_autostart(
@@ -562,6 +625,26 @@ fn main() {
         .skip(1)
         .map(|value| value.to_string_lossy().to_string())
         .collect();
+    if (args.len() == 5 || args.len() == 6) && args[0] == "--tap-inject-winui" {
+        let pid = args[1].parse::<u32>().unwrap_or(0);
+        let dll = std::path::PathBuf::from(&args[2]);
+        let init_data = &args[3];
+        let max_endpoints = args[4].parse::<u32>().unwrap_or(8);
+        let wait_ms = args
+            .get(5)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let hr = litewall_win::taskbar::invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+            pid,
+            &dll,
+            init_data,
+            max_endpoints,
+            wait_ms,
+        );
+        println!("HR={}", hr.0);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        std::process::exit(0);
+    }
     if (args.len() == 5 || args.len() == 6) && args[0] == "--tap-inject" {
         let pid = args[1].parse::<u32>().unwrap_or(0);
         let dll = std::path::PathBuf::from(&args[2]);
@@ -613,9 +696,9 @@ mod tests {
 
     #[test]
     fn autostart_recognizes_every_standalone_desktop_feature() {
-        assert!(!any_desktop_tool_enabled([false; 8]));
-        for i in 0..8 {
-            let mut flags = [false; 8];
+        assert!(!any_desktop_tool_enabled([false; 10]));
+        for i in 0..10 {
+            let mut flags = [false; 10];
             flags[i] = true;
             assert!(
                 any_desktop_tool_enabled(flags),

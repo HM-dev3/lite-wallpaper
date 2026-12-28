@@ -65,9 +65,10 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetExitCodeThread, GetProcessMitigationPolicy, OpenProcess,
     OpenProcessToken, ProcessDynamicCodePolicy, ProcessSignaturePolicy,
     QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-    CREATE_UNICODE_ENVIRONMENT, HIGH_PRIORITY_CLASS, PROCESS_CREATE_THREAD, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, STARTUPINFOW,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, HIGH_PRIORITY_CLASS, PROCESS_CREATE_THREAD,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 
 #[repr(C)]
@@ -1182,23 +1183,13 @@ fn try_launch_runtime_in_session(session_id: u32) {
             let rt_path = PathBuf::from(&pol.runtime_exe);
             if path_or_ancestors_reparse(&rt_path)
                 || !rt_path.is_file()
+                || STOP_REQUESTED.load(Ordering::Acquire)
                 || runtime_running_in_session(session_id)
             {
                 return;
             }
-            // Wait up to 15s for Explorer in this session (exits <200ms on SSDs; safe on slow HDDs).
-            let wait_start = Instant::now();
-            while wait_start.elapsed() < Duration::from_millis(15_000)
-                && !STOP_REQUESTED.load(Ordering::Acquire)
-            {
-                if process_exists_in_session("explorer.exe", session_id) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if STOP_REQUESTED.load(Ordering::Acquire) || runtime_running_in_session(session_id) {
-                return;
-            }
+            // Launch immediately in parallel with explorer.exe so desktop shell hooks,
+            // wallpaper, Island, and Taskbar attach before/as the desktop appears.
 
             unsafe {
                 let mut user_token = HANDLE::default();
@@ -1257,10 +1248,12 @@ fn try_launch_runtime_in_session(session_id: u32) {
                 let si = STARTUPINFOW {
                     cb: std::mem::size_of::<STARTUPINFOW>() as u32,
                     lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+                    dwFlags: STARTF_USESHOWWINDOW,
+                    wShowWindow: 0, // SW_HIDE
                     ..Default::default()
                 };
                 let mut pi = PROCESS_INFORMATION::default();
-                let flags = CREATE_UNICODE_ENVIRONMENT | HIGH_PRIORITY_CLASS;
+                let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | HIGH_PRIORITY_CLASS;
                 let created = CreateProcessAsUserW(
                     Some(launch_tok),
                     PCWSTR(app_w.as_ptr()),

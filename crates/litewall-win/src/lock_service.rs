@@ -327,6 +327,34 @@ fn read_state_fields() -> (u64, bool) {
     (pend, blocked)
 }
 
+fn service_status_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, NativeLockServiceStatus)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, NativeLockServiceStatus)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn invalidate_service_status_cache() {
+    if let Ok(mut g) = service_status_cache().lock() {
+        *g = None;
+    }
+}
+
+pub fn query_service_status_cached() -> NativeLockServiceStatus {
+    if let Ok(g) = service_status_cache().lock() {
+        if let Some((at, ref st)) = *g {
+            if at.elapsed() < Duration::from_secs(30) {
+                return st.clone();
+            }
+        }
+    }
+    let fresh = query_service_status();
+    if let Ok(mut g) = service_status_cache().lock() {
+        *g = Some((std::time::Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
 pub fn query_service_status() -> NativeLockServiceStatus {
     let mut status = NativeLockServiceStatus::default();
     if let Ok(exe) = std::env::current_exe() {

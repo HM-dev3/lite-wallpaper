@@ -7,11 +7,13 @@
 
 use crate::canvas::Canvas;
 use crate::layout::{
-    Rect, Scene, BTN_DESKTOP_TAB_WHEEL, BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
+    Rect, Scene, BTN_DESKTOP_TAB_EXPLORER, BTN_DESKTOP_TAB_PANELS, BTN_DESKTOP_TAB_WHEEL,
+    BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
     BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_PREVIEW_MODE,
-    DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS,
-    DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT,
+    DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_SHELL_PANELS,
+    DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TOP_BAR,
+    DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT,
     PAGE_DESKTOP, PAGE_PLAYLISTS, PAGE_PREFERENCES, PAGE_WALLPAPER, PAGE_WIDGETS,
     PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION,
 };
@@ -153,6 +155,23 @@ pub struct View {
     pub radial_radius: u16,
     pub radial_preview_items: Vec<(String, String, Option<Arc<Still>>)>,
     pub radial_selected_idx: i32,
+
+    pub pnl_enabled: bool,
+    pub pnl_style: String,
+    pub pnl_cc_style: String,
+    pub pnl_opacity: u8,
+    pub pnl_blur: u8,
+    pub pnl_radius: u8,
+    pub pnl_tile_shape: String,
+    pub pnl_hide_focus: bool,
+
+    pub exp_enabled: bool,
+    pub exp_blur: u8,
+    pub exp_opacity: u8,
+    pub exp_radius: u8,
+    pub exp_drive_shape: String,
+    pub exp_icon_style: String,
+    pub exp_compact_tabs: bool,
 }
 
 impl Default for View {
@@ -273,6 +292,21 @@ impl Default for View {
             radial_radius: 110,
             radial_preview_items: Vec::new(),
             radial_selected_idx: 0,
+            pnl_enabled: true,
+            pnl_style: "glass".into(),
+            pnl_cc_style: "match".into(),
+            pnl_opacity: 24,
+            pnl_blur: 22,
+            pnl_radius: 18,
+            pnl_tile_shape: "rounded".into(),
+            pnl_hide_focus: false,
+            exp_enabled: true,
+            exp_blur: 16,
+            exp_opacity: 14,
+            exp_radius: 10,
+            exp_drive_shape: "pill".into(),
+            exp_icon_style: "pill".into(),
+            exp_compact_tabs: false,
         }
     }
 }
@@ -889,7 +923,7 @@ fn tb_style_display_name(id: &str) -> &'static str {
         "clear" => "Clear",
         "dock" => "Unified",
         "tiles" => "Tiles",
-        "islands" => "Islands",
+        "islands" => "Smooth",
         "shelf" => "Shelf",
         "notch" => "Notch",
         _ => "Clear",
@@ -1016,7 +1050,11 @@ fn mini_taskbar_strip_styled(c: &mut Canvas, stage: Rect, v: &View, tb_y: f32, t
         "notch" => {
             let bw = (stage.w * 0.62).min(268.0);
             let bar = Rect::new(cx - bw * 0.5, tb_y + 1.0, bw, tb_h);
-            fill_flat_bottom_panel(c, bar, 0x050505, 0.82 + op * 0.14, rad, WHITE, (0.14 + rim_a * 0.38).min(0.68), 0.9);
+            // Outward concave bottom bezel flare tabs mimicking the sculpted hardware notch.
+            let ear = 8.0;
+            c.fill_rgba(Rect::new(bar.x - ear, bar.bottom() - 4.0, ear + 4.0, 4.0), 0x050505, 0.86 + op * 0.12, 2.0);
+            c.fill_rgba(Rect::new(bar.right() - 4.0, bar.bottom() - 4.0, ear + 4.0, 4.0), 0x050505, 0.86 + op * 0.12, 2.0);
+            fill_flat_bottom_panel(c, bar, 0x050505, 0.88 + op * 0.10, rad, WHITE, (0.18 + rim_a * 0.42).min(0.72), 1.0);
             let sy = bar.y + tb_h * 0.5;
             mini_win_logo(c, bar.x + 18.0, sy, 9.0, WHITE, 0.94);
             for i in 0..4 {
@@ -1193,34 +1231,65 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
             c.label_rgba("00:15", clock_chip, 8.0, WHITE, 0.90, true, true);
         }
         "islands" => {
-            // Islands: TWO separate floating rounded glass islands with open wallpaper gap between
-            let cw = (stage.w * 0.58).min(260.0);
-            let tw = 92.0;
-            let app_r = Rect::new((cx - cw * 0.5 - 32.0).max(stage.x + 12.0), by, cw, bar_h);
-            let tray_r = Rect::new(stage.right() - tw - 12.0, by, tw, bar_h);
-            let a = 0.24 + op * 0.44;
-            for r in [app_r, tray_r] {
-                c.fill_rgba(Rect::new(r.x, r.y + 4.0, r.w, r.h), PURE_BLACK, 0.38, rad);
-                c.fill_rgba(r, frost_rgb, a, rad);
-                if v.tb_adaptive_frost { c.fill_vertical(r, rad, (WHITE, sheen_a), (WHITE, 0.01)); }
+            // Smooth: cohesive centered row of floating glass micro-islands with 3D shadows & luminous rims.
+            let pill_h = (bar_h * 0.88).clamp(24.0, 34.0);
+            let py = stage.bottom() - margin_b - pill_h;
+            let pa = py + pill_h * 0.5;
+            let pr = pill_h * 0.5;
+            let gap = 6.0;
+            let cpu_w = 58.0;
+            let ram_w = 50.0;
+            let dock_w = (stage.w * 0.36).clamp(112.0, 148.0);
+            let tray_w = 62.0;
+            let stor_w = 52.0;
+            let total_w = cpu_w + ram_w + dock_w + tray_w + stor_w + gap * 4.0;
+            let sx = (cx - total_w * 0.5).max(stage.x + 8.0);
+            let cpu_r = Rect::new(sx, py, cpu_w, pill_h);
+            let ram_r = Rect::new(cpu_r.right() + gap, py, ram_w, pill_h);
+            let app_r = Rect::new(ram_r.right() + gap, py, dock_w, pill_h);
+            let tray_r = Rect::new(app_r.right() + gap, py, tray_w, pill_h);
+            let stor_r = Rect::new(tray_r.right() + gap, py, stor_w, pill_h);
+            let a = 0.56 + op * 0.30;
+            for r in [cpu_r, ram_r, app_r, tray_r, stor_r] {
+                if r.right() > stage.right() - 4.0 {
+                    continue;
+                }
+                c.fill_rgba(Rect::new(r.x - 2.0, r.y + 3.0, r.w + 4.0, r.h + 2.0), PURE_BLACK, 0.34, pr + 2.0);
+                c.fill_rgba(Rect::new(r.x, r.y + 1.5, r.w, r.h), PURE_BLACK, 0.30, pr);
+                c.fill_rgba(r, 0x101010, a, pr);
+                c.fill_vertical(r, pr, (WHITE, 0.09), (WHITE, 0.0));
                 if rim_a > 0.01 {
-                    c.border_rgba(r, WHITE, border_a, 1.0, rad);
-                    c.catchlight_bar(r, 0.14, catch_a);
+                    c.border_rgba(r, WHITE, (0.18 + rim_a * 0.36).min(0.62), 1.0, pr);
+                    c.catchlight_bar(r, 0.14, (rim_a * 0.55).min(0.55));
                 }
             }
-            mini_win_logo(c, app_r.x + 18.0, ay, 10.5, WHITE, 0.96);
-            let sbox = Rect::new(app_r.x + 32.0, ay - 8.5, 48.0, 17.0);
-            c.fill_rgba(sbox, WHITE, 0.12, 8.5);
-            mini_search_icon(c, sbox.x + 8.5, ay, 2.5, WHITE, 0.78);
-            c.label_rgba("Search", Rect::new(sbox.x + 14.5, sbox.y, 30.0, 17.0), 7.0, WHITE, 0.72, false, false);
-            for i in 0..5 {
-                let ix = app_r.x + 97.0 + i as f32 * 28.0;
-                if ix < app_r.right() - 14.0 {
-                    if i == 1 { c.fill(Rect::new(ix - 4.5, app_r.bottom() - 4.5, 9.0, 2.0), WHITE, 1.0); }
-                    draw_shell_icon(c, icons, i, ix, ay, icon_sz, WHITE, 0.96);
+            // CPU mini pill
+            c.label_rgba("41%", Rect::new(cpu_r.x + 5.0, py, 22.0, pill_h), 7.2, WHITE, 0.94, true, false);
+            c.line_rgba(cpu_r.x + 28.0, pa + 2.0, cpu_r.x + 34.0, pa - 3.0, WHITE, 0.88, 1.2);
+            c.line_rgba(cpu_r.x + 34.0, pa - 3.0, cpu_r.x + 41.0, pa + 1.0, WHITE, 0.88, 1.2);
+            c.line_rgba(cpu_r.x + 41.0, pa + 1.0, cpu_r.x + 49.0, pa - 2.0, WHITE, 0.88, 1.2);
+            // RAM ring pill
+            c.circle_rgba(ram_r.x + 12.0, pa, 6.2, WHITE, 0.18, 1.6);
+            c.label_rgba("74%", Rect::new(ram_r.x + 22.0, py, ram_r.w - 26.0, pill_h), 7.2, WHITE, 0.94, true, false);
+            // App dock pill
+            mini_win_logo(c, app_r.x + 14.0, pa, 9.0, WHITE, 0.96);
+            let slots = 5;
+            for i in 0..slots {
+                let ix = app_r.x + 34.0 + i as f32 * ((app_r.w - 48.0) / slots as f32);
+                if ix < app_r.right() - 10.0 {
+                    draw_shell_icon(c, icons, i, ix, pa, (icon_sz - 2.0).max(12.0), WHITE, 0.96);
+                    if i == 1 {
+                        c.fill(Rect::new(ix - 5.0, app_r.bottom() - 4.0, 10.0, 2.0), WHITE, 1.0);
+                    }
                 }
             }
-            mini_tray_cluster(c, tray_r.right() - 6.0, ay, WHITE, 0.88, "00:15");
+            // Tray pill
+            mini_tray_cluster(c, tray_r.right() - 6.0, pa, WHITE, 0.88, "16:29");
+            // Storage ring pill
+            if stor_r.right() <= stage.right() - 4.0 {
+                c.circle_rgba(stor_r.x + 12.0, pa, 6.2, WHITE, 0.18, 1.6);
+                c.label_rgba("296G", Rect::new(stor_r.x + 22.0, py, stor_r.w - 26.0, pill_h), 6.9, WHITE, 0.90, true, false);
+            }
         }
         "shelf" => {
             // Shelf: TWO bottom-anchored glass docks flush to bottom with bright top crown catchlight
@@ -1256,22 +1325,43 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
             mini_tray_cluster(c, tray_r.right() - 6.0, ay, WHITE, 0.88, "00:15");
         }
         "notch" => {
-            // Notch: sleek bottom-anchored dark OLED monolith flush to bottom center
+            // Notch: sleek bottom-anchored dark OLED monolith with concave outward bottom flares
             let bw = (stage.w * 0.68).min(312.0);
             let bar = Rect::new(cx - bw * 0.5, by, bw, bar_h);
+            let ear = 11.0;
+            // Subtle bottom bezel flare wings sloping outward flush to screen bottom.
+            for (fx, flip) in [(bar.x - ear, -1.0f32), (bar.right(), 1.0f32)] {
+                let steps = 5;
+                for s in 0..steps {
+                    let frac = (s + 1) as f32 / steps as f32;
+                    let h_step = (frac * frac * 9.0).max(2.0);
+                    let w_step = (ear / steps as f32) + 1.5;
+                    let sx = if flip < 0.0 {
+                        bar.x - (steps - s) as f32 * (ear / steps as f32)
+                    } else {
+                        fx + s as f32 * (ear / steps as f32) - 0.5
+                    };
+                    c.fill_rgba(
+                        Rect::new(sx, bar.bottom() - h_step, w_step, h_step),
+                        0x050505,
+                        0.90 + op * 0.08,
+                        0.0,
+                    );
+                }
+            }
             fill_flat_bottom_panel(
                 c,
                 bar,
                 0x050505,
-                0.78 + op * 0.18,
+                0.90 + op * 0.08,
                 rad,
                 WHITE,
-                if rim_a > 0.01 { (0.14 + rim_a * 0.36).min(0.62) } else { 0.0 },
+                if rim_a > 0.01 { (0.20 + rim_a * 0.42).min(0.72) } else { 0.0 },
                 1.0,
             );
             if rim_a > 0.01 {
                 let inset = (rad * 0.55).min(10.0);
-                c.line_rgba(bar.x + inset, bar.y + 1.0, bar.right() - inset, bar.y + 1.0, WHITE, (0.16 + rim_a * 0.38).min(0.65), 1.1);
+                c.line_rgba(bar.x + inset, bar.y + 1.0, bar.right() - inset, bar.y + 1.0, WHITE, (0.26 + rim_a * 0.48).min(0.78), 1.2);
             }
             mini_win_logo(c, bar.x + 20.0, ay, 10.5, WHITE, 0.96);
             for i in 0..5 {
@@ -1876,20 +1966,27 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View, snow: &SnowField) {
     );
 }
 
+const SVG_YOUTUBE_PLAY: &str = "M6.2 5h11.6C20.2 5 22 6.8 22 9.2v5.6c0 2.4-1.8 4.2-4.2 4.2H6.2C3.8 19 2 17.2 2 14.8V9.2C2 6.8 3.8 5 6.2 5zM10 9v6l5.2-3L10 9z";
+const SVG_GUIDE_BOOK: &str = "M12 6.2C10.5 5 8.4 4.4 6 4.4 4.5 4.4 3.2 4.6 2.2 5c-.5.2-.7.6-.7 1.1v11.6c0 .7.6 1.2 1.3 1 1-.3 2.1-.5 3.2-.5 2.2 0 4.2.7 5.5 1.9.3.2.7.2 1 0 1.3-1.2 3.3-1.9 5.5-1.9 1.1 0 2.2.2 3.2.5.7.2 1.3-.3 1.3-1V6.1c0-.5-.2-.9-.7-1.1-1-.4-2.3-.6-3.8-.6-2.4 0-4.5.6-6 1.8zm-1 1.6v9.8c-1.3-.8-3-1.2-5-1.2-.9 0-1.8.1-2.6.3V6.9c.8-.2 1.7-.3 2.6-.3 2 0 3.7.4 5 1.2zm2 0c1.3-.8 3-1.2 5-1.2.9 0 1.8.1 2.6.3v9.8c-.8-.2-1.7-.3-2.6-.3-2 0-3.7.4-5 1.2V7.8z";
+const SVG_WHEEL_ORBIT: &str = "M10.4 2.13c-4.13.68-7.59 4.14-8.27 8.27l2.92.49c.45-2.76 2.69-5 5.45-5.45l-.1-3.31zM13.6 2.13l-.1 3.31c2.76.45 5 2.69 5.45 5.45l2.92-.49c-.68-4.13-4.14-7.59-8.27-8.27zM21.87 13.6l-2.92-.49c-.45 2.76-2.69 5-5.45 5.45l.1 3.31c4.13-.68 7.59-4.14 8.27-8.27zM10.4 21.87l.1-3.31c-2.76-.45-5-2.69-5.45-5.45l-2.92.49c.68 4.13 4.14 7.59 8.27 8.27zM12 9.2c-1.55 0-2.8 1.25-2.8 2.8s1.25 2.8 2.8 2.8 2.8-1.25 2.8-2.8-1.25-2.8-2.8-2.8z";
+const SVG_BMC_CUP: &str = "M5.5 6h11.5c.6 0 1 .4 1 1s-.4 1-1 1H5.5c-.6 0-1-.4-1-1s.4-1 1-1zM8.2 1.8c.4.8.4 1.6 0 2.4-.2.4.1.9.6.9.3 0 .5-.1.6-.4.7-1.2.7-2.6 0-3.6-.3-.4-.8-.5-1.1-.2-.3.2-.3.6-.1.9zM12.4 1.8c.4.8.4 1.6 0 2.4-.2.4.1.9.6.9.3 0 .5-.1.6-.4.7-1.2.7-2.6 0-3.6-.3-.4-.8-.5-1.1-.2-.3.2-.3.6-.1.9zM6.2 9h10.2l-.9 10.6c-.1 1-.9 1.9-2 1.9H9.1c-1.1 0-1.9-.9-2-1.9L6.2 9zM11.3 18.1l-.3-.2c-1.9-1.4-3-2.5-3-3.8 0-1 .8-1.8 1.8-1.8.6 0 1.2.3 1.5.8.3-.5.9-.8 1.5-.8 1 0 1.8.8 1.8 1.8 0 1.3-1.1 2.4-3 3.8l-.3.2zM16.25 10.8h1.85c1.6 0 2.9 1.3 2.9 2.9s-1.3 2.9-2.9 2.9h-2.32l.15-1.8h2.17c.6 0 1.1-.5 1.1-1.1s-.5-1.1-1.1-1.1h-1.99l.14-1.8z";
+const SVG_GITHUB: &str = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12";
+const SVG_TELEGRAM: &str = "M21.6 3.5L2.4 11.1c-.5.2-.5.9 0 1.1l4.9 1.6 11.3-7.1c.2-.1.4.1.2.3l-9.2 8.3-.3 4.2c0 .4.5.6.8.3l2.6-2.5 5 3.7c.5.3 1.1.1 1.2-.5L22.6 4.4c.1-.6-.4-1.1-1-.9z";
+const SVG_X: &str = "M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z";
+const SVG_INSTAGRAM: &str = "M7 2C4.24 2 2 4.24 2 7v10c0 2.76 2.24 5 5 5h10c2.76 0 5-2.24 5-5V7c0-2.76-2.24-5-5-5H7zM7 4h10c1.66 0 3 1.34 3 3v10c0 1.66-1.34 3-3 3H7c-1.66 0-3-1.34-3-3V7c0-1.66 1.34-3 3-3zM12 6.8c-2.87 0-5.2 2.33-5.2 5.2s2.33 5.2 5.2 5.2 5.2-2.33 5.2-5.2-2.33-5.2-5.2-5.2zM12 8.8c1.77 0 3.2 1.43 3.2 3.2s-1.43 3.2-3.2 3.2-3.2-1.43-3.2-3.2 1.43-3.2 3.2-3.2zM17.6 5.1c-.72 0-1.3.58-1.3 1.3s.58 1.3 1.3 1.3 1.3-.58 1.3-1.3-.58-1.3-1.3-1.3z";
+const SVG_TIKTOK: &str = "M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 1.75 4.17 1.12 1.11 2.7 1.62 4.24 1.79v4.03c-1.44-.05-2.89-.35-4.2-.97-.57-.26-1.1-.59-1.62-.93-.01 2.92.01 5.84-.02 8.75-.08 1.4-.54 2.79-1.35 3.94-1.31 1.92-3.58 3.17-5.91 3.21-1.43.08-2.86-.31-4.08-1.03-2.02-1.19-3.44-3.37-3.65-5.71-.02-.5-.03-1-.01-1.49.18-1.9 1.12-3.72 2.58-4.96 1.66-1.44 3.98-2.13 6.15-1.72.02 1.48-.04 2.96-.04 4.44-.99-.32-2.15-.23-3.02.37-.63.41-1.11 1.04-1.36 1.75-.21.51-.15 1.07-.14 1.61.24 1.64 1.82 3.02 3.5 2.87 1.12-.01 2.19-.66 2.77-1.61.19-.33.4-.67.41-1.06.1-1.79.06-3.57.07-5.36.01-4.03-.01-8.05.02-12.07z";
+const SVG_FACEBOOK: &str = "M12 1C5.925 1 1 5.925 1 12s4.925 11 11 11 11-4.925 11-11S18.075 1 12 1zM15.8 12.9l.45-2.9h-2.8V8.1c0-.8.38-1.57 1.64-1.57h1.27V4.06s-1.15-.2-2.25-.2c-2.3 0-3.8 1.4-3.8 3.92V10H7.75v2.9h2.56v7.1h3.14v-7.1h2.35z";
+const SVG_WAVES: &str = "M2 6.8c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0c1.8-1.8 3.4-1.8 5 0v2.3c-1.6-1.8-3.2-1.8-5 0-2.5 2.6-5 2.6-7.5 0s-5-2.6-7.5 0V6.8zM2 11.4c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0c1.8-1.8 3.4-1.8 5 0v2.3c-1.6-1.8-3.2-1.8-5 0-2.5 2.6-5 2.6-7.5 0s-5-2.6-7.5 0v-2.3zM2 16c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0c1.8-1.8 3.4-1.8 5 0v2.3c-1.6-1.8-3.2-1.8-5 0-2.5 2.6-5 2.6-7.5 0s-5-2.6-7.5 0V16z";
+const SVG_MOTION_FRAME: &str = "M5.5 4h13C20.43 4 22 5.57 22 7.5v9c0 1.93-1.57 3.5-3.5 3.5h-13C3.57 20 2 18.43 2 16.5v-9C2 5.57 3.57 4 5.5 4zm0 2C4.67 6 4 6.67 4 7.5v9c0 .83.67 1.5 1.5 1.5h13c.83 0 1.5-.67 1.5-1.5v-9c0-.83-.67-1.5-1.5-1.5h-13zM10 8.8v6.4l5.4-3.2L10 8.8z";
+
 pub fn youtube_help_pill(c: &mut Canvas, r: Rect, v: &Component) {
     let hover = v.hover || v.pressed;
     c.fill_rgba(r, WHITE, if hover { 0.11 } else { 0.044 }, 14.0);
     if v.focus || hover {
         c.border_rgba(r, WHITE, if v.focus { 0.85 } else { 0.30 }, 1.0, 14.0);
     }
-    let ir = Rect::new(r.x + 9.0, r.y + (r.h - 10.0) * 0.5, 14.0, 10.0);
-    c.border_rgba(ir, WHITE, if hover { 0.96 } else { 0.80 }, 1.1, 3.0);
-    // Tiny monochrome play glyph centered inside rounded rectangle
-    let px = ir.x + 5.8;
-    let py = ir.y + ir.h * 0.5;
-    c.line_rgba(px, py - 2.4, px, py + 2.4, WHITE, if hover { 0.98 } else { 0.86 }, 1.2);
-    c.line_rgba(px, py - 2.2, px + 3.4, py, WHITE, if hover { 0.98 } else { 0.86 }, 1.2);
-    c.line_rgba(px, py + 2.2, px + 3.4, py, WHITE, if hover { 0.98 } else { 0.86 }, 1.2);
+    let ir = Rect::new(r.x + 8.5, r.y + (r.h - 15.0) * 0.5, 15.0, 15.0);
+    c.fill_svg_path(ir, SVG_YOUTUBE_PLAY, 24.0, WHITE, if hover { 0.98 } else { 0.86 });
     c.label_rgba(
         "Help ↗",
         Rect::new(r.x + 25.0, r.y, r.w - 30.0, r.h),
@@ -1915,18 +2012,8 @@ pub fn guide_pill(c: &mut Canvas, r: Rect, v: &Component, open: bool) {
     if v.focus {
         c.border_rgba(r, WHITE, 0.85, 1.4, 14.0);
     }
-    let cx = r.x + 15.0;
-    let cy = r.y + r.h * 0.5;
-    c.circle_rgba(cx, cy, 7.0, WHITE, if open || hover { 0.88 } else { 0.52 }, 1.15);
-    c.label_rgba(
-        "?",
-        Rect::new(cx - 7.0, cy - 7.5, 14.0, 15.0),
-        9.4,
-        WHITE,
-        if open || hover { 0.98 } else { 0.80 },
-        true,
-        true,
-    );
+    let ir = Rect::new(r.x + 8.5, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0);
+    c.fill_svg_path(ir, SVG_GUIDE_BOOK, 24.0, WHITE, if open || hover { 0.98 } else { 0.82 });
     c.label_rgba(
         "Guide",
         Rect::new(r.x + 25.0, r.y, r.w - 31.0, r.h),
@@ -2046,22 +2133,13 @@ pub fn wheel_pill(c: &mut Canvas, r: Rect, v: &Component) {
     if v.focus || hover {
         c.border_rgba(r, WHITE, if v.focus { 0.85 } else { 0.28 }, 1.0, 14.0);
     }
-    let bx = r.x + 11.0;
-    let by = r.y + r.h * 0.5 - 4.2;
-    for row in 0..2 {
-        for col in 0..2 {
-            c.fill(Rect::new(bx + col as f32 * 4.6, by + row as f32 * 4.6, 3.4, 3.4), WHITE, 0.9);
-        }
-    }
+    let ir = Rect::new(r.x + 8.5, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0);
+    c.fill_svg_path(ir, SVG_WHEEL_ORBIT, 24.0, WHITE, if hover { 0.98 } else { 0.86 });
     c.label("Wheel", Rect::new(r.x + 24.0, r.y, r.w - 30.0, r.h), 10.5, WHITE, true, true);
 }
 
 fn coffee_icon(c: &mut Canvas, x: f32, y: f32, color: u32) {
-    c.line(x + 3.0, y + 0.5, x + 3.6, y + 2.8, color, 1.0);
-    c.line(x + 6.2, y + 0.5, x + 6.8, y + 2.8, color, 1.0);
-    c.border(Rect::new(x + 1.5, y + 4.0, 7.0, 5.2), color, 1.15, 1.8);
-    c.border(Rect::new(x + 8.1, y + 4.8, 2.5, 3.0), color, 1.05, 1.2);
-    c.line(x + 0.5, y + 10.4, x + 9.4, y + 10.4, color, 1.15);
+    c.fill_svg_path(Rect::new(x - 1.5, y - 1.5, 14.5, 14.5), SVG_BMC_CUP, 24.0, color, 0.96);
 }
 
 pub fn support_pill(c: &mut Canvas, r: Rect, v: &Component) {
@@ -2144,6 +2222,8 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
 
     match v.inspector_tab {
         DESKTOP_TAB_START_MENU => draw_start_menu_preview(c, stage, v),
+        DESKTOP_TAB_SHELL_PANELS => draw_shell_panels_preview(c, stage, v),
+        DESKTOP_TAB_EXPLORER => draw_explorer_preview(c, stage, v),
         DESKTOP_TAB_TOP_BAR | DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
             // Photorealistic previews for ALL 6 distinct Island Types & Anchor Positions
             let sc = (f32::from(v.top_bar_scale.clamp(80, 130)) / 100.0).clamp(0.8, 1.3);
@@ -2155,7 +2235,6 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             let is_edge = mode == "auto-reveal";
             let is_split = mode == "split";
             let is_orb = mode == "orb";
-            let is_full = mode == "full";
             let op = (f32::from(v.top_bar_opacity.min(100)) / 100.0).clamp(0.15, 1.0);
             let bg_rgb = match v.top_bar_surface.as_str() {
                 "obsidian" => PURE_BLACK,
@@ -2168,9 +2247,7 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
                 _ => 0.52 + 0.40 * op,
             };
             let rim_a = if v.top_bar_surface == "frame" { 0.80 } else { 0.24 };
-            let nw = if is_full {
-                stage.w - 2.0
-            } else if is_orb {
+            let nw = if is_orb {
                 (76.0 * sc).min(stage.w - 40.0)
             } else if is_edge {
                 54.0
@@ -2179,28 +2256,20 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             } else {
                 (204.0 * sc).min(stage.w - 36.0)
             };
-            let nh = if is_full {
-                26.0
-            } else if is_edge {
+            let nh = if is_edge {
                 4.0
             } else {
                 (34.0 * sc).min(46.0)
             };
             let min_x = stage.x + 12.0;
             let max_x = (stage.right() - nw - 12.0).max(min_x);
-            let nx = if is_full {
-                cx - nw * 0.5
-            } else {
-                match pos {
-                    "top-left" | "bottom-left" => min_x,
-                    "top-right" | "bottom-right" => max_x,
-                    "custom" => min_x + (max_x - min_x) * (f32::from(v.top_bar_custom_x_pct.min(100)) / 100.0),
-                    _ => cx - nw * 0.5,
-                }
+            let nx = match pos {
+                "top-left" | "bottom-left" => min_x,
+                "top-right" | "bottom-right" => max_x,
+                "custom" => min_x + (max_x - min_x) * (f32::from(v.top_bar_custom_x_pct.min(100)) / 100.0),
+                _ => cx - nw * 0.5,
             };
-            let ny = if is_full {
-                stage.y
-            } else if pos == "custom" {
+            let ny = if pos == "custom" {
                 let top_y = stage.y + 8.0;
                 let bot_y = (stage.bottom() - nh - 28.0).max(top_y);
                 top_y + (bot_y - top_y) * (f32::from(v.top_bar_custom_y_pct.min(100)) / 100.0)
@@ -2213,7 +2282,7 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             } else {
                 stage.y + 10.0
             };
-            let nr = if is_full { 0.0 } else if is_notch { 14.0 } else { nh * 0.5 };
+            let nr = if is_notch { 14.0 } else { nh * 0.5 };
             let notch = Rect::new(nx, ny, nw, nh);
             if v.top_bar_enabled {
                 let mood_slot = ((v.snow_time / 2.2) as u32) % 5;
@@ -2356,7 +2425,7 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
                 c.circle_rgba(cx, cy, 24.0, WHITE, 0.24, 1.0);
             }
             let glyph_r = Rect::new(cx - 28.0, cy - 28.0, 56.0, 56.0);
-            cursor_pack_glyph(c, glyph_r, v.cursor_pack_idx, v.cursor_enabled, WHITE);
+            cursor_pack_glyph(c, glyph_r, v.cursor_pack_idx.max(0), v.cursor_enabled, WHITE);
             c.label_rgba(
                 &format!("{}  ·  {} px", v.cursor_pack_label, v.cursor_size_px),
                 Rect::new(stage.x + 20.0, stage.bottom() - 34.0, stage.w - 40.0, 20.0),
@@ -2543,6 +2612,179 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
     c.catchlight_bar(stage, 0.14, 0.34);
 }
 
+fn draw_shell_panels_preview(c: &mut Canvas, stage: Rect, v: &View) {
+    let pad = 16.0;
+    let gap = 14.0;
+    let col_w = ((stage.w - pad * 2.0 - gap) * 0.5).max(110.0);
+    let op = (f32::from(v.pnl_opacity.min(100)) / 100.0).clamp(0.0, 1.0);
+    let blur = (f32::from(v.pnl_blur.min(40)) / 40.0).clamp(0.0, 1.0);
+    let rad = f32::from(v.pnl_radius.clamp(2, 24)).min(20.0);
+    let glass_a = (0.08 + blur * 0.22 + op * 0.44).clamp(0.08, 0.78);
+    let rim_a = 0.26;
+    let tile_r: f32 = match v.pnl_tile_shape.as_str() {
+        "pill" => 12.0,
+        "sharp" => 2.0,
+        _ => 8.0,
+    };
+    let alpha_mul = if v.pnl_enabled { 1.0 } else { 0.35 };
+
+    // Left: Notification Center + Calendar
+    let nh = (stage.h - pad * 2.0).max(140.0);
+    let notif = Rect::new(stage.x + pad, stage.y + pad, col_w, nh * 0.56);
+    c.fill_rgba(notif, 0x16181E, glass_a * alpha_mul, rad);
+    if blur > 0.02 {
+        c.fill_vertical(notif, rad, (WHITE, 0.09 * blur * alpha_mul), (WHITE, 0.01 * blur * alpha_mul));
+    }
+    c.border_rgba(notif, WHITE, rim_a * alpha_mul, 1.0, rad);
+    c.catchlight_bar(notif, 0.14 * alpha_mul, 0.28 * alpha_mul);
+    c.label_rgba("NOTIFICATIONS", Rect::new(notif.x + 12.0, notif.y + 8.0, notif.w - 24.0, 14.0), 8.2, WHITE, 0.62 * alpha_mul, true, false);
+    for i in 0..2 {
+        let card = Rect::new(notif.x + 10.0, notif.y + 26.0 + i as f32 * 34.0, notif.w - 20.0, 28.0);
+        c.fill_rgba(card, WHITE, 0.08 * alpha_mul, tile_r.min(10.0));
+        c.border_rgba(card, WHITE, 0.14 * alpha_mul, 1.0, tile_r.min(10.0));
+        c.label_rgba(if i == 0 { "Lite Wallpaper · Ready" } else { "System · All smooth" }, Rect::new(card.x + 8.0, card.y, card.w - 16.0, card.h), 8.4, WHITE, 0.85 * alpha_mul, false, false);
+    }
+
+    let cal = Rect::new(stage.x + pad, notif.bottom() + 8.0, col_w, (stage.bottom() - pad - notif.bottom() - 8.0).max(52.0));
+    c.fill_rgba(cal, 0x16181E, glass_a * alpha_mul, rad);
+    if blur > 0.02 {
+        c.fill_vertical(cal, rad, (WHITE, 0.08 * blur * alpha_mul), (WHITE, 0.01 * blur * alpha_mul));
+    }
+    c.border_rgba(cal, WHITE, rim_a * alpha_mul, 1.0, rad);
+    c.label_rgba("December 2026", Rect::new(cal.x + 12.0, cal.y + 8.0, cal.w - 24.0, 16.0), 9.0, WHITE, 0.88 * alpha_mul, true, false);
+    if !v.pnl_hide_focus && cal.h > 44.0 {
+        c.label_rgba("Focus · 30 min", Rect::new(cal.x + 12.0, cal.bottom() - 20.0, cal.w - 24.0, 14.0), 8.0, WHITE, 0.56 * alpha_mul, false, false);
+    }
+
+    // Right: Quick Settings / Control Center
+    let cc = Rect::new(stage.x + pad + col_w + gap, stage.y + pad, col_w, nh);
+    c.fill_rgba(cc, 0x16181E, glass_a * alpha_mul, rad);
+    if blur > 0.02 {
+        c.fill_vertical(cc, rad, (WHITE, 0.09 * blur * alpha_mul), (WHITE, 0.01 * blur * alpha_mul));
+    }
+    c.border_rgba(cc, WHITE, rim_a * alpha_mul, 1.0, rad);
+    c.catchlight_bar(cc, 0.14 * alpha_mul, 0.28 * alpha_mul);
+    let tw = (cc.w - 28.0) * 0.5;
+    let th = 32.0;
+    for (idx, lbl) in ["Wi-Fi", "Bluetooth", "Access.", "Night"].into_iter().enumerate() {
+        let r_i = (idx / 2) as f32;
+        let c_i = (idx % 2) as f32;
+        let tile = Rect::new(cc.x + 10.0 + c_i * (tw + 8.0), cc.y + 12.0 + r_i * (th + 8.0), tw, th);
+        let active = idx < 2;
+        c.fill_rgba(tile, WHITE, if active { 0.86 } else { 0.10 } * alpha_mul, tile_r);
+        c.border_rgba(tile, WHITE, if active { 0.90 } else { 0.22 } * alpha_mul, 1.0, tile_r);
+        c.label_rgba(lbl, tile, 8.6, if active { INK_DARK } else { WHITE }, (if active { 0.96 } else { 0.82 }) * alpha_mul, active, true);
+    }
+    let sl_y = cc.y + 106.0;
+    for (i, frac) in [0.76f32, 0.54f32].into_iter().enumerate() {
+        let sy = sl_y + i as f32 * 24.0;
+        let track = Rect::new(cc.x + 14.0, sy, cc.w - 28.0, 5.0);
+        c.fill_rgba(track, WHITE, 0.18 * alpha_mul, 2.5);
+        c.fill_rgba(Rect::new(track.x, track.y, track.w * frac, 5.0), WHITE, 0.88 * alpha_mul, 2.5);
+        c.circle_rgba(track.x + track.w * frac, sy + 2.5, 5.5, WHITE, 0.95 * alpha_mul, 1.2);
+    }
+    c.label_rgba(
+        "Liquid Glass",
+        Rect::new(cc.x + 10.0, cc.bottom() - 22.0, cc.w - 20.0, 14.0),
+        7.8,
+        WHITE,
+        0.54 * alpha_mul,
+        false,
+        true,
+    );
+}
+
+fn draw_explorer_preview(c: &mut Canvas, stage: Rect, v: &View) {
+    let pad = 16.0;
+    let win = Rect::new(stage.x + pad, stage.y + pad, stage.w - pad * 2.0, stage.h - pad * 2.0);
+    let op = (f32::from(v.exp_opacity.min(100)) / 100.0).clamp(0.0, 1.0);
+    let blur = (f32::from(v.exp_blur.min(40)) / 40.0).clamp(0.0, 1.0);
+    let rad = f32::from(v.exp_radius.clamp(0, 18)).min(16.0);
+    let am = if v.exp_enabled { 1.0 } else { 0.35 };
+    let bg_a = 0.08 + blur * 0.24 + op * 0.42;
+    c.fill_rgba(win, 0x161616, bg_a * am, rad);
+    if blur > 0.02 {
+        c.fill_vertical(win, rad, (WHITE, 0.08 * blur * am), (WHITE, 0.01 * blur * am));
+    }
+    c.border_rgba(win, WHITE, 0.24 * am, 1.0, rad);
+    c.catchlight_bar(win, 0.14 * am, 0.32 * am);
+
+    let tab_h = if v.exp_compact_tabs { 20.0 } else { 25.0 };
+    let tab = Rect::new(win.x + 12.0, win.y + 8.0, 96.0, tab_h);
+    c.fill_rgba(tab, WHITE, 0.12 * am, 7.0);
+    c.label_rgba("This PC", tab, 8.6, WHITE, 0.90 * am, false, true);
+    let addr = Rect::new(win.x + 12.0, tab.bottom() + 6.0, win.w - 24.0, 22.0);
+    c.fill_rgba(addr, WHITE, 0.08 * am, rad.min(10.0));
+    c.border_rgba(addr, WHITE, 0.18 * am, 1.0, rad.min(10.0));
+    c.label_rgba("  This PC  ›  Devices & Drives", addr, 8.4, WHITE, 0.78 * am, false, false);
+
+    let body_y = addr.bottom() + 10.0;
+    let nav_w = (win.w * 0.26).clamp(70.0, 96.0);
+    for (i, item) in ["Home", "Desktop", "This PC", "D: Data"].into_iter().enumerate() {
+        let nr = Rect::new(win.x + 10.0, body_y + i as f32 * 20.0, nav_w, 17.0);
+        if i == 2 {
+            c.fill_rgba(nr, WHITE, 0.14 * am, 5.0);
+        }
+        c.label_rgba(item, Rect::new(nr.x + 8.0, nr.y, nr.w - 8.0, nr.h), 8.2, WHITE, (if i == 2 { 0.96 } else { 0.62 }) * am, i == 2, false);
+    }
+
+    let gx = win.x + nav_w + 20.0;
+    let gw = (win.right() - 12.0 - gx).max(110.0);
+    let is_pill = v.exp_icon_style != "native";
+    for (i, (label, frac, cap)) in [("Local Disk (C:)", 0.68f32, "184 GB free"), ("Data Vault (D:)", 0.36f32, "612 GB free")].into_iter().enumerate() {
+        let card = Rect::new(gx, body_y + i as f32 * 48.0, gw, 40.0);
+        if is_pill {
+            c.fill_rgba(card, WHITE, 0.08 * am, 12.0);
+            c.border_rgba(card, WHITE, 0.18 * am, 1.0, 12.0);
+        }
+        let badge = Rect::new(card.x + 8.0, card.y + 8.0, 24.0, 24.0);
+        if is_pill {
+            c.fill_rgba(badge, WHITE, 0.14 * am, 12.0);
+            c.border_rgba(badge, WHITE, 0.30 * am, 1.0, 12.0);
+        }
+        c.label_rgba(if i == 0 { "C:" } else { "D:" }, badge, 8.2, WHITE, 0.92 * am, true, true);
+        let tx = badge.right() + 8.0;
+        let tw = (card.right() - 10.0 - tx).max(40.0);
+        c.label_rgba(label, Rect::new(tx, card.y + 5.0, tw, 13.0), 8.4, WHITE, 0.90 * am, false, false);
+        let by = card.y + 20.0;
+        match v.exp_drive_shape.as_str() {
+            "segmented" => {
+                let segs = 10;
+                let sw = (tw - (segs - 1) as f32 * 2.5) / segs as f32;
+                let filled = (segs as f32 * frac).round() as i32;
+                for s in 0..segs {
+                    let sr = Rect::new(tx + s as f32 * (sw + 2.5), by, sw, 6.0);
+                    c.fill_rgba(sr, WHITE, (if s < filled { 0.88 } else { 0.16 }) * am, 1.5);
+                }
+            }
+            "minimal" => {
+                c.fill_rgba(Rect::new(tx, by + 2.0, tw, 2.5), WHITE, 0.18 * am, 1.2);
+                c.fill_rgba(Rect::new(tx, by + 2.0, tw * frac, 2.5), WHITE, 0.90 * am, 1.2);
+            }
+            "angled" => {
+                c.fill_rgba(Rect::new(tx, by, tw, 6.0), WHITE, 0.16 * am, 1.0);
+                c.fill_rgba(Rect::new(tx, by, tw * frac, 6.0), WHITE, 0.88 * am, 1.0);
+                c.line_rgba(tx + tw * frac - 2.0, by + 6.0, tx + tw * frac + 2.0, by, WHITE, 0.96 * am, 1.5);
+            }
+            "native" => {
+                c.fill_rgba(Rect::new(tx, by, tw, 6.0), WHITE, 0.20 * am, 0.0);
+                c.fill_rgba(Rect::new(tx, by, tw * frac, 6.0), WHITE, 0.78 * am, 0.0);
+            }
+            _ => {
+                c.fill_rgba(Rect::new(tx, by, tw, 7.0), WHITE, 0.16 * am, 3.5);
+                c.fill_rgba(Rect::new(tx, by, tw * frac, 7.0), WHITE, 0.90 * am, 3.5);
+            }
+        }
+        c.label_rgba(cap, Rect::new(tx, card.y + 27.0, tw, 11.0), 7.2, WHITE, 0.56 * am, false, false);
+    }
+    let badge_txt = if v.exp_blur == 0 {
+        format!("Crystal · Clear · Tint {}%", v.exp_opacity)
+    } else {
+        format!("Crystal · Blur {}px · Tint {}%", v.exp_blur, v.exp_opacity)
+    };
+    draw_stage_spec_badge(c, stage, &badge_txt);
+}
+
 pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
     let w = if right { s.right.w } else { s.center.w };
     let card_w = w - 2.0;
@@ -2714,9 +2956,9 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
 
         match v.inspector_tab {
             DESKTOP_TAB_CURSORS => {
-                eyebrow(c, "8 ANIMATED CURSOR PACKS", Rect::new(pad, 14.0, riw, 12.0));
-                whisper_divider(c, pad, 156.0, pad + riw);
-                eyebrow(c, "CLICK RIPPLE & MOTION TRAIL", Rect::new(pad, 218.0, riw, 12.0));
+                eyebrow(c, "CURSOR PACKS & CUSTOM", Rect::new(pad, 14.0, riw, 12.0));
+                whisper_divider(c, pad, 176.0, pad + riw);
+                eyebrow(c, "CLICK RIPPLE & MOTION TRAIL", Rect::new(pad, 234.0, riw, 12.0));
             }
             DESKTOP_TAB_LOCK_SCREEN => {
                 eyebrow(c, "LIVE LOCK OVERLAY (SCREENSAVER & STANDBY)", Rect::new(pad, 5.0, riw, 12.0));
@@ -2751,6 +2993,19 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 whisper_divider(c, pad, 203.0, pad + riw);
                 eyebrow(c, "SIZE & MINIMAL LAYOUT", Rect::new(pad, 207.0, riw, 11.0));
                 whisper_divider(c, pad, 334.0, pad + riw);
+            }
+            DESKTOP_TAB_SHELL_PANELS => {
+                eyebrow(c, "LIQUID GLASS · BLUR & TINT", Rect::new(pad, 10.0, riw, 11.0));
+                eyebrow(c, "QUICK SETTINGS TILE SHAPE", Rect::new(pad, 124.0, riw, 11.0));
+                whisper_divider(c, pad, 170.0, pad + riw);
+                eyebrow(c, "SURFACES & VISIBILITY", Rect::new(pad, 174.0, riw, 11.0));
+            }
+            DESKTOP_TAB_EXPLORER => {
+                eyebrow(c, "CRYSTAL BACKDROP & BLUR", Rect::new(pad, 10.0, riw, 11.0));
+                eyebrow(c, "DRIVE STORAGE BAR SHAPE", Rect::new(pad, 118.0, riw, 11.0));
+                eyebrow(c, "ICON & CARD FRAMING", Rect::new(pad, 168.0, riw, 11.0));
+                whisper_divider(c, pad, 224.0, pad + riw);
+                eyebrow(c, "EXPLORER CHROME", Rect::new(pad, 230.0, riw, 11.0));
             }
             DESKTOP_TAB_STATS => {
                 eyebrow(c, "LIVE HARDWARE METRICS & UNITS", Rect::new(pad, 12.0, riw, 12.0));
@@ -2795,6 +3050,12 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 DESKTOP_TAB_START_MENU => {
                     "Applies translucent frosted glass directly to the Windows 11 Start Menu. Safe on Windows 10 (automatically skipped)."
                 }
+                DESKTOP_TAB_SHELL_PANELS => {
+                    "Styles Notification Center, Calendar, Toasts, and Quick Settings (Wi-Fi / Bluetooth / Brightness / Volume) with Liquid Glass."
+                }
+                DESKTOP_TAB_EXPLORER => {
+                    "Crystal glass File Explorer with adjustable live blur, tint, Pill framing, custom drive bars, and floating scrollbars — fully restorable anytime."
+                }
                 DESKTOP_TAB_TOP_BAR | DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
                     "A sleek macOS-style Living Notch or Dynamic Island. Use Trigger & Placement to tune hover delay, hotkey, hide/move apps, or Alt+drag."
                 }
@@ -2808,7 +3069,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                     "Pop open a radial orbit menu anywhere on screen with real app icons, folders, and wallpaper presets."
                 }
                 _ => {
-                    "Sculpts your Windows taskbar into clear, pill, island, shelf, or notch glass — click any style on the right to preview live."
+                    "Sculpts your Windows taskbar into clear, unified, tiles, smooth, shelf, or notch glass — click any style on the right to preview live."
                 }
             };
             let gy = s.desktop_preview.bottom() + 76.0;
@@ -2997,28 +3258,17 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
 
 fn social_icon(c: &mut Canvas, platform: SocialPlatform, tile: Rect, color: u32) {
     c.fill_rgba(tile, WHITE, 0.06, 7.0);
-    let x = tile.x;
-    let y = tile.y;
-    match platform {
-        SocialPlatform::Github => c.label("GH", tile, 8.5, color, true, true),
-        SocialPlatform::Telegram => {
-            c.line(x + 6.0, y + 12.0, x + 18.0, y + 7.0, color, 1.2);
-            c.line(x + 18.0, y + 7.0, x + 11.0, y + 19.0, color, 1.2);
-            c.line(x + 11.0, y + 19.0, x + 9.0, y + 13.0, color, 1.2);
-            c.line(x + 9.0, y + 13.0, x + 6.0, y + 12.0, color, 1.2);
-        }
-        SocialPlatform::X => {
-            c.line(x + 7.0, y + 7.0, x + 17.0, y + 17.0, color, 1.3);
-            c.line(x + 17.0, y + 7.0, x + 7.0, y + 17.0, color, 1.3);
-        }
-        SocialPlatform::Instagram => {
-            c.border(Rect::new(x + 6.0, y + 6.0, 12.0, 12.0), color, 1.1, 3.5);
-            c.dot(x + 12.0, y + 12.0, 2.0, color);
-            c.dot(x + 15.8, y + 8.2, 0.9, color);
-        }
-        SocialPlatform::Tiktok => c.label("♪", tile, 12.0, color, true, true),
-        SocialPlatform::Facebook => c.label("f", tile, 12.5, color, true, true),
-    }
+    let pad = 4.5;
+    let inner = Rect::new(tile.x + pad, tile.y + pad, tile.w - pad * 2.0, tile.h - pad * 2.0);
+    let path = match platform {
+        SocialPlatform::Github => SVG_GITHUB,
+        SocialPlatform::Telegram => SVG_TELEGRAM,
+        SocialPlatform::X => SVG_X,
+        SocialPlatform::Instagram => SVG_INSTAGRAM,
+        SocialPlatform::Tiktok => SVG_TIKTOK,
+        SocialPlatform::Facebook => SVG_FACEBOOK,
+    };
+    c.fill_svg_path(inner, path, 24.0, color, 0.96);
 }
 
 pub fn social_row(c: &mut Canvas, r: Rect, v: &Component, link: &SocialLink) {
@@ -3045,7 +3295,13 @@ pub fn source_row(c: &mut Canvas, r: Rect, v: &Component, source: &WallpaperSour
     } else {
         let tile = Rect::new(r.x + 12.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0);
         c.fill_rgba(tile, WHITE, 0.06, 8.0);
-        c.label("↓", tile, 12.0, if hover { WHITE } else { TEXT2 }, true, true);
+        let mark = if source.name.contains("Waves") {
+            SVG_WAVES
+        } else {
+            SVG_MOTION_FRAME
+        };
+        let inner = Rect::new(tile.x + 5.5, tile.y + 5.5, tile.w - 11.0, tile.h - 11.0);
+        c.fill_svg_path(inner, mark, 24.0, if hover { WHITE } else { TEXT2 }, 0.94);
         let y_top = r.y + ((r.h - 34.0) * 0.5).max(4.0);
         c.label(source.name, Rect::new(r.x + 50.0, y_top, r.w - 72.0, 18.0), 12.0, if v.enabled { TEXT } else { MUTED }, true, false);
         c.label_rgba(source.subtitle, Rect::new(r.x + 50.0, y_top + 17.0, r.w - 72.0, 16.0), 9.8, WHITE, 0.46, false, false);
@@ -3056,6 +3312,8 @@ pub fn source_row(c: &mut Canvas, r: Rect, v: &Component, source: &WallpaperSour
 pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     let nav = (180..=184).contains(&v.id);
     let top_underline_tab = (460..=461).contains(&v.id)
+        || v.id == BTN_DESKTOP_TAB_PANELS
+        || v.id == BTN_DESKTOP_TAB_EXPLORER
         || v.id == 640
         || v.id == 700
         || v.id == 672
@@ -3078,10 +3336,12 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         || (273..=276).contains(&v.id)
         || (432..=434).contains(&v.id)
         || (470..=472).contains(&v.id)
+        || (846..=852).contains(&v.id)
+        || (884..=898).contains(&v.id)
         || (600..=603).contains(&v.id)
         || (610..=614).contains(&v.id)
         || (644..=650).contains(&v.id)
-        || (733..=742).contains(&v.id)
+        || (734..=742).contains(&v.id)
         || (780..=787).contains(&v.id)
         || (792..=797).contains(&v.id)
         || (801..=806).contains(&v.id)

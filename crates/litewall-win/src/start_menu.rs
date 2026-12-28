@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 29;
+const START_TAP_SHARED_VERSION: u32 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapHostTarget {
@@ -157,6 +157,7 @@ struct StartMenuTapBridge {
     map_name: String,
     event_name: String,
     host_pid: u32,
+    host_proc_handle: Option<crate::handles::OwnedHandle>,
     legacy_cleaned_pid: u32,
     init_result: Arc<Mutex<Option<(HRESULT, Instant)>>>,
     init_in_flight: bool,
@@ -164,7 +165,9 @@ struct StartMenuTapBridge {
     dll_missing: bool,
     retry_count: u32,
     next_retry_at: Option<Instant>,
+    last_retry_at: Option<Instant>,
     last_snapshot_at: Option<Instant>,
+    miss_streak: u32,
     seq: u32,
     last_pushed: Option<StartTapConfigParams>,
 }
@@ -179,6 +182,7 @@ impl StartMenuTapBridge {
             map_name: String::new(),
             event_name: String::new(),
             host_pid: 0,
+            host_proc_handle: None,
             legacy_cleaned_pid: 0,
             init_result: Arc::new(Mutex::new(None)),
             init_in_flight: false,
@@ -186,7 +190,9 @@ impl StartMenuTapBridge {
             dll_missing: false,
             retry_count: 0,
             next_retry_at: None,
+            last_retry_at: None,
             last_snapshot_at: None,
+            miss_streak: 0,
             seq: 1,
             last_pushed: None,
         }
@@ -195,6 +201,8 @@ impl StartMenuTapBridge {
     fn reset_retries(&mut self) {
         self.retry_count = 0;
         self.next_retry_at = None;
+        self.last_retry_at = None;
+        self.miss_streak = 0;
         if !self.init_active.load(Ordering::Acquire) {
             self.init_in_flight = false;
             *self.init_result.lock().unwrap() = None;
@@ -202,6 +210,16 @@ impl StartMenuTapBridge {
     }
 
     fn current_host_pid(&mut self) -> u32 {
+        if let Some(ref h) = self.host_proc_handle {
+            let alive = unsafe {
+                windows::Win32::System::Threading::WaitForSingleObject(h.get(), 0)
+                    == windows::Win32::Foundation::WAIT_TIMEOUT
+            };
+            if alive && self.host_pid != 0 {
+                return self.host_pid;
+            }
+            self.host_proc_handle = None;
+        }
         let cls = to_wide("Windows.UI.Core.CoreWindow");
         let title = to_wide(self.target.core_window_title());
         let hwnd =
@@ -212,18 +230,32 @@ impl StartMenuTapBridge {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
             }
             if pid != 0 {
+                self.miss_streak = 0;
+                self.host_proc_handle = unsafe {
+                    windows::Win32::System::Threading::OpenProcess(
+                        windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                        false,
+                        pid,
+                    )
+                    .ok()
+                    .and_then(crate::handles::OwnedHandle::new)
+                };
                 return pid;
             }
         }
-        if self
-            .last_snapshot_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-        {
+        let backoff = match self.miss_streak {
+            0 => Duration::from_secs(0),
+            1 => Duration::from_secs(2),
+            2 => Duration::from_secs(5),
+            3 => Duration::from_secs(10),
+            _ => Duration::from_secs(30),
+        };
+        if self.last_snapshot_at.is_some_and(|t| t.elapsed() < backoff) {
             return self.host_pid;
         }
         self.last_snapshot_at = Some(Instant::now());
         let target_exe = self.target.exe_name();
-        unsafe {
+        let found = unsafe {
             let mut own_session = 0u32;
             let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session);
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -233,7 +265,7 @@ impl StartMenuTapBridge {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
                 ..Default::default()
             };
-            let mut found = 0u32;
+            let mut f = 0u32;
             if Process32FirstW(snap, &mut entry).is_ok() {
                 loop {
                     let nul = entry
@@ -247,7 +279,7 @@ impl StartMenuTapBridge {
                         if ProcessIdToSessionId(entry.th32ProcessID, &mut sess).is_ok()
                             && sess == own_session
                         {
-                            found = entry.th32ProcessID;
+                            f = entry.th32ProcessID;
                             break;
                         }
                     }
@@ -257,8 +289,23 @@ impl StartMenuTapBridge {
                 }
             }
             let _ = CloseHandle(snap);
-            found
+            f
+        };
+        if found != 0 {
+            self.miss_streak = 0;
+            self.host_proc_handle = unsafe {
+                windows::Win32::System::Threading::OpenProcess(
+                    windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                    false,
+                    found,
+                )
+                .ok()
+                .and_then(crate::handles::OwnedHandle::new)
+            };
+        } else {
+            self.miss_streak = self.miss_streak.saturating_add(1);
         }
+        found
     }
 
     fn shared(&self) -> Option<&StartTapSharedState> {
@@ -276,7 +323,7 @@ impl StartMenuTapBridge {
         }
     }
 
-    fn current_app_container_info(host_pid: u32) -> Option<(String, String)> {
+    pub(crate) fn current_app_container_info(host_pid: u32) -> Option<(String, String)> {
         use windows::Win32::Security::{
             GetTokenInformation, TokenAppContainerSid, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
         };
@@ -385,11 +432,9 @@ impl StartMenuTapBridge {
             return Some((self.map_name.clone(), self.event_name.clone(), rt_pid));
         }
         self.cleanup_ipc();
-        let ac_info = if self.target == TapHostTarget::SearchHost {
-            Self::current_app_container_info(host_pid)
-        } else {
-            None
-        };
+        // Both SearchHost and (on 22H2/23H2) StartMenuExperienceHost run as AppContainers;
+        // `current_app_container_info` returns `None` for non-AppContainer hosts.
+        let ac_info = Self::current_app_container_info(host_pid);
         let sddl_wide = if let Some((ref ac_sid, _)) = ac_info {
             crate::ipc::task_user_sid().ok().map(|user_sid| {
                 to_wide(&format!(
@@ -642,6 +687,18 @@ impl StartMenuTapBridge {
                 return;
             }
             if !is_policy_block_hr(effective_hr)
+                && self.retry_count >= MAX_TAP_RETRIES
+                && completed_at.elapsed() >= Duration::from_secs(10)
+                && self
+                    .last_retry_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                && !self.init_active.load(Ordering::Acquire)
+            {
+                self.retry_count = MAX_TAP_RETRIES.saturating_sub(1);
+                *self.init_result.lock().unwrap() = None;
+                self.next_retry_at = None;
+            }
+            if !is_policy_block_hr(effective_hr)
                 && is_transient_xaml_attach_result(effective_hr, completed_at, self.retry_count)
                 && self.retry_count < MAX_TAP_RETRIES
             {
@@ -665,6 +722,7 @@ impl StartMenuTapBridge {
         {
             self.init_in_flight = true;
             self.next_retry_at = None;
+            self.last_retry_at = Some(Instant::now());
             let (max_endpoints, wait_ms) = if self.retry_count == 0 {
                 (64, 1000)
             } else if self.retry_count == 1 {
@@ -751,11 +809,7 @@ impl StartMenuTapBridge {
         let prefix = self.target.ipc_prefix();
         let base_map = format!("{prefix}-v{START_TAP_SHARED_VERSION}-{host_pid}");
         let base_evt = format!("{prefix}Evt-v{START_TAP_SHARED_VERSION}-{host_pid}");
-        let ac_path = if self.target == TapHostTarget::SearchHost {
-            Self::current_app_container_info(host_pid).map(|(_, p)| p)
-        } else {
-            None
-        };
+        let ac_path = Self::current_app_container_info(host_pid).map(|(_, p)| p);
         let (map_name, evt_name) = if let Some(ref p) = ac_path {
             (format!("{p}\\{base_map}"), format!("{p}\\{base_evt}"))
         } else {
@@ -933,11 +987,7 @@ impl Drop for StartMenuTapBridge {
 
 fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
     let prefix = target.ipc_prefix();
-    let ac_path = if target == TapHostTarget::SearchHost {
-        StartMenuTapBridge::current_app_container_info(host_pid).map(|(_, p)| p)
-    } else {
-        None
-    };
+    let ac_path = StartMenuTapBridge::current_app_container_info(host_pid).map(|(_, p)| p);
     let mut shut_any = false;
     for legacy_ver in 1u32..START_TAP_SHARED_VERSION {
         let base_map = format!("{prefix}-v{legacy_ver}-{host_pid}");
@@ -1016,7 +1066,7 @@ impl StartMenuController {
             search_tap: StartMenuTapBridge::new(TapHostTarget::SearchHost),
             active: false,
             tap_wanted: false,
-            last_style: "bento".into(),
+            last_style: "clear".into(),
             last_size: "compact".into(),
             last_opacity: 0,
             force_reapply: false,
@@ -1142,7 +1192,11 @@ impl StartMenuController {
                     }
                 }
                 TapStatus::SlotBusy => {
-                    "Paused — another Start Menu styler is active".to_string()
+                    if telem.vtc_calls == 0 && telem.last_hr == 0 && telem.diag_advise_hr == 0 {
+                        "Ready — opens when Start Menu appears".to_string()
+                    } else {
+                        "Paused — another Start Menu styler is active".to_string()
+                    }
                 }
                 TapStatus::PolicyBlocked => {
                     "Paused — blocked by Smart App Control (unsigned helper)".to_string()
@@ -1191,7 +1245,7 @@ mod tests {
 
     #[test]
     fn start_shared_state_matches_tap_dll_contract() {
-        assert_eq!(START_TAP_SHARED_VERSION, 29);
+        assert_eq!(START_TAP_SHARED_VERSION, 30);
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, shutdown), 48);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, tap_attached), 52);

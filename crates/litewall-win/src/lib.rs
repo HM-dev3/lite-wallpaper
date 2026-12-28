@@ -1,6 +1,7 @@
 //! Windows platform layer. Unsafe API calls stay here; callers receive RAII
 //! handles, checked results and plain data.
 
+pub mod comp_glass;
 pub mod coverage;
 pub mod cursor;
 pub mod d2d_shared;
@@ -8,6 +9,8 @@ pub mod desktop;
 pub mod dpi;
 pub mod error;
 pub mod event_hooks;
+pub mod explorer;
+pub mod explorer_blur;
 pub mod fileio;
 pub mod gpu_shared;
 pub mod handles;
@@ -24,6 +27,8 @@ pub mod qos;
 pub mod radial;
 pub mod session;
 pub mod shell_icons;
+pub mod shell_panels;
+pub mod smooth_hud;
 pub mod start_menu;
 pub mod startup_task;
 pub mod strings;

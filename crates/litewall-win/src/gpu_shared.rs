@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIDevice3,
-    IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    IDXGIFactory1,
 };
 
 pub struct D3dContextGuard<'a> {
@@ -179,28 +179,11 @@ pub fn acquire_for_adapter(adapter: &IDXGIAdapter1) -> windows::core::Result<Arc
     Ok(shared)
 }
 
-/// Acquires (or reuses) a hardware `ID3D11Device` on the primary non-software DXGI adapter.
+/// Acquires (or reuses) a hardware `ID3D11Device` on the preferred low-power non-software DXGI adapter.
 pub fn acquire_primary_hardware() -> Option<Arc<SharedD3dDevice>> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let mut fallback: Option<IDXGIAdapter1> = None;
-    for i in 0..8u32 {
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
-            break;
-        };
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-            continue;
-        };
-        let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-        if !is_sw {
-            return acquire_for_adapter(&adapter).ok();
-        }
-        if fallback.is_none() {
-            fallback = Some(adapter);
-        }
-    }
-    // No hardware adapter found; return None so caller falls back cleanly to software DIB.
-    let _ = fallback;
-    None
+    let adapter = crate::comp_glass::select_preferred_hardware_adapter(&factory)?;
+    acquire_for_adapter(&adapter).ok()
 }
 
 /// Removes a cached adapter entry after device loss or removal.

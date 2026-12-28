@@ -54,10 +54,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyWindow, DrawIconEx, GetCursorPos,
     GetSystemMetrics, LoadImageW, PostMessageW, RegisterClassExW, SetSystemCursor, ShowWindow,
     SystemParametersInfoW, UpdateLayeredWindow, DI_NORMAL, HCURSOR, HICON, HWND_MESSAGE,
-    IMAGE_CURSOR, LR_LOADFROMFILE, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEWE, OCR_WAIT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE,
-    SPI_SETCURSORS, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_CURSOR_ID, ULW_ALPHA, WM_INPUT,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    IMAGE_CURSOR, LR_LOADFROMFILE, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_HELP, OCR_IBEAM,
+    OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP,
+    OCR_WAIT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPIF_SENDCHANGE, SPI_SETCURSORS, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_CURSOR_ID, ULW_ALPHA,
+    WM_INPUT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
@@ -72,6 +73,8 @@ const RIPPLE_DURATION: Duration = Duration::from_millis(320);
 const TRAIL_DURATION: Duration = Duration::from_millis(190);
 const MAX_RIPPLES: usize = 6;
 const MAX_TRAIL_PTS: usize = 10;
+
+static TRACK_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const FX_DIB_IDLE_RELEASE: Duration = Duration::from_secs(2);
 const PAK_CACHE_STAMP_FILE: &str = ".pak-stamp";
 
@@ -403,11 +406,123 @@ fn load_cursor_from_file(path: &Path, size_px: i32) -> Option<HCURSOR> {
     }
 }
 
-fn apply_pack_from_pak(pack_id: &str, size_px: u16) -> Result<usize> {
+fn cursor_role_size_px(role_id: u32, size_px: u16, text_size_pct: u8) -> i32 {
+    if role_id == OCR_IBEAM.0 {
+        ((f32::from(size_px.clamp(24, 64)) * f32::from(text_size_pct.clamp(50, 100)) / 100.0)
+            .round() as i32)
+            .clamp(16, 64)
+    } else {
+        i32::from(size_px.clamp(24, 64))
+    }
+}
+
+fn map_custom_cursor_filename(stem: &str) -> Option<u32> {
+    let s = stem.to_ascii_lowercase();
+    let has = |k: &str| s == k || s.contains(k);
+    if has("appstarting") || has("working") || has("background") {
+        Some(OCR_APPSTARTING.0)
+    } else if has("sizenwse") || has("nwse") || has("dgn1") {
+        Some(OCR_SIZENWSE.0)
+    } else if has("sizenesw") || has("nesw") || has("dgn2") {
+        Some(OCR_SIZENESW.0)
+    } else if has("sizens") || has("vert") || s == "ns" || s.ends_with("_ns") || s.ends_with("-ns") {
+        Some(OCR_SIZENS.0)
+    } else if has("sizewe") || has("horiz") || s == "we" || s.ends_with("_we") || s.ends_with("-we") {
+        Some(OCR_SIZEWE.0)
+    } else if has("sizeall") || has("move") {
+        Some(OCR_SIZEALL.0)
+    } else if has("ibeam") || has("beam") || has("text") {
+        Some(OCR_IBEAM.0)
+    } else if has("hand") || has("link") {
+        Some(OCR_HAND.0)
+    } else if has("wait") || has("busy") {
+        Some(OCR_WAIT.0)
+    } else if has("cross") || has("precision") {
+        Some(OCR_CROSS.0)
+    } else if has("unavailable") || s == "no" || s.ends_with("_no") || s.ends_with("-no") || has("unavail") {
+        Some(OCR_NO.0)
+    } else if has("alternate") || s == "up" || s.ends_with("_up") || s.ends_with("-up") || has("uparrow") {
+        Some(OCR_UP.0)
+    } else if has("help") {
+        Some(OCR_HELP.0)
+    } else if has("normal") || has("arrow") || has("pointer") || has("default") {
+        Some(OCR_NORMAL.0)
+    } else {
+        None
+    }
+}
+
+fn apply_custom_dir(dir: &Path, size_px: u16, text_size_pct: u8) -> Result<usize> {
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return Err(Error::new("Choose a valid folder containing .cur or .ani files"));
+    }
+    let read = std::fs::read_dir(dir)
+        .map_err(|e| Error::new(format!("read custom cursor folder: {e}")))?;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "cur" || ext == "ani" {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            files.push((stem, p));
+        }
+    }
+    if files.is_empty() {
+        return Err(Error::new("No .cur or .ani files found in selected folder"));
+    }
+    files.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    let mut mapped: Vec<(u32, PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (stem, p) in &files {
+        if let Some(role) = map_custom_cursor_filename(stem) {
+            if seen.insert(role) {
+                mapped.push((role, p.clone()));
+            }
+        }
+    }
+    if mapped.is_empty() {
+        mapped.push((OCR_NORMAL.0, files[0].1.clone()));
+    }
+
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, Default::default());
+    }
+    let mut applied = 0usize;
+    for (role_id, path) in mapped {
+        let sz = cursor_role_size_px(role_id, size_px, text_size_pct);
+        let Some(hcur) = load_cursor_from_file(&path, sz) else {
+            continue;
+        };
+        unsafe {
+            if SetSystemCursor(hcur, SYSTEM_CURSOR_ID(role_id)).is_ok() {
+                applied += 1;
+            } else {
+                let _ = DestroyCursor(hcur);
+            }
+        }
+    }
+    if applied == 0 {
+        return Err(Error::new("failed to load any custom cursor files from folder"));
+    }
+    Ok(applied)
+}
+
+fn apply_pack_from_pak(pack_id: &str, size_px: u16, text_size_pct: u8) -> Result<usize> {
     let pak_path = locate_cursor_pak()
         .ok_or_else(|| Error::new("LiteWallpaper.Cursors.pak not found"))?;
     let files = extract_pack_files_streaming(&pak_path, pack_id)?;
-    let sz = i32::from(size_px.clamp(24, 64));
 
     // Reset OS cursors only for partial packs; full 17-role packs overwrite every role directly.
     if files.len() < 17 {
@@ -418,6 +533,7 @@ fn apply_pack_from_pak(pack_id: &str, size_px: u16) -> Result<usize> {
 
     let mut applied = 0usize;
     for (role_id, path) in files {
+        let sz = cursor_role_size_px(role_id, size_px, text_size_pct);
         let Some(hcur) = load_cursor_from_file(&path, sz) else {
             continue;
         };
@@ -608,6 +724,8 @@ pub struct CursorController {
     scheme_applied: bool,
     applied_pack: String,
     applied_size: u16,
+    applied_text_size_pct: u8,
+    applied_custom_dir: String,
     applied_roles: usize,
     last_error: String,
     class_registered: bool,
@@ -635,6 +753,8 @@ impl CursorController {
             scheme_applied: false,
             applied_pack: String::new(),
             applied_size: 0,
+            applied_text_size_pct: 75,
+            applied_custom_dir: String::new(),
             applied_roles: 0,
             last_error: String::new(),
             class_registered: false,
@@ -694,28 +814,68 @@ impl CursorController {
             self.settings = settings.clone();
             return;
         }
-        let need_scheme = !self.scheme_applied
-            || self.applied_pack != settings.pack
-            || self.applied_size != settings.size_px;
         self.settings = settings.clone();
-        if need_scheme {
-            match apply_pack_from_pak(&self.settings.pack, self.settings.size_px) {
-                Ok(roles) => {
-                    self.scheme_applied = true;
-                    self.applied_pack = self.settings.pack.clone();
-                    self.applied_size = self.settings.size_px;
-                    self.applied_roles = roles;
-                    self.last_error.clear();
-                    self.set_active_flag(true);
+        if self.settings.pack == "native" {
+            if self.scheme_applied {
+                unsafe {
+                    let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE);
                 }
-                Err(err) => {
-                    self.last_error = err.to_string();
-                    self.restore();
-                    return;
+                self.scheme_applied = false;
+                self.applied_roles = 0;
+                self.set_active_flag(false);
+            }
+            self.applied_pack = "native".into();
+            self.applied_size = self.settings.size_px;
+            self.applied_text_size_pct = self.settings.text_size_pct;
+            self.applied_custom_dir.clear();
+            self.last_error.clear();
+        } else {
+            let need_scheme = !self.scheme_applied
+                || self.applied_pack != self.settings.pack
+                || self.applied_size != self.settings.size_px
+                || self.applied_text_size_pct != self.settings.text_size_pct
+                || (self.settings.pack == "custom"
+                    && self.applied_custom_dir != self.settings.custom_dir);
+            if need_scheme {
+                let res = if self.settings.pack == "custom" {
+                    apply_custom_dir(
+                        Path::new(&self.settings.custom_dir),
+                        self.settings.size_px,
+                        self.settings.text_size_pct,
+                    )
+                } else {
+                    apply_pack_from_pak(
+                        &self.settings.pack,
+                        self.settings.size_px,
+                        self.settings.text_size_pct,
+                    )
+                };
+                match res {
+                    Ok(roles) => {
+                        self.scheme_applied = true;
+                        self.applied_pack = self.settings.pack.clone();
+                        self.applied_size = self.settings.size_px;
+                        self.applied_text_size_pct = self.settings.text_size_pct;
+                        self.applied_custom_dir = self.settings.custom_dir.clone();
+                        self.applied_roles = roles;
+                        self.last_error.clear();
+                        self.set_active_flag(true);
+                    }
+                    Err(err) => {
+                        self.last_error = err.to_string();
+                        if self.settings.pack != "custom" {
+                            self.restore();
+                            return;
+                        }
+                    }
                 }
             }
         }
         let need_raw = self.settings.click_ripple || self.settings.cursor_trail;
+        TRACK_MOTION.store(
+            self.settings.cursor_trail,
+            std::sync::atomic::Ordering::Release,
+        );
         CURSOR_INPUT.with(|cell| {
             cell.borrow_mut().track_motion = self.settings.cursor_trail;
         });
@@ -737,6 +897,8 @@ impl CursorController {
         self.scheme_applied = false;
         self.applied_pack.clear();
         self.applied_size = 0;
+        self.applied_text_size_pct = 75;
+        self.applied_custom_dir.clear();
         self.applied_roles = 0;
         self.ripples.clear();
         self.trail.clear();
@@ -1263,6 +1425,9 @@ unsafe extern "system" fn cursor_input_wnd_proc(
                     push_raw_ev(RawCursorEv::RightDown(pt.x, pt.y));
                 }
             } else if m.lLastX != 0 || m.lLastY != 0 {
+                if !TRACK_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+                    return LRESULT(0);
+                }
                 let should_push = CURSOR_INPUT.with(|cell| {
                     let mut q = cell.borrow_mut();
                     if !q.track_motion {
@@ -1619,5 +1784,25 @@ mod tests {
             assert!(out.is_file() && std::fs::metadata(&out).unwrap().len() > 20_000);
             let _ = std::fs::remove_file(&out);
         }
+    }
+
+    #[test]
+    fn cursor_role_size_and_custom_filename_mapping() {
+        assert_eq!(cursor_role_size_px(OCR_NORMAL.0, 40, 75), 40);
+        assert_eq!(cursor_role_size_px(OCR_IBEAM.0, 40, 75), 30);
+        assert_eq!(cursor_role_size_px(OCR_IBEAM.0, 40, 50), 20);
+        assert_eq!(cursor_role_size_px(OCR_IBEAM.0, 24, 50), 16);
+        assert_eq!(cursor_role_size_px(OCR_IBEAM.0, 48, 100), 48);
+
+        assert_eq!(map_custom_cursor_filename("Normal Select"), Some(OCR_NORMAL.0));
+        assert_eq!(map_custom_cursor_filename("Text_Beam"), Some(OCR_IBEAM.0));
+        assert_eq!(map_custom_cursor_filename("Link_Select_hand"), Some(OCR_HAND.0));
+        assert_eq!(map_custom_cursor_filename("Busy_wait"), Some(OCR_WAIT.0));
+        assert_eq!(map_custom_cursor_filename("Working_in_background"), Some(OCR_APPSTARTING.0));
+        assert_eq!(map_custom_cursor_filename("vert_resize"), Some(OCR_SIZENS.0));
+        assert_eq!(map_custom_cursor_filename("horiz"), Some(OCR_SIZEWE.0));
+        assert_eq!(map_custom_cursor_filename("dgn1"), Some(OCR_SIZENWSE.0));
+        assert_eq!(map_custom_cursor_filename("dgn2"), Some(OCR_SIZENESW.0));
+        assert_eq!(map_custom_cursor_filename("unknown_art"), None);
     }
 }

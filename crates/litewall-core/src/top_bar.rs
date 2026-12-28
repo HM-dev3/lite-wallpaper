@@ -11,7 +11,6 @@ pub const TOP_BAR_MODES: &[(&str, &str)] = &[
     ("split", "Twin"),
     ("orb", "Orb"),
     ("auto-reveal", "Edge"),
-    ("full", "Menu Bar"),
 ];
 
 pub const TOP_BAR_SURFACES: &[(&str, &str)] = &[
@@ -73,6 +72,100 @@ pub fn format_top_bar_apps(apps: &[String]) -> String {
 
 pub fn top_bar_app_matches(apps: &[String], exe_name: &str) -> bool {
     crate::settings::matches_pause_app(apps, exe_name)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UserActivityKind {
+    #[default]
+    Idle,
+    Tracking,
+    MouseFast,
+    Typing,
+    Coding,
+    Media,
+    Gaming,
+    Listening,
+    Camera,
+    Copied,
+    Drowsy,
+    Sleepy,
+    Petting,
+    Alert,
+}
+
+impl UserActivityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Tracking => "tracking",
+            Self::MouseFast => "mouse-fast",
+            Self::Typing => "typing",
+            Self::Coding => "coding",
+            Self::Media => "media",
+            Self::Gaming => "gaming",
+            Self::Listening => "listening",
+            Self::Camera => "camera",
+            Self::Copied => "copied",
+            Self::Drowsy => "drowsy",
+            Self::Sleepy => "sleepy",
+            Self::Petting => "petting",
+            Self::Alert => "alert",
+        }
+    }
+}
+
+pub fn classify_app_activity(exe_name: &str) -> &'static str {
+    let base = exe_name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_name)
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        return "general";
+    }
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    match stem {
+        "code" | "code - insiders" | "cursor" | "windsurf" | "devenv" | "idea64" | "clion64"
+        | "rider64" | "pycharm64" | "goland64" | "rustrover64" | "webstorm64" | "zed"
+        | "sublime_text" | "neovide" | "nvim" | "vim" | "windowsterminal" | "wt"
+        | "powershell" | "pwsh" | "cmd" | "wezterm-gui" | "alacritty" | "kitty"
+        | "git-bash" | "notepad++" => "coding",
+        "vlc" | "mpv" | "potplayermini64" | "spotify" | "music.ui" | "itunes" | "netflix"
+        | "wmplayer" | "foobar2000" | "musicbee" | "mpc-hc64" | "mpc-be64" => "media",
+        "chrome" | "msedge" | "firefox" | "brave" | "arc" | "opera" | "vivaldi" | "zen"
+        | "librewolf" | "waterfox" | "thorium" => "browser",
+        "discord" | "slack" | "telegram" | "whatsapp" | "teams" | "ms-teams" | "signal"
+        | "element" | "zoom" => "chat",
+        _ => "general",
+    }
+}
+
+/// Computes continuous eye gaze `(gx, gy, proximity)` toward any desktop cursor
+/// coordinate (including negative multi-monitor coordinates) using a soft radial
+/// response curve so eyes track accurately near and far from the island.
+pub fn compute_cursor_eye_gaze(
+    eye_center: (f32, f32),
+    cursor: (f32, f32),
+    max_x: f32,
+    max_y: f32,
+    falloff_px: f32,
+) -> (f32, f32, f32) {
+    let dx = cursor.0 - eye_center.0;
+    let dy = cursor.1 - eye_center.1;
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist < 0.5 || !falloff_px.is_finite() || falloff_px <= 1.0 {
+        return (0.0, 0.0, 1.0);
+    }
+    let strength = (dist / (dist + falloff_px)).clamp(0.0, 1.0);
+    let gx = (dx / dist) * max_x.max(0.0) * strength;
+    let gy = (dy / dist) * max_y.max(0.0) * strength;
+    let proximity = (1.0 - (dist / (falloff_px * 1.4)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    (gx, gy, proximity)
+}
+
+pub fn next_idle_variety(idx: u8) -> u8 {
+    (idx + 1) % 3
 }
 
 pub fn is_bottom_position(pos: &str, custom_y_pct: u8) -> bool {
@@ -209,6 +302,7 @@ pub struct TopBarSettings {
     pub show_quick_actions: bool,
     pub height_px: u16,
     pub mascot: String,
+    pub reactive_eyes: bool,
     pub glow_theme: String,
     pub scale_pct: u16,
     pub minimal_notch: bool,
@@ -228,8 +322,8 @@ impl Default for TopBarSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            mode: "notch".into(),
-            surface: "frame".into(),
+            mode: "split".into(),
+            surface: "obsidian".into(),
             opacity: 78,
             all_monitors: false,
             hide_in_fullscreen: true,
@@ -243,7 +337,8 @@ impl Default for TopBarSettings {
             show_notifications: true,
             show_quick_actions: true,
             height_px: 29,
-            mascot: "eyes".into(),
+            mascot: "cat".into(),
+            reactive_eyes: true,
             glow_theme: "violet".into(),
             scale_pct: 100,
             minimal_notch: false,
@@ -304,6 +399,7 @@ impl TopBarSettings {
             .set("show_quick_actions", self.show_quick_actions)
             .set("height_px", f64::from(self.height_px.clamp(28, 44)))
             .set("mascot", self.mascot.clone())
+            .set("reactive_eyes", self.reactive_eyes)
             .set("glow_theme", self.glow_theme.clone())
             .set("scale_pct", f64::from(normalize_top_bar_scale(self.scale_pct)))
             .set("minimal_notch", self.minimal_notch)
@@ -354,6 +450,7 @@ impl TopBarSettings {
                 "show_quick_actions",
                 "height_px",
                 "mascot",
+                "reactive_eyes",
                 "glow_theme",
                 "scale_pct",
                 "minimal_notch",
@@ -379,6 +476,8 @@ impl TopBarSettings {
         out.mode = field(value, "mode", &out.mode)?;
         if out.mode == "pill" {
             out.mode = "island".into();
+        } else if out.mode == "full" {
+            out.mode = "notch".into();
         }
         if !TOP_BAR_MODES.iter().any(|&(id, _)| id == out.mode) {
             return Err(Error::new("invalid top_bar mode"));
@@ -412,6 +511,7 @@ impl TopBarSettings {
         if !TOP_BAR_MASCOTS.iter().any(|&(id, _)| id == out.mascot) {
             out.mascot = "eyes".into();
         }
+        parse_bool(value, "reactive_eyes", &mut out.reactive_eyes)?;
         out.glow_theme = field(value, "glow_theme", &out.glow_theme)?;
         if !TOP_BAR_GLOW_THEMES.iter().any(|&(id, _, _)| id == out.glow_theme) {
             out.glow_theme = "auto".into();
@@ -553,11 +653,11 @@ mod tests {
     fn top_bar_settings_roundtrip_and_validation() {
         let mut s = TopBarSettings::default();
         assert!(s.enabled);
-        assert_eq!(s.mode, "notch");
-        assert_eq!(s.surface, "frame");
+        assert_eq!(s.mode, "split");
+        assert_eq!(s.surface, "obsidian");
         assert_eq!(s.opacity, 78);
         assert_eq!(s.height_px, 29);
-        assert_eq!(s.mascot, "eyes");
+        assert_eq!(s.mascot, "cat");
         assert_eq!(s.glow_theme, "violet");
         assert_eq!(s.scale_pct, 100);
         assert!(!s.minimal_notch);
@@ -605,7 +705,7 @@ mod tests {
         let parsed_legacy = TopBarSettings::parse(&legacy).unwrap();
         assert_eq!(parsed_legacy.surface, "frame");
         assert_eq!(parsed_legacy.mode, "island");
-        assert_eq!(parsed_legacy.mascot, "eyes");
+        assert_eq!(parsed_legacy.mascot, "cat");
         assert_eq!(parsed_legacy.glow_theme, "violet");
         assert_eq!(parsed_legacy.scale_pct, 100);
         assert!(!parsed_legacy.minimal_notch);
@@ -639,12 +739,17 @@ mod tests {
         bad_mode.set("mode", "sidebar");
         assert!(TopBarSettings::parse(&bad_mode).is_err());
 
-        for mode in ["notch", "island", "split", "orb", "auto-reveal", "full"] {
+        for mode in ["notch", "island", "split", "orb", "auto-reveal"] {
             let mut m = s.json();
             m.set("mode", mode);
             let parsed_m = TopBarSettings::parse(&m).unwrap();
             assert_eq!(parsed_m.mode, mode);
         }
+
+        // Legacy removed "full" (Menu Bar) mode migrates cleanly to "notch".
+        let mut legacy_full = s.json();
+        legacy_full.set("mode", "full");
+        assert_eq!(TopBarSettings::parse(&legacy_full).unwrap().mode, "notch");
 
         let mut bad_surface = s.json();
         bad_surface.set("surface", "neon");
@@ -824,5 +929,48 @@ mod tests {
         );
         assert!(!cbot49 && cbot51);
         assert!(cy0 >= 0 && cy49 > cy0 && cy51 < cy100 && cy100 <= 1032 - 312);
+    }
+
+    #[test]
+    fn reactive_eyes_and_activity_helpers() {
+        let mut s = TopBarSettings::default();
+        assert!(s.reactive_eyes);
+        s.reactive_eyes = false;
+        assert!(!TopBarSettings::parse(&s.json()).unwrap().reactive_eyes);
+
+        let mut legacy = Json::object();
+        legacy.set("schema", 1).set("enabled", true);
+        assert!(TopBarSettings::parse(&legacy).unwrap().reactive_eyes);
+
+        assert_eq!(classify_app_activity(r"C:\Apps\Code.exe"), "coding");
+        assert_eq!(classify_app_activity("WindowsTerminal.exe"), "coding");
+        assert_eq!(classify_app_activity("Spotify.exe"), "media");
+        assert_eq!(classify_app_activity("chrome"), "browser");
+        assert_eq!(classify_app_activity("Discord.exe"), "chat");
+        assert_eq!(classify_app_activity("explorer.exe"), "general");
+        assert_eq!(classify_app_activity(""), "general");
+
+        assert_eq!(UserActivityKind::Coding.as_str(), "coding");
+        assert_eq!(UserActivityKind::Listening.as_str(), "listening");
+
+        let (zx, zy, zp) = compute_cursor_eye_gaze((500.0, 20.0), (500.0, 20.0), 4.6, 2.5, 220.0);
+        assert_eq!((zx, zy, zp), (0.0, 0.0, 1.0));
+
+        let (lx, ly, lp) = compute_cursor_eye_gaze((500.0, 20.0), (100.0, 220.0), 4.6, 2.5, 220.0);
+        assert!(lx < -2.0 && ly > 0.5 && lp < 0.2);
+
+        let (rx, ry, rp) = compute_cursor_eye_gaze((500.0, 20.0), (560.0, 30.0), 4.6, 2.5, 220.0);
+        assert!(rx > 0.5 && ry > 0.0 && rp > 0.7);
+
+        let (nx, ny, _) = compute_cursor_eye_gaze((500.0, 20.0), (-1200.0, -300.0), 4.6, 2.5, 220.0);
+        assert!(nx < -3.5 && nx > -4.6 && ny < 0.0 && ny > -2.5);
+
+        let mut idx = 0;
+        let mut seq = Vec::new();
+        for _ in 0..6 {
+            idx = next_idle_variety(idx);
+            seq.push(idx);
+        }
+        assert_eq!(seq, vec![1, 2, 0, 1, 2, 0]);
     }
 }

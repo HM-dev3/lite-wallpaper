@@ -91,6 +91,8 @@ pub const DESKTOP_TAB_TOP_BAR_BEHAVIOR: i32 = 30;
 pub const DESKTOP_TAB_LOCK_SCREEN: i32 = 4;
 pub const DESKTOP_TAB_CURSORS: i32 = 5;
 pub const DESKTOP_TAB_WHEEL: i32 = 6;
+pub const DESKTOP_TAB_SHELL_PANELS: i32 = 7;
+pub const DESKTOP_TAB_EXPLORER: i32 = 8;
 pub const PREFS_TAB_GENERAL: i32 = 0;
 pub const PREFS_TAB_AUTOMATION: i32 = 1;
 pub const PREFS_TAB_ABOUT: i32 = 2;
@@ -126,6 +128,46 @@ pub const EDT_TOPBAR_HIDE_APPS: i32 = 799;
 pub const EDT_TOPBAR_MOVE_APPS: i32 = 800;
 pub const BTN_TOPBAR_MOVEPOS_BASE: i32 = 801;
 pub const LBL_TOPBAR_APPS_TIP: i32 = 807;
+pub const CHK_TOPBAR_REACTIVE_EYES: i32 = 820;
+pub const BTN_DESKTOP_TAB_PANELS: i32 = 830;
+pub const CHK_PNL_ENABLED: i32 = 831;
+pub const BTN_PNL_RESTORE: i32 = 832;
+pub const LBL_PNL_STATUS: i32 = 833;
+pub const LBL_PNL_OPACITY: i32 = 840;
+pub const SLD_PNL_OPACITY: i32 = 841;
+pub const LBL_PNL_BLUR: i32 = 842;
+pub const SLD_PNL_BLUR: i32 = 843;
+pub const LBL_PNL_RADIUS: i32 = 844;
+pub const SLD_PNL_RADIUS: i32 = 845;
+pub const BTN_PNL_TILE_BASE: i32 = 846;
+pub const CHK_PNL_NOTIFS: i32 = 853;
+pub const CHK_PNL_CC: i32 = 854;
+pub const CHK_PNL_TOASTS: i32 = 855;
+pub const CHK_PNL_HIDE_FOCUS: i32 = 856;
+pub const CHK_PNL_HIDE_SCROLL: i32 = 857;
+pub const CHK_PNL_HIDE_PIPS: i32 = 858;
+pub const BTN_DESKTOP_TAB_EXPLORER: i32 = 870;
+pub const CHK_EXP_ENABLED: i32 = 871;
+pub const BTN_EXP_RESTORE: i32 = 872;
+pub const LBL_EXP_STATUS: i32 = 873;
+pub const LBL_EXP_BLUR: i32 = 874;
+pub const SLD_EXP_BLUR: i32 = 875;
+pub const LBL_EXP_OPACITY: i32 = 880;
+pub const SLD_EXP_OPACITY: i32 = 881;
+pub const LBL_EXP_RADIUS: i32 = 882;
+pub const SLD_EXP_RADIUS: i32 = 883;
+pub const BTN_EXP_DRIVE_BASE: i32 = 884;
+pub const BTN_EXP_ICON_BASE: i32 = 894;
+pub const CHK_EXP_SCROLL: i32 = 899;
+pub const CHK_EXP_DIVIDERS: i32 = 900;
+pub const CHK_EXP_COMPACT_TABS: i32 = 901;
+pub const BTN_CURSOR_PACK_NATIVE: i32 = 902;
+pub const BTN_CURSOR_PACK_CUSTOM: i32 = 903;
+pub const BTN_CURSOR_BROWSE: i32 = 904;
+pub const LBL_CURSOR_TEXT_SIZE: i32 = 905;
+pub const SLD_CURSOR_TEXT_SIZE: i32 = 906;
+pub const CHK_REPLACE_UNCOMPRESSED: i32 = 907;
+pub const BTN_REMOVE_DUPLICATES: i32 = 908;
 pub const LIBRARY_ROW_HEIGHT: f32 = 66.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
@@ -458,10 +500,20 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         put(164, Pane::Right, rpad + half + 8.0, prev_next_y, half, 32.0);
         scene.right_height = content_h;
     } else if page == PAGE_DESKTOP {
-        // Full-width 7-tab segmented pill bar spanning cleanly above both columns
+        // Full-width 9-tab segmented pill bar spanning cleanly above both columns
         scene.desktop_tabs_bar = Rect::new(main_x, 60.0, main_w, 34.0);
-        let d_ids = [460, 461, 640, 700, 672, 480, BTN_DESKTOP_TAB_WHEEL];
-        let tab_w = (main_w - 8.0 - 6.0 * 4.0) / 7.0;
+        let d_ids = [
+            460,
+            461,
+            BTN_DESKTOP_TAB_PANELS,
+            BTN_DESKTOP_TAB_EXPLORER,
+            480,
+            640,
+            672,
+            700,
+            BTN_DESKTOP_TAB_WHEEL,
+        ];
+        let tab_w = (main_w - 8.0 - 8.0 * 4.0) / 9.0;
         for (idx, id) in d_ids.into_iter().enumerate() {
             put(
                 id,
@@ -519,6 +571,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             let py = preview_h + 18.0;
             let (en_id, rst_id, st_id) = match inspector_tab {
                 DESKTOP_TAB_START_MENU => (462, 463, 464),
+                DESKTOP_TAB_SHELL_PANELS => (CHK_PNL_ENABLED, BTN_PNL_RESTORE, LBL_PNL_STATUS),
+                DESKTOP_TAB_EXPLORER => (CHK_EXP_ENABLED, BTN_EXP_RESTORE, LBL_EXP_STATUS),
                 DESKTOP_TAB_CURSORS => (701, 702, 703),
                 DESKTOP_TAB_STATS => (481, 482, 483),
                 DESKTOP_TAB_WHEEL => (430, 431, 446),
@@ -543,17 +597,29 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         if inspector_tab == DESKTOP_TAB_CURSORS {
             let pk_w = (riw - 24.0) / 4.0;
             for idx in 0..4 {
-                put(704 + idx, Pane::Right, pad + idx as f32 * (pk_w + 8.0), 34.0, pk_w, 52.0);
-                put(708 + idx, Pane::Right, pad + idx as f32 * (pk_w + 8.0), 94.0, pk_w, 52.0);
+                put(704 + idx, Pane::Right, pad + idx as f32 * (pk_w + 8.0), 34.0, pk_w, 46.0);
+                put(708 + idx, Pane::Right, pad + idx as f32 * (pk_w + 8.0), 86.0, pk_w, 46.0);
             }
-            put(714, Pane::Right, pad, 166.0, riw, 16.0);
-            put(715, Pane::Right, pad, 186.0, riw, 22.0);
+            put(BTN_CURSOR_PACK_NATIVE, Pane::Right, pad, 138.0, rhalf, 28.0);
+            put(
+                BTN_CURSOR_PACK_CUSTOM,
+                Pane::Right,
+                pad + rhalf + 14.0,
+                138.0,
+                rhalf - 72.0,
+                28.0,
+            );
+            put(BTN_CURSOR_BROWSE, Pane::Right, pad + riw - 66.0, 138.0, 66.0, 28.0);
+            put(714, Pane::Right, pad, 184.0, rhalf, 16.0);
+            put(715, Pane::Right, pad, 202.0, rhalf, 22.0);
+            put(LBL_CURSOR_TEXT_SIZE, Pane::Right, pad + rhalf + 14.0, 184.0, rhalf, 16.0);
+            put(SLD_CURSOR_TEXT_SIZE, Pane::Right, pad + rhalf + 14.0, 202.0, rhalf, 22.0);
             let sw_w = (riw - 42.0) / 8.0;
             for idx in 0..8 {
-                put(718 + idx, Pane::Right, pad + idx as f32 * (sw_w + 6.0), 236.0, sw_w, 30.0);
+                put(718 + idx, Pane::Right, pad + idx as f32 * (sw_w + 6.0), 250.0, sw_w, 28.0);
             }
-            put(731, Pane::Right, pad, 284.0, rhalf, 28.0);
-            put(732, Pane::Right, pad + rhalf + 14.0, 284.0, rhalf, 28.0);
+            put(731, Pane::Right, pad, 290.0, rhalf, 28.0);
+            put(732, Pane::Right, pad + rhalf + 14.0, 290.0, rhalf, 28.0);
             scene.right_height = 336.0;
         } else if inspector_tab == DESKTOP_TAB_LOCK_SCREEN {
             // Section 1: Live Lock Overlay
@@ -594,8 +660,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             for (idx, id) in [644, 645, 780].into_iter().enumerate() {
                 put(id, Pane::Right, pad + idx as f32 * (mode_w + 6.0), 45.0, mode_w, 21.0);
             }
-            for (idx, id) in [781, 646, 733].into_iter().enumerate() {
-                put(id, Pane::Right, pad + idx as f32 * (mode_w + 6.0), 69.0, mode_w, 21.0);
+            let mode_w2 = (riw - 6.0) / 2.0;
+            for (idx, id) in [781, 646].into_iter().enumerate() {
+                put(id, Pane::Right, pad + idx as f32 * (mode_w2 + 6.0), 69.0, mode_w2, 21.0);
             }
             let surf_w = (riw - 24.0) / 5.0;
             for (idx, id) in [647, 648, 649, 650, 734].into_iter().enumerate() {
@@ -640,7 +707,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             }
             put(662, Pane::Right, pad, 408.0, riw, 13.0);
             put(663, Pane::Right, pad, 421.0, riw, 18.0);
-            scene.right_height = 450.0;
+            put(CHK_TOPBAR_REACTIVE_EYES, Pane::Right, pad, 443.0, riw, 22.0);
+            scene.right_height = 470.0;
         } else if inspector_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR {
             let sub_w = (riw - 6.0) / 2.0;
             put(BTN_TOPBAR_SUBTAB_STYLE, Pane::Right, pad, 4.0, sub_w, 24.0);
@@ -716,6 +784,66 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             }
             put(LBL_TOPBAR_APPS_TIP, Pane::Right, pad, 432.0, riw, 16.0);
             scene.right_height = 458.0;
+        } else if inspector_tab == DESKTOP_TAB_SHELL_PANELS {
+            put(LBL_PNL_BLUR, Pane::Right, pad, 28.0, rhalf, 14.0);
+            put(SLD_PNL_BLUR, Pane::Right, pad, 44.0, rhalf, 20.0);
+            put(LBL_PNL_OPACITY, Pane::Right, pad + rhalf + 14.0, 28.0, rhalf, 14.0);
+            put(SLD_PNL_OPACITY, Pane::Right, pad + rhalf + 14.0, 44.0, rhalf, 20.0);
+            put(LBL_PNL_RADIUS, Pane::Right, pad, 76.0, riw, 14.0);
+            put(SLD_PNL_RADIUS, Pane::Right, pad, 92.0, riw, 20.0);
+            let tile_w = (riw - 12.0) / 3.0;
+            for idx in 0..3 {
+                put(
+                    BTN_PNL_TILE_BASE + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (tile_w + 6.0),
+                    140.0,
+                    tile_w,
+                    26.0,
+                );
+            }
+            let rows: [(i32, i32); 3] = [
+                (CHK_PNL_NOTIFS, CHK_PNL_CC),
+                (CHK_PNL_TOASTS, CHK_PNL_HIDE_FOCUS),
+                (CHK_PNL_HIDE_SCROLL, CHK_PNL_HIDE_PIPS),
+            ];
+            for (r, (lid, rid)) in rows.into_iter().enumerate() {
+                let y = 184.0 + r as f32 * 28.0;
+                put(lid, Pane::Right, pad, y, rhalf, 24.0);
+                put(rid, Pane::Right, pad + rhalf + 14.0, y, rhalf, 24.0);
+            }
+            scene.right_height = 282.0;
+        } else if inspector_tab == DESKTOP_TAB_EXPLORER {
+            put(LBL_EXP_BLUR, Pane::Right, pad, 28.0, rhalf, 14.0);
+            put(SLD_EXP_BLUR, Pane::Right, pad, 44.0, rhalf, 20.0);
+            put(LBL_EXP_OPACITY, Pane::Right, pad + rhalf + 14.0, 28.0, rhalf, 14.0);
+            put(SLD_EXP_OPACITY, Pane::Right, pad + rhalf + 14.0, 44.0, rhalf, 20.0);
+            put(LBL_EXP_RADIUS, Pane::Right, pad, 74.0, riw, 14.0);
+            put(SLD_EXP_RADIUS, Pane::Right, pad, 90.0, riw, 20.0);
+            let q5 = (riw - 24.0) / 5.0;
+            for idx in 0..5 {
+                put(
+                    BTN_EXP_DRIVE_BASE + idx,
+                    Pane::Right,
+                    pad + idx as f32 * (q5 + 6.0),
+                    132.0,
+                    q5,
+                    26.0,
+                );
+            }
+            put(BTN_EXP_ICON_BASE, Pane::Right, pad, 182.0, rhalf, 28.0);
+            put(
+                BTN_EXP_ICON_BASE + 1,
+                Pane::Right,
+                pad + rhalf + 14.0,
+                182.0,
+                rhalf,
+                28.0,
+            );
+            put(CHK_EXP_SCROLL, Pane::Right, pad, 246.0, rhalf, 24.0);
+            put(CHK_EXP_COMPACT_TABS, Pane::Right, pad + rhalf + 14.0, 246.0, rhalf, 24.0);
+            put(CHK_EXP_DIVIDERS, Pane::Right, pad, 276.0, riw, 24.0);
+            scene.right_height = 320.0;
         } else if inspector_tab == DESKTOP_TAB_START_MENU {
             let sm_style_w = (riw - 16.0) / 3.0;
             for index in 0..3 {
@@ -981,7 +1109,9 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             for (idx, id) in [171, 172, 173, 174].into_iter().enumerate() {
                 put(id, Pane::Right, rpad + idx as f32 * (quarter + 6.0), 218.0, quarter, 28.0);
             }
-            scene.right_height = 280.0;
+            put(CHK_REPLACE_UNCOMPRESSED, Pane::Right, rpad, 256.0, riw, 28.0);
+            put(BTN_REMOVE_DUPLICATES, Pane::Right, rpad, 292.0, riw, 30.0);
+            scene.right_height = 338.0;
         }
     }
 
@@ -1009,11 +1139,11 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
 #[cfg(test)]
 mod tests {
     use super::{
-        layout, Pane, DESKTOP_TAB_CURSORS, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_START_MENU,
-        DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR,
-        DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL,
-        INSPECTOR_TAB_ADJUST, INSPECTOR_TAB_PLAYBACK, PAGE_DESKTOP, PAGE_PREFERENCES,
-        PAGE_WALLPAPER, PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL,
+        layout, Pane, DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN,
+        DESKTOP_TAB_SHELL_PANELS, DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS,
+        DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR, DESKTOP_TAB_TOP_BAR_BEHAVIOR,
+        DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, INSPECTOR_TAB_PLAYBACK, PAGE_DESKTOP,
+        PAGE_PREFERENCES, PAGE_WALLPAPER, PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION, PREFS_TAB_GENERAL,
     };
 
     #[test]
@@ -1026,6 +1156,8 @@ mod tests {
                     &[
                         DESKTOP_TAB_TASKBAR,
                         DESKTOP_TAB_START_MENU,
+                        DESKTOP_TAB_SHELL_PANELS,
+                        DESKTOP_TAB_EXPLORER,
                         DESKTOP_TAB_TOP_BAR,
                         DESKTOP_TAB_TOP_BAR_BEHAVIOR,
                         DESKTOP_TAB_CURSORS,
@@ -1119,6 +1251,8 @@ mod tests {
                     &[
                         DESKTOP_TAB_TASKBAR,
                         DESKTOP_TAB_START_MENU,
+                        DESKTOP_TAB_SHELL_PANELS,
+                        DESKTOP_TAB_EXPLORER,
                         DESKTOP_TAB_TOP_BAR,
                         DESKTOP_TAB_TOP_BAR_BEHAVIOR,
                         DESKTOP_TAB_CURSORS,

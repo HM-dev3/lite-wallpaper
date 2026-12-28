@@ -571,6 +571,29 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v410_fits_budget_and_mentions_key_features() {
+        let msg = format_update_balloon(
+            "Liquid Glass File Explorer & Panels, 70x Lower Idle CPU, Reworked Taskbar & Instant Boot!",
+            &[
+                "Liquid Glass File Explorer: Seamless frosted titlebar, adjustable blur, segmented drives & icon pills.".into(),
+                "Liquid Glass Panels: Pure Liquid Glass Notification Center & Quick Settings with real 0-40px blur.".into(),
+                "70x Lower Idle CPU & 21 MB RAM: Tightened Island redraws, PLM standby & 8.6x faster shell startup.".into(),
+                "Reworked Taskbar Glass (v43): True concave Notch, frosted Tiles, zero-jitter SmoothIslands & dark ink.".into(),
+                "Instant Boot & Low-End Ready: Locked curated defaults, hidden lock-svc launch & legacy PC support.".into(),
+                "Studio Polish: Real vector social icons, Explorer & Panels tabs, overflow fix & deduped library.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("Liquid Glass"));
+        assert!(msg.contains("70x") || msg.contains("File Explorer"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

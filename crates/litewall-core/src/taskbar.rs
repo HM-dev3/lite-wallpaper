@@ -6,14 +6,14 @@ use crate::json::Json;
 use crate::{Error, Result};
 
 pub const TASKBAR_STYLES: &[&str] = &[
-    "normal", "clear", "pill", "islands", "shelf", "notch", "dock", "frame", "rail", "prism",
-    "nothing", "tiles", "blur", "acrylic", "tinted", "opaque",
+    "normal", "clear", "pill", "islands", "smooth", "shelf", "notch", "dock", "unified", "frame",
+    "rail", "prism", "nothing", "tiles", "blur", "acrylic", "tinted", "opaque",
 ];
 pub const UI_TASKBAR_STYLES: &[(&str, &str)] = &[
     ("clear", "Clear"),
     ("dock", "Unified"),
     ("tiles", "Tiles"),
-    ("islands", "Islands"),
+    ("islands", "Smooth"),
     ("shelf", "Shelf"),
     ("notch", "Notch"),
 ];
@@ -53,7 +53,7 @@ impl Default for TaskbarSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            style: "clear".into(),
+            style: "tiles".into(),
             opacity: 0,
             tint_rgb: 0x000000,
             use_accent_color: false,
@@ -66,9 +66,9 @@ impl Default for TaskbarSettings {
             start_menu_style: "same".into(),
             all_monitors: true,
             win11_xaml_tap: true,
-            rim_intensity: 50,
+            rim_intensity: 100,
             adaptive_frost: true,
-            compact_height: false,
+            compact_height: true,
         }
     }
 }
@@ -91,7 +91,8 @@ pub fn effective_style(
             "clear" | "dock" | "tiles" | "islands" | "shelf" | "notch" => {
                 settings.style.as_str()
             }
-            "pill" | "rail" | "prism" => "dock",
+            "smooth" => "islands",
+            "pill" | "rail" | "prism" | "unified" => "dock",
             "frame" | "nothing" => "tiles",
             _ => "clear",
         }
@@ -245,7 +246,8 @@ impl TaskbarSettings {
         parse_bool(value, "compact_height", &mut out.compact_height)?;
         // Map legacy style names and normalize older backdrop styles to Clear.
         out.style = match out.style.as_str() {
-            "pill" | "rail" | "prism" => "dock".into(),
+            "smooth" => "islands".into(),
+            "pill" | "rail" | "prism" | "unified" => "dock".into(),
             "frame" | "nothing" => "tiles".into(),
             "normal" | "clear" | "dock" | "tiles" | "islands" | "shelf" | "notch" => out.style,
             _ => "clear".into(),
@@ -268,13 +270,16 @@ mod tests {
     fn taskbar_settings_roundtrip_and_validation() {
         let mut s = TaskbarSettings::default();
         assert!(s.enabled);
-        assert_eq!(s.style, "clear");
+        assert_eq!(s.style, "tiles");
         assert_eq!(s.margin_x, 14);
         assert_eq!(s.opacity, 0);
         assert!(s.hide_border);
         assert!(!s.floating);
         assert_eq!(s.maximized_style, "same");
         assert_eq!(s.corner_radius, 0);
+        assert_eq!(s.rim_intensity, 100);
+        assert!(s.adaptive_frost);
+        assert!(s.compact_height);
 
         s.enabled = true;
         s.style = "islands".into();
@@ -295,7 +300,7 @@ mod tests {
             assert_eq!(TaskbarSettings::parse(&st.json()).unwrap().style, style);
         }
 
-        for legacy_dock in ["pill", "rail", "prism"] {
+        for legacy_dock in ["pill", "rail", "prism", "unified"] {
             let mut j = s.json();
             j.set("style", legacy_dock);
             assert_eq!(TaskbarSettings::parse(&j).unwrap().style, "dock");
@@ -308,6 +313,9 @@ mod tests {
         }
 
         let mut legacy = s.json();
+        legacy.set("style", "smooth");
+        assert_eq!(TaskbarSettings::parse(&legacy).unwrap().style, "islands");
+
         legacy
             .set("style", "blur")
             .set("tint_rgb", 0x18202C)
@@ -337,11 +345,11 @@ mod tests {
     #[test]
     fn effective_style_supports_themes_and_ignores_start_menu() {
         let mut s = TaskbarSettings::default();
-        assert_eq!(effective_style(&s, false, false, 26300), "clear");
+        assert_eq!(effective_style(&s, false, false, 26300), "tiles");
         // Start menu open never overrides taskbar appearance.
-        assert_eq!(effective_style(&s, false, true, 26300), "clear");
-        // Default maximized_style is "same", so maximized keeps clear.
-        assert_eq!(effective_style(&s, true, true, 26300), "clear");
+        assert_eq!(effective_style(&s, false, true, 26300), "tiles");
+        // Default maximized_style is "same", so maximized keeps tiles.
+        assert_eq!(effective_style(&s, true, true, 26300), "tiles");
 
         for style in ["clear", "dock", "tiles", "islands", "shelf", "notch"] {
             s.style = style.into();

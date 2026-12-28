@@ -14,7 +14,7 @@ use windows::core::{AgileReference, Interface, GUID, HRESULT, HSTRING, PCSTR, PC
 use windows::Foundation::Uri;
 use windows::System::{DispatcherQueue, DispatcherQueueHandler, DispatcherQueuePriority};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, POINT, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE, HWND, POINT, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -25,7 +25,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, GetCurrentThreadId, OpenEventW, OpenProcess, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE,
+    WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE,
     SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
@@ -54,7 +54,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 29;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 30;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -530,10 +530,15 @@ struct StartApplySig {
     hide_footer: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    work_w: i32,
+    work_h: i32,
 }
 
 impl StartApplySig {
-    fn from_cfg(active: bool, cfg: &StartConfigSnapshot) -> Self {
+    fn from_cfg(active: bool, cfg: &StartConfigSnapshot, work_dips: Option<(f64, f64)>) -> Self {
+        let (work_w, work_h) = work_dips
+            .map(|(w, h)| (w.round() as i32, h.round() as i32))
+            .unwrap_or((0, 0));
         Self {
             active,
             style: cfg.style,
@@ -546,6 +551,8 @@ impl StartApplySig {
             hide_footer: cfg.hide_footer,
             adaptive_tint_rgb: cfg.adaptive_tint_rgb,
             wallpaper_is_light: cfg.wallpaper_is_light,
+            work_w,
+            work_h,
         }
     }
 }
@@ -637,9 +644,16 @@ fn start_diag_path_for(is_search_host: bool) -> Option<PathBuf> {
         .map(|base| PathBuf::from(base).join("LiteWallpaper").join(fname))
 }
 
+pub(crate) fn is_any_worker_active() -> bool {
+    START_WORKER_ACTIVE.load(Ordering::Acquire)
+}
+
 pub(crate) fn diag_start_log_reset_for(is_search_host: bool) {
     IS_SEARCH_HOST_PROC.store(is_search_host, Ordering::Release);
     START_DIAG_LINES.store(0, Ordering::Release);
+    if !crate::diag_logging_enabled() {
+        return;
+    }
     let path_opt = start_diag_path_for(is_search_host);
     *start_diag_slot().lock().unwrap() = path_opt.clone();
     if let Some(p) = path_opt {
@@ -658,6 +672,9 @@ pub(crate) fn diag_start_log_reset_for(is_search_host: bool) {
 }
 
 pub(crate) fn diag_start_log(msg: &str) {
+    if !crate::diag_logging_enabled() {
+        return;
+    }
     let n = START_DIAG_LINES.fetch_add(1, Ordering::Relaxed);
     if n >= 520 {
         return;
@@ -1096,7 +1113,7 @@ pub(crate) fn classify_start_node_for(
     let under_top_level_header = parent_chain
         .iter()
         .any(|&(_, pn)| pn == "TopLevelHeader" || pn == "ZoomedOutListView");
-    if elem_type.ends_with("ItemsWrapGrid")
+    if (elem_type.ends_with("ItemsWrapGrid") || elem_type.ends_with("ItemsStackPanel"))
         && under_all_apps_grid
         && !under_top_level_header
         && !under_pinned
@@ -1119,7 +1136,9 @@ pub(crate) fn classify_start_node_for(
         && !under_recommended
         && !under_footer
         && !is_pinned_container_name(elem_name)
-        && (elem_type.ends_with("GridViewItem") || elem_type.ends_with("CategoryView"))
+        && (elem_type.ends_with("GridViewItem")
+            || elem_type.ends_with("ListViewItem")
+            || elem_type.ends_with("CategoryView"))
     {
         return Some(StartTargetKind::AllAppsSection);
     }
@@ -2504,7 +2523,7 @@ unsafe fn apply_target_on_ui_thread(
         return;
     }
     let active = cfg.enabled && !cfg.shutdown;
-    let sig = StartApplySig::from_cfg(active, cfg);
+    let sig = StartApplySig::from_cfg(active, cfg, monitor_work_area_dips());
     let unchanged = START_UI_STATE.with(|cell| {
         cell.try_borrow()
             .ok()
@@ -2856,7 +2875,13 @@ unsafe fn apply_target_on_ui_thread(
                     watch(props.ui_visibility, PROP_VISIBILITY);
                     watch(props.ctrl_bg, PROP_CTRL_BG);
                 }
-                StartTargetKind::SearchBoxBg => watch(props.border_bg, PROP_BORDER_BG),
+                StartTargetKind::SearchBoxBg => {
+                    if insp_get_class_name(target.insp).ends_with("Grid") {
+                        watch(props.panel_bg, PROP_PANEL_BG);
+                    } else {
+                        watch(props.border_bg, PROP_BORDER_BG);
+                    }
+                }
                 StartTargetKind::RecommendedSection
                 | StartTargetKind::AllAppsSection
                 | StartTargetKind::FooterSection
@@ -4519,7 +4544,7 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                 || elem_name == "AllAppsPane"
                 || elem_type.eq_ignore_ascii_case("Cortana.UI.Views.TaskbarSearchPage")
                 || elem_name == "SearchBoxControl"
-                || elem_name == "RootGrid");
+                || (cb.ctx.is_search_host && elem_name == "RootGrid"));
         drop(reg);
 
         let noisy_item = elem_type.ends_with("GridViewItem")
@@ -4625,73 +4650,64 @@ unsafe extern "system" fn stc_on_element_state_changed(
 
 unsafe fn dispatch_apply_sync(ctx: &Arc<StartTapContext>, wait_ms: u32) {
     let tids = ctx.ui_thread_ids();
-    let mut wait_handles = Vec::new();
+    let mut wait_events = Vec::new();
     for tid in tids {
-        if let Ok(done_ev) = CreateEventW(None, true, false, None) {
-            let done_raw = done_ev.0 as isize;
+        if let Some(done_ev) = crate::SyncEvent::new() {
+            let done_cb = Arc::clone(&done_ev);
             let ctx_c = Arc::clone(ctx);
             if ctx.enqueue_on_tid(tid, true, move || {
                 if !ctx_c.shutdown.load(Ordering::Acquire) {
                     let cfg = ctx_c.snapshot();
                     apply_all_on_ui_thread(&ctx_c, &cfg);
                 }
-                let _ = SetEvent(HANDLE(done_raw as *mut c_void));
+                done_cb.signal();
             }) {
-                wait_handles.push(done_ev);
-            } else {
-                let _ = CloseHandle(done_ev);
+                wait_events.push(done_ev);
             }
         }
     }
-    for h in wait_handles {
-        let _ = WaitForSingleObject(h, wait_ms);
-        let _ = CloseHandle(h);
+    for ev in wait_events {
+        ev.wait(wait_ms);
     }
 }
 
 unsafe fn dispatch_restore_sync(ctx: &Arc<StartTapContext>, wait_ms: u32) {
     let tids = ctx.ui_thread_ids();
-    let mut wait_handles = Vec::new();
+    let mut wait_events = Vec::new();
     for tid in tids {
-        if let Ok(done_ev) = CreateEventW(None, true, false, None) {
-            let done_raw = done_ev.0 as isize;
+        if let Some(done_ev) = crate::SyncEvent::new() {
+            let done_cb = Arc::clone(&done_ev);
             let ctx_c = Arc::clone(ctx);
             if ctx.enqueue_on_tid(tid, true, move || {
                 restore_all_on_ui_thread(&ctx_c);
-                let _ = SetEvent(HANDLE(done_raw as *mut c_void));
+                done_cb.signal();
             }) {
-                wait_handles.push(done_ev);
-            } else {
-                let _ = CloseHandle(done_ev);
+                wait_events.push(done_ev);
             }
         }
     }
-    for h in wait_handles {
-        let _ = WaitForSingleObject(h, wait_ms);
-        let _ = CloseHandle(h);
+    for ev in wait_events {
+        ev.wait(wait_ms);
     }
 }
 
 unsafe fn dispatch_cleanup_sync(ctx: &Arc<StartTapContext>) {
     let tids = ctx.ui_thread_ids();
-    let mut wait_handles = Vec::new();
+    let mut wait_events = Vec::new();
     for tid in tids {
-        if let Ok(done_ev) = CreateEventW(None, true, false, None) {
-            let done_raw = done_ev.0 as isize;
+        if let Some(done_ev) = crate::SyncEvent::new() {
+            let done_cb = Arc::clone(&done_ev);
             let ctx_c = Arc::clone(ctx);
             if ctx.enqueue_on_tid(tid, true, move || {
                 cleanup_all_on_ui_thread(&ctx_c);
-                let _ = SetEvent(HANDLE(done_raw as *mut c_void));
+                done_cb.signal();
             }) {
-                wait_handles.push(done_ev);
-            } else {
-                let _ = CloseHandle(done_ev);
+                wait_events.push(done_ev);
             }
         }
     }
-    for h in wait_handles {
-        let _ = WaitForSingleObject(h, 350);
-        let _ = CloseHandle(h);
+    for ev in wait_events {
+        ev.wait(350);
     }
 }
 
@@ -4989,7 +5005,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 29);
+        assert_eq!(START_TAP_SHARED_VERSION, 30);
     }
 
     #[test]
