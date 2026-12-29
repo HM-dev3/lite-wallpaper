@@ -71,7 +71,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261);
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262);
 
 pub(crate) const EXPLORER_TAP_SHARED_MAGIC: u32 = 0x4C57_4558; // 'LWEX'
-pub(crate) const EXPLORER_TAP_SHARED_VERSION: u32 = 7;
+pub(crate) const EXPLORER_TAP_SHARED_VERSION: u32 = 8;
 
 pub(crate) const DRIVE_NATIVE: u32 = 0;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -860,6 +860,12 @@ unsafe fn is_explorer_part_hwnd(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
+    if hwnd_class_eq_ascii(hwnd, b"SysDragImage")
+        || hwnd_class_eq_ascii(hwnd, b"#32768")
+        || hwnd_class_eq_ascii(hwnd, b"tooltips_class32")
+    {
+        return false;
+    }
     let root = GetAncestor(hwnd, GA_ROOT);
     hwnd_class_eq_ascii(if root.0.is_null() { hwnd } else { root }, b"CabinetWClass")
 }
@@ -1527,19 +1533,16 @@ unsafe extern "system" fn hook_dwm_extend(hwnd: HWND, margins: *const Margins) -
     let orig_fn: DwmExtendFn = std::mem::transmute(orig);
     if EXPLORER_HOOKS_ACTIVE.load(Ordering::Relaxed)
         && !hwnd.0.is_null()
-        && is_explorer_part_hwnd(hwnd)
+        && hwnd_class_eq_ascii(hwnd, b"CabinetWClass")
     {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        if root == hwnd || root.0.is_null() {
-            ensure_cabinet_styled(hwnd);
-            let full = Margins {
-                cx_left: -1,
-                cx_right: -1,
-                cy_top: -1,
-                cy_bottom: -1,
-            };
-            return orig_fn(hwnd, &full);
-        }
+        ensure_cabinet_styled(hwnd);
+        let full = Margins {
+            cx_left: -1,
+            cx_right: -1,
+            cy_top: -1,
+            cy_bottom: -1,
+        };
+        return orig_fn(hwnd, &full);
     }
     orig_fn(hwnd, margins)
 }
@@ -1634,6 +1637,8 @@ unsafe extern "system" fn hook_create_compat_dc(hdc: HDC) -> HDC {
     let orig_fn: CreateCompatDcFn = std::mem::transmute(orig);
     let mem = orig_fn(hdc);
     if !mem.0.is_null() && EXPLORER_HOOKS_ACTIVE.load(Ordering::Relaxed) {
+        // Track compatible DCs ONLY while inside BeginPaint..EndPaint so offscreen drag
+        // images (IDragSourceHelper / SHCreateDragImage) never have their alpha zeroed (issue #91.7).
         let top = TLS_PAINT.with(|cell| {
             cell.try_borrow()
                 .ok()
@@ -1649,14 +1654,6 @@ unsafe extern "system" fn hook_create_compat_dc(hdc: HDC) -> HDC {
                     }
                 });
             }
-        } else if let Some(w) = get_explorer_dc_wnd(hdc) {
-            TLS_PAINT.with(|cell| {
-                if let Ok(mut st) = cell.try_borrow_mut() {
-                    if st.mem_dcs.len() < 256 {
-                        st.mem_dcs.insert(mem.0 as isize, (w.0 as isize, true));
-                    }
-                }
-            });
         }
     }
     mem
@@ -2138,11 +2135,14 @@ unsafe fn handle_draw_theme_bg(
     if (base_cls.eq_ignore_ascii_case("ExplorerNavPane")
         || base_cls.eq_ignore_ascii_case("ProperTree")
         || base_cls.eq_ignore_ascii_case("ExplorerStatusBar")
-        || base_cls.eq_ignore_ascii_case("ReadingPane")
         || base_cls.eq_ignore_ascii_case("Rebar")
         || base_cls.eq_ignore_ascii_case("Toolbar"))
         && part_id == 0
     {
+        paint_explorer_bg_tint(hdc, r, &cfg);
+        return true;
+    }
+    if base_cls.eq_ignore_ascii_case("ReadingPane") && matches!(part_id, 0 | 1) {
         paint_explorer_bg_tint(hdc, r, &cfg);
         return true;
     }
@@ -2866,6 +2866,26 @@ pub(crate) fn classify_explorer_xaml_node_with_parent(
     if let Some(kind) = classify_explorer_xaml_node(elem_type, elem_name) {
         return Some(kind);
     }
+    if elem_type.contains("DetailsPane")
+        || elem_type.contains("PreviewPane")
+        || elem_name.contains("DetailsPane")
+        || elem_name.contains("PreviewPane")
+    {
+        if elem_type.ends_with("Border") {
+            return Some(ExplorerXamlKind::ChromeBorderBand);
+        }
+        if elem_type.ends_with("Grid")
+            || elem_type.ends_with("StackPanel")
+            || elem_type.ends_with("RelativePanel")
+            || elem_type.ends_with("ScrollViewer")
+            || elem_type.ends_with("Page")
+        {
+            return Some(ExplorerXamlKind::ChromePanelBand);
+        }
+        if elem_type.ends_with("Control") || elem_type.contains("DetailsPaneControl") {
+            return Some(ExplorerXamlKind::CommandBar);
+        }
+    }
     if (elem_type.ends_with("Grid") || elem_type.ends_with("Border"))
         && matches!(
             elem_name,
@@ -3558,6 +3578,7 @@ struct ExplorerTapContext {
     shutdown: AtomicBool,
     node_info: Mutex<HashMap<u64, (String, String)>>,
     commandbar_ancestors: Mutex<HashSet<u64>>,
+    details_pane_handles: Mutex<HashSet<u64>>,
     ui_hwnds: Mutex<Vec<isize>>,
     dump_budget: AtomicU32,
 }
@@ -3737,6 +3758,10 @@ unsafe extern "system" fn etc_on_vtc(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&elem.handle);
+        ctx.details_pane_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&elem.handle);
         let removed = MUX_TLS.with(|cell| {
             cell.try_borrow_mut().ok().and_then(|mut st| {
                 let key = st.handle_to_key.remove(&elem.handle)?;
@@ -3774,6 +3799,47 @@ unsafe extern "system" fn etc_on_vtc(
         &parent_type,
         &parent_name,
     );
+
+    let is_details_node = elem_type.contains("DetailsPane")
+        || elem_type.contains("PreviewPane")
+        || elem_name.contains("DetailsPane")
+        || elem_name.contains("PreviewPane");
+    let under_details = if is_details_node {
+        true
+    } else if parent_handle != 0 {
+        ctx.details_pane_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&parent_handle)
+    } else {
+        false
+    };
+    if under_details {
+        let mut dp_set = ctx
+            .details_pane_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if dp_set.len() < 1024 {
+            dp_set.insert(elem.handle);
+        }
+        if matched.is_none() {
+            matched = if elem_type.ends_with("Border") {
+                Some(ExplorerXamlKind::ChromeBorderBand)
+            } else if elem_type.ends_with("Grid")
+                || elem_type.ends_with("StackPanel")
+                || elem_type.ends_with("ScrollViewer")
+                || elem_type.ends_with("RelativePanel")
+                || elem_type.ends_with("NavigationView")
+                || elem_type.ends_with("Page")
+            {
+                Some(ExplorerXamlKind::RootTransparent)
+            } else if elem_type.ends_with("Control") {
+                Some(ExplorerXamlKind::CommandBar)
+            } else {
+                None
+            };
+        }
+    }
 
     if (elem_name == "FileExplorerCommandBar" || elem_name == "FileExplorerSecondaryCommandBar")
         && parent_handle != 0
@@ -4021,6 +4087,7 @@ pub(crate) fn run_explorer_tap_worker(
                 shutdown: AtomicBool::new(false),
                 node_info: Mutex::new(HashMap::new()),
                 commandbar_ancestors: Mutex::new(HashSet::new()),
+                details_pane_handles: Mutex::new(HashSet::new()),
                 ui_hwnds: Mutex::new(Vec::new()),
                 dump_budget: AtomicU32::new(260),
             });
@@ -4209,7 +4276,7 @@ mod tests {
             104
         );
         assert_eq!(EXPLORER_TAP_SHARED_MAGIC, 0x4C57_4558);
-        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 7);
+        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 8);
     }
 
     #[test]
@@ -4420,5 +4487,36 @@ mod tests {
         assert_eq!(take_site_ptr(&slot), 0x1234_5678usize);
         assert_eq!(take_site_ptr(&slot), 0);
         assert_eq!(*slot.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn details_and_preview_panes_classify_for_crystal_glass() {
+        assert_eq!(
+            classify_explorer_xaml_node_with_parent(
+                "FileExplorerExtensions.DetailsPaneControl",
+                "DetailsPane",
+                "Microsoft.UI.Xaml.Controls.Grid",
+                "PART_LayoutRoot",
+            ),
+            Some(ExplorerXamlKind::CommandBar)
+        );
+        assert_eq!(
+            classify_explorer_xaml_node_with_parent(
+                "Microsoft.UI.Xaml.Controls.Grid",
+                "DetailsPaneGrid",
+                "Microsoft.UI.Xaml.Controls.ContentPresenter",
+                "",
+            ),
+            Some(ExplorerXamlKind::ChromePanelBand)
+        );
+        assert_eq!(
+            classify_explorer_xaml_node_with_parent(
+                "Microsoft.UI.Xaml.Controls.Border",
+                "PreviewPaneRoot",
+                "Microsoft.UI.Xaml.Controls.Grid",
+                "LayoutRoot",
+            ),
+            Some(ExplorerXamlKind::ChromeBorderBand)
+        );
     }
 }

@@ -616,6 +616,28 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v412_fits_budget_and_mentions_key_fixes() {
+        let msg = format_update_balloon(
+            "Bulk Folder Import, Island Hover Fix, Fullscreen, Widgets, Explorer & Light Mode!",
+            &[
+                "Bulk Folder Import (#82): + Folder recursive scan, IFileOpenDialog multi-select & 2,048-item limit.".into(),
+                "Island Hover & Controls (#91): Fixes fast-sweep lockout; Controls tab drives active media playback.".into(),
+                "Fullscreen & Windhawk (#84, #85, #88): Auto-hide F11 Chromium detection & stops false Windhawk pauses.".into(),
+                "Widgets Quote & Reset Fix (#83, #90): Real keyboard focus, corrupt backup & safe preset switches.".into(),
+                "Explorer & Panels Glass (#87, #91): Details Pane, split pills, flyouts, drag-drop & Start burst fix.".into(),
+                "Studio Light Mode & Snowfall (#85): Monochrome Dark/Light Studio theme toggle & Snowfall defaults OFF.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("#82") || msg.contains("Island"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

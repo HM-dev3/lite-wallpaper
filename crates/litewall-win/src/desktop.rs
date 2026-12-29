@@ -302,6 +302,19 @@ pub fn exclusive_d3d_fullscreen_active() -> bool {
     )
 }
 
+/// True when Windows reports any fullscreen/presentation notification state (`QUNS_BUSY`,
+/// `QUNS_RUNNING_D3D_FULL_SCREEN`, or `QUNS_PRESENTATION_MODE`).
+pub fn fullscreen_notification_state_active() -> bool {
+    matches!(
+        unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() },
+        Ok(
+            windows::Win32::UI::Shell::QUNS_BUSY
+                | windows::Win32::UI::Shell::QUNS_RUNNING_D3D_FULL_SCREEN
+                | windows::Win32::UI::Shell::QUNS_PRESENTATION_MODE
+        )
+    )
+}
+
 fn is_wallpaper_worker(window: HWND, shell: &Topology) -> (bool, bool) {
     let mut owner = 0u32;
     unsafe {

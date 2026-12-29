@@ -54,7 +54,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 30;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 31;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -1392,32 +1392,67 @@ unsafe extern "system" fn spcb_invoke(
         invalidate_sizing_targets_on_ui_thread(&ctx, tid);
     }
     if should_enqueue {
-        let ctx_c = Arc::clone(&ctx);
-        if !ctx.enqueue_on_tid(tid, true, move || {
-            START_UI_STATE.with(|cell| {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if let Some(t) = state.targets.get_mut(&key) {
-                        t.reapply_pending = false;
-                    }
-                }
-            });
-            if !GLOBAL_SHUTDOWN.load(Ordering::Acquire) && !ctx_c.shutdown.load(Ordering::Acquire) {
-                let latest_cfg = ctx_c.snapshot();
-                if latest_cfg.enabled && !latest_cfg.shutdown {
-                    apply_target_on_ui_thread(&ctx_c, key, &latest_cfg);
-                }
+        let now = std::time::Instant::now();
+        let allowed = START_UI_STATE.with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return false;
+            };
+            let Some(target) = state.targets.get_mut(&key) else {
+                return false;
+            };
+            if allow_prop_cb_reapply(&mut target.cb_burst_window, &mut target.cb_burst_count, now) {
+                true
+            } else {
+                target.reapply_pending = false;
+                false
             }
-        }) {
-            START_UI_STATE.with(|cell| {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if let Some(t) = state.targets.get_mut(&key) {
-                        t.reapply_pending = false;
+        });
+        if allowed {
+            let ctx_c = Arc::clone(&ctx);
+            if !ctx.enqueue_on_tid(tid, true, move || {
+                START_UI_STATE.with(|cell| {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if let Some(t) = state.targets.get_mut(&key) {
+                            t.reapply_pending = false;
+                        }
+                    }
+                });
+                if !GLOBAL_SHUTDOWN.load(Ordering::Acquire) && !ctx_c.shutdown.load(Ordering::Acquire) {
+                    let latest_cfg = ctx_c.snapshot();
+                    if latest_cfg.enabled && !latest_cfg.shutdown {
+                        apply_target_on_ui_thread(&ctx_c, key, &latest_cfg);
                     }
                 }
-            });
+            }) {
+                START_UI_STATE.with(|cell| {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if let Some(t) = state.targets.get_mut(&key) {
+                            t.reapply_pending = false;
+                        }
+                    }
+                });
+            }
         }
     }
     S_OK
+}
+
+pub(crate) fn allow_prop_cb_reapply(
+    window_start: &mut Option<std::time::Instant>,
+    count: &mut u32,
+    now: std::time::Instant,
+) -> bool {
+    let window = std::time::Duration::from_millis(500);
+    if window_start.is_none_or(|t| now.saturating_duration_since(t) >= window) {
+        *window_start = Some(now);
+        *count = 1;
+        return true;
+    }
+    if *count >= 8 {
+        return false;
+    }
+    *count = count.saturating_add(1);
+    true
 }
 
 // ---------- Per-UI-Thread Properties & Targets ----------
@@ -1776,6 +1811,8 @@ struct StartTrackedTarget {
     size_modified: bool,
     applied_sig: Option<StartApplySig>,
     reapply_pending: bool,
+    cb_burst_window: Option<std::time::Instant>,
+    cb_burst_count: u32,
 }
 
 impl Drop for StartTrackedTarget {
@@ -1930,6 +1967,8 @@ unsafe fn register_start_target_on_ui_thread(
         size_modified: false,
         applied_sig: None,
         reapply_pending: false,
+        cb_burst_window: None,
+        cb_burst_count: 0,
     };
     let rejected = START_UI_STATE.with(|cell| {
         let Ok(mut state) = cell.try_borrow_mut() else {
@@ -4583,7 +4622,10 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                         );
                         let ctx_c = Arc::clone(&cb.ctx);
                         let tid = GetCurrentThreadId();
-                        if !cb.ctx.enqueue_on_tid(tid, true, move || {
+                        // Never mutate XAML properties synchronously inside OnVisualTreeChange
+                        // when CoreDispatcher isn't ready yet — leave applied_sig=None so the
+                        // worker's next dispatch_apply_sync applies safely without deadlocking Start.
+                        let _ = cb.ctx.enqueue_on_tid(tid, true, move || {
                             if !ctx_c.shutdown.load(Ordering::Acquire) {
                                 let cfg = ctx_c.snapshot();
                                 apply_target_on_ui_thread(&ctx_c, key, &cfg);
@@ -4591,13 +4633,7 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                                     invalidate_sizing_targets_on_ui_thread(&ctx_c, tid);
                                 }
                             }
-                        }) {
-                            let cfg = cb.ctx.snapshot();
-                            apply_target_on_ui_thread(&cb.ctx, key, &cfg);
-                            if is_companion && cfg.enabled {
-                                invalidate_sizing_targets_on_ui_thread(&cb.ctx, tid);
-                            }
-                        }
+                        });
                     }
             } else {
                 diag_start_log(&format!(
@@ -5005,7 +5041,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 30);
+        assert_eq!(START_TAP_SHARED_VERSION, 31);
     }
 
     #[test]
@@ -5489,5 +5525,26 @@ mod tests {
         );
         let css = search_webview_css(&StartConfigSnapshot::default());
         assert!(css.contains("[role='tooltip']"));
+    }
+
+    #[test]
+    fn start_prop_cb_burst_limiter_prevents_dispatcher_saturation() {
+        let mut window = None;
+        let mut count = 0u32;
+        let t0 = std::time::Instant::now();
+        for i in 0..8 {
+            assert!(
+                allow_prop_cb_reapply(&mut window, &mut count, t0 + std::time::Duration::from_millis(i * 10)),
+                "callback {i} should be allowed"
+            );
+        }
+        assert!(
+            !allow_prop_cb_reapply(&mut window, &mut count, t0 + std::time::Duration::from_millis(120)),
+            "9th callback within 500ms must be suppressed"
+        );
+        assert!(
+            allow_prop_cb_reapply(&mut window, &mut count, t0 + std::time::Duration::from_millis(520)),
+            "callback after 500ms cooldown must be allowed again"
+        );
     }
 }

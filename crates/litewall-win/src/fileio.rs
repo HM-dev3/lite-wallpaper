@@ -55,18 +55,49 @@ pub fn file_facts(path: &Path) -> Result<FileFacts> {
     })
 }
 
+fn is_transient_read_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
 pub fn read_json(path: &Path, maximum: usize) -> Result<Json> {
-    let file = File::open(path).map_err(|_| Error::new("cannot open config"))?;
-    require(maximum <= 512 * 1024, "Metadata read bound")?;
-    let mut buffer = Vec::with_capacity(maximum.min(64 * 1024) + 1);
-    file.take(maximum as u64 + 1)
-        .read_to_end(&mut buffer)
-        .map_err(|_| Error::new("cannot open config"))?;
-    if buffer.len() > maximum {
-        return Err(Error::new("config size limit"));
+    require(maximum <= 8 * 1024 * 1024, "Metadata read bound")?;
+    let mut last_err = None;
+    for attempt in 0..6u32 {
+        match File::open(path) {
+            Ok(file) => {
+                let mut buffer = Vec::with_capacity(maximum.min(64 * 1024) + 1);
+                match file.take(maximum as u64 + 1).read_to_end(&mut buffer) {
+                    Ok(_) => {
+                        if buffer.len() > maximum {
+                            return Err(Error::new("config size limit"));
+                        }
+                        let text = String::from_utf8(buffer)
+                            .map_err(|_| Error::new("invalid config encoding"))?;
+                        return Json::parse(&text).map_err(Error::new);
+                    }
+                    Err(err) => {
+                        if is_transient_read_error(&err) && attempt < 5 {
+                            last_err = Some(err);
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                            continue;
+                        }
+                        return Err(Error::new("cannot open config"));
+                    }
+                }
+            }
+            Err(err) => {
+                if is_transient_read_error(&err) && attempt < 5 {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                return Err(Error::new("cannot open config"));
+            }
+        }
     }
-    let text = String::from_utf8(buffer).map_err(|_| Error::new("invalid config encoding"))?;
-    Json::parse(&text).map_err(Error::new)
+    let _ = last_err;
+    Err(Error::new("cannot open config"))
 }
 
 pub fn write_json(path: &Path, value: &Json) -> Result<()> {
@@ -343,5 +374,29 @@ mod tests {
         let mut value = Json::object();
         value.set("reason", "unanchored runtime exit record");
         assert!(!fatal_exit_matches_current_build(&value));
+    }
+
+    #[test]
+    fn read_json_supports_large_library_and_fast_fails_missing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "litewall-fileio-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let big = dir.join("big.json");
+        let pad = "x".repeat(600 * 1024);
+        std::fs::write(&big, format!(r#"{{"pad":"{pad}"}}"#)).unwrap();
+        let parsed = super::read_json(&big, 2 * 1024 * 1024).expect("600KB JSON should parse");
+        assert_eq!(parsed.str_field("pad").map(str::len), Some(600 * 1024));
+        let _ = std::fs::remove_file(&big);
+
+        let missing = dir.join("does-not-exist.json");
+        let started = std::time::Instant::now();
+        assert!(super::read_json(&missing, 64 * 1024).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(80),
+            "missing file should fail immediately without retry sleeps"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.1.2 — Release Notes
+
+Bulk Folder Import, Island Hover Fix, Fullscreen, Widgets, Explorer & Light Mode!
+
+## Highlights in 4.1.2
+
+- **Bulk Folder Import (#82):** + Folder recursive scan, IFileOpenDialog multi-select & 2,048-item limit.
+- **Island Hover & Controls (#91):** Fixes fast-sweep lockout; Controls tab drives active media playback.
+- **Fullscreen & Windhawk (#84, #85, #88):** Auto-hide F11 Chromium detection & stops false Windhawk pauses.
+- **Widgets Quote & Reset Fix (#83, #90):** Real keyboard focus, corrupt backup & safe preset switches.
+- **Explorer & Panels Glass (#87, #91):** Details Pane, split pills, flyouts, drag-drop & Start burst fix.
+- **Studio Light Mode & Snowfall (#85):** Monochrome Dark/Light Studio theme toggle & Snowfall defaults OFF.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with Dark/Light mode & native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v45` / Start `v31` / Panels `v8` / Explorer `v8`).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.1.2-Setup.exe` — Hardened monochrome Setup Wizard built directly on GitHub Actions CI embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.1.1 — Release Notes
 
 Startup Fix, Redesigned Island Hub, Auto-Snap Widgets, Mond Clock & CI Builds!

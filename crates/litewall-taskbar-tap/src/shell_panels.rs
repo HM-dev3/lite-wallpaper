@@ -51,7 +51,7 @@ const IID_ICONTROL: GUID = GUID::from_u128(0xA8912263_2951_4F58_A9C5_5A134EAA7F0
 const IID_ICONTROL_STATICS7: GUID = GUID::from_u128(0xAEE1CA45_C910_5DAB_A266_FDF50C0BEDD2);
 
 pub(crate) const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 7;
+pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 8;
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PANEL_STYLE_CLEAR: u32 = 0;
@@ -86,8 +86,8 @@ impl PanelHostKind {
     }
     fn banner(self) -> &'static str {
         match self {
-            Self::NotificationCenter => "=== LiteWallpaper NotificationCenter TAP v7 attached ===",
-            Self::ControlCenter => "=== LiteWallpaper ControlCenter TAP v7 attached ===",
+            Self::NotificationCenter => "=== LiteWallpaper NotificationCenter TAP v8 attached ===",
+            Self::ControlCenter => "=== LiteWallpaper ControlCenter TAP v8 attached ===",
         }
     }
 }
@@ -177,6 +177,8 @@ pub(crate) enum PanelTargetKind {
     ToastSurface,
     TransparentInnerPlate,
     QuickSettingsTile,
+    QuickSettingsSplitLeft,
+    QuickSettingsSplitRight,
     FocusSection,
     ScrollBar,
     PipsPager,
@@ -232,6 +234,9 @@ fn is_potential_panel_node(elem_type: &str, elem_name: &str) -> bool {
             | "ContentGrid"
             | "MainGrid"
     ) || elem_name.contains("PipsPager")
+        || elem_name.contains("InputSwitcher")
+        || elem_type.contains("InputSwitcher")
+        || elem_type.contains("LanguageSwitcher")
     {
         return true;
     }
@@ -310,6 +315,11 @@ pub(crate) fn classify_panel_node(
     }
     if (elem_name == "JumpListRestyledAcrylic" && elem_type.ends_with("Border"))
         || (elem_type.ends_with("Border") && direct_parent.0.ends_with("MenuFlyoutPresenter"))
+        || (elem_type.ends_with("Border")
+            && (elem_type.contains("InputSwitcher")
+                || elem_name.contains("InputSwitcher")
+                || direct_parent.0.contains("InputSwitcher")
+                || direct_parent.0.contains("LanguageSwitcher")))
     {
         return Some(PanelTargetKind::JumpListSurface);
     }
@@ -334,12 +344,23 @@ pub(crate) fn classify_panel_node(
     if (elem_type.ends_with("PipsPager") || elem_name.contains("PipsPager")) && in_control_center {
         return Some(PanelTargetKind::PipsPager);
     }
-    if elem_name == "ContentPresenter"
-        && elem_type.ends_with("ContentPresenter")
-        && (direct_parent.0.contains("PaginatedToggleButton")
-            || matches!(direct_parent.1, "ToggleButton" | "SplitL2Button"))
-    {
-        return Some(PanelTargetKind::QuickSettingsTile);
+    if elem_name == "ContentPresenter" && elem_type.ends_with("ContentPresenter") {
+        let under_split = parent_chain
+            .iter()
+            .any(|&(pt, pn)| pt.contains("Split") || pn.contains("Split"));
+        if direct_parent.1 == "SplitL2Button" {
+            return Some(PanelTargetKind::QuickSettingsSplitRight);
+        }
+        if direct_parent.1 == "ToggleButton"
+            && (under_split || !direct_parent.0.contains("PaginatedToggleButton"))
+        {
+            return Some(PanelTargetKind::QuickSettingsSplitLeft);
+        }
+        if direct_parent.0.contains("PaginatedToggleButton")
+            || direct_parent.1 == "ToggleButton"
+        {
+            return Some(PanelTargetKind::QuickSettingsTile);
+        }
     }
     if (elem_name == "CalendarControlScrollViewer" && elem_type.ends_with("ScrollViewer"))
         || (elem_name == "CalendarHeaderMinimizedOverlay" && elem_type.ends_with("Border"))
@@ -1050,7 +1071,13 @@ unsafe fn apply_panel_target_on_ui(
                 | PanelTargetKind::PipsPager
                 | PanelTargetKind::ToolTip
         );
-        let capture_bg = is_surface_target && t.kind != PanelTargetKind::QuickSettingsTile;
+        let capture_bg = is_surface_target
+            && !matches!(
+                t.kind,
+                PanelTargetKind::QuickSettingsTile
+                    | PanelTargetKind::QuickSettingsSplitLeft
+                    | PanelTargetKind::QuickSettingsSplitRight
+            );
         if !t.styled {
             if is_surface_target {
                 if capture_bg {
@@ -1260,7 +1287,9 @@ unsafe fn apply_panel_target_on_ui(
                     restore_saved_target(&mut t, &p);
                 }
             }
-            PanelTargetKind::QuickSettingsTile => {
+            PanelTargetKind::QuickSettingsTile
+            | PanelTargetKind::QuickSettingsSplitLeft
+            | PanelTargetKind::QuickSettingsSplitRight => {
                 if cfg.style_control_center {
                     // Never write a local Background DP on Quick Settings tiles: doing so
                     // overrides VisualStateManager Checked/Active accent brushes and makes
@@ -1269,7 +1298,27 @@ unsafe fn apply_panel_target_on_ui(
                     if !bt_dp.is_null() {
                         set_boxed_thickness_dp(do_iface, bt_dp, p.border_thickness, 1, 1, 1, 1);
                     }
-                    set_corner_radius_dp(do_iface, cr_dp, p.border_corner, params.tile_radius);
+                    let r = params.tile_radius;
+                    let inner = match cfg.tile_shape {
+                        TILE_PILL => 4,
+                        TILE_ROUNDED => 2,
+                        _ => 0,
+                    };
+                    match t.kind {
+                        PanelTargetKind::QuickSettingsSplitLeft => {
+                            crate::set_corner_radius_4_dp(
+                                do_iface, cr_dp, p.border_corner, r, inner, inner, r,
+                            );
+                        }
+                        PanelTargetKind::QuickSettingsSplitRight => {
+                            crate::set_corner_radius_4_dp(
+                                do_iface, cr_dp, p.border_corner, inner, r, r, inner,
+                            );
+                        }
+                        _ => {
+                            set_corner_radius_dp(do_iface, cr_dp, p.border_corner, r);
+                        }
+                    }
                     styled_now = !cr_dp.is_null() || !bb_dp.is_null();
                 } else {
                     restore_saved_target(&mut t, &p);
@@ -2428,7 +2477,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
         assert_eq!(PANELS_TAP_SHARED_MAGIC, 0x4C57_504E);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 7);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 8);
     }
 
     #[test]
@@ -2541,9 +2590,28 @@ mod tests {
             classify_panel_node(
                 "Windows.UI.Xaml.Controls.ContentPresenter",
                 "ContentPresenter",
+                &[
+                    ("Windows.UI.Xaml.Controls.Primitives.ToggleButton", "ToggleButton"),
+                    ("ControlCenter.SplitToggleButton", "WifiSplit"),
+                ]
+            ),
+            Some(PanelTargetKind::QuickSettingsSplitLeft)
+        );
+        assert_eq!(
+            classify_panel_node(
+                "Windows.UI.Xaml.Controls.ContentPresenter",
+                "ContentPresenter",
                 &[("Windows.UI.Xaml.Controls.Button", "SplitL2Button")]
             ),
-            Some(PanelTargetKind::QuickSettingsTile)
+            Some(PanelTargetKind::QuickSettingsSplitRight)
+        );
+        assert_eq!(
+            classify_panel_node(
+                "Windows.UI.Xaml.Controls.Border",
+                "InputSwitcherRoot",
+                &[("InputSwitcher.View", "Switcher")]
+            ),
+            Some(PanelTargetKind::JumpListSurface)
         );
         // Inner chrome inside Quick Settings buttons/toggles/sliders must never be
         // zeroed as TransparentInnerPlate (preserves active Wi-Fi/Bluetooth visuals).

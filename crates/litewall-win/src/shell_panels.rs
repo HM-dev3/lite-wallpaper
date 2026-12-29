@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-const PANELS_TAP_SHARED_VERSION: u32 = 7;
+const PANELS_TAP_SHARED_VERSION: u32 = 8;
 
 #[repr(C)]
 struct ShellPanelsTapSharedState {
@@ -1028,11 +1028,11 @@ impl ShellPanelsController {
     }
 
     pub fn poll_aux_flyouts(&mut self, s: &ShellPanelsSettings) {
-        reset_overflow_xaml_island_dwm();
         if !s.enabled {
             self.restore_aux_flyouts();
             return;
         }
+        sync_overflow_xaml_island_dwm(true);
         self.styled_aux_hwnds
             .retain(|&h| !h.0.is_null() && unsafe { IsWindow(Some(h)).as_bool() });
         let found = find_aux_shell_flyout_hwnds();
@@ -1066,7 +1066,7 @@ impl ShellPanelsController {
     }
 
     pub fn restore_aux_flyouts(&mut self) {
-        reset_overflow_xaml_island_dwm();
+        sync_overflow_xaml_island_dwm(false);
         for hwnd in self.styled_aux_hwnds.drain(..) {
             if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 continue;
@@ -1217,9 +1217,21 @@ fn find_overflow_xaml_island_hwnds() -> Vec<HWND> {
     out
 }
 
-fn reset_overflow_xaml_island_dwm() {
-    let dark: i32 = i32::from(!crate::taskbar::read_system_uses_light_theme());
-    let corner = DWMWCP_DEFAULT.0 as u32;
+fn sync_overflow_xaml_island_dwm(enable: bool) {
+    let dark: i32 = if enable {
+        1
+    } else {
+        i32::from(!crate::taskbar::read_system_uses_light_theme())
+    };
+    let corner: u32 = if enable {
+        DWMWCP_ROUND.0 as u32
+    } else {
+        DWMWCP_DEFAULT.0 as u32
+    };
+    // DWMWA_SYSTEMBACKDROP_TYPE (38): DWMSBT_TRANSIENTWINDOW (3 = Acrylic) when enabled on
+    // Win11 22H2+ (build >= 22621), or DWMSBT_AUTO (0) on restore. Zero SWCA white box & zero
+    // cross-tree XAML mutation inside Explorer.EXE.
+    let backdrop: u32 = if enable && windows_build() >= 22621 { 3 } else { 0 };
     for hwnd in find_overflow_xaml_island_hwnds() {
         if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             continue;
@@ -1238,6 +1250,14 @@ fn reset_overflow_xaml_island_dwm() {
                 (&corner as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
+            if windows_build() >= 22621 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(38),
+                    (&backdrop as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
         }
     }
 }
@@ -1344,7 +1364,7 @@ mod tests {
     fn host_shared_state_matches_tap_dll() {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 7);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 8);
         let s = ShellPanelsSettings::default();
         let n = PanelCfgParams::for_host(&s, PanelHost::NotificationCenter, 0x112233, false);
         let c = PanelCfgParams::for_host(&s, PanelHost::ControlCenter, 0x112233, false);

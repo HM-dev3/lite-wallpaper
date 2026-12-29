@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const EXPLORER_TAP_SHARED_MAGIC: u32 = 0x4C57_4558; // 'LWEX'
-const EXPLORER_TAP_SHARED_VERSION: u32 = 7;
+const EXPLORER_TAP_SHARED_VERSION: u32 = 8;
 
 #[repr(C)]
 struct ExplorerTapSharedState {
@@ -802,7 +802,7 @@ impl ExplorerPidBridge {
         let surfs = s.styled_surfaces.load(Ordering::Acquire);
         let mut last_hr = s.last_hr.load(Ordering::Acquire);
         let init_res = *self.init_result.lock().unwrap();
-        if last_hr == 0 {
+        if !attached && last_hr == 0 {
             if let Some((hr, _)) = init_res {
                 if hr.is_err() {
                     last_hr = hr.0;
@@ -1132,7 +1132,7 @@ mod tests {
             std::mem::offset_of!(ExplorerTapSharedState, reassert_seq),
             104
         );
-        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 7);
+        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 8);
         let s = ExplorerSettings::default();
         let p = ExplorerCfgParams::from_settings(&s, 0x223344, false);
         assert_eq!(p.style, 0);

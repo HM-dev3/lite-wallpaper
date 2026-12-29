@@ -2,11 +2,12 @@ use crate::canvas::Canvas;
 use crate::layout::{
     self, Pane, Rect, Scene, BTN_DESKTOP_TAB_EXPLORER, BTN_DESKTOP_TAB_PANELS,
     BTN_DESKTOP_TAB_WHEEL, BTN_EXP_DRIVE_BASE, BTN_EXP_ICON_BASE, BTN_EXP_RESTORE,
-    BTN_FOOTER_AUTO_OPT, BTN_GUIDE, BTN_LS_CHOOSE_WALLPAPER,
+    BTN_FOOTER_AUTO_OPT, BTN_GUIDE, BTN_IMPORT_FOLDER, BTN_LS_CHOOSE_WALLPAPER,
     BTN_LS_SOURCE_CURRENT, BTN_PNL_RESTORE, BTN_PNL_TILE_BASE,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
     BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_CURSOR_BROWSE,
-    BTN_CURSOR_PACK_CUSTOM, BTN_CURSOR_PACK_NATIVE, BTN_REMOVE_DUPLICATES, BTN_TOPBAR_HOTKEY,
+    BTN_CURSOR_PACK_CUSTOM, BTN_CURSOR_PACK_NATIVE, BTN_REMOVE_DUPLICATES,
+    BTN_STUDIO_THEME_DARK, BTN_STUDIO_THEME_LIGHT, BTN_TOPBAR_HOTKEY,
     BTN_TOPBAR_HOTKEY_CLEAR, BTN_TOPBAR_MOVEPOS_BASE, BTN_TOPBAR_POS_BASE,
     BTN_TOPBAR_PREVIEW_MODE, BTN_TOPBAR_SUBTAB_BEHAVIOR, BTN_TOPBAR_SUBTAB_STYLE,
     BTN_TOPBAR_TRIGGER_BASE, CHK_EXP_COMPACT_TABS, CHK_EXP_DIVIDERS, CHK_EXP_ENABLED,
@@ -44,7 +45,7 @@ use litewall_core::optimizer::{
 use litewall_core::setup::{should_show_setup_recommendations, SetupRecommendations};
 use litewall_core::output_selection::{resolve_target, PRIMARY_TARGET};
 use litewall_core::output_topology::OutputMapping;
-use litewall_core::playlist::{Playlist, PLAYLIST_ROTATION_MODES};
+use litewall_core::playlist::{Playlist, PLAYLIST_ITEM_LIMIT, PLAYLIST_ROTATION_MODES};
 use litewall_core::radial::{
     self, parse_trigger_binding, MouseTriggerButton, RadialItem, RadialSettings, TriggerBinding,
     MAX_RADIAL_ITEMS,
@@ -120,9 +121,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog, ShellExecuteW,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::{core::BOOL, Win32::Foundation::COLORREF};
@@ -872,6 +875,7 @@ struct App {
     paint_retries: u8,
     snow: SnowField,
     snow_enabled: bool,
+    light_theme: bool,
     snow_epoch: Instant,
     snow_last_tick: Instant,
     cursor_pos: (f32, f32),
@@ -1307,7 +1311,8 @@ impl App {
             window_active: true,
             paint_retries: 0,
             snow: SnowField::new(),
-            snow_enabled: !capture_mode,
+            snow_enabled: default_snow_enabled_for_capture(capture_mode),
+            light_theme: false,
             snow_epoch: Instant::now(),
             snow_last_tick: Instant::now(),
             cursor_pos: (0.0, 0.0),
@@ -1392,6 +1397,7 @@ impl App {
             let _ = GetWindowRect(self.window, &mut wr);
             let _ = GetClientRect(self.window, &mut cr);
         }
+        self.canvas.set_light_ui(self.light_theme);
         self.apply_dark_chrome();
         self.set_controls();
         self.refresh_library();
@@ -1419,7 +1425,7 @@ impl App {
     }
 
     fn apply_dark_chrome(&self) {
-        let dark: BOOL = BOOL(1);
+        let dark: BOOL = BOOL(if self.light_theme { 0 } else { 1 });
         if unsafe {
             DwmSetWindowAttribute(
                 self.window,
@@ -1439,9 +1445,19 @@ impl App {
                 )
             };
         }
-        let caption = COLORREF(0x00050505);
-        let caption_text = COLORREF(0x00F5F5F5);
-        let border = COLORREF(0x00262626);
+        let (caption, caption_text, border) = if self.light_theme {
+            (
+                COLORREF(0x00F4F4F4),
+                COLORREF(0x00121212),
+                COLORREF(0x00D8D8D8),
+            )
+        } else {
+            (
+                COLORREF(0x00050505),
+                COLORREF(0x00F5F5F5),
+                COLORREF(0x00262626),
+            )
+        };
         let corner: u32 = 2;
         let _ = unsafe {
             DwmSetWindowAttribute(
@@ -1501,7 +1517,8 @@ impl App {
 
 fn control_specs() -> Vec<(Kind, &'static str, i32)> {
     vec![
-        (Kind::Button, "Add wallpaper", BROWSE),
+        (Kind::Button, "+ Add Files", BROWSE),
+        (Kind::Button, "+ Folder", BTN_IMPORT_FOLDER),
         (Kind::Button, "Remove", REMOVE_ITEM),
         (Kind::List, "", LIBRARY_LIST),
         (Kind::Combo, "", OUTPUT_COMBO),
@@ -1710,6 +1727,8 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Adaptive", BTN_PREF_PROF_ADAPTIVE),
         (Kind::Button, "Eco", BTN_PREF_PROF_ECO),
         (Kind::Button, "Cinema", BTN_PREF_PROF_CINEMA),
+        (Kind::Button, "Dark", BTN_STUDIO_THEME_DARK),
+        (Kind::Button, "Light", BTN_STUDIO_THEME_LIGHT),
         (Kind::Button, "Match Desktop", BTN_LS_SOURCE_CURRENT),
         (Kind::Button, "Choose Wallpaper…", BTN_LS_CHOOSE_WALLPAPER),
         (Kind::Button, "Preview: Expanded", BTN_TOPBAR_PREVIEW_MODE),
@@ -2413,7 +2432,10 @@ impl App {
             (BTN_PREFS_TAB_GENERAL, "Smart performance profiles, startup, hotkeys, and GPU optimizer"),
             (BTN_PREFS_TAB_AUTOMATION, "Per-app pause rules and Day/Night wallpaper scheduling"),
             (BTN_PREFS_TAB_ABOUT, "Curated live wallpaper sources and creator community links"),
+            (BTN_IMPORT_FOLDER, "Import all supported wallpapers inside a folder"),
             (BTN_PREF_PROF_ADAPTIVE, "Recommended balanced adaptive performance profile"),
+            (BTN_STUDIO_THEME_DARK, "Use monochrome Obsidian Dark Studio theme"),
+            (BTN_STUDIO_THEME_LIGHT, "Use monochrome Light Studio theme"),
             (BTN_PREF_PROF_ECO, "Ultra-light efficiency profile for low GPU and battery use"),
             (BTN_PREF_PROF_CINEMA, "Maximum quality playback profile"),
             (BTN_LS_SOURCE_CURRENT, "Use your active desktop wallpaper for the Lock Screen"),
@@ -3545,6 +3567,8 @@ impl App {
             .set("optimizer_preset", self.optimizer_choice.clone())
             .set("auto_optimize_wallpapers", self.auto_optimize_wallpapers)
             .set("replace_uncompressed_on_optimize", self.replace_uncompressed_on_optimize)
+            .set("snow_enabled", self.snow_enabled)
+            .set("studio_theme", if self.light_theme { "light" } else { "dark" })
             .set("path", self.path.clone())
             .set("output", self.selected_output.clone())
             .set("fit", self.fit.clone())
@@ -3612,6 +3636,16 @@ impl App {
                 .get("replace_uncompressed_on_optimize")
                 .and_then(Json::as_bool)
                 .unwrap_or(false);
+            self.snow_enabled = if self.capture_mode {
+                false
+            } else {
+                selection
+                    .get("snow_enabled")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+            };
+            self.light_theme =
+                text(selection, "studio_theme", "dark").eq_ignore_ascii_case("light");
             self.path = text(selection, "path", "");
             self.selected_output = text(selection, "output", "");
             self.fit = text(selection, "fit", "fill");
@@ -4035,6 +4069,18 @@ impl App {
         if let Some(widget) = self.control_mut(BTN_GUIDE) {
             widget.enabled = true;
         }
+        if let Some(widget) = self.control_mut(SNOW_BUTTON) {
+            widget.enabled = true;
+        }
+        if let Some(widget) = self.control_mut(BTN_STUDIO_THEME_DARK) {
+            widget.enabled = true;
+        }
+        if let Some(widget) = self.control_mut(BTN_STUDIO_THEME_LIGHT) {
+            widget.enabled = true;
+        }
+        if let Some(widget) = self.control_mut(BTN_IMPORT_FOLDER) {
+            widget.enabled = available;
+        }
         if let Some(widget) = self.control_mut(PAUSE_BUTTON) {
             widget.enabled = available && running;
         }
@@ -4207,6 +4253,8 @@ impl App {
             BTN_PREFS_TAB_AUTOMATION,
             BTN_PREFS_TAB_ABOUT,
             BTN_PREF_PROF_ADAPTIVE,
+            BTN_STUDIO_THEME_DARK,
+            BTN_STUDIO_THEME_LIGHT,
             BTN_PREF_PROF_ECO,
             BTN_PREF_PROF_CINEMA,
             BTN_LS_SOURCE_CURRENT,
@@ -6692,6 +6740,8 @@ impl App {
                         && self.control(PRESET_COMBO).map(|c| c.selected) == Some(1))
                     || (widget.id == BTN_PREF_PROF_CINEMA
                         && self.control(PRESET_COMBO).map(|c| c.selected) == Some(2))
+                    || (widget.id == BTN_STUDIO_THEME_DARK && !self.light_theme)
+                    || (widget.id == BTN_STUDIO_THEME_LIGHT && self.light_theme)
                     || (widget.id == BTN_LS_SOURCE_CURRENT && self.lock_screen.sync_source != "custom")
                     || (widget.id == BTN_LS_CHOOSE_WALLPAPER && self.lock_screen.sync_source == "custom")
                     || (widget.id == BTN_TOPBAR_PREVIEW_MODE && self.top_bar_preview_expanded)
@@ -8696,6 +8746,17 @@ impl App {
                 self.repaint();
                 return;
             }
+            if id == BTN_STUDIO_THEME_DARK || id == BTN_STUDIO_THEME_LIGHT {
+                let want_light = id == BTN_STUDIO_THEME_LIGHT;
+                if self.light_theme != want_light {
+                    self.light_theme = want_light;
+                    self.canvas.set_light_ui(self.light_theme);
+                    self.apply_dark_chrome();
+                    self.save();
+                    self.repaint();
+                }
+                return;
+            }
             if id == BTN_TOPBAR_PREVIEW_MODE {
                 self.top_bar_preview_expanded = !self.top_bar_preview_expanded;
                 self.set_controls();
@@ -8768,6 +8829,8 @@ impl App {
         }
         if id == BROWSE {
             self.choose();
+        } else if id == BTN_IMPORT_FOLDER {
+            self.choose_import_folder();
         } else if id == APPLY {
             if let Some(blocked) = self.position_blocked_text() {
                 let message = format!(
@@ -9969,6 +10032,7 @@ impl App {
         if id == SNOW_BUTTON {
             self.snow_enabled = !self.snow_enabled;
             self.snow_last_tick = Instant::now();
+            self.save();
             self.sync_anim_timer();
             self.repaint();
             return true;
@@ -11555,8 +11619,9 @@ impl App {
                     if let Some(index) = self.selected_library() {
                         let source = text(&self.library.entries[index], "path", "");
                         if let Some(playlist) = self.selected_playlist_mut() {
-                            if playlist.items.len() >= 64 {
-                                self.selection_error = "Playlist has 64 items".into();
+                            if playlist.items.len() >= PLAYLIST_ITEM_LIMIT {
+                                self.selection_error =
+                                    format!("Playlist limit is {PLAYLIST_ITEM_LIMIT} items");
                             } else if !playlist.items.contains(&source) {
                                 playlist.items.push(source);
                             }
@@ -12137,54 +12202,97 @@ impl App {
         let _ = fileio::write_json(&self.directory.join("playlists.json"), &array);
     }
 
-    fn choose(&mut self) {
-        let mut buffer = vec![0u16; 32768];
-        let filter: Vec<u16> =
-            "Media files (Video, GIF, Image)\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0Video files\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm\0GIF & Images\0*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0All files\0*.*\0\0"
-                .encode_utf16()
-                .collect();
-        let title = to_wide(if self.relinking.is_empty() {
-            "Choose a local wallpaper media file"
-        } else {
-            "Relink the missing wallpaper"
-        });
-        let default_ext = to_wide("mp4");
-        let mut dialog = OPENFILENAMEW {
-            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.window,
-            lpstrFilter: PCWSTR(filter.as_ptr()),
-            lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
-            nMaxFile: buffer.len() as u32,
-            lpstrTitle: PCWSTR(title.as_ptr()),
-            lpstrDefExt: PCWSTR(default_ext.as_ptr()),
-            Flags: OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER,
-            ..Default::default()
-        };
-        let accepted = unsafe { GetOpenFileNameW(&mut dialog) }.as_bool();
-        if !accepted {
-            self.relinking.clear();
-            self.relink_selection.clear();
-            return;
-        }
-        let first_end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
-        let first = String::from_utf16_lossy(&buffer[..first_end]);
-        let mut paths = Vec::new();
-        let rest = &buffer[first_end + 1..];
-        if rest.first().copied().unwrap_or(0) != 0 {
-            let mut start = 0;
-            for (index, unit) in rest.iter().enumerate() {
-                if *unit == 0 {
-                    if index == start {
-                        break;
+    fn choose_media_files_dialog(&self) -> Option<Vec<String>> {
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(
+                    opts | FOS_ALLOWMULTISELECT
+                        | FOS_FILEMUSTEXIST
+                        | FOS_PATHMUSTEXIST
+                        | FOS_FORCEFILESYSTEM,
+                )
+                .ok()?;
+            let n1 = to_wide("Media files (Video, GIF, Image)");
+            let s1 = to_wide("*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff");
+            let n2 = to_wide("Video files");
+            let s2 = to_wide("*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm");
+            let n3 = to_wide("GIF & Images");
+            let s3 = to_wide("*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff");
+            let n4 = to_wide("All files");
+            let s4 = to_wide("*.*");
+            let filters = [
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(n1.as_ptr()),
+                    pszSpec: PCWSTR(s1.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(n2.as_ptr()),
+                    pszSpec: PCWSTR(s2.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(n3.as_ptr()),
+                    pszSpec: PCWSTR(s3.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(n4.as_ptr()),
+                    pszSpec: PCWSTR(s4.as_ptr()),
+                },
+            ];
+            let _ = dialog.SetFileTypes(&filters);
+            let title = to_wide(if self.relinking.is_empty() {
+                "Choose local wallpaper media files"
+            } else {
+                "Relink the missing wallpaper"
+            });
+            let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+            if dialog.Show(Some(self.window)).is_err() {
+                return Some(Vec::new());
+            }
+            let results = dialog.GetResults().ok()?;
+            let count = results.GetCount().ok()?;
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                if let Ok(item) = results.GetItemAt(i) {
+                    if let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                        let mut len = 0usize;
+                        while *pwstr.0.add(len) != 0 {
+                            len += 1;
+                        }
+                        let path =
+                            String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, len));
+                        CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
+                        if !path.is_empty() {
+                            paths.push(path);
+                        }
                     }
-                    let name = String::from_utf16_lossy(&rest[start..index]);
-                    paths.push(Path::new(&first).join(name).to_string_lossy().to_string());
-                    start = index + 1;
                 }
             }
-        } else {
-            paths.push(first);
+            Some(paths)
         }
+    }
+
+    fn choose_import_folder(&mut self) {
+        let Some(folder) = self.choose_folder_with_title("Import all wallpapers from folder")
+        else {
+            return;
+        };
+        let paths = scan_supported_media_in_folder(Path::new(&folder), LIMIT);
+        if paths.is_empty() {
+            self.selection_error =
+                "No supported videos (.mp4, .mkv, .webm), GIFs, or images found in that folder."
+                    .into();
+            self.repaint();
+            return;
+        }
+        self.relinking.clear();
+        self.relink_selection.clear();
+        self.enqueue_import_paths(paths);
+    }
+
+    fn enqueue_import_paths(&mut self, paths: Vec<String>) {
         if paths.is_empty() {
             return;
         }
@@ -12193,28 +12301,103 @@ impl App {
             .filter(|path| self.library.find(path).is_none())
             .count();
         if self.relinking.is_empty() && self.library.entries.len() + additions > LIMIT {
-            self.selection_error =
-                "Library limit is 64 items; remove items before adding more".into();
+            self.selection_error = format!(
+                "Library limit is {LIMIT} items; remove items before adding more"
+            );
+            self.repaint();
             return;
         }
         self.import_queue = paths;
-        let first = self.import_queue.remove(0);
-        self.path = first.clone();
-        let cached = self.library.find(&first);
-        if let Some(index) = cached {
-            if self.library.fresh(&self.library.entries[index])
-                && number(&self.library.entries[index], "compatibility_version") == 7.0
-                && self.relinking.is_empty()
-            {
+        if !self.relinking.is_empty() {
+            let first = self.import_queue.remove(0);
+            self.path = first;
+            self.preview = Json::Null;
+            self.job("preview", false);
+            return;
+        }
+        let mut queue = std::mem::take(&mut self.import_queue);
+        let (last_cached, first_needed) = next_uncached_import_path(&mut queue, |candidate| {
+            self.library.find(candidate).is_some_and(|index| {
+                self.library.fresh(&self.library.entries[index])
+                    && number(&self.library.entries[index], "compatibility_version") == 7.0
+            })
+        });
+        self.import_queue = queue;
+        if let Some(first) = first_needed {
+            self.path = first;
+            self.preview = Json::Null;
+            self.save();
+            self.job("preview", false);
+        } else if let Some(cached_path) = last_cached {
+            if let Some(index) = self.library.find(&cached_path) {
                 self.select_library(index, false);
-                return;
             }
         }
-        self.preview = Json::Null;
-        if self.relinking.is_empty() {
-            self.save();
+    }
+
+    fn choose(&mut self) {
+        let paths = match self.choose_media_files_dialog() {
+            Some(list) => list,
+            None => {
+                let mut buffer = vec![0u16; 32768];
+                let filter: Vec<u16> =
+                    "Media files (Video, GIF, Image)\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0Video files\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm\0GIF & Images\0*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0All files\0*.*\0\0"
+                        .encode_utf16()
+                        .collect();
+                let title = to_wide(if self.relinking.is_empty() {
+                    "Choose a local wallpaper media file"
+                } else {
+                    "Relink the missing wallpaper"
+                });
+                let default_ext = to_wide("mp4");
+                let mut dialog = OPENFILENAMEW {
+                    lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+                    hwndOwner: self.window,
+                    lpstrFilter: PCWSTR(filter.as_ptr()),
+                    lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+                    nMaxFile: buffer.len() as u32,
+                    lpstrTitle: PCWSTR(title.as_ptr()),
+                    lpstrDefExt: PCWSTR(default_ext.as_ptr()),
+                    Flags: OFN_ALLOWMULTISELECT
+                        | OFN_FILEMUSTEXIST
+                        | OFN_PATHMUSTEXIST
+                        | OFN_EXPLORER,
+                    ..Default::default()
+                };
+                if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+                    self.relinking.clear();
+                    self.relink_selection.clear();
+                    return;
+                }
+                let first_end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+                let first = String::from_utf16_lossy(&buffer[..first_end]);
+                let mut fallback = Vec::new();
+                let rest = &buffer[first_end + 1..];
+                if rest.first().copied().unwrap_or(0) != 0 {
+                    let mut start = 0;
+                    for (index, unit) in rest.iter().enumerate() {
+                        if *unit == 0 {
+                            if index == start {
+                                break;
+                            }
+                            let name = String::from_utf16_lossy(&rest[start..index]);
+                            fallback
+                                .push(Path::new(&first).join(name).to_string_lossy().to_string());
+                            start = index + 1;
+                        }
+                    }
+                } else if !first.is_empty() {
+                    fallback.push(first);
+                }
+                fallback
+            }
+        };
+        if paths.is_empty() {
+            self.relinking.clear();
+            self.relink_selection.clear();
+            return;
         }
-        self.job("preview", false);
+        self.enqueue_import_paths(paths);
     }
 
     fn handle_drop_files(&mut self, hdrop: HDROP) {
@@ -12224,31 +12407,6 @@ impl App {
             }
             return;
         }
-        let supported = |candidate: &Path| {
-            let ext = candidate
-                .extension()
-                .and_then(|value| value.to_str())
-                .map(|value| value.to_ascii_lowercase())
-                .unwrap_or_default();
-            matches!(
-                ext.as_str(),
-                "mp4"
-                    | "m4v"
-                    | "mov"
-                    | "wmv"
-                    | "avi"
-                    | "mkv"
-                    | "webm"
-                    | "gif"
-                    | "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "bmp"
-                    | "webp"
-                    | "tif"
-                    | "tiff"
-            )
-        };
         let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
         let mut paths = Vec::new();
         for index in 0..count {
@@ -12264,20 +12422,16 @@ impl App {
             let raw = String::from_utf16_lossy(&buffer[..copied as usize]);
             let candidate = Path::new(&raw);
             if candidate.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(candidate) {
-                    for entry in entries.flatten().take(LIMIT) {
-                        let child = entry.path();
-                        if child.is_file() && supported(&child) {
-                            paths.push(child.to_string_lossy().to_string());
-                            if paths.len() >= LIMIT {
-                                break;
-                            }
-                        }
-                    }
+                let remaining = LIMIT.saturating_sub(paths.len());
+                if remaining > 0 {
+                    paths.extend(scan_supported_media_in_folder(candidate, remaining));
+                }
+                if paths.len() >= LIMIT {
+                    break;
                 }
                 continue;
             }
-            if candidate.is_file() && supported(candidate) {
+            if candidate.is_file() && is_supported_media_file(candidate) {
                 paths.push(raw);
                 if paths.len() >= LIMIT {
                     break;
@@ -12293,30 +12447,9 @@ impl App {
             self.repaint();
             return;
         }
-        let additions = paths
-            .iter()
-            .filter(|path| self.library.find(path).is_none())
-            .count();
-        if self.library.entries.len() + additions > LIMIT {
-            self.selection_error =
-                "Library limit is 64 items; remove items before adding more".into();
-            self.repaint();
-            return;
-        }
-        self.import_queue = paths;
-        let first = self.import_queue.remove(0);
-        self.path = first.clone();
-        if let Some(index) = self.library.find(&first) {
-            if self.library.fresh(&self.library.entries[index])
-                && number(&self.library.entries[index], "compatibility_version") == 7.0
-            {
-                self.select_library(index, false);
-                return;
-            }
-        }
-        self.preview = Json::Null;
-        self.save();
-        self.job("preview", false);
+        self.relinking.clear();
+        self.relink_selection.clear();
+        self.enqueue_import_paths(paths);
     }
 
     fn flush_desktop_debounce(&mut self) {
@@ -12922,10 +13055,24 @@ impl App {
             }
             self.enabled();
             if !self.import_queue.is_empty() {
-                self.path = self.import_queue.remove(0);
-                self.preview = Json::Null;
-                self.save();
-                self.job("preview", false);
+                let mut queue = std::mem::take(&mut self.import_queue);
+                let (last_cached, first_needed) = next_uncached_import_path(&mut queue, |candidate| {
+                    self.library.find(candidate).is_some_and(|index| {
+                        self.library.fresh(&self.library.entries[index])
+                            && number(&self.library.entries[index], "compatibility_version") == 7.0
+                    })
+                });
+                self.import_queue = queue;
+                if let Some(next_path) = first_needed {
+                    self.path = next_path;
+                    self.preview = Json::Null;
+                    self.save();
+                    self.job("preview", false);
+                } else if let Some(cached_path) = last_cached {
+                    if let Some(index) = self.library.find(&cached_path) {
+                        self.select_library(index, false);
+                    }
+                }
             } else if !self.dispatch_next_queued_desktop_job() {
                 if let Some(target) = self.queued_startup_target.take() {
                     self.pending_startup_target = Some(target);
@@ -13114,11 +13261,25 @@ impl App {
         }
         if (result.action == "preview" || result.action == "apply") && !self.import_queue.is_empty()
         {
-            self.path = self.import_queue.remove(0);
-            self.preview = Json::Null;
-            self.save();
-            self.job("preview", false);
-            return;
+            let mut queue = std::mem::take(&mut self.import_queue);
+            let (last_cached, first_needed) = next_uncached_import_path(&mut queue, |candidate| {
+                self.library.find(candidate).is_some_and(|index| {
+                    self.library.fresh(&self.library.entries[index])
+                        && number(&self.library.entries[index], "compatibility_version") == 7.0
+                })
+            });
+            self.import_queue = queue;
+            if let Some(next_path) = first_needed {
+                self.path = next_path;
+                self.preview = Json::Null;
+                self.save();
+                self.job("preview", false);
+                return;
+            } else if let Some(cached_path) = last_cached {
+                if let Some(index) = self.library.find(&cached_path) {
+                    self.select_library(index, false);
+                }
+            }
         }
         if self.still_dirty && !self.busy {
             self.job("preview-still", false);
@@ -13475,10 +13636,17 @@ impl App {
                     let mut moved = false;
                     for cur in &mut self.widgets.widgets {
                         if let Some(dw) = disk.widgets.iter().find(|d| d.uid == cur.uid) {
-                            if cur.x != dw.x || cur.y != dw.y || cur.monitor != dw.monitor {
+                            if cur.x != dw.x
+                                || cur.y != dw.y
+                                || cur.monitor != dw.monitor
+                                || cur.param != dw.param
+                                || cur.enabled != dw.enabled
+                            {
                                 cur.x = dw.x;
                                 cur.y = dw.y;
                                 cur.monitor = dw.monitor.clone();
+                                cur.param = dw.param.clone();
+                                cur.enabled = dw.enabled;
                                 moved = true;
                             }
                         }
@@ -13564,6 +13732,93 @@ impl App {
     }
 }
 
+fn default_snow_enabled_for_capture(capture_mode: bool) -> bool {
+    let _ = capture_mode;
+    false
+}
+
+fn is_supported_media_file(candidate: &Path) -> bool {
+    let ext = candidate
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp4"
+            | "m4v"
+            | "mov"
+            | "wmv"
+            | "avi"
+            | "mkv"
+            | "webm"
+            | "gif"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "bmp"
+            | "webp"
+            | "tif"
+            | "tiff"
+    )
+}
+
+fn scan_supported_media_in_folder(root: &Path, cap: usize) -> Vec<String> {
+    fn walk(dir: &Path, depth: usize, cap: usize, out: &mut Vec<String>) {
+        if out.len() >= cap || depth > 6 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<(PathBuf, std::fs::FileType)> = Vec::new();
+        for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type() {
+                children.push((entry.path(), ft));
+            }
+        }
+        children.sort_by(|a, b| {
+            a.0.to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&b.0.to_string_lossy().to_ascii_lowercase())
+        });
+        for (path, ft) in children {
+            if out.len() >= cap {
+                break;
+            }
+            if ft.is_dir() {
+                walk(&path, depth + 1, cap, out);
+            } else if ft.is_file() && is_supported_media_file(&path) {
+                out.push(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if cap > 0 && root.is_dir() {
+        walk(root, 0, cap, &mut out);
+    }
+    out
+}
+
+fn next_uncached_import_path<F>(
+    queue: &mut Vec<String>,
+    mut is_cached_fresh: F,
+) -> (Option<String>, Option<String>)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut last_cached = None;
+    while !queue.is_empty() {
+        let candidate = queue.remove(0);
+        if is_cached_fresh(&candidate) {
+            last_cached = Some(candidate);
+        } else {
+            return (last_cached, Some(candidate));
+        }
+    }
+    (last_cached, None)
+}
+
 fn allow_set_foreground_any() {
     type AllowFn = unsafe extern "system" fn(u32) -> i32;
     let user32 = to_wide("user32.dll");
@@ -13625,7 +13880,7 @@ fn load_playlists() -> Result<Vec<Playlist>> {
     if !file.is_file() {
         return Ok(Vec::new());
     }
-    let value = fileio::read_json(&file, 512 * 1024)?;
+    let value = fileio::read_json(&file, 4 * 1024 * 1024)?;
     let array = value
         .as_array()
         .ok_or_else(|| Error::new("Playlist limit"))?;
@@ -14998,6 +15253,7 @@ mod wiring_tests {
             INSPECTOR_ADJUST,
             SPEED_RESET,
             BROWSE,
+            BTN_IMPORT_FOLDER,
             APPLY,
             PAUSE_BUTTON,
             STOP_BUTTON,
@@ -15135,6 +15391,8 @@ mod wiring_tests {
             BTN_PREFS_TAB_AUTOMATION,
             BTN_PREFS_TAB_ABOUT,
             BTN_PREF_PROF_ADAPTIVE,
+            BTN_STUDIO_THEME_DARK,
+            BTN_STUDIO_THEME_LIGHT,
             BTN_PREF_PROF_ECO,
             BTN_PREF_PROF_CINEMA,
             BTN_LS_SOURCE_CURRENT,
@@ -15606,5 +15864,51 @@ mod startup_toggle_tests {
         assert!(super::App::is_ui_available_for_job(true, "preview-still"));
         assert!(super::App::is_ui_available_for_job(false, "convert"));
         assert!(!super::App::is_ui_available_for_job(true, "convert"));
+    }
+
+    #[test]
+    fn snow_defaults_to_off_even_outside_capture_mode() {
+        assert!(!super::default_snow_enabled_for_capture(false));
+        assert!(!super::default_snow_enabled_for_capture(true));
+    }
+
+    #[test]
+    fn bulk_folder_scan_collects_supported_media_recursively_and_caps() {
+        let root = std::env::temp_dir().join(format!(
+            "lw-bulk-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sub = root.join("nested");
+        let _ = std::fs::create_dir_all(&sub);
+        let _ = std::fs::write(root.join("a.mp4"), b"x");
+        let _ = std::fs::write(root.join("b.txt"), b"x");
+        let _ = std::fs::write(sub.join("c.PNG"), b"x");
+        let _ = std::fs::write(sub.join("d.webm"), b"x");
+        let all = super::scan_supported_media_in_folder(&root, 10);
+        assert_eq!(all.len(), 3);
+        let capped = super::scan_supported_media_in_folder(&root, 2);
+        assert_eq!(capped.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_queue_skips_cached_items_without_dropping_remaining() {
+        let mut queue = vec!["a.mp4".into(), "b.mp4".into(), "c.mp4".into()];
+        let (last_cached, first_needed) =
+            super::next_uncached_import_path(&mut queue, |p| p == "a.mp4");
+        assert_eq!(last_cached.as_deref(), Some("a.mp4"));
+        assert_eq!(first_needed.as_deref(), Some("b.mp4"));
+        assert_eq!(queue, vec!["c.mp4"]);
+
+        let mut all_cached = vec!["x.png".into(), "y.png".into()];
+        let (last_cached2, first_needed2) =
+            super::next_uncached_import_path(&mut all_cached, |_| true);
+        assert_eq!(last_cached2.as_deref(), Some("y.png"));
+        assert_eq!(first_needed2, None);
+        assert!(all_cached.is_empty());
     }
 }

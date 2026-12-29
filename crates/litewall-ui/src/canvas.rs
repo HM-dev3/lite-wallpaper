@@ -57,6 +57,8 @@ pub struct Canvas {
     images: HashMap<u64, ID2D1Bitmap>,
     svg_cache: HashMap<&'static str, ID2D1PathGeometry>,
     scale: f32,
+    light_ui: bool,
+    dark_scope_depth: u32,
     pub failures: u32,
 }
 
@@ -64,6 +66,32 @@ impl Default for Canvas {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Maps strict monochrome Studio UI chrome colors (`R == G == B`) from dark Obsidian
+/// tones to crisp architectural monochrome Light Mode tones (`R == G == B`). Colored
+/// media/status accents (`R != G` or `G != B`) pass through untouched.
+pub(crate) fn map_studio_mono_light(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    if r != g || g != b {
+        return rgb;
+    }
+    let out = match r {
+        0..=5 => 244,      // VOID / BG -> soft porcelain
+        6..=8 => 238,      // CHASSIS / SIDEBAR_BG -> light architectural tray
+        9..=16 => 252,     // WELL / SURFACE -> elevated paper card
+        17..=28 => 232,    // SURFACE_HI -> subtle hover tint
+        29..=40 => 222,    // SURFACE_ACTIVE / LINE -> crisp hairline border
+        41..=70 => 196,    // FAINT -> control border
+        71..=125 => 104,   // MUTED -> accessible secondary label
+        126..=178 => 74,   // TEXT2 -> strong body ink
+        179..=214 => 42,   // WHITE_PRESS -> pressed ink
+        215..=236 => 28,   // WHITE_HI -> hover ink
+        _ => 18,           // TEXT / WHITE -> crisp charcoal ink
+    };
+    (out << 16) | (out << 8) | out
 }
 
 impl Canvas {
@@ -82,8 +110,23 @@ impl Canvas {
             images: HashMap::new(),
             svg_cache: HashMap::new(),
             scale: 1.0,
+            light_ui: false,
+            dark_scope_depth: 0,
             failures: 0,
         }
+    }
+
+    pub fn set_light_ui(&mut self, light: bool) {
+        if self.light_ui != light {
+            self.light_ui = light;
+            self.stops.clear();
+        }
+    }
+
+    pub fn with_dark_scope<F: FnOnce(&mut Self)>(&mut self, f: F) {
+        self.dark_scope_depth = self.dark_scope_depth.saturating_add(1);
+        f(self);
+        self.dark_scope_depth = self.dark_scope_depth.saturating_sub(1);
     }
 
     fn ensure_factories(&mut self) -> bool {
@@ -197,10 +240,15 @@ impl Canvas {
     }
 
     fn rgba(&self, rgb: u32, alpha: f32) -> D2D1_COLOR_F {
+        let mapped = if self.light_ui && self.dark_scope_depth == 0 {
+            map_studio_mono_light(rgb)
+        } else {
+            rgb
+        };
         D2D1_COLOR_F {
-            r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
-            g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
-            b: (rgb & 0xFF) as f32 / 255.0,
+            r: ((mapped >> 16) & 0xFF) as f32 / 255.0,
+            g: ((mapped >> 8) & 0xFF) as f32 / 255.0,
+            b: (mapped & 0xFF) as f32 / 255.0,
             a: alpha.clamp(0.0, 1.0),
         }
     }
@@ -305,10 +353,11 @@ impl Canvas {
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             target.SetTransform(&transform);
             target.BeginDraw();
+            let clear_rgb = if self.light_ui { 0xF4F4F4 } else { 0x030303 };
             target.Clear(Some(&D2D1_COLOR_F {
-                r: 0.012,
-                g: 0.012,
-                b: 0.012,
+                r: ((clear_rgb >> 16) & 0xFF) as f32 / 255.0,
+                g: ((clear_rgb >> 8) & 0xFF) as f32 / 255.0,
+                b: (clear_rgb & 0xFF) as f32 / 255.0,
                 a: 1.0,
             }));
         }
@@ -1439,7 +1488,7 @@ impl Drop for Canvas {
 
 #[cfg(test)]
 mod tests {
-    use super::Canvas;
+    use super::{map_studio_mono_light, Canvas};
 
     #[test]
     fn release_all_drops_factories_and_caches_cleanly() {
@@ -1477,5 +1526,34 @@ mod tests {
         assert_eq!(canvas.svg_cache.len(), 1);
         canvas.release_all();
         assert!(canvas.svg_cache.is_empty());
+    }
+
+    #[test]
+    fn light_mode_palette_mapper_preserves_strict_monochrome_and_high_contrast() {
+        let dark_samples = [
+            0x000000u32, 0x030303, 0x050505, 0x060606, 0x070707, 0x090909, 0x0F0F0F, 0x1C1C1C,
+            0x232323, 0x242424, 0x3D3D3D, 0x767676, 0xA8A8A8, 0xF5F5F5, 0xFFFFFF, 0xE8E8E8,
+            0xCFCFCF,
+        ];
+        for c in dark_samples {
+            let m = map_studio_mono_light(c);
+            let r = (m >> 16) & 0xFF;
+            let g = (m >> 8) & 0xFF;
+            let b = m & 0xFF;
+            assert_eq!(r, g, "mapped 0x{c:06X} -> 0x{m:06X} must be monochrome");
+            assert_eq!(g, b, "mapped 0x{c:06X} -> 0x{m:06X} must be monochrome");
+        }
+        // Colored media accents pass through untouched.
+        assert_eq!(map_studio_mono_light(0x4A88FF), 0x4A88FF);
+        assert_eq!(map_studio_mono_light(0x38D9FF), 0x38D9FF);
+        // WCAG luminance contrast between mapped WHITE text (18) and mapped SURFACE (252) > 7:1.
+        let lum = |v: u32| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        let l_fg = lum(map_studio_mono_light(0xF5F5F5) & 0xFF);
+        let l_bg = lum(map_studio_mono_light(0x0F0F0F) & 0xFF);
+        let ratio = (l_bg.max(l_fg) + 0.05) / (l_bg.min(l_fg) + 0.05);
+        assert!(ratio >= 7.0, "light mode contrast too low: {ratio:.2}");
     }
 }

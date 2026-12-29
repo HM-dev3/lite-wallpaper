@@ -882,13 +882,21 @@ impl Controller {
         }
         let wgt_path = self.directory.join("widgets.json");
         if wgt_path.is_file() {
-            if let Ok(mut parsed) = fileio::read_json(&wgt_path, fileio::MESSAGE_LIMIT)
+            match fileio::read_json(&wgt_path, fileio::MESSAGE_LIMIT)
                 .and_then(|v| WidgetsSettings::parse(&v))
             {
-                if parsed.migrate_legacy_default_clock(primary_logical_work_width()) {
-                    let _ = fileio::write_json(&wgt_path, &parsed.json());
+                Ok(mut parsed) => {
+                    if parsed.migrate_legacy_default_clock(primary_logical_work_width()) {
+                        let _ = fileio::write_json(&wgt_path, &parsed.json());
+                    }
+                    self.widgets_settings = parsed;
                 }
-                self.widgets_settings = parsed;
+                Err(_) => {
+                    let backup = self.directory.join(format!("widgets.json.corrupt-{}", unsafe {
+                        windows::Win32::System::SystemInformation::GetTickCount64()
+                    }));
+                    let _ = std::fs::copy(&wgt_path, backup);
+                }
             }
         } else {
             self.widgets_settings = WidgetsSettings::default_centered(primary_logical_work_width());
@@ -1535,6 +1543,19 @@ impl Controller {
             .trim()
             .to_string();
         (!name.is_empty()).then_some(name)
+    }
+
+    fn should_apply_linked_widget_preset(prev_path: &str, new_path: &str) -> bool {
+        !prev_path.is_empty()
+            && !new_path.is_empty()
+            && !prev_path.eq_ignore_ascii_case(new_path)
+    }
+
+    fn apply_linked_widget_preset_on_switch(&mut self, prev_path: &str, wallpaper_path: &str) {
+        if !Self::should_apply_linked_widget_preset(prev_path, wallpaper_path) {
+            return;
+        }
+        self.apply_linked_widget_preset(wallpaper_path);
     }
 
     fn apply_linked_widget_preset(&mut self, wallpaper_path: &str) {
@@ -4832,14 +4853,14 @@ impl Controller {
         let _ = (|| -> Result<()> {
             let file = self.directory.join("recent.json");
             let mut rows = if file.is_file() {
-                fileio::read_json(&file, 512 * 1024)?
+                fileio::read_json(&file, 4 * 1024 * 1024)?
             } else {
                 Json::array()
             };
             let array = rows
                 .as_array_mut()
                 .ok_or_else(|| Error::new("Recent metadata bound"))?;
-            if array.len() > 64 {
+            if array.len() > 2048 {
                 return Err(Error::new("Recent metadata bound"));
             }
             let at = (litewall_win::session::now_filetime() / 10_000_000) as f64;
@@ -5057,7 +5078,7 @@ impl Controller {
                     self.persist_config();
                     self.sync_hotkeys();
                     self.maybe_sync_lock_poster();
-                    self.apply_linked_widget_preset(&self.config.path.clone());
+                    self.apply_linked_widget_preset_on_switch(&prev_config.path, &self.config.path.clone());
                     self.record_manual_auto_switch_slot();
                     self.retire_previous_poster(&previous_poster);
                     self.record_recent();
@@ -5075,7 +5096,7 @@ impl Controller {
                 };
                 self.persist_config();
                 self.sync_hotkeys();
-                self.apply_linked_widget_preset(&self.config.path.clone());
+                self.apply_linked_widget_preset_on_switch(&prev_config.path, &self.config.path.clone());
                 self.record_manual_auto_switch_slot();
                 self.generations.media_changed();
                 self.session_snapshot(true);
@@ -6131,7 +6152,7 @@ impl Controller {
                 self.persist_config();
                 self.sync_hotkeys();
                 self.maybe_sync_lock_poster();
-                self.apply_linked_widget_preset(&self.config.path.clone());
+                self.apply_linked_widget_preset_on_switch(&previous_config.path, &self.config.path.clone());
                 self.record_manual_auto_switch_slot();
                 self.retire_previous_poster(&previous_poster);
                 self.record_recent();
@@ -6150,14 +6171,14 @@ impl Controller {
                 self.persist_config();
                 self.sync_hotkeys();
                 self.maybe_sync_lock_poster();
-                self.apply_linked_widget_preset(&self.config.path.clone());
+                self.apply_linked_widget_preset_on_switch(&previous_config.path, &self.config.path.clone());
                 self.record_manual_auto_switch_slot();
                 self.retire_previous_poster(&previous_poster);
                 self.record_recent();
                 self.persist_status();
                 return Ok(());
             }
-            self.config = previous_config;
+            self.config = previous_config.clone();
         }
         self.pending_start_transition = if !previous_poster.is_empty()
             && std::path::Path::new(&previous_poster).is_file()
@@ -6189,7 +6210,7 @@ impl Controller {
         self.config = candidate;
         self.persist_config();
         self.sync_hotkeys();
-        self.apply_linked_widget_preset(&applied_path);
+        self.apply_linked_widget_preset_on_switch(&previous_config.path, &applied_path);
         self.record_manual_auto_switch_slot();
         self.session_snapshot(true);
         self.publish_policy(false);
@@ -7075,7 +7096,7 @@ impl Controller {
                     let due_fs = self.visibility_dirty
                         || self
                             .top_bar_fs_checked
-                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(2500));
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
                     if due_fs {
                         let own_pid =
                             unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
@@ -7141,8 +7162,11 @@ impl Controller {
                         TopBarAction::NextWallpaper => {
                             let mut cmd = Command::default();
                             cmd.verb = "next".into();
-                            let _ = self.execute_inner(cmd, None);
-                            self.top_bar.push_notification("Wallpaper", "Switched to next");
+                            if self.execute_inner(cmd, None).is_ok() {
+                                self.top_bar.push_notification("Wallpaper", "Switched to next");
+                            } else {
+                                self.top_bar.send_media_next();
+                            }
                         }
                         TopBarAction::ActivateLockScreen => {
                             self.activate_lock_screen(false);
@@ -7597,7 +7621,7 @@ impl Controller {
                 {
                     let fs_due = self
                         .top_bar_fs_checked
-                        .map_or_else(Instant::now, |t| t + Duration::from_millis(2500));
+                        .map_or_else(Instant::now, |t| t + Duration::from_millis(400));
                     deadline = Some(deadline.map_or(fs_due, |value| value.min(fs_due)));
                 }
                 if let Some(cur_due) = self.cursor.next_deadline() {
@@ -9647,5 +9671,14 @@ mod tests {
         assert!(!should_run_idle_trim(true, false, false, Some(0)));
         assert!(!should_run_idle_trim(true, false, false, Some(119)));
         assert!(should_run_idle_trim(true, false, false, Some(120)));
+    }
+
+    #[test]
+    fn linked_widget_preset_only_applies_on_wallpaper_switch() {
+        assert!(!Controller::should_apply_linked_widget_preset("", r"C:\Walls\a.mp4"));
+        assert!(!Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", ""));
+        assert!(!Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", r"C:\Walls\a.mp4"));
+        assert!(!Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", r"c:\walls\A.mp4"));
+        assert!(Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", r"C:\Walls\b.mp4"));
     }
 }

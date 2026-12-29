@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 30;
+const START_TAP_SHARED_VERSION: u32 = 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapHostTarget {
@@ -660,6 +660,16 @@ impl StartMenuTapBridge {
             self.next_retry_at = None;
             self.dormant_cpu_100ns = None;
             return;
+        }
+        if force {
+            // Explicit Apply from Studio always clears dormancy so attach re-attempts immediately.
+            self.dormant_cpu_100ns = None;
+            if !self.init_active.load(Ordering::Acquire) {
+                self.retry_count = 0;
+                self.next_retry_at = None;
+                self.init_in_flight = false;
+                *self.init_result.lock().unwrap() = None;
+            }
         }
         if self.dormant_cpu_100ns.is_some() {
             let cur_cpu = process_cpu_time_100ns(host_pid);
@@ -1323,7 +1333,7 @@ mod tests {
 
     #[test]
     fn start_shared_state_matches_tap_dll_contract() {
-        assert_eq!(START_TAP_SHARED_VERSION, 30);
+        assert_eq!(START_TAP_SHARED_VERSION, 31);
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, shutdown), 48);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, tap_attached), 52);

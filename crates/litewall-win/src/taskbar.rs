@@ -67,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 43;
+const TAP_SHARED_VERSION: u32 = 45;
 const TAP_SHARED_SIZE: usize = 528;
 const TAP_BAR_SLOTS: usize = 8;
 pub(crate) const MAX_TAP_RETRIES: u32 = 6;
@@ -476,6 +476,7 @@ fn monitor_has_maximized(target_mon: HMONITOR, own_pid: u32) -> bool {
 
 pub(crate) fn is_fullscreen_rect_and_style(
     rect: RECT,
+    win_rect: RECT,
     mon_rect: RECT,
     work_rect: RECT,
     zoomed: bool,
@@ -494,7 +495,14 @@ pub(crate) fn is_fullscreen_rect_and_style(
         || work_rect.bottom != mon_rect.bottom;
     let borderless_or_no_chrome =
         (style & WS_CAPTION.0) != WS_CAPTION.0 || (style & WS_THICKFRAME.0) == 0;
-    work_differs || !zoomed || borderless_or_no_chrome
+    // Chromium/Edge/Electron F11 and HTML5 fullscreen often keep WS_MAXIMIZE | WS_CAPTION |
+    // WS_THICKFRAME, yet drop the -7..-8px invisible resize border overhang so win_rect sits
+    // flush with mon_rect (distinguishable from a normal maximized window even with auto-hide taskbar).
+    let exact_monitor_fit = win_rect.left >= mon_rect.left - 2
+        && win_rect.top >= mon_rect.top - 2
+        && win_rect.right <= mon_rect.right + 2
+        && win_rect.bottom <= mon_rect.bottom + 2;
+    work_differs || !zoomed || borderless_or_no_chrome || exact_monitor_fit
 }
 
 unsafe fn hwnd_is_fullscreen_on_monitor(
@@ -532,16 +540,36 @@ unsafe fn hwnd_is_fullscreen_on_monitor(
     };
     let zoomed = IsZoomed(hwnd).as_bool();
     let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-    is_fullscreen_rect_and_style(rect, mi.rcMonitor, mi.rcWork, zoomed, style)
+    is_fullscreen_rect_and_style(rect, fallback_rect, mi.rcMonitor, mi.rcWork, zoomed, style)
 }
 
 pub fn monitor_has_fullscreen(bar_hwnd: HWND, target_mon: HMONITOR, own_pid: u32) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if crate::desktop::exclusive_d3d_fullscreen_active()
+        if crate::desktop::fullscreen_notification_state_active()
             && (fg.0.is_null() || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == target_mon)
         {
-            return true;
+            if crate::desktop::exclusive_d3d_fullscreen_active() {
+                return true;
+            }
+            if !fg.0.is_null() {
+                if let Some((mon, rect)) = window_taskbar_target(fg, own_pid, false) {
+                    if mon == target_mon {
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(mon, &mut mi).as_bool()
+                            && rect.left <= mi.rcMonitor.left + 2
+                            && rect.top <= mi.rcMonitor.top + 2
+                            && rect.right >= mi.rcMonitor.right - 2
+                            && rect.bottom >= mi.rcMonitor.bottom - 2
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         if !fg.0.is_null() && hwnd_is_fullscreen_on_monitor(fg, target_mon, own_pid) {
             return true;
@@ -681,9 +709,7 @@ struct TapBridge {
 }
 
 pub(crate) fn classify_conflicting_process_name(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("windhawk.exe") {
-        Some("Windhawk")
-    } else if name.eq_ignore_ascii_case("translucenttb.exe") {
+    if name.eq_ignore_ascii_case("translucenttb.exe") {
         Some("TranslucentTB")
     } else if name.eq_ignore_ascii_case("roundedtb.exe") {
         Some("RoundedTB")
@@ -696,7 +722,10 @@ pub(crate) fn classify_conflicting_process_name(name: &str) -> Option<&'static s
 
 pub(crate) fn classify_conflicting_module_name(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
-    if lower == "windhawk.dll" || lower.starts_with("wh-taskbar") {
+    if lower.starts_with("wh-taskbar")
+        || (lower.starts_with("wh-") && lower.contains("taskbar"))
+        || (lower.contains("windhawk") && lower.contains("taskbar"))
+    {
         Some("Windhawk")
     } else if lower.starts_with("startallback") {
         Some("StartAllBack")
@@ -3298,7 +3327,7 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 43);
+        assert_eq!(TAP_SHARED_VERSION, 45);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
@@ -3616,6 +3645,7 @@ mod tests {
     #[test]
     fn fullscreen_predicate_catches_zoomed_borderless_with_autohide_taskbar() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let win_maximized = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
         let work_normal = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
         // Auto-hide taskbar makes rcWork == rcMonitor.
         let work_autohide = mon;
@@ -3623,15 +3653,17 @@ mod tests {
         let borderless = 0x9000_0000u32; // WS_POPUP | WS_VISIBLE
 
         // Normal maximized window with visible taskbar is NOT fullscreen.
-        assert!(!is_fullscreen_rect_and_style(work_normal, mon, work_normal, true, normal_chrome));
-        // Maximized window with chrome + auto-hide taskbar is NOT fullscreen.
-        assert!(!is_fullscreen_rect_and_style(mon, mon, work_autohide, true, normal_chrome));
+        assert!(!is_fullscreen_rect_and_style(work_normal, win_maximized, mon, work_normal, true, normal_chrome));
+        // Maximized window with chrome + invisible -8px resize borders + auto-hide taskbar is NOT fullscreen.
+        assert!(!is_fullscreen_rect_and_style(mon, win_maximized, mon, work_autohide, true, normal_chrome));
+        // Chromium/Edge/YouTube F11 fullscreen keeps WS_MAXIMIZE|WS_CAPTION|WS_THICKFRAME with flush win_rect -> IS fullscreen!
+        assert!(is_fullscreen_rect_and_style(mon, mon, mon, work_autohide, true, normal_chrome));
         // Zoomed borderless/F11/YouTube fullscreen WITH auto-hide taskbar IS fullscreen.
-        assert!(is_fullscreen_rect_and_style(mon, mon, work_autohide, true, borderless));
+        assert!(is_fullscreen_rect_and_style(mon, mon, mon, work_autohide, true, borderless));
         // Non-zoomed borderless window covering monitor IS fullscreen.
-        assert!(is_fullscreen_rect_and_style(mon, mon, work_normal, false, borderless));
+        assert!(is_fullscreen_rect_and_style(mon, mon, mon, work_normal, false, borderless));
         // Maximized window covering full monitor when taskbar is visible IS fullscreen.
-        assert!(is_fullscreen_rect_and_style(mon, mon, work_normal, true, normal_chrome));
+        assert!(is_fullscreen_rect_and_style(mon, win_maximized, mon, work_normal, true, normal_chrome));
     }
 
     #[test]
@@ -3667,15 +3699,18 @@ mod tests {
 
     #[test]
     fn conflicting_styler_classifier_matches_known_tools_and_ignores_windows_modules() {
-        assert_eq!(classify_conflicting_process_name("Windhawk.exe"), Some("Windhawk"));
+        // Running windhawk.exe or bare windhawk.dll alone does NOT prove a taskbar conflict (issue #85).
+        assert_eq!(classify_conflicting_process_name("Windhawk.exe"), None);
         assert_eq!(classify_conflicting_process_name("translucenttb.exe"), Some("TranslucentTB"));
         assert_eq!(classify_conflicting_process_name("RoundedTB.exe"), Some("RoundedTB"));
         assert_eq!(classify_conflicting_process_name("taskbarx.exe"), Some("TaskbarX"));
         assert_eq!(classify_conflicting_process_name("explorer.exe"), None);
         assert_eq!(classify_conflicting_process_name("LiteWallpaper.Runtime.exe"), None);
 
-        assert_eq!(classify_conflicting_module_name("windhawk.dll"), Some("Windhawk"));
+        assert_eq!(classify_conflicting_module_name("windhawk.dll"), None);
+        assert_eq!(classify_conflicting_module_name("wh-clock-customization.dll"), None);
         assert_eq!(classify_conflicting_module_name("wh-taskbar-styler.dll"), Some("Windhawk"));
+        assert_eq!(classify_conflicting_module_name("wh-windows-11-taskbar-styler.dll"), Some("Windhawk"));
         assert_eq!(classify_conflicting_module_name("StartAllBackX64.dll"), Some("StartAllBack"));
         assert_eq!(classify_conflicting_module_name("ep_taskbar.5.dll"), Some("ExplorerPatcher"));
         assert_eq!(classify_conflicting_module_name("ExplorerPatcher.IA.dll"), Some("ExplorerPatcher"));

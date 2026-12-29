@@ -33,18 +33,21 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
     GetMessageW, GetWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, GW_HWNDNEXT, MSG, OBJID_WINDOW, PM_NOREMOVE,
-    SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowPos, ShowWindow, TranslateMessage, GW_HWNDNEXT, MA_NOACTIVATE, MSG, OBJID_WINDOW,
+    PM_NOREMOVE, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
+
+const HTTRANSPARENT: isize = -1;
 
 const BACKDROP_CLASS: &str = "LiteWallExplorerBlurBackdrop";
 const WM_BLUR_SYNC: u32 = WM_APP + 0x41;
@@ -844,6 +847,14 @@ unsafe extern "system" fn blur_win_event_proc(
             (b.contains(&(hwnd.0 as isize)), !b.is_empty())
         });
         let is_cab = is_cabinet_window(hwnd);
+        if event == EVENT_OBJECT_REORDER {
+            let drag_active = GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0;
+            // Do not churn Z-order behind Explorer while OLE DoDragDrop / mouse drag is active (issue #91.7).
+            if drag_active && !is_cab {
+                return;
+            }
+        }
         if is_tracked || (event == EVENT_SYSTEM_FOREGROUND && any_tracked) || is_cab {
             let _ = PostThreadMessageW(tid, WM_BLUR_SYNC, WPARAM(0), LPARAM(0));
         }
@@ -869,7 +880,11 @@ unsafe extern "system" fn backdrop_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 fn register_backdrop_class() {
@@ -1189,5 +1204,19 @@ mod tests {
         assert!(!is_cabinet_class_utf16(&bad1));
         assert!(!is_cabinet_class_utf16(&bad2));
         assert!(!is_cabinet_class_utf16(&[]));
+    }
+
+    #[test]
+    fn backdrop_wndproc_is_strictly_hit_test_transparent_for_drag_drop() {
+        unsafe {
+            assert_eq!(
+                backdrop_wndproc(HWND::default(), WM_NCHITTEST, WPARAM(0), LPARAM(0)).0,
+                HTTRANSPARENT
+            );
+            assert_eq!(
+                backdrop_wndproc(HWND::default(), WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0,
+                MA_NOACTIVATE as isize
+            );
+        }
     }
 }

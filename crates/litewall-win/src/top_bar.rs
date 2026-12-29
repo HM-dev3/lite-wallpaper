@@ -1264,11 +1264,19 @@ fn compute_comp_rgn_px(
                     24.0,
                 )
             } else {
+                // Keep split-mode horizontal envelope wide enough to span the idle split gap
+                // so hovering the outer edge never shrinks SetWindowRgn under the cursor.
+                let min_split_half = if mode == "split" {
+                    (island_rect.w * 0.5) + SPLIT_GAP_IDLE_DIP * 0.5
+                } else {
+                    island_rect.w * 0.5
+                };
+                let icx = island_rect.x + island_rect.w * 0.5;
                 (
-                    ear + 3.0,
-                    5.0,
-                    island_rect.x,
-                    island_rect.x + island_rect.w,
+                    ear + 10.0,
+                    10.0,
+                    island_rect.x.min(icx - min_split_half),
+                    (island_rect.x + island_rect.w).max(icx + min_split_half),
                     (island_rect.y - extra_top_dip).max(0.0),
                     island_rect.y + island_rect.h,
                     (island_rect.h * 0.5 + 3.0).max(10.0),
@@ -1970,6 +1978,7 @@ pub struct TopBarController {
     last_telemetry_push: Option<Instant>,
     last_gaze_redraw: Option<Instant>,
     last_gpu_trim: Option<Instant>,
+    last_hover_sanity_at: Option<Instant>,
     expanded_at: Option<Instant>,
     auto_reveal_peek_until: Option<Instant>,
     collapsed_by_click: bool,
@@ -2110,6 +2119,7 @@ impl TopBarController {
             last_telemetry_push: None,
             last_gaze_redraw: None,
             last_gpu_trim: None,
+            last_hover_sanity_at: None,
             expanded_at: None,
             auto_reveal_peek_until: None,
             collapsed_by_click: false,
@@ -2226,6 +2236,11 @@ impl TopBarController {
 
     pub fn is_enabled(&self) -> bool {
         self.settings.enabled
+    }
+
+    pub fn send_media_next(&self) {
+        self.media_worker.send_action(MediaAction::Next);
+        self.media_worker.request_refresh();
     }
 
     pub fn is_busy_animating(&self) -> bool {
@@ -3441,6 +3456,8 @@ impl TopBarController {
             }
             self.choose_default_page();
             self.auto_reveal_peek_until = None;
+            self.leave_deadline = None;
+            self.hover_expand_at = None;
             self.expanded = true;
             self.expanded_at = Some(now);
             self.page_slide.snap(0.0);
@@ -3547,12 +3564,28 @@ impl TopBarController {
         if self.pointer_inside
             && !self.expanded
             && !self.collapsed_by_click
+            && !self.effectively_hidden()
             && matches!(
                 self.settings.trigger_mode.as_str(),
                 "ctrl-hover" | "alt-hover" | "shift-hover"
             )
         {
             take(now + Duration::from_millis(75));
+        }
+        if self.pointer_inside
+            && !self.pinned
+            && !self.hotkey_open
+            && self.dragging.is_none()
+            && self.leave_deadline.is_none()
+            && self.hover_expand_at.is_none()
+            && !self.effectively_hidden()
+        {
+            let iv = if self.expanded {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(120)
+            };
+            take(self.last_hover_sanity_at.map_or(now, |t| t + iv));
         }
         if let Some(leave) = self.leave_deadline {
             take(leave);
@@ -3741,6 +3774,7 @@ impl TopBarController {
                 if self.cursor_still_inside_any_bar() {
                     self.pointer_inside = true;
                     self.leave_deadline = Some(now + LEAVE_DWELL);
+                    self.rearm_hover_expand_if_eligible(now);
                 } else {
                     self.leave_deadline = None;
                     self.hover_expand_at = None;
@@ -3772,6 +3806,35 @@ impl TopBarController {
                     self.sync_island_targets(false);
                     self.last_anim_step = Some(now);
                     self.dirty = true;
+                }
+            }
+        }
+        // Self-healing guard against out-of-order or dropped WM_MOUSELEAVE messages after
+        // rapid hover sweeps / SetWindowRgn transitions.
+        if self.pointer_inside
+            && !self.pinned
+            && !self.hotkey_open
+            && self.dragging.is_none()
+            && self.leave_deadline.is_none()
+            && self.hover_expand_at.is_none()
+            && !self.effectively_hidden()
+        {
+            let sanity_iv = if self.expanded {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_millis(120)
+            };
+            if self
+                .last_hover_sanity_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= sanity_iv)
+            {
+                self.last_hover_sanity_at = Some(now);
+                if self.cursor_still_inside_any_bar() {
+                    if !self.expanded {
+                        self.rearm_hover_expand_if_eligible(now);
+                    }
+                } else {
+                    self.leave_deadline = Some(now + LEAVE_DWELL);
                 }
             }
         }
@@ -4107,6 +4170,33 @@ impl TopBarController {
         obj
     }
 
+    fn rearm_hover_expand_if_eligible(&mut self, now: Instant) {
+        let mouse_btn_held = unsafe {
+            GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+        };
+        let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+        if !self.expanded
+            && !alt_held
+            && !self.collapsed_by_click
+            && !mouse_btn_held
+            && self.hover_expand_at.is_none()
+            && self.trigger_allows_hover()
+        {
+            let delay_ms = u64::from(self.settings.hover_delay_ms);
+            let dwell = if delay_ms == 0 {
+                Duration::ZERO
+            } else if self.settings.mode == "auto-reveal"
+                && self.last_island_state == IslandState::Hidden
+            {
+                Duration::from_millis(delay_ms.min(AUTO_REVEAL_DWELL.as_millis() as u64))
+            } else {
+                Duration::from_millis(delay_ms)
+            };
+            self.hover_expand_at = Some(now + dwell);
+        }
+    }
+
     fn cursor_still_inside_any_bar(&self) -> bool {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
@@ -4121,53 +4211,8 @@ impl TopBarController {
                     let lx = local.x as f32 / scale;
                     let ly = local.y as f32 / scale;
                     if let Some((_, shape)) = s.hit_shapes.iter().find(|(m, _)| *m == bar.monitor) {
-                        if !shape.auto_reveal_hidden {
-                            let (bx, by) = scale_to_base_dip_anchored(
-                                lx,
-                                ly,
-                                shape.canvas_w_dip,
-                                shape.scale_factor,
-                                shape.bottom_anchored,
-                            );
-                            let pad = 8.0 + shape.extra_ear_dip * 0.35;
-                            let r = shape.rect_dip;
-                            let min_y = if shape.bottom_anchored {
-                                (r.y - pad).max(0.0)
-                            } else {
-                                0.0
-                            };
-                            let max_y = if shape.bottom_anchored {
-                                CANVAS_H_DIP
-                            } else {
-                                r.y + r.h + pad
-                            };
-                            if bx >= r.x - pad
-                                && bx <= r.x + r.w + pad
-                                && by >= min_y
-                                && by <= max_y
-                            {
-                                return true;
-                            }
-                            if self.expanded && shape.expanded_rect_dip.w > 1.0 {
-                                let e = shape.expanded_rect_dip;
-                                let emin_y = if shape.bottom_anchored {
-                                    (e.y - 8.0).max(0.0)
-                                } else {
-                                    0.0
-                                };
-                                let emax_y = if shape.bottom_anchored {
-                                    CANVAS_H_DIP
-                                } else {
-                                    e.y + e.h + 8.0
-                                };
-                                if bx >= e.x - 8.0
-                                    && bx <= e.x + e.w + 8.0
-                                    && by >= emin_y
-                                    && by <= emax_y
-                                {
-                                    return true;
-                                }
-                            }
+                        if point_hits_island_shape(lx, ly, *shape) {
+                            return true;
                         }
                     }
                 }
@@ -4439,6 +4484,18 @@ impl TopBarController {
                 }
                 BarEvent::MouseLeave(_mon) => {
                     if self.dragging.is_none() {
+                        if self.cursor_still_inside_any_bar() {
+                            // Ignore synthetic/out-of-order WM_MOUSELEAVE while the cursor is
+                            // still over the pill (e.g. rapid sweep or SetWindowRgn update).
+                            // Never call TrackMouseEvent(TME_LEAVE) here — if Win32 considers
+                            // the cursor outside the HWND, TME_LEAVE immediately re-posts
+                            // WM_MOUSELEAVE in a 100% CPU loop. WM_MOUSEMOVE and the bounded
+                            // 120ms/250ms hover sanity guard handle subsequent tracking safely.
+                            self.pointer_inside = true;
+                            self.leave_deadline = None;
+                            self.rearm_hover_expand_if_eligible(now);
+                            continue;
+                        }
                         self.leave_deadline = Some(now + LEAVE_DWELL);
                         self.hover_expand_at = None;
                     }
@@ -8525,9 +8582,32 @@ fn paint_living_notch_rt(
                 }
                 if ctx.settings.show_quick_actions {
                     let row_y = (cur_y + 2.0).min(by + 84.0);
+                    let has_media = ctx.settings.show_media
+                        && (ctx.media.active || !ctx.media.title.is_empty());
+                    let is_playing = if has_media {
+                        ctx.media.playing
+                    } else {
+                        ctx.wallpaper_playing
+                    };
                     let actions: [(&str, HitZone, u8); 5] = [
-                        (if ctx.wallpaper_playing { "Pause" } else { "Play" }, HitZone::QuickPlayPause, 0),
-                        ("Next", HitZone::QuickNext, 1),
+                        (
+                            if is_playing { "Pause" } else { "Play" },
+                            if has_media {
+                                HitZone::MediaPlayPause
+                            } else {
+                                HitZone::QuickPlayPause
+                            },
+                            0,
+                        ),
+                        (
+                            "Next",
+                            if has_media {
+                                HitZone::MediaNext
+                            } else {
+                                HitZone::QuickNext
+                            },
+                            1,
+                        ),
                         ("Lock", HitZone::QuickLock, 2),
                         ("Shot", HitZone::QuickShot, 3),
                         ("Studio", HitZone::QuickStudio, 4),
@@ -8547,7 +8627,7 @@ fn paint_living_notch_rt(
                             let icy = cr.y + 13.0;
                             match kind {
                                 0 => {
-                                    if ctx.wallpaper_playing { draw_icon_pause(rt, brush, icx, icy, 4.2); }
+                                    if is_playing { draw_icon_pause(rt, brush, icx, icy, 4.2); }
                                     else { draw_icon_play(factory, rt, brush, icx, icy, 4.5); }
                                 }
                                 1 => draw_icon_skip(factory, rt, brush, icx, icy, 4.4, true),
@@ -9428,6 +9508,27 @@ mod tests {
         assert!(r_col.right - r_col.left < 320, "collapsed width={}", r_col.right - r_col.left);
         assert!(r_col.bottom < 60, "collapsed height={}", r_col.bottom);
         assert!(d_col >= 2);
+
+        // Split mode collapsed region keeps outer envelope covering idle split_gap so hover never drops out.
+        let split_collapsed = Frect::new((CANVAS_W_DIP - 228.0) * 0.5, 8.0, 228.0, 32.0);
+        let (r_split, _) = compute_comp_rgn_px(
+            "split",
+            IslandState::Idle,
+            0.0,
+            split_collapsed,
+            expanded,
+            CANVAS_W_DIP,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            CANVAS_W_DIP as i32,
+            CANVAS_H_DIP as i32,
+            false,
+        );
+        let expected_split_w = (228.0 + SPLIT_GAP_IDLE_DIP + 20.0).ceil() as i32;
+        assert!(r_split.right - r_split.left >= expected_split_w - 2);
+        assert!(r_split.bottom <= 64);
 
         // Even while Media EQ/gaze animations run, expand_p == 0.0 must NEVER grow region to EXP_H.
         let (r_media, _) = compute_comp_rgn_px(
@@ -10333,5 +10434,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rapid_hover_unhover_cycles_never_lock_out_expansion() {
+        let mut ctrl = TopBarController::new();
+        ctrl.settings.enabled = true;
+        ctrl.settings.mode = "split".into();
+        ctrl.settings.trigger_mode = "hover".into();
+        ctrl.settings.hover_delay_ms = 0;
+
+        for i in 0..50u32 {
+            // Simulate rapid pointer entry + immediate out-of-order leave + leave_deadline firing.
+            ctrl.pointer_inside = true;
+            ctrl.leave_deadline = Some(Instant::now() - Duration::from_millis(5));
+            ctrl.hover_expand_at = None;
+            // Direct rearm path used both when leave_deadline sees cursor inside and by sanity guard.
+            let now = Instant::now();
+            ctrl.rearm_hover_expand_if_eligible(now);
+            assert!(
+                ctrl.hover_expand_at.is_some(),
+                "cycle {i}: hover_expand_at must be re-armed"
+            );
+            let _ = ctrl.tick(&[]);
+            assert!(ctrl.expanded, "cycle {i}: island must expand reliably");
+            // Collapse cleanly as pointer sweeps off.
+            ctrl.expanded = false;
+            ctrl.pointer_inside = false;
+            ctrl.hover_expand_at = None;
+            ctrl.leave_deadline = None;
+            ctrl.collapsed_by_click = false;
+        }
+    }
+
+    #[test]
+    fn auto_reveal_hotspot_hit_passes_while_hidden() {
+        let shape_top = HitShape {
+            is_auto_reveal: true,
+            is_island: false,
+            bottom_anchored: false,
+            auto_reveal_hidden: true,
+            expanded_or_hovered: false,
+            rect_dip: Frect::new((CANVAS_W_DIP - 220.0) * 0.5, -36.0, 220.0, 32.0),
+            expanded_rect_dip: Frect::default(),
+            canvas_w_dip: CANVAS_W_DIP,
+            scale_factor: 1.0,
+            extra_ear_dip: 0.0,
+        };
+        assert!(point_hits_island_shape(CANVAS_W_DIP * 0.5, 2.0, shape_top));
+        assert!(!point_hits_island_shape(CANVAS_W_DIP * 0.5, 40.0, shape_top));
+        assert!(!point_hits_island_shape(10.0, 2.0, shape_top));
+
+        let mut shape_bot = shape_top;
+        shape_bot.bottom_anchored = true;
+        assert!(point_hits_island_shape(
+            CANVAS_W_DIP * 0.5,
+            CANVAS_H_DIP - 2.0,
+            shape_bot
+        ));
+        assert!(!point_hits_island_shape(
+            CANVAS_W_DIP * 0.5,
+            CANVAS_H_DIP - 40.0,
+            shape_bot
+        ));
+    }
+
+    #[test]
+    fn controls_tab_targets_media_when_active_and_wallpaper_when_idle() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let (factory, dwrite, rt, brush, gen) = d2d_shared::acquire().expect("d2d");
+        let rt_base: ID2D1RenderTarget = rt.cast().expect("rt cast");
+        let mut cache = HashMap::new();
+        let mut art_cache = None;
+        let mut shelf_bmps = HashMap::new();
+        let scale = 1.0f32;
+        let dib = WidgetDib::new(CANVAS_W_DIP as i32, CANVAS_H_DIP as i32).expect("dib");
+        assert!(d2d_shared::prepare_dc_target(
+            &rt,
+            dib.dc,
+            &RECT { left: 0, top: 0, right: CANVAS_W_DIP as i32, bottom: CANVAS_H_DIP as i32 },
+            scale,
+        ));
+        let settings = TopBarSettings {
+            enabled: true,
+            show_media: true,
+            show_quick_actions: true,
+            ..TopBarSettings::default()
+        };
+        let sample = TelemetrySample::default();
+        let cpu_hist = VecDeque::new();
+        let rect = Frect::new((CANVAS_W_DIP - EXP_W) * 0.5, 8.0, EXP_W, EXP_H);
+
+        let idle_media = MediaSessionInfo::default();
+        let ctx_idle = NotchDrawCtx {
+            rect, radius: 24.0, scale_factor: 1.0, alpha_scale: 1.0, expand_p: 1.0,
+            vol_slider_p: 0.0, osd_p: 0.0, osd_fill_p: 50.0, vol_fill_p: 50.0, dots_p: 0.0,
+            hover_lift: 1.0, page_slide: 0.0, state: IslandState::Expanded,
+            compact_state: IslandState::Idle, is_notch: false, bottom_anchored: false,
+            has_live_backdrop: false, light_mode: false, glow_rgb: 0xFFFFFF,
+            settings: &settings, media: &idle_media, toast: None, osd: None,
+            page: NotchPage::Controls, timer_rem: None, timer_total_secs: 1500,
+            timer_running: false, pinned: false, date_label: "Mon", clock_text: "12:00",
+            battery_pct: Some(80), brightness_pct: 80, brightness_fill_p: 80.0,
+            volume_pct: 50, volume_muted: false, wallpaper_playing: true,
+            eq_time_sec: 0.0, eq_bars: [0.0; 5], beat_energy: 0.0, squiggle_beat_scale: 1.0,
+            squiggle_amp: 0.0, gaze_x: 0.0, gaze_y: 0.0, ear_perk: 0.0, eye_open: 1.0,
+            blinking: false, happy_smile: false, mood: MascotMood::Calm, split_gap: 0.0,
+            sessions_done: 0, goals_done: [false; 3], shelf_items: &[],
+            telemetry: &sample, cpu_history: &cpu_hist, hover_zone: HitZone::None,
+        };
+        let idle_hits = paint_living_notch_rt(
+            &factory, &dwrite, &rt_base, &brush, &mut cache, &mut art_cache, &mut shelf_bmps,
+            gen, scale, (0.0, 0.0), &ctx_idle, None, None, None, None, true,
+        );
+        assert!(idle_hits.iter().any(|(_, z)| *z == HitZone::QuickPlayPause));
+        assert!(idle_hits.iter().any(|(_, z)| *z == HitZone::QuickNext));
+
+        let active_media = MediaSessionInfo {
+            active: true,
+            playing: true,
+            title: "Track".into(),
+            ..MediaSessionInfo::default()
+        };
+        let ctx_media = NotchDrawCtx { media: &active_media, ..ctx_idle };
+        let media_hits = paint_living_notch_rt(
+            &factory, &dwrite, &rt_base, &brush, &mut cache, &mut art_cache, &mut shelf_bmps,
+            gen, scale, (0.0, 0.0), &ctx_media, None, None, None, None, true,
+        );
+        assert!(media_hits.iter().any(|(_, z)| *z == HitZone::MediaPlayPause));
+        assert!(media_hits.iter().any(|(_, z)| *z == HitZone::MediaNext));
     }
 }

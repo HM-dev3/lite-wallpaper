@@ -10,7 +10,8 @@ use crate::layout::{
     Rect, Scene, BTN_DESKTOP_TAB_EXPLORER, BTN_DESKTOP_TAB_PANELS, BTN_DESKTOP_TAB_WHEEL,
     BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
-    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_TOPBAR_PREVIEW_MODE,
+    BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_STUDIO_THEME_DARK,
+    BTN_STUDIO_THEME_LIGHT, BTN_TOPBAR_PREVIEW_MODE,
     DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_SHELL_PANELS,
     DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TOP_BAR,
     DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT,
@@ -1943,17 +1944,19 @@ pub fn shell(c: &mut Canvas, s: &Scene, v: &View, snow: &SnowField) {
     c.catchlight_bar(Rect::new(0.0, s.footer_y, s.width, 2.0), 0.18, 0.22);
 
     let thumb = Rect::new(16.0, s.footer_y + 15.0, 56.0, 38.0);
-    c.fill_rgba(thumb, PURE_BLACK, 0.55, 8.0);
-    if let Some(preview) = &v.preview {
-        c.image(
-            preview,
-            Rect::new(thumb.x + 1.0, thumb.y + 1.0, thumb.w - 2.0, thumb.h - 2.0),
-            true,
-            false,
-        );
-    } else {
-        film_icon(c, thumb.x + thumb.w / 2.0, thumb.y + thumb.h / 2.0, 22.0, FAINT);
-    }
+    c.with_dark_scope(|c| {
+        c.fill_rgba(thumb, PURE_BLACK, 0.55, 8.0);
+        if let Some(preview) = &v.preview {
+            c.image(
+                preview,
+                Rect::new(thumb.x + 1.0, thumb.y + 1.0, thumb.w - 2.0, thumb.h - 2.0),
+                true,
+                false,
+            );
+        } else {
+            film_icon(c, thumb.x + thumb.w / 2.0, thumb.y + thumb.h / 2.0, 22.0, FAINT);
+        }
+    });
     c.dot(
         88.0,
         s.footer_y + 24.0,
@@ -2827,83 +2830,85 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
     } else if !right && v.page == PAGE_WALLPAPER {
         // Pure cinema hero stage — zero outer card frame!
         let image = s.preview;
-        c.fill_rgba(Rect::new(image.x, image.y + 6.0, image.w, image.h), PURE_BLACK, 0.55, 16.0);
-        c.fill_rgba(image, PURE_BLACK, 0.72, 16.0);
-        c.clip(image);
-        if let Some(preview) = &v.preview {
-            c.image_fit(preview, image, &v.fit);
-        } else if litewall_core::web_wallpaper::is_web_source_path(&v.filename)
-            || v.filename.starts_with("YouTube ·")
-            || v.filename.to_ascii_lowercase().ends_with(".html")
-            || v.filename.to_ascii_lowercase().ends_with(".htm")
-        {
-            c.fill_radial_light(
-                image,
-                image.x + image.w * 0.5,
-                image.y + image.h * 0.44,
-                image.w * 0.45,
-                image.h * 0.42,
-                (WHITE, 0.12),
-                (WHITE, 0.03),
-                (WHITE, 0.0),
-            );
-            let emblem_x = image.x + image.w * 0.5;
-            let emblem_y = image.y + image.h * 0.40;
-            c.circle_rgba(emblem_x, emblem_y, 28.0, WHITE, 0.28, 1.2);
-            c.label("▶", Rect::new(emblem_x - 20.0, emblem_y - 20.0, 42.0, 40.0), 18.0, WHITE, true, true);
-            c.label(&v.filename, Rect::new(image.x + 28.0, image.y + image.h * 0.56, image.w - 56.0, 24.0), 15.0, WHITE, true, true);
-            c.label_rgba(
-                "LIVE WEB WALLPAPER  ·  EDGE WEBVIEW2",
-                Rect::new(image.x + 20.0, image.y + image.h * 0.56 + 24.0, image.w - 40.0, 18.0),
-                9.5,
-                WHITE,
-                0.52,
-                true,
-                true,
-            );
-        } else {
-            let no_selection = (v.filename == "No file selected"
-                || v.filename == "No wallpaper selected"
-                || v.filename.is_empty())
-                && v.error.is_empty();
-            film_icon(c, image.x + image.w / 2.0, image.y + image.h * 0.42, 46.0, FAINT);
-            let loading = !no_selection && v.busy && v.error.is_empty();
-            c.label(
-                if no_selection {
-                    "No wallpaper selected"
-                } else if loading {
-                    "Loading preview…"
-                } else {
-                    "Wallpaper unavailable"
-                },
-                Rect::new(image.x + 20.0, image.y + image.h * 0.56, image.w - 40.0, 24.0),
-                15.5,
-                TEXT,
-                false,
-                true,
-            );
-            let detail = if no_selection {
-                "Drop a video, GIF, or image here — or click Add wallpaper."
-            } else if loading {
-                "Refreshing wallpaper preview and inspecting specs…"
-            } else if v.error.is_empty() {
-                "The file is missing, moved, or unsupported."
+        c.with_dark_scope(|c| {
+            c.fill_rgba(Rect::new(image.x, image.y + 6.0, image.w, image.h), PURE_BLACK, 0.55, 16.0);
+            c.fill_rgba(image, PURE_BLACK, 0.72, 16.0);
+            c.clip(image);
+            if let Some(preview) = &v.preview {
+                c.image_fit(preview, image, &v.fit);
+            } else if litewall_core::web_wallpaper::is_web_source_path(&v.filename)
+                || v.filename.starts_with("YouTube ·")
+                || v.filename.to_ascii_lowercase().ends_with(".html")
+                || v.filename.to_ascii_lowercase().ends_with(".htm")
+            {
+                c.fill_radial_light(
+                    image,
+                    image.x + image.w * 0.5,
+                    image.y + image.h * 0.44,
+                    image.w * 0.45,
+                    image.h * 0.42,
+                    (WHITE, 0.12),
+                    (WHITE, 0.03),
+                    (WHITE, 0.0),
+                );
+                let emblem_x = image.x + image.w * 0.5;
+                let emblem_y = image.y + image.h * 0.40;
+                c.circle_rgba(emblem_x, emblem_y, 28.0, WHITE, 0.28, 1.2);
+                c.label("▶", Rect::new(emblem_x - 20.0, emblem_y - 20.0, 42.0, 40.0), 18.0, WHITE, true, true);
+                c.label(&v.filename, Rect::new(image.x + 28.0, image.y + image.h * 0.56, image.w - 56.0, 24.0), 15.0, WHITE, true, true);
+                c.label_rgba(
+                    "LIVE WEB WALLPAPER  ·  EDGE WEBVIEW2",
+                    Rect::new(image.x + 20.0, image.y + image.h * 0.56 + 24.0, image.w - 40.0, 18.0),
+                    9.5,
+                    WHITE,
+                    0.52,
+                    true,
+                    true,
+                );
             } else {
-                &v.error
-            };
-            c.label_rgba(
-                detail,
-                Rect::new(image.x + 20.0, image.y + image.h * 0.56 + 24.0, image.w - 40.0, 28.0),
-                11.0,
-                WHITE,
-                0.48,
-                false,
-                true,
-            );
-        }
-        c.unclip();
-        c.border_rgba(image, WHITE, 0.10, 1.0, 16.0);
-        c.catchlight_bar(image, 0.16, 0.34);
+                let no_selection = (v.filename == "No file selected"
+                    || v.filename == "No wallpaper selected"
+                    || v.filename.is_empty())
+                    && v.error.is_empty();
+                film_icon(c, image.x + image.w / 2.0, image.y + image.h * 0.42, 46.0, FAINT);
+                let loading = !no_selection && v.busy && v.error.is_empty();
+                c.label(
+                    if no_selection {
+                        "No wallpaper selected"
+                    } else if loading {
+                        "Loading preview…"
+                    } else {
+                        "Wallpaper unavailable"
+                    },
+                    Rect::new(image.x + 20.0, image.y + image.h * 0.56, image.w - 40.0, 24.0),
+                    15.5,
+                    TEXT,
+                    false,
+                    true,
+                );
+                let detail = if no_selection {
+                    "Drop a video, GIF, or image here — or click Add wallpaper."
+                } else if loading {
+                    "Refreshing wallpaper preview and inspecting specs…"
+                } else if v.error.is_empty() {
+                    "The file is missing, moved, or unsupported."
+                } else {
+                    &v.error
+                };
+                c.label_rgba(
+                    detail,
+                    Rect::new(image.x + 20.0, image.y + image.h * 0.56 + 24.0, image.w - 40.0, 28.0),
+                    11.0,
+                    WHITE,
+                    0.48,
+                    false,
+                    true,
+                );
+            }
+            c.unclip();
+            c.border_rgba(image, WHITE, 0.10, 1.0, 16.0);
+            c.catchlight_bar(image, 0.16, 0.34);
+        });
 
         // Frameless metadata strip below hero stage (+ live contextual performance tip)
         let ix = s.information.x + 8.0;
@@ -3040,7 +3045,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             }
         }
     } else if !right && v.page == PAGE_DESKTOP {
-        desktop_live_preview(c, s.desktop_preview, v);
+        c.with_dark_scope(|c| desktop_live_preview(c, s.desktop_preview, v));
         if v.inspector_tab == DESKTOP_TAB_LOCK_SCREEN {
             eyebrow(c, "LOCK SCREEN WALLPAPER", Rect::new(16.0, s.desktop_preview.bottom() + 14.0, card_w - 32.0, 12.0));
             let gy = s.desktop_preview.bottom() + 126.0;
@@ -3092,45 +3097,47 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
     } else if !right && v.page == PAGE_WIDGETS {
         // Giant Live Desktop Preview compositing the selected widget ON TOP of the active wallpaper!
         let stage = s.widget_preview_stage;
-        draw_stage_backdrop(c, stage, v.preview.as_ref(), 0.22);
-        let bar_h = 26.0;
-        let bar_y = stage.bottom() - bar_h - 6.0;
-        if let Some(still) = &v.widget_preview {
-            let sc = (f32::from(v.widget_scale_pct.clamp(60, 180)) / 100.0).clamp(0.6, 1.8);
-            let avail_h = (bar_y - stage.y - 46.0).max(60.0);
-            let target_w = (stage.w * 0.56 * sc).min(stage.w - 40.0);
-            let target_h = (avail_h * (0.68 + (sc - 1.0) * 0.35)).clamp(48.0, avail_h);
-            let slot = Rect::new(
-                stage.x + (stage.w - target_w) * 0.5,
-                stage.y + 28.0 + (avail_h - target_h) * 0.5,
-                target_w,
-                target_h,
-            );
-            c.image_fit(still, slot, "fit");
-        } else {
-            c.label_rgba("Pick any widget below to preview live on your desktop", stage, 12.0, WHITE, 0.52, false, true);
-        }
-        mini_taskbar_strip(c, Rect::new(stage.x + 12.0, bar_y, stage.w - 24.0, bar_h), 0.68, 9.0);
+        c.with_dark_scope(|c| {
+            draw_stage_backdrop(c, stage, v.preview.as_ref(), 0.22);
+            let bar_h = 26.0;
+            let bar_y = stage.bottom() - bar_h - 6.0;
+            if let Some(still) = &v.widget_preview {
+                let sc = (f32::from(v.widget_scale_pct.clamp(60, 180)) / 100.0).clamp(0.6, 1.8);
+                let avail_h = (bar_y - stage.y - 46.0).max(60.0);
+                let target_w = (stage.w * 0.56 * sc).min(stage.w - 40.0);
+                let target_h = (avail_h * (0.68 + (sc - 1.0) * 0.35)).clamp(48.0, avail_h);
+                let slot = Rect::new(
+                    stage.x + (stage.w - target_w) * 0.5,
+                    stage.y + 28.0 + (avail_h - target_h) * 0.5,
+                    target_w,
+                    target_h,
+                );
+                c.image_fit(still, slot, "fit");
+            } else {
+                c.label_rgba("Pick any widget below to preview live on your desktop", stage, 12.0, WHITE, 0.52, false, true);
+            }
+            mini_taskbar_strip(c, Rect::new(stage.x + 12.0, bar_y, stage.w - 24.0, bar_h), 0.68, 9.0);
 
-        // Subtle floating top-left spec badge
-        let badge_txt = if v.widget_preview_name.is_empty() {
-            "LIVE DESKTOP STAGE".to_string()
-        } else {
-            format!(
-                "{}  ·  {}%  ·  {}{}",
-                v.widget_preview_name,
-                v.widget_scale_pct,
-                v.widget_active_surface,
-                if v.widget_enabled { " · LIVE" } else { "" }
-            )
-        };
-        let bw = (badge_txt.len() as f32 * 5.2 + 22.0).clamp(130.0, stage.w - 24.0);
-        let badge = Rect::new(stage.x + 12.0, stage.y + 10.0, bw, 20.0);
-        c.fill_rgba(badge, PURE_BLACK, 0.56, 10.0);
-        c.label_rgba(&badge_txt, Rect::new(badge.x + 8.0, badge.y, badge.w - 16.0, badge.h), 8.2, WHITE, 0.84, true, false);
-        c.unclip();
-        c.border_rgba(stage, WHITE, 0.12, 1.0, 16.0);
-        c.catchlight_bar(stage, 0.14, 0.34);
+            // Subtle floating top-left spec badge
+            let badge_txt = if v.widget_preview_name.is_empty() {
+                "LIVE DESKTOP STAGE".to_string()
+            } else {
+                format!(
+                    "{}  ·  {}%  ·  {}{}",
+                    v.widget_preview_name,
+                    v.widget_scale_pct,
+                    v.widget_active_surface,
+                    if v.widget_enabled { " · LIVE" } else { "" }
+                )
+            };
+            let bw = (badge_txt.len() as f32 * 5.2 + 22.0).clamp(130.0, stage.w - 24.0);
+            let badge = Rect::new(stage.x + 12.0, stage.y + 10.0, bw, 20.0);
+            c.fill_rgba(badge, PURE_BLACK, 0.56, 10.0);
+            c.label_rgba(&badge_txt, Rect::new(badge.x + 8.0, badge.y, badge.w - 16.0, badge.h), 8.2, WHITE, 0.84, true, false);
+            c.unclip();
+            c.border_rgba(stage, WHITE, 0.12, 1.0, 16.0);
+            c.catchlight_bar(stage, 0.14, 0.34);
+        });
     } else if right && v.page == PAGE_WIDGETS {
         let rpad = 16.0;
         let riw = card_w - 2.0 * rpad;
@@ -3184,6 +3191,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                         let y = 204.0 + idx as f32 * 36.0;
                         c.label(name, Rect::new(pad, y, lbl_col - 10.0, 28.0), 11.5, TEXT2, false, false);
                     }
+                    c.label("Studio theme", Rect::new(pad, 396.0, lbl_col - 10.0, 28.0), 11.5, TEXT2, false, false);
                 } else {
                     c.label("Offline GPU Optimizer", Rect::new(pad, 2.0, iw, 20.0), 13.5, WHITE, true, false);
                     c.label_rgba("Creates a featherweight local copy; original stays untouched.", Rect::new(pad, 22.0, iw, 16.0), 10.5, WHITE, 0.46, false, false);
@@ -3364,7 +3372,9 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         || v.id == 539
         || (518..=521).contains(&v.id)
         || v.id == BTN_LS_SOURCE_CURRENT
-        || v.id == BTN_LS_CHOOSE_WALLPAPER;
+        || v.id == BTN_LS_CHOOSE_WALLPAPER
+        || v.id == BTN_STUDIO_THEME_DARK
+        || v.id == BTN_STUDIO_THEME_LIGHT;
 
     // 1. Sculpted Left Icon Rail Navigation
     if nav {

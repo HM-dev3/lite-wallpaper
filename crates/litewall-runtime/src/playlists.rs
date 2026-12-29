@@ -10,7 +10,7 @@ pub fn load_playlists() -> Result<Vec<Playlist>> {
     if !file.is_file() {
         return Ok(Vec::new());
     }
-    let value = read_json(&file, 512 * 1024)?;
+    let value = read_json(&file, 4 * 1024 * 1024)?;
     let array = value
         .as_array()
         .ok_or_else(|| Error::new("Playlist limit"))?;
@@ -42,7 +42,7 @@ pub fn save_playlists(lists: &[Playlist]) -> Result<()> {
         }
         array.push(value.json());
     }
-    if array.dump().len() > 512 * 1024 {
+    if array.dump().len() > 4 * 1024 * 1024 {
         return Err(Error::new("Playlist metadata bound"));
     }
     write_json(&paths::data_directory()?.join("playlists.json"), &array)
@@ -55,7 +55,7 @@ pub fn read_library() -> Result<Json> {
     if !file.is_file() {
         return Ok(Json::array());
     }
-    read_json(&file, 512 * 1024)
+    read_json(&file, 8 * 1024 * 1024)
 }
 
 #[allow(dead_code)]

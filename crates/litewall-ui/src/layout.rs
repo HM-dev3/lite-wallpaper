@@ -170,6 +170,9 @@ pub const CHK_REPLACE_UNCOMPRESSED: i32 = 907;
 pub const BTN_REMOVE_DUPLICATES: i32 = 908;
 pub const CHK_WGT_AUTO_SNAP: i32 = 909;
 pub const CHK_TOPBAR_FOCUS: i32 = 910;
+pub const BTN_IMPORT_FOLDER: i32 = 911;
+pub const BTN_STUDIO_THEME_DARK: i32 = 912;
+pub const BTN_STUDIO_THEME_LIGHT: i32 = 913;
 pub const LIBRARY_ROW_HEIGHT: f32 = 66.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
@@ -310,7 +313,16 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                 28.0,
             );
         }
-        put(100, Pane::Shell, lib_x, footer_y - 52.0, inner_lib, 36.0);
+        let add_file_w = ((inner_lib - 6.0) * 0.58).round();
+        put(100, Pane::Shell, lib_x, footer_y - 52.0, add_file_w, 36.0);
+        put(
+            BTN_IMPORT_FOLDER,
+            Pane::Shell,
+            lib_x + add_file_w + 6.0,
+            footer_y - 52.0,
+            inner_lib - add_file_w - 6.0,
+            36.0,
+        );
     }
 
     // Header utility pills (exact positions synced dynamically by sync_update_badge())
@@ -1102,7 +1114,24 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     28.0,
                 );
             }
-            scene.center_height = 396.0;
+            let theme_w = (dd_w - 8.0) / 2.0;
+            put(
+                BTN_STUDIO_THEME_DARK,
+                Pane::Center,
+                pad + lbl_col,
+                396.0,
+                theme_w,
+                28.0,
+            );
+            put(
+                BTN_STUDIO_THEME_LIGHT,
+                Pane::Center,
+                pad + lbl_col + theme_w + 8.0,
+                396.0,
+                dd_w - theme_w - 8.0,
+                28.0,
+            );
+            scene.center_height = 434.0;
 
             let rpad = 18.0;
             let riw = (rw - 2.0) - 2.0 * rpad;

@@ -7,7 +7,7 @@
 //! - Adaptive per-widget refresh deadlines (`0%` CPU on silence/hidden/fullscreen/idle)
 //! - Built-in `capture_all_widgets` offscreen live renderer + contact sheet exporter
 
-use crate::dpi::dpi_for_window;
+use crate::dpi::{dpi_for_monitor, dpi_for_window};
 use crate::imaging::save_png_from_bgra;
 use crate::shell_icons::{shell_open, IconCache};
 use crate::strings::to_wide;
@@ -55,22 +55,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
+    GetAsyncKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos,
-    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE,
-    GW_HWNDNEXT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
-    WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA,
+    GWL_EXSTYLE, GW_HWNDNEXT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -300,6 +303,7 @@ enum WidgetWinInput {
     ClipboardUpdate,
 }
 
+#[derive(Default)]
 struct SharedEventSink {
     notify_hwnd: isize,
     notify_msg: u32,
@@ -1098,6 +1102,7 @@ impl DesktopWidgetsController {
             }
 
             // Update atomic flags used inside wndproc
+            let wants_keyboard = should_accept_keyboard_input(win.spotlight_active, win.note_editing);
             if !win.payload.is_null() {
                 unsafe {
                     (*win.payload).locked.store(effective_locked, Ordering::Release);
@@ -1106,13 +1111,13 @@ impl DesktopWidgetsController {
                         .store(entry.interactive, Ordering::Release);
                     (*win.payload)
                         .spotlight_active
-                        .store(win.spotlight_active, Ordering::Release);
+                        .store(wants_keyboard, Ordering::Release);
                 }
             }
             apply_window_ex_style(
                 win.hwnd,
                 effective_locked && !entry.interactive,
-                win.spotlight_active || win.note_editing,
+                wants_keyboard,
             );
 
             // Flip clock animation check
@@ -1266,7 +1271,18 @@ impl DesktopWidgetsController {
                 fx_rates: &fx_rates,
             };
 
-            let dpi = dpi_for_window(win.hwnd);
+            let dpi = if win.visible {
+                dpi_for_window(win.hwnd)
+            } else {
+                // Resolve target monitor DPI before the initial placement so mixed-DPI
+                // secondary monitors don't drift on restart (issue #90).
+                let target_pt = POINT {
+                    x: eff_x + 48,
+                    y: eff_y + 32,
+                };
+                let target_mon = unsafe { MonitorFromPoint(target_pt, MONITOR_DEFAULTTONEAREST) };
+                dpi_for_monitor(target_mon).unwrap_or_else(|| dpi_for_window(win.hwnd))
+            };
             win.current_dpi = dpi;
             win.current_scale_pct = eff_inst.scale_pct;
             let dpi_scale = dpi as f32 / 96.0;
@@ -1362,15 +1378,16 @@ impl DesktopWidgetsController {
 
             let px_rect = (x_px, y_px, w_px, h_px);
             let behind_desktop = desktop_top.is_some_and(|dt| is_window_behind_target(win.hwnd, dt));
+            let wants_top_z = should_accept_keyboard_input(win.spotlight_active, win.note_editing);
             let need_z_or_pos = !win.visible
                 || z_order_refresh
                 || force_z_refresh
                 || insert_after_changed
                 || behind_desktop
                 || win.last_px_rect != px_rect
-                || win.last_spotlight_z != win.spotlight_active;
+                || win.last_spotlight_z != wants_top_z;
             if need_z_or_pos {
-                let target_z = if win.spotlight_active {
+                let target_z = if wants_top_z {
                     HWND_TOP
                 } else {
                     insert_after
@@ -1388,7 +1405,7 @@ impl DesktopWidgetsController {
                 }
                 win.visible = true;
                 win.last_px_rect = px_rect;
-                win.last_spotlight_z = win.spotlight_active;
+                win.last_spotlight_z = wants_top_z;
             }
             visible_now += 1;
         }
@@ -2040,10 +2057,7 @@ impl DesktopWidgetsController {
                 apply_window_ex_style(win.hwnd, false, true);
                 win.spotlight_results = self.spotlight_provider.query(&win.spotlight_query);
                 win.spotlight_sel = 0;
-                unsafe {
-                    let _ = SetForegroundWindow(win.hwnd);
-                    let _ = SetFocus(Some(win.hwnd));
-                }
+                focus_widget_window_for_typing(win.hwnd);
             }
             WidgetAction::SpotlightRun(idx) => {
                 let chosen = self
@@ -2268,10 +2282,7 @@ impl DesktopWidgetsController {
             }
         }
         apply_window_ex_style(win.hwnd, false, true);
-        unsafe {
-            let _ = SetForegroundWindow(win.hwnd);
-            let _ = SetFocus(Some(win.hwnd));
-        }
+        focus_widget_window_for_typing(win.hwnd);
     }
 
     fn commit_note_edit(&mut self, uid: &str) {
@@ -3550,6 +3561,43 @@ fn desktop_insert_after(own_hwnds: &HashSet<isize>) -> (HWND, Option<HWND>) {
     )
 }
 
+pub(crate) fn should_accept_keyboard_input(spotlight_active: bool, note_editing: bool) -> bool {
+    spotlight_active || note_editing
+}
+
+fn focus_widget_window_for_typing(hwnd: HWND) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    apply_window_ex_style(hwnd, false, true);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
 fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool) {
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
@@ -3565,6 +3613,15 @@ fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool
     if current != next {
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
@@ -4116,5 +4173,33 @@ mod tests {
         let (after_empty, top_empty) = resolve_desktop_z_order(&[wall_worker]);
         assert_eq!(after_empty, None);
         assert_eq!(top_empty, Some(30));
+    }
+
+    #[test]
+    fn quote_and_note_editing_keeps_keyboard_focus_flag_active() {
+        assert!(should_accept_keyboard_input(false, true));
+        assert!(should_accept_keyboard_input(true, false));
+        assert!(should_accept_keyboard_input(true, true));
+        assert!(!should_accept_keyboard_input(false, false));
+
+        let sink = Arc::new(Mutex::new(SharedEventSink::default()));
+        let mut win = create_widget_window("quote_test", false, true, &sink, 2026, 12)
+            .expect("create quote widget window");
+        win.spotlight_active = false;
+        win.note_editing = true;
+        win.note_kind_is_quote = true;
+        let wants = should_accept_keyboard_input(win.spotlight_active, win.note_editing);
+        unsafe {
+            (*win.payload).spotlight_active.store(wants, Ordering::Release);
+            let _ = widget_wndproc(win.hwnd, WM_CHAR, WPARAM('H' as usize), LPARAM(0));
+            let _ = widget_wndproc(win.hwnd, WM_CHAR, WPARAM('i' as usize), LPARAM(0));
+            let _ = widget_wndproc(win.hwnd, WM_KEYDOWN, WPARAM(0x0D), LPARAM(0));
+        }
+        assert!(unsafe { (*win.payload).spotlight_active.load(Ordering::Acquire) });
+        let events: Vec<_> = sink.lock().unwrap().events.drain(..).collect();
+        assert!(events.iter().any(|e| matches!(e, WidgetWinInput::Char { ch: 72, .. })));
+        assert!(events.iter().any(|e| matches!(e, WidgetWinInput::Char { ch: 105, .. })));
+        assert!(events.iter().any(|e| matches!(e, WidgetWinInput::KeyDown { vk: 0x0D, .. })));
+        drop(win);
     }
 }

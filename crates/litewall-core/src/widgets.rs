@@ -1109,26 +1109,9 @@ impl WidgetInstance {
     }
 
     pub fn parse(value: &Json) -> Result<Self> {
-        keys(
-            value,
-            &[
-                "uid",
-                "kind",
-                "enabled",
-                "locked",
-                "auto_snap",
-                "x",
-                "y",
-                "monitor",
-                "scale_pct",
-                "opacity_pct",
-                "surface",
-                "accent_rgb",
-                "text_mode",
-                "visibility",
-                "param",
-            ],
-        )?;
+        if !value.is_object() {
+            return Err(Error::new("widget entry must be an object"));
+        }
         let kind_raw = field(value, "kind", "")?;
         let entry = find_catalog(&kind_raw)
             .ok_or_else(|| Error::new(format!("unknown widget kind: {kind_raw}")))?;
@@ -1359,7 +1342,9 @@ impl WidgetsSettings {
     }
 
     pub fn parse(value: &Json) -> Result<Self> {
-        keys(value, &["schema", "enabled", "global_locked", "widgets"])?;
+        if !value.is_object() {
+            return Err(Error::new("widgets config must be an object"));
+        }
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
             if schema != 1.0 {
                 return Err(Error::new("unsupported widgets schema"));
@@ -1386,7 +1371,9 @@ impl WidgetsSettings {
             out.widgets.clear();
             let mut seen_uids = std::collections::BTreeSet::new();
             for item in list {
-                let mut w = WidgetInstance::parse(item)?;
+                let Ok(mut w) = WidgetInstance::parse(item) else {
+                    continue;
+                };
                 if !seen_uids.insert(w.uid.clone()) {
                     w.uid = out.next_uid(&w.kind);
                     seen_uids.insert(w.uid.clone());
@@ -2755,5 +2742,29 @@ mod tests {
         );
         assert_eq!((r_free.x, r_free.y), (640, 640));
         assert!(!r_free.snapped_x && !r_free.snapped_y && r_free.guides.is_empty());
+    }
+
+    #[test]
+    fn widgets_parse_tolerates_unknown_keys_and_salvages_valid_entries() {
+        let raw = r#"{
+            "schema": 1,
+            "enabled": true,
+            "global_locked": false,
+            "future_top_level": 123,
+            "widgets": [
+                {"uid":"q1","kind":"quote_banner","x":120,"y":80,"param":"Stay sharp","future_flag":true},
+                {"uid":"bad1","kind":"removed_future_widget","x":10,"y":10},
+                {"uid":"bad2","kind":"mond_clock","scale_pct":"oops"},
+                {"uid":"c1","kind":"mond_clock","x":300,"y":40,"extra_nested":{"a":1}}
+            ]
+        }"#;
+        let json = Json::parse(raw).unwrap();
+        let parsed = WidgetsSettings::parse(&json).expect("valid entries must survive");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.widgets.len(), 2);
+        assert_eq!(parsed.widgets[0].uid, "q1");
+        assert_eq!(parsed.widgets[0].param, "Stay sharp");
+        assert_eq!(parsed.widgets[1].uid, "c1");
+        assert!(WidgetsSettings::parse(&Json::array()).is_err());
     }
 }

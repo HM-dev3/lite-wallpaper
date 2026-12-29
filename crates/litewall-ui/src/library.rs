@@ -11,7 +11,7 @@ pub struct Library {
     pub directory: PathBuf,
 }
 
-pub const LIMIT: usize = 64;
+pub const LIMIT: usize = 2048;
 
 impl Library {
     pub fn open() -> Result<Self> {
@@ -31,7 +31,7 @@ impl Library {
             return Ok(());
         }
         let parsed = (|| -> Result<()> {
-            let value = fileio::read_json(&file, 512 * 1024)?;
+            let value = fileio::read_json(&file, 8 * 1024 * 1024)?;
             if value.num_field("schema") != Some(1.0) {
                 return Err(Error::new("Library metadata"));
             }
@@ -73,7 +73,7 @@ impl Library {
             if !file.is_file() {
                 return Ok(());
             }
-            let rows = fileio::read_json(&file, 512 * 1024)?;
+            let rows = fileio::read_json(&file, 8 * 1024 * 1024)?;
             let rows = rows
                 .as_array()
                 .ok_or_else(|| Error::new("Recent metadata bound"))?;
@@ -102,7 +102,7 @@ impl Library {
             .set("schema", 1)
             .set("items", Json::Array(self.entries.clone()))
             .set("last_used", self.last_used.clone());
-        if value.dump().len() > 512 * 1024 {
+        if value.dump().len() > 8 * 1024 * 1024 {
             return Err(Error::new("Library size limit"));
         }
         fileio::write_json(&self.directory.join("library.json"), &value)

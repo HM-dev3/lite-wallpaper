@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.1.2" date="2026-12-29">
+      <description>
+        <p>Community fixes and usability release: added Bulk Folder Import (+ Folder recursive scan, IFileOpenDialog multi-select) and raised library/playlist caps from 64 to 2,048 items (#82); fixed Dynamic Island rapid mouse-sweep hover lockout and wired the Controls tab to active media playback (#91); improved Chromium/YouTube fullscreen detection with Auto-Hide Taskbar (#88) and prevented bare Windhawk detection from pausing Taskbar styling (#84, #85); fixed Quote/Note inline keyboard focus (#83) and prevented widget resets on corrupt files or same-wallpaper applies (#90); styled File Explorer Details Pane, split Quick Settings pill tiles, hidden-icons overflow and InputSwitcher flyouts, fixed File Explorer drag-and-drop, and burst-limited Start Menu re-applies (#87, #91); and added monochrome Studio Light Mode with Snowfall defaulting OFF (#85).</p>
+      </description>
+    </release>
     <release version="4.1.1" date="2026-12-29">
       <description>
         <p>Community fixes and CI provenance release: fixed Windows 10 startup task registration HRESULT=2147942405 with priority-7 retry, automatic HKCU Run fallback, and non-fatal Setup handling (#80); redesigned the Dynamic Island Hub with a permanent full-width labeled pill tab bar and Focus timer tab toggle (#81); added per-widget Auto-snap with magnetic X/Y start/center/end alignment and live monochrome guide lines (#79); added the #73 Mond Rainmeter Clock with custom Anurati-style geometric vector typography (#77); published builds directly from GitHub Actions CI with SHA-256 digests printed in public logs and non-cancelling main branch runs (#78); and removed Telegram links across the repository.</p>

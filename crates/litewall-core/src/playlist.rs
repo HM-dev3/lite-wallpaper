@@ -2,6 +2,8 @@ use crate::json::Json;
 use crate::{Error, Result};
 use std::collections::BTreeSet;
 
+pub const PLAYLIST_ITEM_LIMIT: usize = 2048;
+
 pub const PLAYLIST_ROTATION_MODES: &[(&str, &str)] = &[
     ("manual", "Manual"),
     ("interval", "Timed"),
@@ -104,7 +106,7 @@ impl Playlist {
             .get("items")
             .and_then(Json::as_array)
             .ok_or_else(|| Error::new("Playlist item bound"))?;
-        if items.len() > 64 {
+        if items.len() > PLAYLIST_ITEM_LIMIT {
             return Err(Error::new("Playlist item bound"));
         }
         let mut unique = BTreeSet::new();
@@ -279,5 +281,36 @@ mod tests {
             rotation_mode: "manual".into(),
         };
         assert!(!manual.should_auto_rotate_interval());
+    }
+
+    #[test]
+    fn playlist_accepts_200_items_and_rejects_over_limit() {
+        let mut items = Vec::with_capacity(200);
+        for i in 0..200 {
+            items.push(format!(r"C:\Walls\wall_{i}.mp4"));
+        }
+        let pl = Playlist {
+            id: "bulk".into(),
+            name: "Bulk".into(),
+            items,
+            seconds: 0,
+            shuffle: false,
+            looped: true,
+            rotation_mode: "manual".into(),
+        };
+        let parsed = Playlist::parse(&pl.json()).expect("200 items must parse");
+        assert_eq!(parsed.items.len(), 200);
+
+        let mut too_many = Vec::with_capacity(PLAYLIST_ITEM_LIMIT + 1);
+        for i in 0..=PLAYLIST_ITEM_LIMIT {
+            too_many.push(format!(r"C:\Walls\wall_{i}.mp4"));
+        }
+        let bad = Playlist {
+            id: "too_many".into(),
+            name: "TooMany".into(),
+            items: too_many,
+            ..Default::default()
+        };
+        assert!(Playlist::parse(&bad.json()).is_err());
     }
 }

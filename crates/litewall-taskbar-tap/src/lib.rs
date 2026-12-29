@@ -88,7 +88,7 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 43;
+pub const TAP_SHARED_VERSION: u32 = 45;
 pub const TAP_SHARED_SIZE: usize = 528;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -11584,6 +11584,15 @@ mod tests {
             .record_add(26, 27, "Windows.UI.Xaml.Shapes.Rectangle", "BackgroundFill")
             .is_none());
 
+        // Hidden-icons overflow & InputSwitcher flyouts must stay excluded from Taskbar TAP
+        // (they are styled safely via Win32 DWM/SWCA in shell_panels.rs without risking XAML crashes).
+        assert!(reg
+            .record_add(0, 70, "Windows.UI.Xaml.Controls.Grid", "OverflowRootGrid")
+            .is_none());
+        assert!(reg
+            .record_add(0, 71, "Windows.UI.Xaml.Controls.Border", "InputSwitcher.FlyoutBorder")
+            .is_none());
+
         assert!(reg
             .record_add(0, 30, "StartMenu.StartMenuFrame", "StartMenu")
             .is_none());
@@ -11688,7 +11697,7 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 43);
+        assert_eq!(TAP_SHARED_VERSION, 45);
         assert_eq!(TAP_SHARED_SIZE, 528);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
@@ -11697,7 +11706,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TapSharedState, adaptive_frost), 112);
         assert_eq!(std::mem::offset_of!(TapSharedState, compact_height), 116);
         assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
-        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 30);
+        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 31);
         assert_eq!(
             blend_adaptive_tint(0x000000, 0xFFFFFF, 0.78),
             0xC7C7C7
