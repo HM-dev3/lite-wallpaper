@@ -307,6 +307,7 @@ pub struct TopBarSettings {
     pub scale_pct: u16,
     pub minimal_notch: bool,
     pub show_shelf: bool,
+    pub show_focus: bool,
     pub hover_delay_ms: u16,
     pub trigger_mode: String,
     pub hotkey: String,
@@ -343,6 +344,7 @@ impl Default for TopBarSettings {
             scale_pct: 100,
             minimal_notch: false,
             show_shelf: true,
+            show_focus: true,
             hover_delay_ms: 180,
             trigger_mode: "hover".into(),
             hotkey: String::new(),
@@ -404,6 +406,7 @@ impl TopBarSettings {
             .set("scale_pct", f64::from(normalize_top_bar_scale(self.scale_pct)))
             .set("minimal_notch", self.minimal_notch)
             .set("show_shelf", self.show_shelf)
+            .set("show_focus", self.show_focus)
             .set("hover_delay_ms", f64::from(self.hover_delay_ms.min(1500)))
             .set("trigger_mode", self.trigger_mode.clone())
             .set("hotkey", self.hotkey.clone())
@@ -455,6 +458,7 @@ impl TopBarSettings {
                 "scale_pct",
                 "minimal_notch",
                 "show_shelf",
+                "show_focus",
                 "hover_delay_ms",
                 "trigger_mode",
                 "hotkey",
@@ -522,6 +526,7 @@ impl TopBarSettings {
         }
         parse_bool(value, "minimal_notch", &mut out.minimal_notch)?;
         parse_bool(value, "show_shelf", &mut out.show_shelf)?;
+        parse_bool(value, "show_focus", &mut out.show_focus)?;
         out.hover_delay_ms =
             parse_u32_range(value, "hover_delay_ms", 0, 1500, u32::from(out.hover_delay_ms))?
                 as u16;
@@ -662,6 +667,7 @@ mod tests {
         assert_eq!(s.scale_pct, 100);
         assert!(!s.minimal_notch);
         assert!(s.show_shelf);
+        assert!(s.show_focus);
         assert!(s.clock_24h);
 
         s.enabled = true;
@@ -680,6 +686,7 @@ mod tests {
         s.scale_pct = 115;
         s.minimal_notch = true;
         s.show_shelf = false;
+        s.show_focus = false;
         s.hover_delay_ms = 450;
         s.trigger_mode = "ctrl-hover".into();
         s.hotkey = "Ctrl+Alt+I".into();
@@ -710,6 +717,7 @@ mod tests {
         assert_eq!(parsed_legacy.scale_pct, 100);
         assert!(!parsed_legacy.minimal_notch);
         assert!(parsed_legacy.show_shelf);
+        assert!(parsed_legacy.show_focus);
         assert!(parsed_legacy.clock_24h);
         assert_eq!(format_top_bar_clock(0, 5, true), "00:05");
         assert_eq!(format_top_bar_clock(0, 5, false), "12:05 AM");

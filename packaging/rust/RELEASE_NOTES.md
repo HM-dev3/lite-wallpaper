@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.1.1 — Release Notes
+
+Startup Fix, Redesigned Island Hub, Auto-Snap Widgets, Mond Clock & CI Builds!
+
+## Highlights in 4.1.1
+
+- **Startup Fix (#80):** Priority-7 retry, HKCU Run fallback & graceful Setup on access denied.
+- **Redesigned Island Hub (#81):** Labeled full-width pill tab bar & Focus timer tab toggle.
+- **Widget Auto-Snap (#79):** Per-widget X/Y start, center & end snap with live guide lines.
+- **Mond Rainmeter Clock (#77):** #73 Anurati-style geometric vector clock with 12h/24h mode.
+- **CI-Built Releases (#78):** Packages built by public GitHub Actions with SHA-256 CI logs.
+- **Clean Repo & Polish:** Removed Telegram links, fixed main CI & idempotent Setup ACLs.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper.
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.1.1-Setup.exe` — Hardened monochrome Setup Wizard built directly on GitHub Actions CI embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.1.0 — Release Notes
 
 Liquid Glass File Explorer & Panels, 70x Lower Idle CPU, Reworked Taskbar & Instant Boot!

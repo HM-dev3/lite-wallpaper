@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
@@ -1464,6 +1464,7 @@ pub fn render_widget(
 
     match inst.kind.as_str() {
         "mond_clock" => render_mond_clock(c, inst, w, h, data, &pal),
+        "mond_rainmeter" => render_mond_rainmeter_clock(c, inst, w, h, data, &pal),
         "valli_clock" => render_valli_clock(c, inst, w, h, data, &pal),
         "glass_pill_clock" => render_glass_pill_clock(c, inst, w, h, data, &pal),
         "flip_clock" => render_flip_clock(c, inst, w, h, data, &pal),
@@ -1872,6 +1873,331 @@ fn render_mond_clock(
         24.0,
         FontFamilyKind::Mono,
         14.0,
+        2,
+        AlignKind::Center,
+        signal_col(pal),
+        0.96,
+        pal.halo,
+    );
+}
+
+fn anurati_glyph_width(ch: char) -> f32 {
+    match ch {
+        'I' => 0.24,
+        'M' | 'W' => 1.00,
+        ' ' => 0.50,
+        _ => 0.80,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_anurati_glyph(
+    c: &PremulWidgetCanvas,
+    ch: char,
+    x: f32,
+    y: f32,
+    gw: f32,
+    gh: f32,
+    rgb: u32,
+    alpha: f32,
+    sw: f32,
+) {
+    let px = |u: f32| x + u * gw;
+    let py = |v: f32| y + v * gh;
+    let seg = |x1: f32, y1: f32, x2: f32, y2: f32| {
+        c.line(px(x1), py(y1), px(x2), py(y2), rgb, alpha, sw);
+    };
+    let polyline = |pts: &[(f32, f32)]| {
+        for pair in pts.windows(2) {
+            seg(pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+        }
+    };
+    match ch {
+        // Signature barless Anurati chevron A
+        'A' => polyline(&[(0.02, 1.0), (0.50, 0.02), (0.98, 1.0)]),
+        // Open geometric D
+        'D' => {
+            seg(0.08, 0.18, 0.08, 0.82);
+            let (Some(f), Some(t), Some(b)) = (&c.factory, &c.target, &c.brush) else {
+                return;
+            };
+            if let Ok(geo) = unsafe { f.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(
+                            Vector2 { X: px(0.08), Y: py(0.04) },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddLine(Vector2 { X: px(0.42), Y: py(0.04) });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: Vector2 { X: px(0.42), Y: py(0.96) },
+                            size: D2D_SIZE_F {
+                                width: gw * 0.50,
+                                height: gh * 0.46,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(Vector2 { X: px(0.08), Y: py(0.96) });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            b.SetColor(&PremulWidgetCanvas::rgba(rgb, alpha));
+                            t.DrawGeometry(&geo, b, sw, c.round_stroke.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        // Signature stemless 3-bar Anurati E
+        'E' => {
+            seg(0.06, 0.04, 0.94, 0.04);
+            seg(0.06, 0.50, 0.80, 0.50);
+            seg(0.06, 0.96, 0.94, 0.96);
+        }
+        // Signature open F
+        'F' => {
+            seg(0.06, 0.04, 0.94, 0.04);
+            seg(0.06, 0.50, 0.80, 0.50);
+            seg(0.06, 0.64, 0.06, 0.98);
+        }
+        // Geometric H with detached crossbar
+        'H' => {
+            seg(0.08, 0.02, 0.08, 0.98);
+            seg(0.92, 0.02, 0.92, 0.98);
+            seg(0.28, 0.50, 0.72, 0.50);
+        }
+        'I' => seg(0.50, 0.02, 0.50, 0.98),
+        'M' => polyline(&[(0.02, 0.98), (0.02, 0.02), (0.50, 0.66), (0.98, 0.02), (0.98, 0.98)]),
+        'N' => polyline(&[(0.06, 0.98), (0.06, 0.02), (0.94, 0.98), (0.94, 0.02)]),
+        'O' => {
+            let (Some(t), Some(b)) = (&c.target, &c.brush) else {
+                return;
+            };
+            unsafe {
+                b.SetColor(&PremulWidgetCanvas::rgba(rgb, alpha));
+                t.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: px(0.50), Y: py(0.50) },
+                        radiusX: gw * 0.46,
+                        radiusY: gh * 0.46,
+                    },
+                    b,
+                    sw,
+                    c.round_stroke.as_ref(),
+                );
+            }
+        }
+        // Open geometric R
+        'R' => {
+            seg(0.08, 0.04, 0.08, 0.98);
+            let (Some(f), Some(t), Some(b)) = (&c.factory, &c.target, &c.brush) else {
+                return;
+            };
+            if let Ok(geo) = unsafe { f.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(
+                            Vector2 { X: px(0.24), Y: py(0.04) },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddLine(Vector2 { X: px(0.58), Y: py(0.04) });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: Vector2 { X: px(0.58), Y: py(0.52) },
+                            size: D2D_SIZE_F {
+                                width: gw * 0.30,
+                                height: gh * 0.24,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(Vector2 { X: px(0.24), Y: py(0.52) });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            b.SetColor(&PremulWidgetCanvas::rgba(rgb, alpha));
+                            t.DrawGeometry(&geo, b, sw, c.round_stroke.as_ref());
+                        }
+                    }
+                }
+            }
+            seg(0.50, 0.52, 0.92, 0.98);
+        }
+        // Clean geometric S using cubic curve
+        'S' => {
+            let (Some(f), Some(t), Some(b)) = (&c.factory, &c.target, &c.brush) else {
+                return;
+            };
+            if let Ok(geo) = unsafe { f.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(
+                            Vector2 { X: px(0.88), Y: py(0.16) },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: px(0.76), Y: py(-0.04) },
+                            point2: Vector2 { X: px(0.16), Y: py(-0.02) },
+                            point3: Vector2 { X: px(0.16), Y: py(0.26) },
+                        });
+                        sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: px(0.16), Y: py(0.52) },
+                            point2: Vector2 { X: px(0.88), Y: py(0.46) },
+                            point3: Vector2 { X: px(0.88), Y: py(0.74) },
+                        });
+                        sink.AddBezier(&windows::Win32::Graphics::Direct2D::Common::D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 { X: px(0.88), Y: py(1.02) },
+                            point2: Vector2 { X: px(0.24), Y: py(1.04) },
+                            point3: Vector2 { X: px(0.12), Y: py(0.82) },
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            b.SetColor(&PremulWidgetCanvas::rgba(rgb, alpha));
+                            t.DrawGeometry(&geo, b, sw, c.round_stroke.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        // Signature detached-stem Anurati T
+        'T' => {
+            seg(0.02, 0.04, 0.98, 0.04);
+            seg(0.50, 0.22, 0.50, 0.98);
+        }
+        'U' => {
+            let (Some(f), Some(t), Some(b)) = (&c.factory, &c.target, &c.brush) else {
+                return;
+            };
+            if let Ok(geo) = unsafe { f.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geo.Open() } {
+                    unsafe {
+                        sink.BeginFigure(
+                            Vector2 { X: px(0.08), Y: py(0.02) },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        sink.AddLine(Vector2 { X: px(0.08), Y: py(0.56) });
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: Vector2 { X: px(0.92), Y: py(0.56) },
+                            size: D2D_SIZE_F {
+                                width: gw * 0.42,
+                                height: gh * 0.40,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.AddLine(Vector2 { X: px(0.92), Y: py(0.02) });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            b.SetColor(&PremulWidgetCanvas::rgba(rgb, alpha));
+                            t.DrawGeometry(&geo, b, sw, c.round_stroke.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+        'W' => polyline(&[(0.0, 0.02), (0.24, 0.98), (0.50, 0.36), (0.76, 0.98), (1.0, 0.02)]),
+        'Y' => {
+            seg(0.06, 0.02, 0.50, 0.52);
+            seg(0.94, 0.02, 0.50, 0.52);
+            seg(0.50, 0.52, 0.50, 0.98);
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_anurati_word(
+    c: &PremulWidgetCanvas,
+    word: &str,
+    center_x: f32,
+    top_y: f32,
+    max_w: f32,
+    gh: f32,
+    rgb: u32,
+    alpha: f32,
+    halo: bool,
+) {
+    let chars: Vec<char> = word.chars().map(|ch| ch.to_ascii_uppercase()).collect();
+    if chars.is_empty() {
+        return;
+    }
+    let track_ratio = 0.54f32;
+    let total_units: f32 = chars.iter().map(|&ch| anurati_glyph_width(ch)).sum::<f32>()
+        + track_ratio * chars.len().saturating_sub(1) as f32;
+    let eff_gh = gh.min(max_w / total_units.max(1.0));
+    let total_w = total_units * eff_gh;
+    let start_x = center_x - total_w * 0.5;
+    let sw = (eff_gh * 0.088).clamp(2.2, 3.8);
+
+    if halo {
+        let lum = ((rgb >> 16) & 0xFF) * 3 + ((rgb >> 8) & 0xFF) * 6 + (rgb & 0xFF);
+        let halo_rgb = if lum > 1280 { 0x05070C } else { 0xFFFFFF };
+        let mut cx = start_x;
+        for &ch in &chars {
+            let gw = anurati_glyph_width(ch) * eff_gh;
+            draw_anurati_glyph(c, ch, cx, top_y + 1.4, gw, eff_gh, halo_rgb, alpha * 0.34, sw + 1.8);
+            cx += gw + track_ratio * eff_gh;
+        }
+    }
+    let mut cx = start_x;
+    for &ch in &chars {
+        let gw = anurati_glyph_width(ch) * eff_gh;
+        draw_anurati_glyph(c, ch, cx, top_y, gw, eff_gh, rgb, alpha, sw);
+        cx += gw + track_ratio * eff_gh;
+    }
+}
+
+fn render_mond_rainmeter_clock(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 16.0, data);
+    let word = day_upper(data.dow);
+    draw_anurati_word(
+        c,
+        word,
+        w * 0.5,
+        14.0,
+        (w - 32.0).max(120.0),
+        42.0,
+        pal.ink,
+        0.98,
+        pal.halo,
+    );
+    let date_s = format!("{}   {},   {}.", data.day, month_upper(data.month), data.year);
+    c.draw_text(
+        &date_s,
+        10.0,
+        68.0,
+        w - 20.0,
+        20.0,
+        FontFamilyKind::Ui,
+        11.2,
+        1,
+        AlignKind::Center,
+        pal.sub_ink,
+        0.88,
+        pal.halo,
+    );
+    let (_, _, hm, ap) = format_hm(data.hour24, data.minute, &inst.param);
+    let time_line = if ap.is_empty() {
+        format!("-   {hm}   -")
+    } else {
+        format!("-   {hm} {ap}   -")
+    };
+    c.draw_text(
+        &time_line,
+        10.0,
+        94.0,
+        w - 20.0,
+        24.0,
+        FontFamilyKind::Ui,
+        13.5,
         2,
         AlignKind::Center,
         signal_col(pal),

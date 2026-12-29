@@ -117,6 +117,7 @@ pub struct View {
     pub top_bar_show_brightness: bool,
     pub top_bar_show_volume: bool,
     pub top_bar_show_shelf: bool,
+    pub top_bar_show_focus: bool,
     pub top_bar_show_notifs: bool,
     pub top_bar_show_quick: bool,
     pub top_bar_show_battery: bool,
@@ -258,6 +259,7 @@ impl Default for View {
             top_bar_show_brightness: true,
             top_bar_show_volume: true,
             top_bar_show_shelf: true,
+            top_bar_show_focus: true,
             top_bar_show_notifs: true,
             top_bar_show_quick: true,
             top_bar_show_battery: true,
@@ -2398,6 +2400,7 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
                 if v.top_bar_show_brightness { chips.push("Bright"); }
                 if v.top_bar_show_volume { chips.push("Volume"); }
                 if v.top_bar_show_shelf { chips.push("Shelf"); }
+                if v.top_bar_show_focus { chips.push("Focus"); }
                 if v.top_bar_show_notifs { chips.push("Notifs"); }
                 if v.top_bar_show_quick { chips.push("Quick"); }
                 let row_y = hub.bottom() - 36.0;

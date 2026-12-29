@@ -154,6 +154,7 @@ mod default_config_tests {
                 && island.show_notifications
                 && island.show_quick_actions
                 && island.show_shelf
+                && island.show_focus
         );
 
         let hud = TaskbarHudSettings::default();

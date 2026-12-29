@@ -35,9 +35,9 @@ use crate::widget_render::{
 };
 use litewall_core::taskbar_hud::TelemetrySample;
 use litewall_core::widgets::{
-    eval_spotlight_math, find_catalog, format_math_result, parse_dock_entries,
-    parse_sun_moon_param, SunMoonParam, WidgetInstance, WidgetsSettings, CURATED_MINIMAL_QUOTES,
-    WIDGET_CATALOG,
+    compute_widget_auto_snap, eval_spotlight_math, find_catalog, format_math_result,
+    parse_dock_entries, parse_sun_moon_param, SnapGuideLine, SnapRect, SunMoonParam,
+    WidgetInstance, WidgetsSettings, CURATED_MINIMAL_QUOTES, WIDGET_CATALOG,
 };
 use litewall_core::{Json, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,7 +58,7 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClassNameW,
@@ -76,7 +76,216 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const WIDGET_WINDOW_CLASS: &str = "LiteWallDesktopWidget";
+const SNAP_GUIDE_CLASS: &str = "LiteWallWidgetSnapGuide";
 const BASE_EX_STYLE: u32 = WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+
+#[derive(Default)]
+struct SnapGuideOverlay {
+    hwnd: HWND,
+    dib: Option<WidgetDib>,
+    visible: bool,
+    last_bounds: (i32, i32, i32, i32),
+}
+
+impl SnapGuideOverlay {
+    fn ensure_window(&mut self) -> bool {
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return true;
+        }
+        static REG: OnceLock<bool> = OnceLock::new();
+        let hinst = unsafe { GetModuleHandleW(None) }
+            .map(|h| HINSTANCE(h.0))
+            .unwrap_or_default();
+        let cls_w = to_wide(SNAP_GUIDE_CLASS);
+        let registered = *REG.get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                hInstance: hinst,
+                lpfnWndProc: Some(snap_guide_wnd_proc),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            };
+            unsafe { RegisterClassExW(&wc) != 0 }
+        });
+        if !registered {
+            return false;
+        }
+        let ex = WS_EX_LAYERED.0
+            | WS_EX_TRANSPARENT.0
+            | WS_EX_TOOLWINDOW.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_TOPMOST.0;
+        let Ok(hwnd) = (unsafe {
+            CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(ex),
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+        }) else {
+            return false;
+        };
+        self.hwnd = hwnd;
+        self.visible = false;
+        true
+    }
+
+    fn show_guides(&mut self, guides: &[SnapGuideLine], work_area: SnapRect) {
+        if guides.is_empty() || work_area.w <= 0 || work_area.h <= 0 {
+            self.hide_and_release();
+            return;
+        }
+        if !self.ensure_window() {
+            return;
+        }
+        let bounds = (work_area.x, work_area.y, work_area.w, work_area.h);
+        if self.last_bounds != bounds || self.dib.is_none() {
+            self.dib = WidgetDib::new(work_area.w, work_area.h);
+            self.last_bounds = bounds;
+        }
+        let Some(dib) = self.dib.as_mut() else {
+            return;
+        };
+        dib.clear_transparent();
+        let w = dib.width as usize;
+        let h = dib.height as usize;
+        let px = dib.bytes_mut();
+        let put = |buf: &mut [u8], lx: i32, ly: i32, alpha: u8| {
+            if lx >= 0 && ly >= 0 && (lx as usize) < w && (ly as usize) < h {
+                let off = ((ly as usize) * w + (lx as usize)) * 4;
+                if buf[off + 3] < alpha {
+                    let v = alpha;
+                    buf[off] = v;
+                    buf[off + 1] = v;
+                    buf[off + 2] = v;
+                    buf[off + 3] = alpha;
+                }
+            }
+        };
+        let put_shadow = |buf: &mut [u8], lx: i32, ly: i32| {
+            if lx >= 0 && ly >= 0 && (lx as usize) < w && (ly as usize) < h {
+                let off = ((ly as usize) * w + (lx as usize)) * 4;
+                if buf[off + 3] < 110 {
+                    buf[off] = 0;
+                    buf[off + 1] = 0;
+                    buf[off + 2] = 0;
+                    buf[off + 3] = 110;
+                }
+            }
+        };
+        for g in guides {
+            if g.axis_x {
+                let lx = g.pos - work_area.x;
+                let y0 = (g.span_start - work_area.y).max(0);
+                let y1 = (g.span_end - work_area.y).min(work_area.h - 1);
+                for ly in y0..=y1 {
+                    if ((ly - y0) % 11) < 6 {
+                        put_shadow(px, lx - 1, ly);
+                        put_shadow(px, lx + 1, ly);
+                        put(px, lx, ly, 232);
+                    }
+                }
+            } else {
+                let ly = g.pos - work_area.y;
+                let x0 = (g.span_start - work_area.x).max(0);
+                let x1 = (g.span_end - work_area.x).min(work_area.w - 1);
+                for lx in x0..=x1 {
+                    if ((lx - x0) % 11) < 6 {
+                        put_shadow(px, lx, ly - 1);
+                        put_shadow(px, lx, ly + 1);
+                        put(px, lx, ly, 232);
+                    }
+                }
+            }
+        }
+        let src_pt = POINT { x: 0, y: 0 };
+        let dst_pt = POINT {
+            x: work_area.x,
+            y: work_area.y,
+        };
+        let sz = SIZE {
+            cx: work_area.w,
+            cy: work_area.h,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&dst_pt),
+                Some(&sz),
+                Some(dib.dc),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        };
+        if !self.visible {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                    work_area.x,
+                    work_area.y,
+                    work_area.w,
+                    work_area.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            self.visible = true;
+        }
+    }
+
+    fn hide_and_release(&mut self) {
+        if self.visible && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+        }
+        self.dib = None;
+        self.last_bounds = (0, 0, 0, 0);
+    }
+}
+
+impl Drop for SnapGuideOverlay {
+    fn drop(&mut self) {
+        self.hide_and_release();
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
+unsafe extern "system" fn snap_guide_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
 
 #[derive(Clone, Debug)]
 enum WidgetWinInput {
@@ -187,6 +396,7 @@ impl Drop for WidgetWindow {
 
 pub struct DesktopWidgetsController {
     windows: HashMap<String, WidgetWindow>,
+    snap_overlay: SnapGuideOverlay,
     sink: Arc<Mutex<SharedEventSink>>,
     canvas: PremulWidgetCanvas,
 
@@ -262,6 +472,7 @@ impl DesktopWidgetsController {
     ) -> Self {
         Self {
             windows: HashMap::new(),
+            snap_overlay: SnapGuideOverlay::default(),
             sink: Arc::new(Mutex::new(SharedEventSink {
                 notify_hwnd: 0,
                 notify_msg: 0,
@@ -388,6 +599,7 @@ impl DesktopWidgetsController {
     }
 
     pub fn restore(&mut self) {
+        self.snap_overlay.hide_and_release();
         self.windows.clear();
         self.canvas.release_surface_caches();
         self.photo_cache = PhotoFrameCache::default();
@@ -1312,7 +1524,7 @@ impl DesktopWidgetsController {
         for ev in events {
             match ev {
                 WidgetWinInput::MouseMove { uid, x_px, y_px } => {
-                    self.handle_mouse_move(&uid, x_px, y_px);
+                    self.handle_mouse_move(settings, &uid, x_px, y_px);
                 }
                 WidgetWinInput::MouseLeave { uid } => {
                     if let Some(win) = self.windows.get_mut(&uid) {
@@ -1333,6 +1545,7 @@ impl DesktopWidgetsController {
                         win.drag_start = None;
                         win.slider_drag = None;
                     }
+                    self.snap_overlay.hide_and_release();
                 }
                 WidgetWinInput::KeyDown { uid, vk } => {
                     self.handle_key_down(&uid, vk);
@@ -1388,7 +1601,7 @@ impl DesktopWidgetsController {
             })
     }
 
-    fn handle_mouse_move(&mut self, uid: &str, x_px: i32, y_px: i32) {
+    fn handle_mouse_move(&mut self, settings: &WidgetsSettings, uid: &str, x_px: i32, y_px: i32) {
         let Some(win) = self.windows.get_mut(uid) else {
             return;
         };
@@ -1466,18 +1679,88 @@ impl DesktopWidgetsController {
             if !drag.dragging && (dx.abs() >= 5 || dy.abs() >= 5) {
                 drag.dragging = true;
             }
-            if drag.dragging {
+            let drag_now = drag.dragging;
+            let hwnd = win.hwnd;
+            win.drag_start = Some(drag);
+            if drag_now {
                 let mut rc = RECT::default();
-                let _ = unsafe { GetWindowRect(win.hwnd, &mut rc) };
-                let (cx, cy) = clamp_to_monitor_work_area(
-                    drag.start_win_x + dx,
-                    drag.start_win_y + dy,
-                    rc.right - rc.left,
-                    rc.bottom - rc.top,
-                );
+                let _ = unsafe { GetWindowRect(hwnd, &mut rc) };
+                let ww = rc.right - rc.left;
+                let wh = rc.bottom - rc.top;
+                let raw_x = drag.start_win_x + dx;
+                let raw_y = drag.start_win_y + dy;
+                let auto_snap_on = settings
+                    .widgets
+                    .iter()
+                    .find(|w| w.uid == uid)
+                    .is_none_or(|w| w.auto_snap);
+                let alt_held = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+                let (cx, cy) = if auto_snap_on && !alt_held {
+                    let pt = POINT {
+                        x: raw_x + ww / 2,
+                        y: raw_y + wh / 2,
+                    };
+                    let mon: HMONITOR = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+                        let work = mi.rcWork;
+                        let work_rect = SnapRect {
+                            x: work.left,
+                            y: work.top,
+                            w: work.right - work.left,
+                            h: work.bottom - work.top,
+                        };
+                        let others: Vec<SnapRect> = self
+                            .windows
+                            .iter()
+                            .filter(|(other_uid, ow)| other_uid.as_str() != uid && ow.visible)
+                            .map(|(_, ow)| {
+                                let (ox, oy, ow_w, ow_h) = ow.last_px_rect;
+                                SnapRect {
+                                    x: ox,
+                                    y: oy,
+                                    w: ow_w,
+                                    h: ow_h,
+                                }
+                            })
+                            .filter(|r| {
+                                let ocx = r.x + r.w / 2;
+                                let ocy = r.y + r.h / 2;
+                                ocx >= work.left
+                                    && ocx <= work.right
+                                    && ocy >= work.top
+                                    && ocy <= work.bottom
+                            })
+                            .collect();
+                        let dpi_scale = dpi_for_window(hwnd).max(96) as f32 / 96.0;
+                        let threshold = (10.0 * dpi_scale).round().max(8.0) as i32;
+                        let snap = compute_widget_auto_snap(
+                            SnapRect {
+                                x: raw_x,
+                                y: raw_y,
+                                w: ww,
+                                h: wh,
+                            },
+                            &others,
+                            work_rect,
+                            threshold,
+                        );
+                        self.snap_overlay.show_guides(&snap.guides, work_rect);
+                        (snap.x, snap.y)
+                    } else {
+                        self.snap_overlay.hide_and_release();
+                        clamp_to_monitor_work_area(raw_x, raw_y, ww, wh)
+                    }
+                } else {
+                    self.snap_overlay.hide_and_release();
+                    clamp_to_monitor_work_area(raw_x, raw_y, ww, wh)
+                };
                 unsafe {
                     let _ = SetWindowPos(
-                        win.hwnd,
+                        hwnd,
                         None,
                         cx,
                         cy,
@@ -1486,9 +1769,10 @@ impl DesktopWidgetsController {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                win.last_px_rect = (cx, cy, rc.right - rc.left, rc.bottom - rc.top);
+                if let Some(win) = self.windows.get_mut(uid) {
+                    win.last_px_rect = (cx, cy, ww, wh);
+                }
             }
-            win.drag_start = Some(drag);
         }
     }
 
@@ -1599,6 +1883,7 @@ impl DesktopWidgetsController {
         let _ = (lx, ly);
 
         if was_dragging {
+            self.snap_overlay.hide_and_release();
             let mut rc = RECT::default();
             if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
                 let dpi_scale = dpi_for_window(hwnd).max(96) as f32 / 96.0;
@@ -3628,21 +3913,21 @@ mod tests {
         let res = ctrl
             .capture_all_widgets(&temp_dir, &mut tel, 60.0, "video", "")
             .expect("capture_all_widgets should succeed");
-        assert_eq!(res.num_field("count"), Some(54.0));
+        assert_eq!(res.num_field("count"), Some(55.0));
         let sheet = Path::new(res.str_field("contact_sheet").unwrap());
         assert!(sheet.is_file());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
-    fn renders_preview_still_for_all_54_widgets() {
+    fn renders_preview_still_for_all_55_widgets() {
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             )
         };
-        assert_eq!(WIDGET_CATALOG.len(), 54);
+        assert_eq!(WIDGET_CATALOG.len(), 55);
         for entry in WIDGET_CATALOG {
             let still = render_widget_preview_still(entry, None)
                 .unwrap_or_else(|| panic!("preview still missing for {}", entry.slug));
@@ -3658,13 +3943,14 @@ mod tests {
                     || px[2].abs_diff(first[2]) > 20
             });
             assert!(has_detail, "preview looks uniform for {}", entry.slug);
-            if matches!(entry.number, 70..=72) {
+            if matches!(entry.number, 70..=73) {
                 if let Ok(dir) = std::env::var("LITEWALL_WIDGET_AUDIT") {
                     let _ = std::fs::create_dir_all(&dir);
                     let fname = match entry.number {
                         70 => "widget-70-hero-clock.png",
                         71 => "widget-71-vinyl-glass.png",
-                        _ => "widget-72-glass-rings.png",
+                        72 => "widget-72-glass-rings.png",
+                        _ => "mond-rainmeter.png",
                     };
                     let _ = crate::imaging::save_png_from_bgra(
                         &still.pixels,
@@ -3674,6 +3960,124 @@ mod tests {
                         still.width,
                         still.height,
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mond_rainmeter_renders_all_seven_weekdays_and_12h_24h() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let entry = find_catalog("mond_rainmeter").expect("mond_rainmeter catalog entry");
+        let mut canvas = PremulWidgetCanvas::new();
+        let sample = TelemetrySample::default();
+        let spark = SparklineHistory::default();
+        let hw = HardwareSpecs::default();
+        let net = crate::telemetry::NetAdapterInfo::default();
+        let disp = DisplayInfo::default();
+        let power = PowerAndBtSnapshot::default();
+        let audio = AudioState::default();
+        let media = crate::widget_providers::MediaSessionInfo::default();
+        let spec = [0.0f32; SPECTRUM_BANDS];
+        for dow in 0..7u32 {
+            for param in ["24h", "12h"] {
+                let mut inst = WidgetInstance::from_catalog(entry, "mr_test".into(), 0, 0);
+                inst.param = param.into();
+                let (bw, bh) = (f32::from(entry.default_w), f32::from(entry.default_h));
+                let mut dib = WidgetDib::new(bw as i32, bh as i32).expect("dib");
+                dib.clear_transparent();
+                let rdata = WidgetRenderData {
+                    year: 2026,
+                    month: 12,
+                    day: 29,
+                    dow,
+                    hour24: 14,
+                    minute: 57,
+                    second: 0,
+                    utc_hour24: 9,
+                    utc_minute: 57,
+                    flip_anim_t: 1.0,
+                    sample: &sample,
+                    sparkline: &spark,
+                    hw_specs: &hw,
+                    uptime_secs: 600,
+                    net_info: &net,
+                    ping_ms: None,
+                    drives: &[],
+                    display: &disp,
+                    wallpaper_fps: 60.0,
+                    wallpaper_state: "video",
+                    power: &power,
+                    audio: &audio,
+                    weather: None,
+                    tickers: &[],
+                    media: &media,
+                    spectrum: &spec,
+                    spectrum_active: false,
+                    focus_elapsed_sec: 0,
+                    focus_running: false,
+                    cal_year: 2026,
+                    cal_month: 12,
+                    photo_caption: "",
+                    photo_still: None,
+                    dock_icons: &[],
+                    spotlight_active: false,
+                    spotlight_query: "",
+                    spotlight_results: &[],
+                    spotlight_sel: 0,
+                    light_theme: false,
+                    wallpaper_is_light: false,
+                    is_hovered: false,
+                    is_dragging: false,
+                    effective_locked: false,
+                    hover_pt: None,
+                    todo_items: &[],
+                    sticky_text: "",
+                    note_editing: false,
+                    note_draft: "",
+                    habit_masks: &[],
+                    pomo_remaining_s: 1500,
+                    pomo_running: false,
+                    pomo_is_break: false,
+                    quote_index: 0,
+                    lyrics_lines: &[],
+                    app_sessions: &[],
+                    audio_outputs: &[],
+                    clips: &[],
+                    clip_copied_flash: false,
+                    clip_masked: true,
+                    clip_paused: false,
+                    processes: &[],
+                    github_cells: &[],
+                    cpu_cores: &[],
+                    drawer_title: "",
+                    drawer_items: &[],
+                    ambient_levels: (0, 0, 0),
+                    fx_rates: &[],
+                };
+                assert!(canvas.begin(&dib, 1.0));
+                let _ = render_widget(&mut canvas, &inst, bw, bh, &rdata);
+                canvas.end();
+                let bgra = dib.copy_bgra();
+                let lit = bgra.chunks_exact(4).filter(|p| p[3] > 80).count();
+                assert!(lit > 300, "dow={dow} param={param} rendered too few pixels: {lit}");
+                if dow == 3 && param == "24h" {
+                    if let Ok(dir) = std::env::var("LITEWALL_WIDGET_AUDIT") {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = crate::imaging::save_png_from_bgra(
+                            &bgra,
+                            dib.width as u32,
+                            dib.height as u32,
+                            &Path::new(&dir).join("mond-rainmeter-wednesday.png"),
+                            dib.width as u32,
+                            dib.height as u32,
+                        );
+                    }
                 }
             }
         }

@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: linux-ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
@@ -43,6 +43,10 @@ jobs:
         run: |
           BIN_DIR="$PWD/linux/target/release" QML_DIR="$PWD/build-qml/qml/com/hasib/litewallpaper" bash linux/packaging/build-tarball.sh
           BIN_DIR="$PWD/linux/target/release" QML_DIR="$PWD/build-qml/qml/com/hasib/litewallpaper" bash linux/packaging/build-deb.sh
+      - name: Print Linux release SHA-256 digests
+        run: |
+          echo "=== Linux Release SHA-256 Digests ==="
+          sha256sum linux/dist/*.tar.gz linux/dist/*.deb
       - uses: actions/upload-artifact@v4
         if: always()
         with:

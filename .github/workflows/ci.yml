@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build-and-test:
     runs-on: windows-2022
@@ -31,12 +31,21 @@ jobs:
       - name: Package and installer consistency
         shell: pwsh
         run: |
+          $cargoToml = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Could not read version from Cargo.toml' }
+          $ver = $Matches[1]
           $out = "$env:GITHUB_WORKSPACE/target/ci-package"
-          ./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/LiteWallpaper-ci" -Version '4.1.0'
-          $zip = Join-Path $out 'LiteWallpaper-ci-windows-x64.zip'
-          ./tools/lite-wallpaper/build-setup.ps1 -PackageZip $zip -OutputExe "$out/LiteWallpaper-ci-Setup.exe"
-          ./tools/lite-wallpaper/check-package.ps1 -PackageZip $zip -SetupExe "$out/LiteWallpaper-ci-Setup.exe" -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion '4.1.0'
+          ./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target/release -Destination "$out/LiteWallpaper-$ver" -Version $ver
+          $zip = Join-Path $out "LiteWallpaper-$ver-windows-x64.zip"
+          $setup = Join-Path $out "LiteWallpaper-$ver-Setup.exe"
+          ./tools/lite-wallpaper/build-setup.ps1 -PackageZip $zip -OutputExe $setup
+          ./tools/lite-wallpaper/check-package.ps1 -PackageZip $zip -SetupExe $setup -ExpectCommit (git rev-parse HEAD).Trim() -ExpectVersion $ver
           if ($LASTEXITCODE) { throw 'Package integrity check failed' }
+          Write-Host "=== Windows Release SHA-256 Digests ($ver) ==="
+          foreach ($artifact in @($setup, $zip)) {
+            $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "$hash  $(Split-Path -Leaf $artifact)"
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -45,4 +54,4 @@ jobs:
           path: |
             target/ci-package/*.zip
             target/ci-package/*.exe
-            target/ci-package/LiteWallpaper-ci/build-identity.json
+            target/ci-package/LiteWallpaper-*/build-identity.json

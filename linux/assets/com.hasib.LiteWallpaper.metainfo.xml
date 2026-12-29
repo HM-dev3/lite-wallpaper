@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.1.1" date="2026-12-29">
+      <description>
+        <p>Community fixes and CI provenance release: fixed Windows 10 startup task registration HRESULT=2147942405 with priority-7 retry, automatic HKCU Run fallback, and non-fatal Setup handling (#80); redesigned the Dynamic Island Hub with a permanent full-width labeled pill tab bar and Focus timer tab toggle (#81); added per-widget Auto-snap with magnetic X/Y start/center/end alignment and live monochrome guide lines (#79); added the #73 Mond Rainmeter Clock with custom Anurati-style geometric vector typography (#77); published builds directly from GitHub Actions CI with SHA-256 digests printed in public logs and non-cancelling main branch runs (#78); and removed Telegram links across the repository.</p>
+      </description>
+    </release>
     <release version="4.1.0" date="2026-12-29">
       <description>
         <p>Major Windows Glass &amp; Performance update: introduced Liquid Glass File Explorer (Explorer TAP v7) with seamless clipped frosted titlebar, adjustable blur, segmented drive bars, and icon pills; restricted Shell Panels (Panels TAP v6) to pure Liquid Glass with real 0-40px blur, tray overflow fix, and PLM standby detection; reworked Taskbar Glass (TAP v43 / Start v30) with true concave Notch, frosted Tiles, zero-jitter SmoothIslands, and adaptive dark ink; cut idle core CPU 70x (to 0.31%), Working Set to ~20.6 MB, page faults 250x-1156x, and cold shell startup 8.6x (to 136 ms) with COM cycle cleanup and legacy PC compatibility; locked curated defaults; and added real vector social icons, Explorer &amp; Panels Studio tabs, and deduplicated library optimization.</p>

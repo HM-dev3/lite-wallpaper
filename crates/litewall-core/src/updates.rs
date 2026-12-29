@@ -1318,6 +1318,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_v411_release_manifest_and_highlights_for_all_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.1.1","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1000004","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.1","body":"## Startup Fix, Redesigned Island Hub, Auto-Snap Widgets, Mond Clock & CI Builds!\n\n### Highlights in 4.1.1\n- **Startup Fix (#80):** Priority-7 retry, HKCU Run fallback & graceful Setup on access denied.\n- **Redesigned Island Hub (#81):** Labeled full-width pill tab bar & Focus timer tab toggle.\n- **Widget Auto-Snap (#79):** Per-widget X/Y start, center & end snap with live guide lines.\n- **Mond Rainmeter Clock (#77):** #73 Anurati-style geometric vector clock with 12h/24h mode.\n- **CI-Built Releases (#78):** Packages built by public GitHub Actions with SHA-256 CI logs.\n- **Clean Repo & Polish:** Removed Telegram links, fixed main CI & idempotent Setup ACLs.","assets":[{{"name":"LiteWallpaper-4.1.1-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.1/LiteWallpaper-4.1.1-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.1/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.1.1 manifest");
+        assert_eq!(info.version, "4.1.1");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.1"
+        );
+        for old in [
+            "4.1.0", "4.0.6", "4.0.5", "4.0.4", "4.0.3", "4.0.2", "4.0.1", "4.0.0", "3.0.4",
+            "3.0.0", "2.1.0", "2.0.0",
+        ] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert!(info.notes.chars().count() <= 117);
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.1.1-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),

@@ -2,12 +2,12 @@
 
 ## Authentic Releases & Verification
 
-Official releases are published at **https://github.com/HM-dev3/lite-wallpaper/releases** and built directly from tagged commits on `HM-dev3/lite-wallpaper`.
+Official releases are published at **https://github.com/HM-dev3/lite-wallpaper/releases** and built directly from tagged commits on `HM-dev3/lite-wallpaper` by public GitHub Actions CI (`Windows CI` and `Linux KDE CI`), with SHA-256 digests printed straight in the public workflow logs.
 
 Before running downloaded binaries:
-1. Verify the SHA-256 digest of `LiteWallpaper-<version>-Setup.exe` and `LiteWallpaper-<version>-windows-x64.zip` against `SHA256SUMS.txt` attached to the corresponding GitHub Release.
+1. Verify the SHA-256 digest of `LiteWallpaper-<version>-Setup.exe` and `LiteWallpaper-<version>-windows-x64.zip` against `SHA256SUMS.txt` attached to the corresponding GitHub Release and the matching public GitHub Actions CI run logs.
 2. Verify embedded Setup Wizard payload integrity with `.\LiteWallpaper-<version>-Setup.exe --verify-payload`, which checks `package.json` hashes, payload root, and the exact built commit SHA without installing.
-3. Unless explicitly signed with a trusted Authenticode timestamped certificate, release binaries are unsigned. Do not disable Windows SmartScreen or Defender globally; verify source digests and checksums instead.
+3. Unless explicitly signed with a trusted Authenticode timestamped certificate, release binaries are unsigned. Do not disable Windows SmartScreen or Defender globally; verify source digests and checksums instead. If Defender flags an unsigned community installer heuristically, extract the script-free portable ZIP release instead and submit false-positive feedback to Microsoft Defender Security Intelligence (`https://www.microsoft.com/en-us/wdsi/filesubmission`).
 
 ## Reporting a Vulnerability
 

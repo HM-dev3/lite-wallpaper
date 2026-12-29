@@ -594,6 +594,28 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v411_fits_budget_and_mentions_key_fixes() {
+        let msg = format_update_balloon(
+            "Startup Fix, Redesigned Island Hub, Auto-Snap Widgets, Mond Clock & CI Builds!",
+            &[
+                "Startup Fix (#80): Priority-7 retry, HKCU Run fallback & graceful Setup on access denied.".into(),
+                "Redesigned Island Hub (#81): Labeled full-width pill tab bar & Focus timer tab toggle.".into(),
+                "Widget Auto-Snap (#79): Per-widget X/Y start, center & end snap with live guide lines.".into(),
+                "Mond Rainmeter Clock (#77): #73 Anurati-style geometric vector clock with 12h/24h mode.".into(),
+                "CI-Built Releases (#78): Packages built by public GitHub Actions with SHA-256 CI logs.".into(),
+                "Clean Repo & Polish: Removed Telegram links, fixed main CI & idempotent Setup ACLs.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("#80") || msg.contains("Island Hub"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

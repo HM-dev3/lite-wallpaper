@@ -168,6 +168,8 @@ pub const LBL_CURSOR_TEXT_SIZE: i32 = 905;
 pub const SLD_CURSOR_TEXT_SIZE: i32 = 906;
 pub const CHK_REPLACE_UNCOMPRESSED: i32 = 907;
 pub const BTN_REMOVE_DUPLICATES: i32 = 908;
+pub const CHK_WGT_AUTO_SNAP: i32 = 909;
+pub const CHK_TOPBAR_FOCUS: i32 = 910;
 pub const LIBRARY_ROW_HEIGHT: f32 = 66.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
@@ -707,7 +709,8 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             }
             put(662, Pane::Right, pad, 408.0, riw, 13.0);
             put(663, Pane::Right, pad, 421.0, riw, 18.0);
-            put(CHK_TOPBAR_REACTIVE_EYES, Pane::Right, pad, 443.0, riw, 22.0);
+            put(CHK_TOPBAR_REACTIVE_EYES, Pane::Right, pad, 443.0, rhalf, 22.0);
+            put(CHK_TOPBAR_FOCUS, Pane::Right, pad + rhalf + 14.0, 443.0, rhalf, 22.0);
             scene.right_height = 470.0;
         } else if inspector_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR {
             let sub_w = (riw - 6.0) / 2.0;
@@ -966,8 +969,11 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
         }
 
         put(515, Pane::Right, rpad, 158.0, riw, 16.0);
-        put(516, Pane::Right, rpad, 178.0, riw - 102.0, 24.0);
-        put(517, Pane::Right, rpad + riw - 92.0, 178.0, 92.0, 24.0);
+        let center_w = 74.0;
+        let toggle_w = ((riw - center_w - 16.0) / 2.0).floor();
+        put(516, Pane::Right, rpad, 178.0, toggle_w, 24.0);
+        put(CHK_WGT_AUTO_SNAP, Pane::Right, rpad + toggle_w + 8.0, 178.0, toggle_w, 24.0);
+        put(517, Pane::Right, rpad + riw - center_w, 178.0, center_w, 24.0);
 
         let surf_w = (riw - 15.0) / 4.0;
         for index in 0..4 {

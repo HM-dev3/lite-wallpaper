@@ -26,6 +26,7 @@ using Microsoft.Win32;
 [assembly: AssemblyCopyright("Copyright (c) 2026 Hasib (HM-dev3)")]
 [assembly: AssemblyTrademark("Lite Wallpaper")]
 [assembly: AssemblyCulture("")]
+[assembly: AssemblyMetadata("RepositoryUrl", "https://github.com/HM-dev3/lite-wallpaper")]
 [assembly: ComVisible(false)]
 [assembly: AssemblyVersion("@PACKAGE_ASSEMBLY_VERSION@")]
 [assembly: AssemblyFileVersion("@PACKAGE_ASSEMBLY_VERSION@")]
@@ -846,6 +847,8 @@ internal sealed class SetupWizard : Form
     private Label _donePathValue;
     private ModernCheckBox _chkLaunch;
     private ModernButton _openFolderBtn;
+    private Label _doneStartupWarnLabel;
+    private string _startupWarning = "";
 
     private int _page;
     private bool _working;
@@ -1376,7 +1379,13 @@ internal sealed class SetupWizard : Form
         _chkLaunch.SetBounds(S(8), S(8), innerW - S(16), S(48));
         launchCard.Controls.Add(_chkLaunch);
 
-        p.Controls.AddRange(new Control[] { checkBadge, title, sub, summary, launchCard });
+        _doneStartupWarnLabel = MakeLabel();
+        _doneStartupWarnLabel.Font = new Font("Segoe UI", 8.5f);
+        _doneStartupWarnLabel.ForeColor = SetupTheme.TextSub;
+        _doneStartupWarnLabel.SetBounds(pad, S(356), innerW, S(54));
+        _doneStartupWarnLabel.Visible = false;
+
+        p.Controls.AddRange(new Control[] { checkBadge, title, sub, summary, launchCard, _doneStartupWarnLabel });
     }
 
     private bool ValidateDestination()
@@ -1484,6 +1493,15 @@ internal sealed class SetupWizard : Form
             _nextBtn.Enabled = false;
         } else {
             _donePathValue.Text = _selectedDestination;
+            if (_doneStartupWarnLabel != null) {
+                if (!string.IsNullOrEmpty(_startupWarning)) {
+                    _doneStartupWarnLabel.Text = "Note: Startup could not be configured automatically (" + _startupWarning + "). You can enable it later in Preferences.";
+                    _doneStartupWarnLabel.Visible = true;
+                } else {
+                    _doneStartupWarnLabel.Text = "";
+                    _doneStartupWarnLabel.Visible = false;
+                }
+            }
             _nextBtn.Text = "Finish";
         }
         AcceptButton = _nextBtn;
@@ -1583,6 +1601,7 @@ internal sealed class SetupWizard : Form
 
     private void InstallNative(string dest, bool desktopShortcut, bool startMenuShortcut, bool startupRequested, bool launchAfterInstall)
     {
+        _startupWarning = "";
         SetStage(0.22, "1/4 · Verifying environment and embedded package checksums...");
         string destFull = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -1828,7 +1847,7 @@ internal sealed class SetupWizard : Form
                         tb2["show_volume"] = true; tb2["show_clock"] = true; tb2["clock_24h"] = true; tb2["show_battery"] = true;
                         tb2["show_notifications"] = true; tb2["show_quick_actions"] = true; tb2["height_px"] = 29;
                         tb2["mascot"] = "cat"; tb2["reactive_eyes"] = true; tb2["glow_theme"] = "violet"; tb2["scale_pct"] = 100;
-                        tb2["minimal_notch"] = false; tb2["show_shelf"] = true;
+                        tb2["minimal_notch"] = false; tb2["show_shelf"] = true; tb2["show_focus"] = true;
                         tb2["hover_delay_ms"] = 180; tb2["trigger_mode"] = "hover"; tb2["hotkey"] = "";
                         tb2["position"] = "top-center"; tb2["custom_x_pct"] = 50; tb2["custom_y_pct"] = 0;
                         tb2["hide_apps"] = new object[0]; tb2["reposition_apps"] = new object[0];
@@ -1878,7 +1897,7 @@ internal sealed class SetupWizard : Form
                         w0["uid"] = "mond_clock_1"; w0["kind"] = "mond_clock"; w0["x"] = clockX; w0["y"] = 28;
                         w0["scale_pct"] = 126; w0["surface"] = "clear"; w0["accent_rgb"] = 16119287;
                         w0["opacity_pct"] = 0; w0["text_mode"] = "auto"; w0["param"] = "24h";
-                        w0["locked"] = false; w0["enabled"] = true; w0["monitor"] = ""; w0["visibility"] = "always";
+                        w0["locked"] = false; w0["enabled"] = true; w0["monitor"] = ""; w0["visibility"] = "always"; w0["auto_snap"] = true;
                         var wgtDefault = new Dictionary<string, object>();
                         wgtDefault["schema"] = 1;
                         wgtDefault["enabled"] = true;
@@ -1890,10 +1909,14 @@ internal sealed class SetupWizard : Form
 
                 SaveInstallPrefs(storeDir, destFull, startMenuShortcut, desktopShortcut, startupRequested, launchAfterInstall);
 
-                if (startupRequested) {
-                    SetStartupTask(installedRuntime);
-                } else {
-                    RemoveStartupTask(installedRuntime);
+                try {
+                    if (startupRequested) {
+                        SetStartupTask(installedRuntime);
+                    } else {
+                        RemoveStartupTask(installedRuntime);
+                    }
+                } catch (Exception startupEx) {
+                    _startupWarning = startupEx.Message;
                 }
 
                 if (wasActive && File.Exists(configFile)) {
@@ -1958,14 +1981,29 @@ internal sealed class SetupWizard : Form
     {
         try {
             var security = File.GetAccessControl(filePath);
-            security.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier("S-1-15-2-1"),
-                FileSystemRights.ReadAndExecute,
-                AccessControlType.Allow));
-            security.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier("S-1-5-32-545"),
-                FileSystemRights.ReadAndExecute,
-                AccessControlType.Allow));
+            var appContainerSid = new SecurityIdentifier("S-1-15-2-1");
+            var usersSid = new SecurityIdentifier("S-1-5-32-545");
+            bool hasAppContainer = false;
+            bool hasUsers = false;
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+                if (rule.AccessControlType != AccessControlType.Allow) continue;
+                if ((rule.FileSystemRights & FileSystemRights.ReadAndExecute) != FileSystemRights.ReadAndExecute) continue;
+                if (rule.IdentityReference.Equals(appContainerSid)) hasAppContainer = true;
+                if (rule.IdentityReference.Equals(usersSid)) hasUsers = true;
+            }
+            if (hasAppContainer && hasUsers) return;
+            if (!hasAppContainer) {
+                security.AddAccessRule(new FileSystemAccessRule(
+                    appContainerSid,
+                    FileSystemRights.ReadAndExecute,
+                    AccessControlType.Allow));
+            }
+            if (!hasUsers) {
+                security.AddAccessRule(new FileSystemAccessRule(
+                    usersSid,
+                    FileSystemRights.ReadAndExecute,
+                    AccessControlType.Allow));
+            }
             File.SetAccessControl(filePath, security);
         } catch { }
     }

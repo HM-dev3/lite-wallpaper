@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v4.1.0-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.0" />
+    <img src="https://img.shields.io/badge/Release-v4.1.1-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.1" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
@@ -55,7 +55,7 @@
 
 ## 3D Motion Graphics & Real Live Footage Showcase (v4.1.0)
 
-Deterministic Three.js 3D obsidian motion graphics paired with **real unedited Windows 11 v4.1.0 desktop captures** showing **Dynamic Island across 6 live showcases (5 shapes, 5 surfaces, 4 mascots &amp; 8 glows)**, **Liquid Glass File Explorer (`Explorer TAP v7`)**, **Liquid Glass Notification Center & Quick Settings (`Panels TAP v6`, real `0–40 px` blur)**, **Reworked Taskbar Glass (`Taskbar TAP v43`: Frosted Tiles, SmoothIslands & True Concave Notch)**, **54 Native Direct2D Widgets**, **Liquid-Glass Radial Wheel**, **Live Standby Lock Screen**, and **verified live benchmarks (`0.31%` idle core CPU · `20.6 MB` Working Set · `136 ms` cold shell startup)**:
+Deterministic Three.js 3D obsidian motion graphics paired with **real unedited Windows 11 v4.1.0 desktop captures** showing **Dynamic Island across 6 live showcases (5 shapes, 5 surfaces, 4 mascots &amp; 8 glows)**, **Liquid Glass File Explorer (`Explorer TAP v7`)**, **Liquid Glass Notification Center & Quick Settings (`Panels TAP v6`, real `0–40 px` blur)**, **Reworked Taskbar Glass (`Taskbar TAP v43`: Frosted Tiles, SmoothIslands & True Concave Notch)**, **55 Native Direct2D Widgets**, **Liquid-Glass Radial Wheel**, **Live Standby Lock Screen**, and **verified live benchmarks (`0.31%` idle core CPU · `20.6 MB` Working Set · `136 ms` cold shell startup)**:
 
 <div align="center">
   <img src="./docs/images/v41-live-preview.gif" alt="Lite Wallpaper 4.1.0 3D Motion Graphics & Real Desktop Live Preview — Dynamic Island Modes, Liquid Glass File Explorer, Shell Panels, Taskbar Glass & 0.31% CPU Proof" width="100%" />
@@ -88,7 +88,7 @@ Switch instantly between **Notch**, **Dynamic**, **Twin**, **Orb**, and **Edge**
 
 ## Why Lite Wallpaper?
 
-Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemons that stay resident even when you aren't looking at your desktop. **Lite Wallpaper 4.0.0** is engineered from the ground up in pure Rust to give you native GPU video, Dynamic Island, 54 widgets, 8 animated cursor packs, Lock Screen sync, and web wallpapers with **zero bloat**:
+Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemons that stay resident even when you aren't looking at your desktop. **Lite Wallpaper 4.0.0** is engineered from the ground up in pure Rust to give you native GPU video, Dynamic Island, 55 widgets, 8 animated cursor packs, Lock Screen sync, and web wallpapers with **zero bloat**:
 
 - **Zero Browser / Electron Overhead:** Pure Win32 + Direct3D 11 + Media Foundation + Direct2D — zero WebView processes, zero Node runtimes, zero busy polling loops.
 - **3-Tier Adaptive Hardware Engine (`Auto` / `Eco` / `Quality` / `Always` / `Custom`):** Modern systems run zero-copy DXVA `NV12` (`H.264`, `HEVC`, `AV1`, `VP8`, `VP9`) through `D3D11` Video Processor + `FLIP_DISCARD` (`0` CPU frame readbacks); older laptops and legacy WDDM 1.x GPUs automatically activate dynamic `SW NV12`, closed-loop CPU/FPS scaling, 85% partial-occlusion pause, and throttled HUD polling so CPU stays ultra-low.
@@ -102,7 +102,7 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 | **Price & License** | **100% Free & Open Source** | Free & Open Source | Paid (Steam Store) |
 | **Package / Installer Footprint** | **`~16.4 MB` Setup (`~16.2 MB` ZIP, incl. 8 animated cursor packs)** | ~200–300+ MB + WebView2 / .NET | Large Steam install + Workshop client |
 | **Core Stack** | **Pure Rust + D3D11 + Direct2D + MF** | .NET + WebView2 / Chromium hosts | Proprietary C++ + Steam integration + CEF web views |
-| **Desktop Customization Included** | **Dynamic Island, Taskbar/Start Styler, Live HUD, Radial Wheel, 8 Cursors, Lock Screen & 54 Widgets** | Wallpaper only | Wallpaper only |
+| **Desktop Customization Included** | **Dynamic Island, Taskbar/Start Styler, Live HUD, Radial Wheel, 8 Cursors, Lock Screen & 55 Widgets** | Wallpaper only | Wallpaper only |
 | **UI RAM When Window Closed** | **`0 MB` (`LiteWallpaper.exe` exits)** | Background tray/UI host remains resident | Background Steam/UI host remains resident |
 | **Fullscreen & Covered Gaming Impact** | **Instant `DXGI_STATUS_OCCLUDED` + smart coverage pause (`0` frames)** | Rule-based process/fullscreen pause | Rule-based pause |
 | **Setup & Dependencies** | **Zero external runtime DLLs · Static CRT** | Requires .NET / WebView2 runtime | Requires Steam client |
@@ -185,7 +185,7 @@ Get-FileHash .\LiteWallpaper-4.1.0-windows-x64.zip -Algorithm SHA256
       <a href="./docs/images/real-widgets-cursors.png">
         <img src="./docs/images/real-widgets-cursors.png" alt="54 Native Direct2D Widgets and Animated Custom Cursor over Black Skull" width="100%" />
       </a>
-      <p align="center"><strong>54 Widgets + Animated Cursor</strong><br /><sub>Vinyl Turntable, Calendar, Weather, Telemetry gauges, Twin Island &amp; Azure Chrome cursor</sub></p>
+      <p align="center"><strong>55 Widgets + Animated Cursor</strong><br /><sub>Vinyl Turntable, Calendar, Weather, Telemetry gauges, Twin Island &amp; Azure Chrome cursor</sub></p>
     </td>
     <td width="33%" valign="top">
       <a href="./docs/images/real-startmenu.png">
@@ -284,7 +284,7 @@ Every screen inside **Lite Wallpaper 4.1.0** is crafted in a restrained **Pure M
       <a href="./docs/images/ui-widgets.png">
         <img src="./docs/images/ui-widgets.png" alt="54 Native Direct2D Desktop Widgets Studio" width="100%" />
       </a>
-      <p align="center"><strong>54 Native Desktop Widgets</strong><br /><sub>Interactive live preview, wallpaper-linked presets (#24), conditional visibility &amp; Starter Pack</sub></p>
+      <p align="center"><strong>55 Native Desktop Widgets</strong><br /><sub>Interactive live preview, wallpaper-linked presets (#24), conditional visibility &amp; Starter Pack</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-playlists.png">
@@ -338,7 +338,7 @@ Every screen inside **Lite Wallpaper 4.1.0** is crafted in a restrained **Pure M
 
 ### Desktop Customization, Widgets, Displays & Audio
 - **Dynamic Island, Taskbar, Start Menu, Cursors, Lock Screen & Radial Wheel:** Native DWM + Windows 11 Explorer XAML tap styling (`LiteWallpaper.TaskbarTap.dll`, TAP v34 / Start v29), **Dynamic Island & Top Control Bar** sharing the primary hardware `ID3D11Device`, **8 animated custom cursor packs** (`LiteWallpaper.Cursors.pak`, streaming 64 KB extractor + `.pak-stamp` disk cache), **Lock Screen Sync + Live Standby**, stable Live CPU/RAM/GPU/NET/SSD HUD, and spring-animated Radial App Wheel.
-- **54 Native Direct2D Widgets:** Shared GPU Direct2D/WIC surface cache rendering editorial clocks, Nothing dot-matrix dials, liquid-glass cards, audio spectrum/controls, productivity/focus modules, and system telemetry meters cleanly behind desktop icons with wallpaper-linked presets (#24).
+- **55 Native Direct2D Widgets:** Shared GPU Direct2D/WIC surface cache rendering editorial clocks, Nothing dot-matrix dials, liquid-glass cards, audio spectrum/controls, productivity/focus modules, and system telemetry meters cleanly behind desktop icons with wallpaper-linked presets (#24).
 - **Multi-Display & Intelligent WASAPI Audio:** Up to two unambiguous SDR displays (**Per-Monitor**, **Duplicate**, **Span** + **Fill / Fit / Stretch / Center**), stereo-safe WASAPI playback with `AUTOCONVERTPCM`, `audio_domain` sync, endpoint hot-switch recovery, **Auto-mute in fullscreen**, and **Auto-mute on other audio**.
 - **Global Hotkeys, App Rules, Auto-Switch & Tier-Aware Optimizer:** System-wide `RegisterHotKey` shortcuts (`Ctrl+Alt+P/M/Left/Right`), **Per-App Smart Pause Rules**, **Smart Auto-Switch** (Light/Dark or Day/Night schedule), and tier-aware offline H.264 optimization.
 
@@ -372,7 +372,7 @@ flowchart LR
 | Crate | Role | Key Responsibilities |
 | --- | --- | --- |
 | [`litewall-core`](crates/litewall-core) | Pure Core Logic | Config/selection schema, `AdaptiveGovernor` & tier logic, Radial Wheel/Taskbar/Start Menu/Widget models, occlusion policy engine, update changelog parser |
-| [`litewall-win`](crates/litewall-win) | Win32 & Desktop Surfaces | `Progman`/`WorkerW` self-healing, 54 Direct2D widget renderers & telemetry providers, Dynamic Island, 8 animated cursor packs, Lock Screen sync/Standby, dynamic Edge WebView2 host, shared `ID3D11Device`, Radial Wheel, Taskbar styler & HUD, IPC |
+| [`litewall-win`](crates/litewall-win) | Win32 & Desktop Surfaces | `Progman`/`WorkerW` self-healing, 55 Direct2D widget renderers & telemetry providers, Dynamic Island, 8 animated cursor packs, Lock Screen sync/Standby, dynamic Edge WebView2 host, shared `ID3D11Device`, Radial Wheel, Taskbar styler & HUD, IPC |
 | [`litewall-media`](crates/litewall-media) | GPU Media & Crossfade Pipeline | Direct3D 11 device & VideoProcessor, 3-tier `HW NV12` / `SW NV12` / `SW RGB32` decode, precompiled HLSL crossfade & loop fade shaders, bounded `8 MB` `WallpaperPreloader`, DXGI flip swapchains, WASAPI audio |
 | [`litewall-runtime`](crates/litewall-runtime) | Headless Background Engine | Controller message loop (`WNDCLASSEXW`), closed-loop adaptive governor, pre-unlock priming, bounded recovery ladder, tray menu & rich update toast, playlist rotation |
 | [`litewall-taskbar-tap`](crates/litewall-taskbar-tap) | Windows 11 Explorer XAML Tap | Safe-clamped Taskbar, Start Menu, Shell Panels & File Explorer visual tree styling (`Taskbar v43` / `Start v30` / `Panels v6` / `Explorer v7`) |

@@ -1,11 +1,11 @@
-LITE WALLPAPER 4.1.0
+LITE WALLPAPER 4.1.1
 
 A lightweight native Windows live-wallpaper engine powered by pure Rust,
 Direct3D 11, Media Foundation, WASAPI, and Direct2D. Zero C++ runtime DLLs,
 zero WebView or Electron overhead.
 
 QUICK START
-1. Run LiteWallpaper-4.1.0-Setup.exe (or extract the script-free portable ZIP
+1. Run LiteWallpaper-4.1.1-Setup.exe (or extract the script-free portable ZIP
    and run LiteWallpaper.exe directly) for a per-user installation. You can
    choose any writable install folder, Desktop/Start Menu shortcuts, and Windows
    startup behavior. Zero .cmd/.ps1 scripts, administrator permission, or VC++
@@ -20,19 +20,18 @@ QUICK START
    hardware color controls, startup, playlists, and offline optimization are
    inside the app.
 
-WHAT 4.1.0 INCLUDES
-- Liquid Glass File Explorer (v7): Seamless clipped frosted titlebar, adjustable
-  blur, segmented drive bars & icon pills with clean COM teardown.
-- Liquid Glass Panels (v6): Pure Liquid Glass Notification Center & Quick
-  Settings with real 0-40px blur, white overflow fix & PLM standby wake.
-- 70x Lower Idle CPU & ~21 MB RAM: 0.31% core idle CPU, 250x-1156x fewer page
-  faults & 8.6x faster cold shell startup (136 ms).
-- Reworked Taskbar Glass (v43 / Start v30): True concave Notch, frosted Tiles,
-  zero-jitter SmoothIslands & adaptive dark ink.
-- Instant Boot & Low-End Ready: Locked curated defaults, hidden lock-svc launch
-  & automatic legacy PC blur degradation.
-- Studio Polish: Real vector social icons, Explorer & Panels tabs & deduped
-  optimized library.
+WHAT 4.1.1 INCLUDES
+- Startup Fix (Win10 #80): Priority-7 Task Scheduler retry, HKCU\Run fallback &
+  graceful Setup completion if startup registration is blocked.
+- Redesigned Dynamic Island Hub (#81): Permanent full-width labeled pill tab
+  bar & Focus timer tab toggle in Desktop Studio -> Island.
+- Per-Widget Auto-Snap (#79): Magnetic X/Y start/center/end snapping with live
+  monochrome alignment guides & Alt temporary bypass.
+- Mond Rainmeter Clock (#77): New #73 geometric Anurati-style vector clock with
+  12h/24h support & auto-fitted wide tracking.
+- CI-Built Releases (#78): Official packages built directly by public GitHub
+  Actions CI with SHA-256 digests printed in CI logs.
+- Clean Repo: Removed Telegram links & kept Setup ACL writes idempotent.
 
 START WITH WINDOWS
 On by default for fresh installs; existing user choices are preserved. Creates
@@ -50,4 +49,4 @@ your original media files.
 INTEGRITY
 Builds without a trusted Authenticode signature are unsigned. Compare SHA-256
 against SHA256SUMS.txt or package.json. Verify Setup payload integrity anytime
-with: LiteWallpaper-4.1.0-Setup.exe --verify-payload.
+with: LiteWallpaper-4.1.1-Setup.exe --verify-payload.

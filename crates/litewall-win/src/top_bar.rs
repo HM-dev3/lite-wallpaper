@@ -125,7 +125,7 @@ const CONCAVE_EAR_DIP: f32 = 17.0;
 const MAX_SHELF_ITEMS: usize = 12;
 const MAX_VISIBLE_SHELF: usize = 5;
 const EXP_W: f32 = 468.0;
-const EXP_H: f32 = 186.0;
+const EXP_H: f32 = 206.0;
 const SPLIT_GAP_IDLE_DIP: f32 = 18.0;
 
 const AUTO_REVEAL_DWELL: Duration = Duration::from_millis(160);
@@ -1045,6 +1045,32 @@ impl NotchPage {
             Self::System => "System",
         }
     }
+
+    fn tab_label(self) -> &'static str {
+        match self {
+            Self::Media => "Media",
+            Self::Shelf => "Shelf",
+            Self::Focus => "Focus",
+            Self::Controls => "Controls",
+            Self::System => "System",
+        }
+    }
+}
+
+fn visible_hub_pages(settings: &TopBarSettings) -> Vec<NotchPage> {
+    let mut pages = Vec::with_capacity(5);
+    if settings.show_media {
+        pages.push(NotchPage::Media);
+    }
+    if settings.show_shelf {
+        pages.push(NotchPage::Shelf);
+    }
+    if settings.show_focus {
+        pages.push(NotchPage::Focus);
+    }
+    pages.push(NotchPage::Controls);
+    pages.push(NotchPage::System);
+    pages
 }
 
 #[derive(Clone, Debug)]
@@ -1087,7 +1113,6 @@ enum HitZone {
     PinToggle,
     CycleGlow,
     PageSelect(NotchPage),
-    PageDotsHover,
     QuickPlayPause,
     QuickNext,
     QuickLock,
@@ -2585,8 +2610,21 @@ impl TopBarController {
         self.load_persistent_state();
         self.media_worker
             .set_enabled_for(WorkerConsumer::TopBar, settings.show_media && !self.effectively_hidden());
-        if !settings.show_shelf && self.page == NotchPage::Shelf {
-            self.page = NotchPage::Controls;
+        if !settings.show_focus {
+            self.timer_end = None;
+            self.timer_paused_rem = None;
+        }
+        let allowed = visible_hub_pages(&self.settings);
+        if !allowed.contains(&self.page) {
+            self.page = if self.settings.show_media
+                && (self.media_info.playing
+                    || (!self.settings.media_only_when_playing && self.media_info.active))
+                && allowed.contains(&NotchPage::Media)
+            {
+                NotchPage::Media
+            } else {
+                NotchPage::Controls
+            };
         }
         if need_rebuild {
             self.rebuild_windows();
@@ -3310,7 +3348,8 @@ impl TopBarController {
     }
 
     fn choose_default_page(&mut self) {
-        if !self.settings.show_media && self.page == NotchPage::Media {
+        let allowed = visible_hub_pages(&self.settings);
+        if !allowed.contains(&self.page) {
             self.page = NotchPage::Controls;
         }
         if !self.user_picked_page {
@@ -4368,25 +4407,9 @@ impl TopBarController {
                     if self.expanded {
                         let rx = (canvas_w - EXP_W) * 0.5;
                         let ry = self.spring_y.val;
-                        let mid_x = rx + EXP_W * 0.5;
-                        let dots_y = ry + EXP_H - 14.0;
-                        let in_dots_corridor = px >= mid_x - 110.0
-                            && px <= mid_x + 110.0
-                            && py >= dots_y - 11.0
-                            && py <= dots_y + 14.0;
-                        let in_dots = matches!(zone, HitZone::PageDotsHover | HitZone::PageSelect(_))
-                            || (self.dots_expanded && in_dots_corridor);
-                        if self.dots_expanded != in_dots {
-                            self.dots_expanded = in_dots;
-                            self.dots_p.set_target(if in_dots { 1.0 } else { 0.0 });
-                            if self.last_anim_step.is_none() {
-                                self.last_anim_step = Some(now);
-                            }
-                            self.dirty = true;
-                        }
                         let bx = rx + 22.0;
                         let bw = EXP_W - 44.0;
-                        let ty = ry + 36.0 + 108.0;
+                        let ty = ry + 34.0 + 108.0;
                         let in_vol_corridor = self.page == NotchPage::Media
                             && px >= bx + bw - 126.0
                             && px <= bx + bw + 4.0
@@ -4524,14 +4547,6 @@ impl TopBarController {
                             self.dots_expanded = false;
                             self.dots_p.set_target(0.0);
                             self.switch_page(pg);
-                        }
-                        HitZone::PageDotsHover => {
-                            self.dots_expanded = !self.dots_expanded;
-                            self.dots_p.set_target(if self.dots_expanded { 1.0 } else { 0.0 });
-                            if self.last_anim_step.is_none() {
-                                self.last_anim_step = Some(now);
-                            }
-                            self.dirty = true;
                         }
                         HitZone::ToastDismiss => {
                             self.toast = None;
@@ -5868,6 +5883,7 @@ struct NotchDrawCtx<'a> {
     osd_p: f32,
     osd_fill_p: f32,
     vol_fill_p: f32,
+    #[allow(dead_code)]
     dots_p: f32,
     hover_lift: f32,
     page_slide: f32,
@@ -8172,11 +8188,11 @@ fn paint_living_notch_rt(
             }
         }
 
-        // Body content with smooth horizontal `page_slide` (full spacious padding, no side bubbles!)
+        // Body content with smooth horizontal `page_slide` (spacious padding above permanent tab bar)
         let bx = rect.x + 22.0 + ctx.page_slide;
-        let by = rect.y + 36.0;
+        let by = rect.y + 34.0;
         let bw = rect.w - 44.0;
-        let bh = rect.h - 58.0;
+        let bh = rect.h - 76.0;
         let mut content_hits: Vec<(Frect, HitZone)> = Vec::new();
         let bx_hit = rect.x + 22.0;
 
@@ -8632,65 +8648,97 @@ fn paint_living_notch_rt(
             hits.extend(content_hits);
         }
 
-        // Smooth morphing bottom page switcher (`dots_p`: 0 = minimal dots, 1 = floating 5-icon capsule)
-        let pages = [
-            NotchPage::Media,
-            NotchPage::Shelf,
-            NotchPage::Focus,
-            NotchPage::Controls,
-            NotchPage::System,
-        ];
-        let dots_y = rect.y + rect.h - 14.0;
-        let mid_x = rect.x + rect.w * 0.5;
-        let dp = ctx.dots_p.clamp(0.0, 1.0);
-        if dp > 0.04 {
-            let pw = 66.0 + (132.0 - 66.0) * dp;
-            let ph = 8.0 + (20.0 - 8.0) * dp;
-            let pill_r = Frect::new(mid_x - pw * 0.5, dots_y - ph * 0.5, pw, ph);
-            unsafe {
-                brush.SetColor(&rgb_c(if ctx.light_mode { 0xFFFFFF } else { 0x0C0E14 }, 0.86 * dp * exp_a));
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill_r.d2d(), radiusX: ph * 0.5, radiusY: ph * 0.5 }, brush);
-                brush.SetColor(&rgb_c(glow_rgb, 0.36 * dp * exp_a));
-                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill_r.d2d(), radiusX: ph * 0.5, radiusY: ph * 0.5 }, brush, 0.9, None);
-            }
-            if dp > 0.25 {
-                let icon_a = ((dp - 0.25) / 0.75).clamp(0.0, 1.0) * exp_a;
-                let base_x = mid_x - 66.0;
-                for (i, pg) in pages.into_iter().enumerate() {
-                    let zr = Frect::new(base_x + 8.0 + i as f32 * 24.0, dots_y - 9.0, 20.0, 18.0);
-                    unsafe {
-                        brush.SetColor(&rgb_c(if ctx.page == pg { glow_rgb } else { ink_rgb }, (if ctx.page == pg { 0.98 } else { 0.72 }) * icon_a));
-                        draw_page_icon(factory, rt, brush, pg, zr.x + 10.0, zr.y + 9.0);
-                    }
-                    if push_expanded_hits && dp > 0.5 {
-                        hits.push((zr, HitZone::PageSelect(pg)));
-                    }
-                }
-            }
+        // Permanent spacious full-width segmented pill tab bar with crisp icons & labels
+        let pages = visible_hub_pages(ctx.settings);
+        let bar_x = rect.x + 18.0;
+        let bar_w = rect.w - 36.0;
+        let bar_h = 28.0;
+        let bar_y = rect.y + rect.h - 38.0;
+        let bar_r = Frect::new(bar_x, bar_y, bar_w, bar_h);
+        unsafe {
+            brush.SetColor(&rgb_c(chip_bg, 0.09 * exp_a));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: bar_r.d2d(), radiusX: 14.0, radiusY: 14.0 },
+                brush,
+            );
+            brush.SetColor(&rgb_c(ink_rgb, 0.10 * exp_a));
+            rt.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect: bar_r.d2d(), radiusX: 14.0, radiusY: 14.0 },
+                brush,
+                0.8,
+                None,
+            );
         }
-        if dp < 0.7 {
-            let dot_a = (1.0 - dp / 0.7).clamp(0.0, 1.0) * exp_a;
-            for (i, pg) in pages.into_iter().enumerate() {
-                let active = ctx.page == pg;
-                let dx = mid_x - 24.0 + i as f32 * 12.0;
-                unsafe {
-                    brush.SetColor(&rgb_c(if active { glow_rgb } else { ink_rgb }, (if active { 0.96 } else { 0.32 }) * dot_a));
+        let tab_count = pages.len().max(1);
+        let inset = 3.0;
+        let gap = 4.0;
+        let tab_h = bar_h - inset * 2.0;
+        let tab_w = (bar_w - inset * 2.0 - gap * (tab_count.saturating_sub(1)) as f32) / tab_count as f32;
+        for (i, pg) in pages.into_iter().enumerate() {
+            let tx = bar_x + inset + i as f32 * (tab_w + gap);
+            let ty = bar_y + inset;
+            let tr = Frect::new(tx, ty, tab_w, tab_h);
+            let active = ctx.page == pg;
+            let hov = ctx.hover_zone == HitZone::PageSelect(pg);
+            let label = pg.tab_label();
+            let est_lbl_w = (label.len() as f32 * 5.2).min((tab_w - 22.0).max(16.0));
+            let pair_w = 11.0 + 4.5 + est_lbl_w;
+            let start_x = tr.x + ((tr.w - pair_w) * 0.5).max(6.0);
+            let icon_cx = start_x + 5.5;
+            let icon_cy = tr.y + tr.h * 0.5;
+            unsafe {
+                if active {
+                    let active_fill = if ctx.light_mode {
+                        blend_rgb(glow_rgb, 0x161820, 0.25)
+                    } else {
+                        blend_rgb(glow_rgb, 0xFFFFFF, 0.22)
+                    };
+                    brush.SetColor(&rgb_c(active_fill, 0.26 * exp_a));
                     rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: dx - if active { 6.0 } else { 2.2 },
-                                top: dots_y - 2.2,
-                                right: dx + if active { 6.0 } else { 2.2 },
-                                bottom: dots_y + 2.2,
-                            },
-                            radiusX: 2.2, radiusY: 2.2,
-                        },
+                        &D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.0, radiusY: 11.0 },
+                        brush,
+                    );
+                    brush.SetColor(&rgb_c(glow_rgb, 0.55 * exp_a));
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.0, radiusY: 11.0 },
+                        brush,
+                        0.9,
+                        None,
+                    );
+                } else if hov {
+                    brush.SetColor(&rgb_c(chip_bg, 0.12 * exp_a));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.0, radiusY: 11.0 },
                         brush,
                     );
                 }
+                let fg_rgb = if active {
+                    if ctx.light_mode { 0x12141A } else { 0xFFFFFF }
+                } else {
+                    ink_rgb
+                };
+                let fg_a = if active { 0.98 } else if hov { 0.92 } else { 0.68 };
+                brush.SetColor(&rgb_c(fg_rgb, fg_a * exp_a));
+                draw_page_icon(factory, rt, brush, pg, icon_cx, icon_cy);
             }
-            if push_expanded_hits && dp <= 0.5 {
-                hits.push((Frect::new(mid_x - 42.0, dots_y - 10.0, 84.0, 20.0), HitZone::PageDotsHover));
+            let lbl_rgb = if active {
+                if ctx.light_mode { 0x12141A } else { 0xFFFFFF }
+            } else {
+                ink_rgb
+            };
+            let lbl_a = if active { 0.98 } else if hov { 0.92 } else { 0.72 };
+            let lbl_x = start_x + 15.5;
+            text(
+                label,
+                Frect::new(lbl_x, tr.y, (tr.x + tr.w - lbl_x - 3.0).max(16.0), tr.h),
+                9.2,
+                active,
+                0,
+                lbl_rgb,
+                lbl_a,
+            );
+            if push_expanded_hits {
+                hits.push((tr, HitZone::PageSelect(pg)));
             }
         }
     }
@@ -9643,7 +9691,12 @@ mod tests {
             let next = rect_of(&|z| z == HitZone::MediaNext);
             let vol_icon = rect_of(&|z| z == HitZone::VolumeIcon);
             let vol_sld = rect_of(&|z| matches!(z, HitZone::VolumeSlider(_, _)));
-            let dots = rect_of(&|z| z == HitZone::PageDotsHover);
+            let tabs: Vec<(Frect, HitZone)> = hits
+                .iter()
+                .filter(|(_, z)| matches!(z, HitZone::PageSelect(_)))
+                .copied()
+                .collect();
+            assert_eq!(tabs.len(), 5, "scale={pct} expected 5 permanent hub tabs");
             let overlaps = |a: Frect, b: Frect| {
                 a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
             };
@@ -9652,9 +9705,13 @@ mod tests {
                 ("play", play),
                 ("vol_icon", vol_icon),
                 ("vol_sld", vol_sld),
-                ("dots", dots),
             ] {
                 assert!(!overlaps(next, other), "scale={pct} next overlaps {name}");
+            }
+            for (tr, tz) in &tabs {
+                assert!(tr.w >= 72.0 && tr.h >= 22.0, "scale={pct} tab {tz:?} too small: {tr:?}");
+                assert!(!overlaps(next, *tr), "scale={pct} next overlaps tab {tz:?}");
+                assert!(!overlaps(vol_sld, *tr), "scale={pct} vol_sld overlaps tab {tz:?}");
             }
             assert!(next.w >= 32.0 && next.h >= 28.0);
             // Verify center of MediaNext maps cleanly through scale_to_base_dip.
@@ -10100,5 +10157,181 @@ mod tests {
             max_delta <= 1 && diff_pixels <= 128,
             "subrect BindDC diverged: diff_pixels={diff_pixels}, max_delta={max_delta}"
         );
+    }
+
+    #[test]
+    fn visible_hub_pages_hides_focus_and_shelf_when_disabled() {
+        let mut s = TopBarSettings::default();
+        assert_eq!(
+            visible_hub_pages(&s),
+            vec![
+                NotchPage::Media,
+                NotchPage::Shelf,
+                NotchPage::Focus,
+                NotchPage::Controls,
+                NotchPage::System,
+            ]
+        );
+        s.show_focus = false;
+        assert_eq!(
+            visible_hub_pages(&s),
+            vec![
+                NotchPage::Media,
+                NotchPage::Shelf,
+                NotchPage::Controls,
+                NotchPage::System,
+            ]
+        );
+        s.show_shelf = false;
+        assert_eq!(
+            visible_hub_pages(&s),
+            vec![NotchPage::Media, NotchPage::Controls, NotchPage::System]
+        );
+
+        let mut ctl = TopBarController::new();
+        ctl.settings.show_focus = true;
+        ctl.page = NotchPage::Focus;
+        let mut off = ctl.settings.clone();
+        off.show_focus = false;
+        ctl.settings = off.clone();
+        ctl.choose_default_page();
+        assert_ne!(ctl.page, NotchPage::Focus);
+        assert!(visible_hub_pages(&off).contains(&ctl.page));
+    }
+
+    #[test]
+    fn redesigned_hub_tab_bar_has_large_non_overlapping_targets() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let (factory, dwrite, rt, brush, gen) = d2d_shared::acquire().expect("shared d2d");
+        let rt_base: ID2D1RenderTarget = rt.clone().cast().expect("rt base");
+        let scale = 1.5f32;
+        let px_w = (CANVAS_W_DIP * scale).round() as i32;
+        let px_h = (CANVAS_H_DIP * scale).round() as i32;
+        let dib = WidgetDib::new(px_w, px_h).expect("dib");
+        let mut cache = HashMap::new();
+        let mut art_cache = None;
+        let mut shelf_bmps = HashMap::new();
+        let media = MediaSessionInfo {
+            active: true,
+            playing: true,
+            title: "Obsidian Nocturne".into(),
+            artist: "Lite Wallpaper".into(),
+            duration_sec: 215,
+            elapsed_sec: 68,
+            progress: 0.32,
+            ..Default::default()
+        };
+        let sample = TelemetrySample::default();
+        let cpu_hist: VecDeque<f32> = vec![12.0, 24.0, 18.0, 32.0].into();
+        let shelf = Vec::new();
+        let overlaps = |a: Frect, b: Frect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        for show_focus in [true, false] {
+            let mut s = TopBarSettings::default();
+            s.mode = "notch".into();
+            s.show_focus = show_focus;
+            let expected_pages = visible_hub_pages(&s);
+            for &pg in &expected_pages {
+                assert!(d2d_shared::prepare_dc_target(
+                    &rt,
+                    dib.dc,
+                    &RECT { left: 0, top: 0, right: px_w, bottom: px_h },
+                    scale,
+                ));
+                let rect = Frect::new((CANVAS_W_DIP - EXP_W) * 0.5, 0.0, EXP_W, EXP_H);
+                let ctx = NotchDrawCtx {
+                    rect,
+                    radius: 24.0,
+                    scale_factor: 1.0,
+                    alpha_scale: 1.0,
+                    expand_p: 1.0,
+                    vol_slider_p: 0.0,
+                    osd_p: 0.0,
+                    osd_fill_p: 50.0,
+                    vol_fill_p: 50.0,
+                    dots_p: 0.0,
+                    hover_lift: 1.0,
+                    page_slide: 0.0,
+                    state: IslandState::Expanded,
+                    compact_state: IslandState::Idle,
+                    is_notch: true,
+                    bottom_anchored: false,
+                    has_live_backdrop: false,
+                    light_mode: false,
+                    glow_rgb: 0x6E78FF,
+                    settings: &s,
+                    media: &media,
+                    toast: None,
+                    osd: None,
+                    page: pg,
+                    timer_rem: Some(Duration::from_secs(900)),
+                    timer_total_secs: 1500,
+                    timer_running: true,
+                    pinned: false,
+                    date_label: "Tue 29 Dec",
+                    clock_text: "15:00",
+                    battery_pct: Some(80),
+                    brightness_pct: 70,
+                    brightness_fill_p: 70.0,
+                    volume_pct: 50,
+                    volume_muted: false,
+                    wallpaper_playing: true,
+                    eq_time_sec: 1.0,
+                    eq_bars: [0.3, 0.5, 0.7, 0.4, 0.2],
+                    beat_energy: 0.5,
+                    squiggle_beat_scale: 1.0,
+                    squiggle_amp: 2.5,
+                    gaze_x: 0.0,
+                    gaze_y: 0.0,
+                    ear_perk: 0.0,
+                    eye_open: 1.0,
+                    blinking: false,
+                    happy_smile: false,
+                    mood: MascotMood::Calm,
+                    split_gap: 0.0,
+                    sessions_done: 1,
+                    goals_done: [true, false, false],
+                    shelf_items: &shelf,
+                    telemetry: &sample,
+                    cpu_history: &cpu_hist,
+                    hover_zone: HitZone::None,
+                };
+                let hits = paint_living_notch_rt(
+                    &factory, &dwrite, &rt_base, &brush, &mut cache, &mut art_cache, &mut shelf_bmps,
+                    gen, scale, (0.0, 0.0), &ctx, None, None, None, None, true,
+                );
+                let tabs: Vec<(Frect, NotchPage)> = hits
+                    .iter()
+                    .filter_map(|(r, z)| match *z {
+                        HitZone::PageSelect(p) => Some((*r, p)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(tabs.len(), expected_pages.len());
+                if !show_focus {
+                    assert!(tabs.iter().all(|(_, p)| *p != NotchPage::Focus));
+                }
+                let others: Vec<(Frect, HitZone)> = hits
+                    .iter()
+                    .filter(|(_, z)| !matches!(z, HitZone::PageSelect(_)))
+                    .copied()
+                    .collect();
+                for (tr, tp) in &tabs {
+                    assert!(tr.w >= 72.0 && tr.h >= 22.0, "tab {tp:?} too small: {tr:?}");
+                    for (or, oz) in &others {
+                        assert!(
+                            !overlaps(*tr, *or),
+                            "show_focus={show_focus} page={pg:?} tab {tp:?} ({tr:?}) overlaps {oz:?} ({or:?})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

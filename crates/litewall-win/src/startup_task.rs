@@ -10,7 +10,8 @@ use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::TaskScheduler::{
     IAction, IExecAction, ILogonTrigger, IRegisteredTask, ITaskDefinition, ITaskFolder,
@@ -582,7 +583,81 @@ fn verify(store: &Store, task: &IRegisteredTask, path: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Result<()> {
+fn is_task_scheduler_access_or_unavailable(err: &Error) -> bool {
+    let lower = err.message().to_ascii_lowercase();
+    [
+        "2147942405", // 0x80070005 E_ACCESSDENIED
+        "80070005",
+        "2147943458", // 0x80070422 ERROR_SERVICE_DISABLED
+        "80070422",
+        "2147750677", // 0x80041315 SCHED_E_SERVICE_NOT_RUNNING
+        "80041315",
+        "2147944122", // 0x800706BA RPC_S_SERVER_UNAVAILABLE
+        "800706ba",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn format_run_key_command(path: &str) -> String {
+    format!("\"{}\" --autostart", clean_exec_path(path))
+}
+
+fn set_run_key_startup(path: &std::path::Path) -> Result<()> {
+    let path_text = path.to_string_lossy().to_string();
+    let command = format_run_key_command(&path_text);
+    let run_key = to_wide(RUN_KEY);
+    let value_name = to_wide(LEGACY_NAMES[0]);
+    let wide_cmd = to_wide(&command);
+    let bytes = unsafe {
+        core::slice::from_raw_parts(wide_cmd.as_ptr() as *const u8, wide_cmd.len() * 2)
+    };
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR(run_key.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.0 != 0 {
+        return Err(Error::new(format!(
+            "open current-user Run key status={}",
+            status.0
+        )));
+    }
+    let write_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            windows::core::PCWSTR(value_name.as_ptr()),
+            None,
+            REG_SZ,
+            Some(bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if write_status.0 != 0 {
+        return Err(Error::new(format!(
+            "write current-user Run startup status={}",
+            write_status.0
+        )));
+    }
+    require(
+        legacy_startup_enabled(),
+        "verify current-user Run startup entry",
+    )?;
+    Ok(())
+}
+
+fn register_scheduled_task(path: &std::path::Path, priority: i32) -> Result<()> {
     let store = Store::new()?;
     let prior = store.task()?;
     if let Some(task) = &prior {
@@ -591,26 +666,6 @@ pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Resul
             "Startup task name is owned by another user/application",
         )?;
     }
-    if !enabled {
-        if prior.is_some() {
-            if let Err(error) = unsafe { store.folder.DeleteTask(&BSTR::from(TASK_NAME), 0) } {
-                let code = error.code().0 as u32;
-                if code != 0x8007_0002 && code != 0x8007_0003 {
-                    hr(Err(error), "disable startup task")?;
-                }
-            }
-        }
-        let _ = legacy(true);
-        return Ok(());
-    }
-    let path = std::path::absolute(runtime)
-        .map_err(|error| Error::new(format!("startup path: {error}")))?;
-    require(
-        path.is_file()
-            && !path.to_string_lossy().starts_with(r"\\")
-            && !path.to_string_lossy().contains('"'),
-        "local installed startup runtime required",
-    )?;
     let definition = hr(
         unsafe { store.service.NewTask(0) },
         "create startup definition",
@@ -685,8 +740,8 @@ pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Resul
         "single task invocation",
     )?;
     hr(
-        unsafe { settings.SetPriority(4) },
-        "above normal startup priority",
+        unsafe { settings.SetPriority(priority) },
+        "startup task priority",
     )?;
     let triggers = hr(unsafe { definition.Triggers() }, "startup triggers")?;
     let trigger = hr(
@@ -742,8 +797,66 @@ pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Resul
         "register interactive startup task",
     )?;
     verify(&store, &registered, &path_text)?;
-    let _ = legacy(true);
     Ok(())
+}
+
+pub fn configure_startup_task(enabled: bool, runtime: &std::path::Path) -> Result<()> {
+    if !enabled {
+        let _ = legacy(true);
+        let store = match Store::new() {
+            Ok(store) => store,
+            Err(err) if is_task_scheduler_access_or_unavailable(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let prior = match store.task() {
+            Ok(task) => task,
+            Err(err) if is_task_scheduler_access_or_unavailable(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if let Some(task) = &prior {
+            require(
+                store.owned(task)?,
+                "Startup task name is owned by another user/application",
+            )?;
+            if let Err(error) = unsafe { store.folder.DeleteTask(&BSTR::from(TASK_NAME), 0) } {
+                let code = error.code().0 as u32;
+                if code != 0x8007_0002 && code != 0x8007_0003 {
+                    let wrapped = Error::new(format!("disable startup task HRESULT={code}"));
+                    if !is_task_scheduler_access_or_unavailable(&wrapped) {
+                        return Err(wrapped);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let path = std::path::absolute(runtime)
+        .map_err(|error| Error::new(format!("startup path: {error}")))?;
+    require(
+        path.is_file()
+            && !path.to_string_lossy().starts_with(r"\\")
+            && !path.to_string_lossy().contains('"'),
+        "local installed startup runtime required",
+    )?;
+    match register_scheduled_task(&path, 4) {
+        Ok(()) => {
+            let _ = legacy(true);
+            Ok(())
+        }
+        Err(err) if is_task_scheduler_access_or_unavailable(&err) => {
+            match register_scheduled_task(&path, 7) {
+                Ok(()) => {
+                    let _ = legacy(true);
+                    Ok(())
+                }
+                Err(retry_err) if is_task_scheduler_access_or_unavailable(&retry_err) => {
+                    set_run_key_startup(&path)
+                }
+                Err(retry_err) => Err(retry_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn task_name() -> &'static str {
@@ -855,5 +968,49 @@ mod tests {
         assert!(!same_user("nonexistent_litewall_test_user_99999", &sid));
         assert!(!same_user("", &sid));
         assert!(!same_user("   ", &sid));
+    }
+
+    #[test]
+    fn access_denied_and_scheduler_unavailable_errors_trigger_fallback() {
+        for msg in [
+            "register interactive startup task HRESULT=2147942405",
+            "startup Task Scheduler connection HRESULT=0x80070005",
+            "startup Task Scheduler HRESULT=2147943458",
+            "startup task folder HRESULT=2147750677",
+            "read startup task HRESULT=2147944122",
+        ] {
+            assert!(
+                super::is_task_scheduler_access_or_unavailable(&litewall_core::Error::new(msg)),
+                "expected fallback for: {msg}"
+            );
+        }
+        for msg in [
+            "Startup task name is owned by another user/application",
+            "local installed startup runtime required",
+            "startup runtime action mismatch",
+        ] {
+            assert!(
+                !super::is_task_scheduler_access_or_unavailable(&litewall_core::Error::new(msg)),
+                "must NOT fallback for: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_run_key_command_quotes_spaces_and_matches_ours() {
+        let cmd = super::format_run_key_command(r"D:\file\LiteWallpaper\LiteWallpaper.Runtime.exe");
+        assert_eq!(
+            cmd,
+            r#""D:\file\LiteWallpaper\LiteWallpaper.Runtime.exe" --autostart"#
+        );
+        assert!(ours(&cmd));
+        let spaced = super::format_run_key_command(
+            r#""C:\Program Files\Lite Wallpaper\LiteWallpaper.Runtime.exe""#,
+        );
+        assert_eq!(
+            spaced,
+            r#""C:\Program Files\Lite Wallpaper\LiteWallpaper.Runtime.exe" --autostart"#
+        );
+        assert!(ours(&spaced));
     }
 }

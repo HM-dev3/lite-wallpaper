@@ -825,6 +825,20 @@ pub const WIDGET_CATALOG: &[WidgetCatalogEntry] = &[
         summary: "Triple BAT / CPU / RAM glass ring pill",
         interactive: false,
     },
+    WidgetCatalogEntry {
+        number: 73,
+        slug: "mond_rainmeter",
+        name: "Mond Rainmeter Clock",
+        category: "clocks",
+        default_w: 440,
+        default_h: 132,
+        default_surface: "clear",
+        default_accent: 0xF5F5F7,
+        default_param: "24h",
+        param_label: "Time Format (24h / 12h)",
+        summary: "Iconic Rainmeter Mond Anurati-style geometric clock",
+        interactive: false,
+    },
 ];
 
 pub fn find_catalog(id_or_slug: &str) -> Option<&'static WidgetCatalogEntry> {
@@ -839,12 +853,184 @@ pub fn find_catalog(id_or_slug: &str) -> Option<&'static WidgetCatalogEntry> {
         .find(|e| e.slug.eq_ignore_ascii_case(trimmed))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapGuideLine {
+    /// True for a vertical guide line at `pos` (X-axis alignment); false for horizontal (Y-axis).
+    pub axis_x: bool,
+    pub pos: i32,
+    pub span_start: i32,
+    pub span_end: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapResult {
+    pub x: i32,
+    pub y: i32,
+    pub snapped_x: bool,
+    pub snapped_y: bool,
+    pub guides: Vec<SnapGuideLine>,
+}
+
+/// Computes magnetic start/center/end snapping on both X and Y axes against sibling widgets
+/// and the monitor work area, returning adjusted top-left coordinates and alignment guide lines.
+pub fn compute_widget_auto_snap(
+    candidate: SnapRect,
+    others: &[SnapRect],
+    work_area: SnapRect,
+    threshold: i32,
+) -> SnapResult {
+    let thresh = threshold.max(0);
+    let max_x = (work_area.x + work_area.w - candidate.w).max(work_area.x);
+    let max_y = (work_area.y + work_area.h - candidate.h).max(work_area.y);
+    let clamped_in_x = candidate.x.clamp(work_area.x, max_x);
+    let clamped_in_y = candidate.y.clamp(work_area.y, max_y);
+
+    if thresh == 0 {
+        return SnapResult {
+            x: clamped_in_x,
+            y: clamped_in_y,
+            snapped_x: false,
+            snapped_y: false,
+            guides: Vec::new(),
+        };
+    }
+
+    let margin = 28.min((work_area.w / 8).max(0)).min((work_area.h / 8).max(0));
+
+    // Evaluate X axis independently.
+    let cand_x_anchors: [i32; 3] = [
+        clamped_in_x,
+        clamped_in_x + candidate.w / 2,
+        clamped_in_x + candidate.w,
+    ];
+    let mut best_x: Option<(i32, i32, i32, i32)> = None; // (abs_delta, delta, guide_x, span_start/end packed below)
+    let mut best_x_span: (i32, i32) = (work_area.y, work_area.y + work_area.h);
+    let mut consider_x = |delta: i32, guide_pos: i32, span_s: i32, span_e: i32| {
+        let abs_d = delta.abs();
+        if abs_d <= thresh {
+            let take = match best_x {
+                None => true,
+                Some((prev_abs, _, _, _)) => abs_d < prev_abs,
+            };
+            if take {
+                best_x = Some((abs_d, delta, guide_pos, 0));
+                best_x_span = (span_s, span_e);
+            }
+        }
+    };
+
+    for other in others {
+        let other_x = [other.x, other.x + other.w / 2, other.x + other.w];
+        let span_s = clamped_in_y.min(other.y);
+        let span_e = (clamped_in_y + candidate.h).max(other.y + other.h);
+        for &ca in &cand_x_anchors {
+            for &oa in &other_x {
+                consider_x(oa - ca, oa, span_s, span_e);
+            }
+        }
+    }
+    let work_cx = work_area.x + work_area.w / 2;
+    consider_x(work_cx - cand_x_anchors[1], work_cx, work_area.y, work_area.y + work_area.h);
+    consider_x((work_area.x + margin) - cand_x_anchors[0], work_area.x + margin, clamped_in_y, clamped_in_y + candidate.h);
+    consider_x((work_area.x + work_area.w - margin) - cand_x_anchors[2], work_area.x + work_area.w - margin, clamped_in_y, clamped_in_y + candidate.h);
+    consider_x(work_area.x - cand_x_anchors[0], work_area.x, work_area.y, work_area.y + work_area.h);
+    consider_x((work_area.x + work_area.w) - cand_x_anchors[2], work_area.x + work_area.w, work_area.y, work_area.y + work_area.h);
+
+    // Evaluate Y axis independently.
+    let cand_y_anchors: [i32; 3] = [
+        clamped_in_y,
+        clamped_in_y + candidate.h / 2,
+        clamped_in_y + candidate.h,
+    ];
+    let mut best_y: Option<(i32, i32, i32, i32)> = None;
+    let mut best_y_span: (i32, i32) = (work_area.x, work_area.x + work_area.w);
+    let mut consider_y = |delta: i32, guide_pos: i32, span_s: i32, span_e: i32| {
+        let abs_d = delta.abs();
+        if abs_d <= thresh {
+            let take = match best_y {
+                None => true,
+                Some((prev_abs, _, _, _)) => abs_d < prev_abs,
+            };
+            if take {
+                best_y = Some((abs_d, delta, guide_pos, 0));
+                best_y_span = (span_s, span_e);
+            }
+        }
+    };
+
+    for other in others {
+        let other_y = [other.y, other.y + other.h / 2, other.y + other.h];
+        let span_s = clamped_in_x.min(other.x);
+        let span_e = (clamped_in_x + candidate.w).max(other.x + other.w);
+        for &ca in &cand_y_anchors {
+            for &oa in &other_y {
+                consider_y(oa - ca, oa, span_s, span_e);
+            }
+        }
+    }
+    let work_cy = work_area.y + work_area.h / 2;
+    consider_y(work_cy - cand_y_anchors[1], work_cy, work_area.x, work_area.x + work_area.w);
+    consider_y((work_area.y + margin) - cand_y_anchors[0], work_area.y + margin, clamped_in_x, clamped_in_x + candidate.w);
+    consider_y((work_area.y + work_area.h - margin) - cand_y_anchors[2], work_area.y + work_area.h - margin, clamped_in_x, clamped_in_x + candidate.w);
+    consider_y(work_area.y - cand_y_anchors[0], work_area.y, work_area.x, work_area.x + work_area.w);
+    consider_y((work_area.y + work_area.h) - cand_y_anchors[2], work_area.y + work_area.h, work_area.x, work_area.x + work_area.w);
+
+    let mut guides = Vec::new();
+    let (final_x, snapped_x) = if let Some((_, delta, guide_x, _)) = best_x {
+        let nx = (clamped_in_x + delta).clamp(work_area.x, max_x);
+        let applied = nx == clamped_in_x + delta;
+        if applied {
+            guides.push(SnapGuideLine {
+                axis_x: true,
+                pos: guide_x,
+                span_start: best_x_span.0,
+                span_end: best_x_span.1,
+            });
+        }
+        (nx, applied)
+    } else {
+        (clamped_in_x, false)
+    };
+    let (final_y, snapped_y) = if let Some((_, delta, guide_y, _)) = best_y {
+        let ny = (clamped_in_y + delta).clamp(work_area.y, max_y);
+        let applied = ny == clamped_in_y + delta;
+        if applied {
+            guides.push(SnapGuideLine {
+                axis_x: false,
+                pos: guide_y,
+                span_start: best_y_span.0,
+                span_end: best_y_span.1,
+            });
+        }
+        (ny, applied)
+    } else {
+        (clamped_in_y, false)
+    };
+
+    SnapResult {
+        x: final_x,
+        y: final_y,
+        snapped_x,
+        snapped_y,
+        guides,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidgetInstance {
     pub uid: String,
     pub kind: String,
     pub enabled: bool,
     pub locked: bool,
+    pub auto_snap: bool,
     pub x: i32,
     pub y: i32,
     pub monitor: String,
@@ -864,6 +1050,7 @@ impl WidgetInstance {
             kind: entry.slug.into(),
             enabled: true,
             locked: false,
+            auto_snap: true,
             x,
             y,
             monitor: String::new(),
@@ -907,6 +1094,7 @@ impl WidgetInstance {
             .set("kind", self.kind.clone())
             .set("enabled", self.enabled)
             .set("locked", self.locked)
+            .set("auto_snap", self.auto_snap)
             .set("x", f64::from(self.x))
             .set("y", f64::from(self.y))
             .set("monitor", self.monitor.clone())
@@ -928,6 +1116,7 @@ impl WidgetInstance {
                 "kind",
                 "enabled",
                 "locked",
+                "auto_snap",
                 "x",
                 "y",
                 "monitor",
@@ -957,6 +1146,11 @@ impl WidgetInstance {
             out.locked = v
                 .as_bool()
                 .ok_or_else(|| Error::new("invalid widget locked"))?;
+        }
+        if let Some(v) = value.get("auto_snap") {
+            out.auto_snap = v
+                .as_bool()
+                .ok_or_else(|| Error::new("invalid widget auto_snap"))?;
         }
         if let Some(v) = value.get("x") {
             let n = v.as_f64().ok_or_else(|| Error::new("invalid widget x"))?;
@@ -1605,6 +1799,7 @@ pub fn is_clock_format_widget(kind: &str) -> bool {
     matches!(
         kind,
         "mond_clock"
+            | "mond_rainmeter"
             | "valli_clock"
             | "glass_pill_clock"
             | "flip_clock"
@@ -2205,15 +2400,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_54_widgets() {
-        let expected: [u8; 54] = [
+    fn catalog_contains_all_55_widgets() {
+        let expected: [u8; 55] = [
             1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 25, 26, 27, 29,
             30, 31, 32, 33, 34, 35, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
-            65, 66, 67, 68, 69, 70, 71, 72,
+            65, 66, 67, 68, 69, 70, 71, 72, 73,
         ];
         let mut actual: Vec<u8> = WIDGET_CATALOG.iter().map(|e| e.number).collect();
         actual.sort_unstable();
-        assert_eq!(actual.len(), 54);
+        assert_eq!(actual.len(), 55);
         assert_eq!(actual.as_slice(), &expected);
         for e in WIDGET_CATALOG {
             assert_eq!(find_catalog(e.slug).map(|c| c.number), Some(e.number));
@@ -2462,6 +2657,7 @@ mod tests {
     fn clock_format_helpers_and_dot_arrow_glyphs_work() {
         for slug in [
             "mond_clock",
+            "mond_rainmeter",
             "valli_clock",
             "glass_pill_clock",
             "flip_clock",
@@ -2481,5 +2677,83 @@ mod tests {
         assert_ne!(dot_glyph_5x7('↑'), [0; 7]);
         assert_ne!(dot_glyph_5x7('↓'), [0; 7]);
         assert_ne!(dot_glyph_5x7('/'), [0; 7]);
+    }
+
+    #[test]
+    fn widget_instance_auto_snap_roundtrips_and_defaults_true_for_legacy_json() {
+        let entry = find_catalog("mond_rainmeter").unwrap();
+        let mut w = WidgetInstance::from_catalog(entry, "mr_1".into(), 100, 120);
+        assert!(w.auto_snap);
+        w.auto_snap = false;
+        let parsed = WidgetInstance::parse(&w.json()).unwrap();
+        assert!(!parsed.auto_snap);
+
+        let legacy = Json::parse(r#"{"uid":"legacy_1","kind":"mond_clock","x":80,"y":60}"#).unwrap();
+        let parsed_legacy = WidgetInstance::parse(&legacy).unwrap();
+        assert!(parsed_legacy.auto_snap);
+    }
+
+    #[test]
+    fn compute_widget_auto_snap_snaps_start_center_end_on_x_and_y_axes() {
+        let work = SnapRect { x: 0, y: 0, w: 1920, h: 1040 };
+        let sibling = SnapRect { x: 200, y: 300, w: 300, h: 120 }; // x: 200 / 350 / 500, y: 300 / 360 / 420
+
+        // Start-to-start on X and Y
+        let r_start = compute_widget_auto_snap(
+            SnapRect { x: 207, y: 306, w: 180, h: 80 },
+            &[sibling],
+            work,
+            10,
+        );
+        assert_eq!((r_start.x, r_start.y), (200, 300));
+        assert!(r_start.snapped_x && r_start.snapped_y && r_start.guides.len() == 2);
+
+        // Center-to-center on X and Y
+        let r_center = compute_widget_auto_snap(
+            SnapRect { x: 255, y: 312, w: 200, h: 80 }, // cx=355 (delta -5), cy=352 (delta +8)
+            &[sibling],
+            work,
+            10,
+        );
+        assert_eq!((r_center.x, r_center.y), (250, 320));
+        assert!(r_center.snapped_x && r_center.snapped_y);
+
+        // End-to-end on X and Y
+        let r_end = compute_widget_auto_snap(
+            SnapRect { x: 308, y: 349, w: 200, h: 80 }, // end_x=508 (delta -8), end_y=429 (delta -9)
+            &[sibling],
+            work,
+            10,
+        );
+        assert_eq!((r_end.x, r_end.y), (300, 340));
+        assert!(r_end.snapped_x && r_end.snapped_y);
+
+        // Start-to-end adjacent docking on X and Y
+        let r_dock = compute_widget_auto_snap(
+            SnapRect { x: 506, y: 413, w: 140, h: 90 }, // start_x=506 -> 500, start_y=413 -> 420
+            &[sibling],
+            work,
+            10,
+        );
+        assert_eq!((r_dock.x, r_dock.y), (500, 420));
+
+        // Monitor center snap (work center x=960, y=520)
+        let r_mon = compute_widget_auto_snap(
+            SnapRect { x: 866, y: 465, w: 200, h: 100 }, // cx=966 -> 960, cy=515 -> 520
+            &[],
+            work,
+            10,
+        );
+        assert_eq!((r_mon.x, r_mon.y), (860, 470));
+
+        // Outside threshold -> no snap, no guides
+        let r_free = compute_widget_auto_snap(
+            SnapRect { x: 640, y: 640, w: 180, h: 80 },
+            &[sibling],
+            work,
+            10,
+        );
+        assert_eq!((r_free.x, r_free.y), (640, 640));
+        assert!(!r_free.snapped_x && !r_free.snapped_y && r_free.guides.is_empty());
     }
 }

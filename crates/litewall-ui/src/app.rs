@@ -12,7 +12,7 @@ use crate::layout::{
     BTN_TOPBAR_TRIGGER_BASE, CHK_EXP_COMPACT_TABS, CHK_EXP_DIVIDERS, CHK_EXP_ENABLED,
     CHK_EXP_SCROLL, CHK_PNL_CC, CHK_PNL_ENABLED, CHK_PNL_HIDE_FOCUS, CHK_PNL_HIDE_PIPS,
     CHK_PNL_HIDE_SCROLL, CHK_PNL_NOTIFS, CHK_PNL_TOASTS, CHK_REPLACE_UNCOMPRESSED,
-    CHK_TOPBAR_REACTIVE_EYES,
+    CHK_TOPBAR_FOCUS, CHK_TOPBAR_REACTIVE_EYES, CHK_WGT_AUTO_SNAP,
     DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_SHELL_PANELS,
     DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR,
     DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, EDT_TOPBAR_HIDE_APPS, EDT_TOPBAR_MOVE_APPS,
@@ -1779,7 +1779,8 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "[x] Volume slider", CHK_TOPBAR_VOLUME),
         (Kind::Button, "[x] Clock", CHK_TOPBAR_CLOCK),
         (Kind::Button, "24h", CHK_TOPBAR_CLOCK_24H),
-        (Kind::Button, "[x] Reactive eyes & mood tracking", CHK_TOPBAR_REACTIVE_EYES),
+        (Kind::Button, "[x] Reactive eyes & mood", CHK_TOPBAR_REACTIVE_EYES),
+        (Kind::Button, "[x] Focus timer tab", CHK_TOPBAR_FOCUS),
         (Kind::Button, "[x] Battery", CHK_TOPBAR_BATTERY),
         (Kind::Button, "[x] Notifications", CHK_TOPBAR_NOTIFS),
         (Kind::Button, "[x] Quick actions", CHK_TOPBAR_QUICK),
@@ -1922,6 +1923,7 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Combo, "", CMB_WGT_VISIBILITY),
         (Kind::Label, "Select an active widget", LBL_WGT_SELECTED),
         (Kind::Button, "[ ] Lock widget", CHK_WGT_LOCK_ONE),
+        (Kind::Button, "[x] Auto-snap", CHK_WGT_AUTO_SNAP),
         (Kind::Button, "Center", BTN_WGT_SNAP_CENTER),
         (Kind::Button, WGT_UI_SURFACES[0].1, BTN_WGT_SURF_BASE),
         (Kind::Button, WGT_UI_SURFACES[1].1, BTN_WGT_SURF_BASE + 1),
@@ -2438,6 +2440,7 @@ impl App {
             (BTN_DESKTOP_TAB_EXPLORER, "Deep File Explorer glass, drive storage shapes, typography & icon framing"),
             (BTN_DESKTOP_TAB_WHEEL, "Radial app and shortcut launcher wheel"),
             (CHK_TOPBAR_REACTIVE_EYES, "Eyes & Cat follow your cursor everywhere and react to typing, coding, mic/cam, clipboard, shake & idle"),
+            (CHK_TOPBAR_FOCUS, "Show or hide the Focus timer & goals tab in the Dynamic Island Hub"),
             (CHK_PNL_ENABLED, "Enable glass styling for Notification Center, Toasts & Quick Settings"),
             (BTN_PNL_RESTORE, "Restore default Windows Notification & Control Center"),
             (CHK_EXP_ENABLED, "Enable deep glass, drive bar, font & icon customization for File Explorer"),
@@ -2502,14 +2505,14 @@ impl App {
             (TAB_WIDGETS, "Desktop Widgets catalog and live widget customization"),
             (CHK_WGT_ENABLED, "Enable native interactive Desktop Widgets"),
             (BTN_WGT_LOCK_ALL, "Toggle global lock across all widgets"),
-            (BTN_WGT_CAT_ALL, "Show all 54 Desktop Widgets"),
+            (BTN_WGT_CAT_ALL, "Show all 55 Desktop Widgets"),
             (BTN_WGT_CAT_BASE, "Filter catalog to Clocks widgets"),
             (BTN_WGT_CAT_BASE + 1, "Filter catalog to Nothing OS widgets"),
             (BTN_WGT_CAT_BASE + 2, "Filter catalog to Liquid Glass widgets"),
             (BTN_WGT_CAT_BASE + 3, "Filter catalog to Audio widgets"),
             (BTN_WGT_CAT_BASE + 4, "Filter catalog to System widgets"),
             (BTN_WGT_CAT_FOCUS, "Filter catalog to Focus, Productivity & Utility widgets"),
-            (LST_WGT_CATALOG, "54 available Desktop Widgets"),
+            (LST_WGT_CATALOG, "55 available Desktop Widgets"),
             (BTN_WGT_ADD, "Add selected widget to desktop"),
             (BTN_WGT_STARTER, "Load curated 5-widget Starter Pack"),
             (LST_WGT_ACTIVE, "Active desktop widgets"),
@@ -2526,6 +2529,7 @@ impl App {
             (BTN_PL_QUICK_12H, "Rotate every 12 hours"),
             (CMB_PLAYLIST_MODE, "Automatic playlist rotation trigger"),
             (CHK_WGT_LOCK_ONE, "Lock selected widget position on desktop"),
+            (CHK_WGT_AUTO_SNAP, "Auto-snap this widget to other widgets' start, center, or end on X/Y axes while dragging (hold Alt to bypass)"),
             (BTN_WGT_SNAP_CENTER, "Snap selected widget to monitor center"),
             (BTN_WGT_SURF_BASE, "Use widget default surface style"),
             (BTN_WGT_SURF_BASE + 1, "Liquid glass surface style"),
@@ -4260,6 +4264,7 @@ impl App {
                 CHK_TOPBAR_CLOCK,
                 CHK_TOPBAR_CLOCK_24H,
                 CHK_TOPBAR_REACTIVE_EYES,
+                CHK_TOPBAR_FOCUS,
                 CHK_TOPBAR_BATTERY,
                 CHK_TOPBAR_NOTIFS,
                 CHK_TOPBAR_QUICK,
@@ -4474,6 +4479,7 @@ impl App {
             BTN_WGT_TOGGLE_VIS,
             BTN_WGT_REMOVE,
             CHK_WGT_LOCK_ONE,
+            CHK_WGT_AUTO_SNAP,
             BTN_WGT_SNAP_CENTER,
             CMB_WGT_TEXT_MODE,
             CMB_WGT_SNAP,
@@ -5092,7 +5098,10 @@ impl App {
             widget.text = if bar.clock_24h { "24h" } else { "12h" }.into();
         }
         if let Some(widget) = self.control_mut(CHK_TOPBAR_REACTIVE_EYES) {
-            widget.text = check_text(bar.reactive_eyes, "Reactive eyes & mood tracking");
+            widget.text = check_text(bar.reactive_eyes, "Reactive eyes & mood");
+        }
+        if let Some(widget) = self.control_mut(CHK_TOPBAR_FOCUS) {
+            widget.text = check_text(bar.show_focus, "Focus timer tab");
         }
         if let Some(widget) = self.control_mut(SLD_TOPBAR_OPACITY) {
             widget.value = i32::from(bar.opacity);
@@ -5569,6 +5578,9 @@ impl App {
             if let Some(widget) = self.control_mut(CHK_WGT_LOCK_ONE) {
                 widget.text = check_text(w.locked, "Lock widget");
             }
+            if let Some(widget) = self.control_mut(CHK_WGT_AUTO_SNAP) {
+                widget.text = check_text(w.auto_snap, "Auto-snap");
+            }
             if let Some(widget) = self.control_mut(BTN_WGT_TOGGLE_VIS) {
                 widget.text = if w.enabled { "Hide" } else { "Show" }.into();
             }
@@ -5626,6 +5638,9 @@ impl App {
             }
             if let Some(widget) = self.control_mut(CHK_WGT_LOCK_ONE) {
                 widget.text = "[ ] Lock widget".into();
+            }
+            if let Some(widget) = self.control_mut(CHK_WGT_AUTO_SNAP) {
+                widget.text = "[x] Auto-snap".into();
             }
             if let Some(widget) = self.control_mut(BTN_WGT_TOGGLE_VIS) {
                 widget.text = "Hide".into();
@@ -6078,6 +6093,7 @@ impl App {
         view.top_bar_show_brightness = self.top_bar.show_brightness;
         view.top_bar_show_volume = self.top_bar.show_volume;
         view.top_bar_show_shelf = self.top_bar.show_shelf;
+        view.top_bar_show_focus = self.top_bar.show_focus;
         view.top_bar_show_notifs = self.top_bar.show_notifications;
         view.top_bar_show_quick = self.top_bar.show_quick_actions;
         view.top_bar_show_battery = self.top_bar.show_battery;
@@ -10433,6 +10449,7 @@ impl App {
                 | CHK_TOPBAR_CLOCK
                 | CHK_TOPBAR_CLOCK_24H
                 | CHK_TOPBAR_REACTIVE_EYES
+                | CHK_TOPBAR_FOCUS
                 | CHK_TOPBAR_BATTERY
                 | CHK_TOPBAR_NOTIFS
                 | CHK_TOPBAR_QUICK
@@ -10454,6 +10471,9 @@ impl App {
                 CHK_TOPBAR_CLOCK_24H => self.top_bar.clock_24h = !self.top_bar.clock_24h,
                 CHK_TOPBAR_REACTIVE_EYES => {
                     self.top_bar.reactive_eyes = !self.top_bar.reactive_eyes;
+                }
+                CHK_TOPBAR_FOCUS => {
+                    self.top_bar.show_focus = !self.top_bar.show_focus;
                 }
                 CHK_TOPBAR_BATTERY => self.top_bar.show_battery = !self.top_bar.show_battery,
                 CHK_TOPBAR_NOTIFS => {
@@ -11099,6 +11119,18 @@ impl App {
         if id == CHK_WGT_LOCK_ONE {
             if let Some(idx) = self.selected_widget_index() {
                 self.widgets.widgets[idx].locked = !self.widgets.widgets[idx].locked;
+                self.save_widgets();
+                self.set_controls();
+                self.enabled();
+                if self.widgets.any_active() {
+                    self.job("widgets-config", false);
+                }
+            }
+            return true;
+        }
+        if id == CHK_WGT_AUTO_SNAP {
+            if let Some(idx) = self.selected_widget_index() {
+                self.widgets.widgets[idx].auto_snap = !self.widgets.widgets[idx].auto_snap;
                 self.save_widgets();
                 self.set_controls();
                 self.enabled();
@@ -15145,6 +15177,7 @@ mod wiring_tests {
             CHK_TOPBAR_CLOCK,
             CHK_TOPBAR_CLOCK_24H,
             CHK_TOPBAR_REACTIVE_EYES,
+            CHK_TOPBAR_FOCUS,
             CHK_TOPBAR_BATTERY,
             CHK_TOPBAR_NOTIFS,
             CHK_TOPBAR_QUICK,
@@ -15268,6 +15301,7 @@ mod wiring_tests {
             BTN_PL_QUICK_6H,
             BTN_PL_QUICK_12H,
             CHK_WGT_LOCK_ONE,
+            CHK_WGT_AUTO_SNAP,
             BTN_WGT_SNAP_CENTER,
             BTN_WGT_SURF_BASE,
             BTN_WGT_SURF_BASE + 1,
