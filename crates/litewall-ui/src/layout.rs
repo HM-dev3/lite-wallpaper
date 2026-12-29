@@ -170,6 +170,8 @@ pub const CHK_REPLACE_UNCOMPRESSED: i32 = 907;
 pub const BTN_REMOVE_DUPLICATES: i32 = 908;
 pub const CHK_WGT_AUTO_SNAP: i32 = 909;
 pub const CHK_TOPBAR_FOCUS: i32 = 910;
+pub const BTN_TOPBAR_EDGE_HOTKEY: i32 = 911;
+pub const BTN_TOPBAR_EDGE_HOTKEY_CLEAR: i32 = 912;
 pub const LIBRARY_ROW_HEIGHT: f32 = 66.0;
 pub const PLAYLIST_ROW_HEIGHT: f32 = 36.0;
 pub const WGT_CATALOG_ROW_HEIGHT: f32 = 54.0;
@@ -736,13 +738,32 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
             }
             put(LBL_TOPBAR_DELAY, Pane::Right, pad, 78.0, riw, 13.0);
             put(SLD_TOPBAR_DELAY, Pane::Right, pad, 92.0, riw, 20.0);
-            put(BTN_TOPBAR_HOTKEY, Pane::Right, pad, 132.0, riw - 86.0, 26.0);
+            let hk_clear_w = 48.0;
+            let hk_btn_w = rhalf - hk_clear_w - 6.0;
+            put(BTN_TOPBAR_HOTKEY, Pane::Right, pad, 132.0, hk_btn_w, 26.0);
             put(
                 BTN_TOPBAR_HOTKEY_CLEAR,
                 Pane::Right,
-                pad + riw - 78.0,
+                pad + rhalf - hk_clear_w,
                 132.0,
-                78.0,
+                hk_clear_w,
+                26.0,
+            );
+            let ehk_x = pad + rhalf + 14.0;
+            put(
+                BTN_TOPBAR_EDGE_HOTKEY,
+                Pane::Right,
+                ehk_x,
+                132.0,
+                hk_btn_w,
+                26.0,
+            );
+            put(
+                BTN_TOPBAR_EDGE_HOTKEY_CLEAR,
+                Pane::Right,
+                pad + riw - hk_clear_w,
+                132.0,
+                hk_clear_w,
                 26.0,
             );
             let pos_w = (riw - 12.0) / 3.0;

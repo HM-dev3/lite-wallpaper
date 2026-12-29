@@ -23,6 +23,7 @@ pub enum HotkeyAction {
     RadialMenu = 5,
     LockScreen = 6,
     TopBar = 7,
+    TopBarEdgeToggle = 8,
 }
 
 impl HotkeyAction {
@@ -35,6 +36,7 @@ impl HotkeyAction {
             5 => Some(Self::RadialMenu),
             6 => Some(Self::LockScreen),
             7 => Some(Self::TopBar),
+            8 => Some(Self::TopBarEdgeToggle),
             _ => None,
         }
     }
@@ -48,6 +50,9 @@ impl HotkeyAction {
             "radial" | "wheel" | "radial-menu" | "launcher" => Some(Self::RadialMenu),
             "lock" | "lock-screen" | "live-lock" => Some(Self::LockScreen),
             "top-bar" | "island" | "dynamic-island" | "notch" => Some(Self::TopBar),
+            "top-bar-edge" | "island-edge" | "edge-toggle" | "toggle-edge" => {
+                Some(Self::TopBarEdgeToggle)
+            }
             _ => None,
         }
     }
@@ -60,7 +65,7 @@ impl HotkeyAction {
             Self::PrevWallpaper => "Ctrl+Alt+Left",
             Self::RadialMenu => "Ctrl+Alt+Space",
             Self::LockScreen => "Ctrl+Alt+L",
-            Self::TopBar => "",
+            Self::TopBar | Self::TopBarEdgeToggle => "",
         }
     }
 }
@@ -105,8 +110,8 @@ pub fn mods_from_binding(b: &HotkeyBinding) -> HOT_KEY_MODIFIERS {
 
 pub struct GlobalHotkeys {
     hwnd: HWND,
-    registered: [bool; 7],
-    applied_specs: [String; 7],
+    registered: [bool; 8],
+    applied_specs: [String; 8],
 }
 
 impl Default for GlobalHotkeys {
@@ -119,7 +124,7 @@ impl GlobalHotkeys {
     pub fn new() -> Self {
         Self {
             hwnd: HWND::default(),
-            registered: [false; 7],
+            registered: [false; 8],
             applied_specs: [
                 HotkeyAction::PauseResume.label().into(),
                 HotkeyAction::MuteToggle.label().into(),
@@ -127,6 +132,7 @@ impl GlobalHotkeys {
                 HotkeyAction::PrevWallpaper.label().into(),
                 HotkeyAction::RadialMenu.label().into(),
                 HotkeyAction::LockScreen.label().into(),
+                String::new(),
                 String::new(),
             ],
         }
@@ -159,6 +165,28 @@ impl GlobalHotkeys {
         lock_spec: Option<&str>,
         top_bar_spec: Option<&str>,
     ) {
+        self.register_bindings_all_with_edge(
+            hwnd,
+            wallpaper_enabled,
+            specs,
+            radial_spec,
+            lock_spec,
+            top_bar_spec,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_bindings_all_with_edge(
+        &mut self,
+        hwnd: HWND,
+        wallpaper_enabled: bool,
+        specs: [&str; 4],
+        radial_spec: Option<&str>,
+        lock_spec: Option<&str>,
+        top_bar_spec: Option<&str>,
+        top_bar_edge_spec: Option<&str>,
+    ) {
         if hwnd.0.is_null() {
             return;
         }
@@ -168,16 +196,8 @@ impl GlobalHotkeys {
             HotkeyAction::NextWallpaper,
             HotkeyAction::PrevWallpaper,
         ];
-        let mut effective: [String; 7] = [
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ];
-        let mut wants: [bool; 7] = [wallpaper_enabled; 7];
+        let mut effective: [String; 8] = Default::default();
+        let mut wants: [bool; 8] = [wallpaper_enabled; 8];
         for i in 0..4 {
             let trimmed = specs[i].trim();
             effective[i] = if trimmed.is_empty() {
@@ -222,19 +242,21 @@ impl GlobalHotkeys {
                 effective[5] = HotkeyAction::LockScreen.label().to_string();
             }
         }
-        match top_bar_spec {
-            Some(spec) if !spec.trim().is_empty() => {
-                if let Some(parsed) = parse_hotkey_binding(spec) {
-                    effective[6] = parsed.canonical();
-                    wants[6] = true;
-                } else {
-                    wants[6] = false;
-                    effective[6].clear();
+        for (idx, spec_opt) in [(6usize, top_bar_spec), (7usize, top_bar_edge_spec)] {
+            match spec_opt {
+                Some(spec) if !spec.trim().is_empty() => {
+                    if let Some(parsed) = parse_hotkey_binding(spec) {
+                        effective[idx] = parsed.canonical();
+                        wants[idx] = true;
+                    } else {
+                        wants[idx] = false;
+                        effective[idx].clear();
+                    }
                 }
-            }
-            _ => {
-                wants[6] = false;
-                effective[6].clear();
+                _ => {
+                    wants[idx] = false;
+                    effective[idx].clear();
+                }
             }
         }
         if self.hwnd == hwnd
@@ -253,6 +275,7 @@ impl GlobalHotkeys {
             HotkeyAction::RadialMenu,
             HotkeyAction::LockScreen,
             HotkeyAction::TopBar,
+            HotkeyAction::TopBarEdgeToggle,
         ];
         for (idx, action) in actions.into_iter().enumerate() {
             if !wants[idx] {
@@ -300,6 +323,7 @@ impl GlobalHotkeys {
             HotkeyAction::RadialMenu as i32,
             HotkeyAction::LockScreen as i32,
             HotkeyAction::TopBar as i32,
+            HotkeyAction::TopBarEdgeToggle as i32,
         ];
         for (idx, id) in ids.into_iter().enumerate() {
             if self.registered[idx] {
@@ -330,7 +354,8 @@ impl GlobalHotkeys {
             .set("previous", self.applied_specs[3].clone())
             .set("radial_menu", self.applied_specs[4].clone())
             .set("lock_screen", self.applied_specs[5].clone())
-            .set("top_bar", self.applied_specs[6].clone());
+            .set("top_bar", self.applied_specs[6].clone())
+            .set("top_bar_edge", self.applied_specs[7].clone());
         obj.set("active", self.total_active_count() as f64)
             .set("pause_resume", self.registered[0])
             .set("mute_toggle", self.registered[1])
@@ -339,6 +364,7 @@ impl GlobalHotkeys {
             .set("radial_menu", self.registered[4])
             .set("lock_screen", self.registered[5])
             .set("top_bar", self.registered[6])
+            .set("top_bar_edge", self.registered[7])
             .set("bindings", bindings);
         obj
     }
@@ -413,10 +439,20 @@ mod tests {
         let obj = hk.json();
         assert_eq!(obj.bool_field("lock_screen"), Some(false));
         assert_eq!(obj.bool_field("top_bar"), Some(false));
+        assert_eq!(obj.bool_field("top_bar_edge"), Some(false));
         let bindings = obj.get("bindings").expect("bindings object");
         assert_eq!(bindings.str_field("lock_screen"), Some("Ctrl+Alt+L"));
         assert_eq!(bindings.str_field("top_bar"), Some(""));
+        assert_eq!(bindings.str_field("top_bar_edge"), Some(""));
         assert_eq!(HotkeyAction::from_id(7), Some(HotkeyAction::TopBar));
+        assert_eq!(
+            HotkeyAction::from_id(8),
+            Some(HotkeyAction::TopBarEdgeToggle)
+        );
         assert_eq!(HotkeyAction::from_name("island"), Some(HotkeyAction::TopBar));
+        assert_eq!(
+            HotkeyAction::from_name("edge-toggle"),
+            Some(HotkeyAction::TopBarEdgeToggle)
+        );
     }
 }
