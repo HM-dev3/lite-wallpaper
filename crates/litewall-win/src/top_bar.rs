@@ -2591,13 +2591,26 @@ impl TopBarController {
         let old_wants_bd = matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
         let new_wants_bd = matches!(settings.surface.as_str(), "glass" | "adaptive" | "clear");
         let need_rebuild = !was_enabled
+            || self.comp_suspended
             || self.bars.is_empty()
             || old_wants_bd != new_wants_bd
             || self.settings.all_monitors != settings.all_monitors;
+        let mode_changed = self.settings.mode != settings.mode;
         self.settings = settings.clone();
         if !settings.enabled {
             self.restore();
             return;
+        }
+        if mode_changed && self.settings.mode == "auto-reveal" {
+            self.expanded = false;
+            self.pinned = false;
+            self.hotkey_open = false;
+            self.expanded_at = None;
+            self.dots_expanded = false;
+            self.vol_slider_open = false;
+            self.hover_expand_at = None;
+            self.leave_deadline = None;
+            self.auto_reveal_peek_until = None;
         }
         if settings.reactive_eyes && settings.mascot != "off" {
             self.privacy.ensure_started();
@@ -2627,6 +2640,7 @@ impl TopBarController {
             };
         }
         if need_rebuild {
+            self.comp_suspended = false;
             self.rebuild_windows();
             self.sync_island_targets(true);
         } else {
@@ -4059,6 +4073,8 @@ impl TopBarController {
             .set("trigger_mode", self.settings.trigger_mode.clone())
             .set("hover_delay_ms", f64::from(self.settings.hover_delay_ms))
             .set("hotkey", self.settings.hotkey.clone())
+            .set("edge_hotkey", self.settings.edge_hotkey.clone())
+            .set("edge_return_mode", self.settings.edge_return_mode.clone())
             .set("hidden_for_app", self.hidden_for_app)
             .set("repositioned_for_app", self.repositioned_for_app)
             .set("state", state_label)

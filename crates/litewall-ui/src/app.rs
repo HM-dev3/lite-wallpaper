@@ -6,7 +6,8 @@ use crate::layout::{
     BTN_LS_SOURCE_CURRENT, BTN_PNL_RESTORE, BTN_PNL_TILE_BASE,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
     BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_CURSOR_BROWSE,
-    BTN_CURSOR_PACK_CUSTOM, BTN_CURSOR_PACK_NATIVE, BTN_REMOVE_DUPLICATES, BTN_TOPBAR_HOTKEY,
+    BTN_CURSOR_PACK_CUSTOM, BTN_CURSOR_PACK_NATIVE, BTN_REMOVE_DUPLICATES,
+    BTN_TOPBAR_EDGE_HOTKEY, BTN_TOPBAR_EDGE_HOTKEY_CLEAR, BTN_TOPBAR_HOTKEY,
     BTN_TOPBAR_HOTKEY_CLEAR, BTN_TOPBAR_MOVEPOS_BASE, BTN_TOPBAR_POS_BASE,
     BTN_TOPBAR_PREVIEW_MODE, BTN_TOPBAR_SUBTAB_BEHAVIOR, BTN_TOPBAR_SUBTAB_STYLE,
     BTN_TOPBAR_TRIGGER_BASE, CHK_EXP_COMPACT_TABS, CHK_EXP_DIVIDERS, CHK_EXP_ENABLED,
@@ -692,6 +693,12 @@ fn default_start_menu_status() -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopBarHotkeyTarget {
+    Expand,
+    EdgeToggle,
+}
+
 struct App {
     window: HWND,
     dpi: u32,
@@ -785,7 +792,7 @@ struct App {
     radial_status_text: String,
     widgets_status_text: String,
     recording_radial_trigger: bool,
-    recording_top_bar_hotkey: bool,
+    recording_top_bar_hotkey: Option<TopBarHotkeyTarget>,
     wgt_category_filter: i32,
     wgt_catalog_view: Vec<usize>,
     wgt_loaded_uid: String,
@@ -1219,7 +1226,7 @@ impl App {
             radial_status_text: "5 shortcuts · Ctrl+Alt+Space".into(),
             widgets_status_text: "Desktop Widgets · Ready".into(),
             recording_radial_trigger: false,
-            recording_top_bar_hotkey: false,
+            recording_top_bar_hotkey: None,
             wgt_category_filter: -1,
             wgt_catalog_view: Vec::new(),
             wgt_loaded_uid: String::new(),
@@ -1792,8 +1799,10 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Click Only", BTN_TOPBAR_TRIGGER_BASE + 3),
         (Kind::Label, "Hover delay · 180 ms", LBL_TOPBAR_DELAY),
         (Kind::Slider, "", SLD_TOPBAR_DELAY),
-        (Kind::Button, "None · Click to set hotkey", BTN_TOPBAR_HOTKEY),
+        (Kind::Button, "None · Click to set", BTN_TOPBAR_HOTKEY),
         (Kind::Button, "Clear", BTN_TOPBAR_HOTKEY_CLEAR),
+        (Kind::Button, "None · Click to set", BTN_TOPBAR_EDGE_HOTKEY),
+        (Kind::Button, "Clear", BTN_TOPBAR_EDGE_HOTKEY_CLEAR),
         (Kind::Button, "Top L", BTN_TOPBAR_POS_BASE),
         (Kind::Button, "Top C", BTN_TOPBAR_POS_BASE + 1),
         (Kind::Button, "Top R", BTN_TOPBAR_POS_BASE + 2),
@@ -2465,6 +2474,10 @@ impl App {
             (CHK_TOPBAR_MINIMAL, "Shrink idle Notch to a compact pill when nothing is playing"),
             (SLD_TOPBAR_OPACITY, "Top Bar background opacity"),
             (SLD_TOPBAR_HEIGHT, "Top Bar height in pixels (28–44)"),
+            (BTN_TOPBAR_HOTKEY, "Global shortcut to expand or collapse the Dynamic Island"),
+            (BTN_TOPBAR_HOTKEY_CLEAR, "Clear Open / Expand hotkey"),
+            (BTN_TOPBAR_EDGE_HOTKEY, "Global shortcut to toggle between your current island mode and Edge mode"),
+            (BTN_TOPBAR_EDGE_HOTKEY_CLEAR, "Clear Edge mode toggle hotkey"),
             (CHK_HUD_ENABLED, "Enable style-matched left-side taskbar Live Stats"),
             (BTN_HUD_RESET, "Reset Live Stats to default"),
             (CHK_HUD_CPU, "Show CPU monitor on taskbar"),
@@ -4279,6 +4292,8 @@ impl App {
                 SLD_TOPBAR_DELAY,
                 BTN_TOPBAR_HOTKEY,
                 BTN_TOPBAR_HOTKEY_CLEAR,
+                BTN_TOPBAR_EDGE_HOTKEY,
+                BTN_TOPBAR_EDGE_HOTKEY_CLEAR,
                 BTN_TOPBAR_POS_BASE,
                 BTN_TOPBAR_POS_BASE + 1,
                 BTN_TOPBAR_POS_BASE + 2,
@@ -5125,14 +5140,23 @@ impl App {
             },
         );
         let rec_tb_hk = self.recording_top_bar_hotkey;
-        if let Some(widget) = self.control_mut(BTN_TOPBAR_HOTKEY) {
-            widget.text = if rec_tb_hk {
-                "Press shortcut keys… (Esc cancels)".into()
-            } else if bar.hotkey.trim().is_empty() {
-                "None · Click to set hotkey".into()
-            } else {
-                bar.hotkey.clone()
-            };
+        for (btn_id, target, current_hk) in [
+            (BTN_TOPBAR_HOTKEY, TopBarHotkeyTarget::Expand, bar.hotkey.as_str()),
+            (
+                BTN_TOPBAR_EDGE_HOTKEY,
+                TopBarHotkeyTarget::EdgeToggle,
+                bar.edge_hotkey.as_str(),
+            ),
+        ] {
+            if let Some(widget) = self.control_mut(btn_id) {
+                widget.text = if rec_tb_hk == Some(target) {
+                    "Press shortcut… (Esc)".into()
+                } else if current_hk.trim().is_empty() {
+                    "None · Click to set".into()
+                } else {
+                    current_hk.to_string()
+                };
+            }
         }
         let pos_hint = if bar.position == "custom" {
             format!(
@@ -6664,7 +6688,10 @@ impl App {
                         && self.desktop_tab == DESKTOP_TAB_TOP_BAR)
                     || (widget.id == BTN_TOPBAR_SUBTAB_BEHAVIOR
                         && self.desktop_tab == DESKTOP_TAB_TOP_BAR_BEHAVIOR)
-                    || (widget.id == BTN_TOPBAR_HOTKEY && self.recording_top_bar_hotkey)
+                    || (widget.id == BTN_TOPBAR_HOTKEY
+                        && self.recording_top_bar_hotkey == Some(TopBarHotkeyTarget::Expand))
+                    || (widget.id == BTN_TOPBAR_EDGE_HOTKEY
+                        && self.recording_top_bar_hotkey == Some(TopBarHotkeyTarget::EdgeToggle))
                     || TOP_BAR_TRIGGERS.iter().enumerate().any(|(i, &(tr, _))| {
                         widget.id == BTN_TOPBAR_TRIGGER_BASE + i as i32
                             && self.top_bar.trigger_mode == tr
@@ -6806,7 +6833,11 @@ impl App {
                         || widget.id == BTN_WGT_ADD
                         || widget.id == BTN_LS_PREVIEW_NOW
                         || widget.id == PAUSE_APPS_SAVE
-                        || (widget.id == BTN_RADIAL_TRIGGER && self.recording_radial_trigger);
+                        || (widget.id == BTN_RADIAL_TRIGGER && self.recording_radial_trigger)
+                        || (widget.id == BTN_TOPBAR_HOTKEY
+                            && self.recording_top_bar_hotkey == Some(TopBarHotkeyTarget::Expand))
+                        || (widget.id == BTN_TOPBAR_EDGE_HOTKEY
+                            && self.recording_top_bar_hotkey == Some(TopBarHotkeyTarget::EdgeToggle));
                 render::button(&mut self.canvas, rect, &component);
             }
         }
@@ -7444,11 +7475,11 @@ impl App {
                         self.stop_radial_recording(true);
                     }
                 }
-                if message == WM_LBUTTONDOWN
-                    && self.recording_top_bar_hotkey
-                    && self.hit(x, y) != BTN_TOPBAR_HOTKEY
-                {
-                    self.stop_top_bar_hotkey_recording(true);
+                if message == WM_LBUTTONDOWN && self.recording_top_bar_hotkey.is_some() {
+                    let hit_id = self.hit(x, y);
+                    if hit_id != BTN_TOPBAR_HOTKEY && hit_id != BTN_TOPBAR_EDGE_HOTKEY {
+                        self.stop_top_bar_hotkey_recording(true);
+                    }
                 }
                 self.pointer(message, x, y);
                 if message == WM_LBUTTONUP
@@ -7517,7 +7548,7 @@ impl App {
             WM_KEYDOWN => {
                 if self.recording_radial_trigger {
                     self.handle_radial_record_key(w.0 as u32);
-                } else if self.recording_top_bar_hotkey {
+                } else if self.recording_top_bar_hotkey.is_some() {
                     self.handle_top_bar_record_key(w.0 as u32);
                 } else {
                     self.key(w.0 as u32);
@@ -7528,7 +7559,7 @@ impl App {
                 if self.recording_radial_trigger {
                     self.handle_radial_record_key(w.0 as u32);
                     LRESULT(0)
-                } else if self.recording_top_bar_hotkey {
+                } else if self.recording_top_bar_hotkey.is_some() {
                     self.handle_top_bar_record_key(w.0 as u32);
                     LRESULT(0)
                 } else {
@@ -7548,7 +7579,7 @@ impl App {
                         }
                     }
                 } else if !self.recording_radial_trigger
-                    && !self.recording_top_bar_hotkey
+                    && self.recording_top_bar_hotkey.is_none()
                     && !self.welcome_modal_open
                     && !self.setup_modal_open
                     && !self.update_modal_open
@@ -7565,7 +7596,7 @@ impl App {
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
-                if self.recording_top_bar_hotkey {
+                if self.recording_top_bar_hotkey.is_some() {
                     self.stop_top_bar_hotkey_recording(true);
                 }
                 self.repaint();
@@ -7579,7 +7610,7 @@ impl App {
                     if self.recording_radial_trigger {
                         self.stop_radial_recording(true);
                     }
-                    if self.recording_top_bar_hotkey {
+                    if self.recording_top_bar_hotkey.is_some() {
                         self.stop_top_bar_hotkey_recording(true);
                     }
                 } else {
@@ -7847,7 +7878,7 @@ impl App {
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
-                if self.recording_top_bar_hotkey {
+                if self.recording_top_bar_hotkey.is_some() {
                     self.stop_top_bar_hotkey_recording(true);
                 }
                 self.closing = true;
@@ -8643,7 +8674,7 @@ impl App {
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
-                if self.recording_top_bar_hotkey {
+                if self.recording_top_bar_hotkey.is_some() {
                     self.stop_top_bar_hotkey_recording(true);
                 }
                 self.page = id - TAB_WALLPAPER;
@@ -8725,7 +8756,7 @@ impl App {
                 || id == BTN_DESKTOP_TAB_EXPLORER
                 || id == BTN_DESKTOP_TAB_WHEEL
             {
-                if self.recording_top_bar_hotkey {
+                if self.recording_top_bar_hotkey.is_some() {
                     self.stop_top_bar_hotkey_recording(true);
                 }
                 self.desktop_tab = if id == BTN_DESKTOP_TAB_SM {
@@ -9706,10 +9737,10 @@ impl App {
     }
 
     fn stop_top_bar_hotkey_recording(&mut self, notify_runtime: bool) {
-        if !self.recording_top_bar_hotkey {
+        if self.recording_top_bar_hotkey.is_none() {
             return;
         }
-        self.recording_top_bar_hotkey = false;
+        self.recording_top_bar_hotkey = None;
         self.set_controls();
         self.repaint();
         if notify_runtime {
@@ -9718,6 +9749,9 @@ impl App {
     }
 
     fn handle_top_bar_record_key(&mut self, vk: u32) {
+        let Some(target) = self.recording_top_bar_hotkey else {
+            return;
+        };
         if vk == VK_ESCAPE.0 as u32 {
             self.stop_top_bar_hotkey_recording(true);
             return;
@@ -9755,8 +9789,28 @@ impl App {
         }
         if let Some(binding) = TriggerBinding::from_vk(ctrl, alt, shift, win, vk) {
             if let Some(parsed) = parse_hotkey_binding(&binding.canonical()) {
-                self.recording_top_bar_hotkey = false;
-                self.top_bar.hotkey = parsed.canonical();
+                let canonical = parsed.canonical();
+                let conflict = match target {
+                    TopBarHotkeyTarget::Expand => {
+                        !self.top_bar.edge_hotkey.is_empty() && self.top_bar.edge_hotkey == canonical
+                    }
+                    TopBarHotkeyTarget::EdgeToggle => {
+                        !self.top_bar.hotkey.is_empty() && self.top_bar.hotkey == canonical
+                    }
+                };
+                if conflict {
+                    self.set(
+                        LBL_TOPBAR_POS_HINT,
+                        "Already assigned to the other Island hotkey (Esc cancels)",
+                    );
+                    self.repaint();
+                    return;
+                }
+                self.recording_top_bar_hotkey = None;
+                match target {
+                    TopBarHotkeyTarget::Expand => self.top_bar.hotkey = canonical,
+                    TopBarHotkeyTarget::EdgeToggle => self.top_bar.edge_hotkey = canonical,
+                }
                 self.save_top_bar();
                 self.set_controls();
                 self.enabled();
@@ -10286,7 +10340,7 @@ impl App {
             return true;
         }
         if id == BTN_TOPBAR_SUBTAB_STYLE || id == BTN_TOPBAR_SUBTAB_BEHAVIOR {
-            if self.recording_top_bar_hotkey {
+            if self.recording_top_bar_hotkey.is_some() {
                 self.stop_top_bar_hotkey_recording(true);
             }
             self.desktop_tab = if id == BTN_TOPBAR_SUBTAB_BEHAVIOR {
@@ -10311,21 +10365,33 @@ impl App {
             }
             return true;
         }
-        if id == BTN_TOPBAR_HOTKEY {
-            if self.recording_top_bar_hotkey {
+        if id == BTN_TOPBAR_HOTKEY || id == BTN_TOPBAR_EDGE_HOTKEY {
+            let target = if id == BTN_TOPBAR_EDGE_HOTKEY {
+                TopBarHotkeyTarget::EdgeToggle
+            } else {
+                TopBarHotkeyTarget::Expand
+            };
+            if self.recording_top_bar_hotkey == Some(target) {
                 self.stop_top_bar_hotkey_recording(true);
             } else {
+                let was_capturing = self.recording_top_bar_hotkey.is_some();
                 self.stop_radial_recording(true);
-                self.recording_top_bar_hotkey = true;
+                self.recording_top_bar_hotkey = Some(target);
                 self.set_controls();
                 self.repaint();
-                self.job("top-bar-capture-on", false);
+                if !was_capturing {
+                    self.job("top-bar-capture-on", false);
+                }
             }
             return true;
         }
-        if id == BTN_TOPBAR_HOTKEY_CLEAR {
-            self.recording_top_bar_hotkey = false;
-            self.top_bar.hotkey.clear();
+        if id == BTN_TOPBAR_HOTKEY_CLEAR || id == BTN_TOPBAR_EDGE_HOTKEY_CLEAR {
+            self.recording_top_bar_hotkey = None;
+            if id == BTN_TOPBAR_EDGE_HOTKEY_CLEAR {
+                self.top_bar.edge_hotkey.clear();
+            } else {
+                self.top_bar.hotkey.clear();
+            }
             self.save_top_bar();
             self.set_controls();
             self.enabled();
@@ -10385,6 +10451,11 @@ impl App {
         }
         if let Some(idx) = TOPBAR_MODE_IDS.iter().position(|&mid| mid == id) {
             if let Some(&(m, _)) = TOP_BAR_MODES.get(idx) {
+                if m == "auto-reveal" && self.top_bar.mode != "auto-reveal" {
+                    self.top_bar.edge_return_mode = self.top_bar.mode.clone();
+                } else if m != "auto-reveal" {
+                    self.top_bar.edge_return_mode = m.into();
+                }
                 self.top_bar.mode = m.into();
                 self.save_top_bar();
                 self.set_controls();
@@ -13307,6 +13378,26 @@ impl App {
             };
         }
         if let Some(bar_st) = status.get("top_bar") {
+            if !self.top_bar_pending
+                && !self.busy
+                && !matches!(
+                    self.active_job.as_str(),
+                    "top-bar-config" | "top-bar-restore"
+                )
+            {
+                if let Some(live_mode) = bar_st.str_field("mode") {
+                    if TOP_BAR_MODES.iter().any(|&(id, _)| id == live_mode)
+                        && self.top_bar.mode != live_mode
+                    {
+                        self.top_bar.mode = live_mode.into();
+                    }
+                }
+                if let Some(ret_mode) = bar_st.str_field("edge_return_mode") {
+                    if self.top_bar.edge_return_mode != ret_mode {
+                        self.top_bar.edge_return_mode = ret_mode.into();
+                    }
+                }
+            }
             let note = text(bar_st, "status_note", "");
             self.top_bar_status_text = if !self.top_bar.enabled {
                 "Dynamic Island off".into()
@@ -15191,6 +15282,8 @@ mod wiring_tests {
             BTN_TOPBAR_TRIGGER_BASE + 3,
             BTN_TOPBAR_HOTKEY,
             BTN_TOPBAR_HOTKEY_CLEAR,
+            BTN_TOPBAR_EDGE_HOTKEY,
+            BTN_TOPBAR_EDGE_HOTKEY_CLEAR,
             BTN_TOPBAR_POS_BASE,
             BTN_TOPBAR_POS_BASE + 1,
             BTN_TOPBAR_POS_BASE + 2,

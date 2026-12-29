@@ -2982,7 +2982,12 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
             }
             DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
                 eyebrow(c, "OPEN TRIGGER", Rect::new(pad, 35.0, riw, 11.0));
-                eyebrow(c, "GLOBAL HOTKEY", Rect::new(pad, 118.0, riw, 11.0));
+                eyebrow(c, "OPEN / EXPAND HOTKEY", Rect::new(pad, 118.0, rhalf, 11.0));
+                eyebrow(
+                    c,
+                    "EDGE MODE TOGGLE HOTKEY",
+                    Rect::new(pad + rhalf + 14.0, 118.0, rhalf, 11.0),
+                );
                 whisper_divider(c, pad, 166.0, pad + riw);
                 eyebrow(c, "DEFAULT POSITION", Rect::new(pad, 172.0, riw, 11.0));
                 whisper_divider(c, pad, 264.0, pad + riw);

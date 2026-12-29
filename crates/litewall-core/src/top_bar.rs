@@ -311,6 +311,8 @@ pub struct TopBarSettings {
     pub hover_delay_ms: u16,
     pub trigger_mode: String,
     pub hotkey: String,
+    pub edge_hotkey: String,
+    pub edge_return_mode: String,
     pub position: String,
     pub custom_x_pct: u8,
     pub custom_y_pct: u8,
@@ -348,6 +350,8 @@ impl Default for TopBarSettings {
             hover_delay_ms: 180,
             trigger_mode: "hover".into(),
             hotkey: String::new(),
+            edge_hotkey: String::new(),
+            edge_return_mode: String::new(),
             position: "top-center".into(),
             custom_x_pct: 50,
             custom_y_pct: 0,
@@ -410,6 +414,8 @@ impl TopBarSettings {
             .set("hover_delay_ms", f64::from(self.hover_delay_ms.min(1500)))
             .set("trigger_mode", self.trigger_mode.clone())
             .set("hotkey", self.hotkey.clone())
+            .set("edge_hotkey", self.edge_hotkey.clone())
+            .set("edge_return_mode", self.edge_return_mode.clone())
             .set("position", self.position.clone())
             .set("custom_x_pct", f64::from(self.custom_x_pct.min(100)))
             .set("custom_y_pct", f64::from(self.custom_y_pct.min(100)))
@@ -462,6 +468,8 @@ impl TopBarSettings {
                 "hover_delay_ms",
                 "trigger_mode",
                 "hotkey",
+                "edge_hotkey",
+                "edge_return_mode",
                 "position",
                 "custom_x_pct",
                 "custom_y_pct",
@@ -545,6 +553,28 @@ impl TopBarSettings {
             out.hotkey = parsed.canonical();
         } else {
             out.hotkey.clear();
+        }
+        out.edge_hotkey = field(value, "edge_hotkey", &out.edge_hotkey)?;
+        let ehk_trim = out.edge_hotkey.trim();
+        if ehk_trim.is_empty() {
+            out.edge_hotkey.clear();
+        } else if let Some(parsed) = crate::settings::parse_hotkey_binding(ehk_trim) {
+            out.edge_hotkey = parsed.canonical();
+        } else {
+            out.edge_hotkey.clear();
+        }
+        out.edge_return_mode = field(value, "edge_return_mode", &out.edge_return_mode)?;
+        if out.edge_return_mode == "pill" {
+            out.edge_return_mode = "island".into();
+        } else if out.edge_return_mode == "full" {
+            out.edge_return_mode = "notch".into();
+        }
+        if out.edge_return_mode == "auto-reveal"
+            || !TOP_BAR_MODES
+                .iter()
+                .any(|&(id, _)| id == out.edge_return_mode)
+        {
+            out.edge_return_mode.clear();
         }
         out.position = field(value, "position", &out.position)?;
         if out.position != "custom"
@@ -690,6 +720,8 @@ mod tests {
         s.hover_delay_ms = 450;
         s.trigger_mode = "ctrl-hover".into();
         s.hotkey = "Ctrl+Alt+I".into();
+        s.edge_hotkey = "Ctrl+Shift+S".into();
+        s.edge_return_mode = "split".into();
         s.position = "custom".into();
         s.custom_x_pct = 72;
         s.custom_y_pct = 84;
@@ -727,6 +759,8 @@ mod tests {
         assert_eq!(parsed_legacy.hover_delay_ms, 180);
         assert_eq!(parsed_legacy.trigger_mode, "hover");
         assert_eq!(parsed_legacy.hotkey, "");
+        assert_eq!(parsed_legacy.edge_hotkey, "");
+        assert_eq!(parsed_legacy.edge_return_mode, "");
         assert_eq!(parsed_legacy.position, "top-center");
         assert_eq!(parsed_legacy.custom_x_pct, 50);
         assert_eq!(parsed_legacy.custom_y_pct, 0);
@@ -758,6 +792,13 @@ mod tests {
         let mut legacy_full = s.json();
         legacy_full.set("mode", "full");
         assert_eq!(TopBarSettings::parse(&legacy_full).unwrap().mode, "notch");
+
+        let mut edge_ret = s.json();
+        edge_ret.set("edge_hotkey", "ctrl+shift+s");
+        edge_ret.set("edge_return_mode", "auto-reveal");
+        let parsed_edge = TopBarSettings::parse(&edge_ret).unwrap();
+        assert_eq!(parsed_edge.edge_hotkey, "Ctrl+Shift+S");
+        assert_eq!(parsed_edge.edge_return_mode, "");
 
         let mut bad_surface = s.json();
         bad_surface.set("surface", "neon");

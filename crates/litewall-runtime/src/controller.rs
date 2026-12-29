@@ -1336,7 +1336,11 @@ impl Controller {
             && self.top_bar_settings.enabled
             && !self.top_bar_settings.hotkey.trim().is_empty())
         .then_some(self.top_bar_settings.hotkey.as_str());
-        self.hotkeys.register_bindings_all(
+        let top_bar_edge_spec = (!self.top_bar_capturing
+            && self.top_bar_settings.enabled
+            && !self.top_bar_settings.edge_hotkey.trim().is_empty())
+        .then_some(self.top_bar_settings.edge_hotkey.as_str());
+        self.hotkeys.register_bindings_all_with_edge(
             self.window,
             wallpaper_hk,
             [
@@ -1348,6 +1352,7 @@ impl Controller {
             radial_spec,
             lock_spec,
             top_bar_spec,
+            top_bar_edge_spec,
         );
         let mouse_binding = radial_spec.and_then(parse_trigger_binding);
         self.mouse_trigger.sync(self.window, mouse_binding.as_ref());
@@ -1774,7 +1779,38 @@ impl Controller {
                     self.top_bar.toggle_by_hotkey();
                 }
             }
+            HotkeyAction::TopBarEdgeToggle => {
+                if !self.lock_screen.is_active() {
+                    self.toggle_top_bar_edge_mode();
+                }
+            }
         }
+    }
+
+    fn toggle_top_bar_edge_mode(&mut self) {
+        if !self.top_bar_settings.enabled {
+            return;
+        }
+        if self.top_bar_settings.mode == "auto-reveal" {
+            let ret = self.top_bar_settings.edge_return_mode.trim();
+            self.top_bar_settings.mode = if ret.is_empty() || ret == "auto-reveal" {
+                "island".into()
+            } else {
+                ret.to_string()
+            };
+        } else {
+            self.top_bar_settings.edge_return_mode = self.top_bar_settings.mode.clone();
+            self.top_bar_settings.mode = "auto-reveal".into();
+        }
+        let _ = fileio::write_json(
+            &self.directory.join("top-bar.json"),
+            &self.top_bar_settings.json(),
+        );
+        let playing = self.config.active && !self.policy.has(PAUSED);
+        self.top_bar.apply(&self.top_bar_settings, playing);
+        self.top_bar_fg_checked = None;
+        self.attach_tray();
+        self.persist_status_throttled();
     }
 
     fn auto_switch_deadline(&self) -> Option<Instant> {
@@ -5615,7 +5651,15 @@ impl Controller {
                 Ok(self.snapshot(false))
             }
             "top-bar-config" => {
-                let next = TopBarSettings::parse(&command.payload)?;
+                let mut next = TopBarSettings::parse(&command.payload)?;
+                if next.mode == "auto-reveal"
+                    && next.edge_return_mode.is_empty()
+                    && self.top_bar_settings.mode != "auto-reveal"
+                {
+                    next.edge_return_mode = self.top_bar_settings.mode.clone();
+                } else if next.mode != "auto-reveal" && next.edge_return_mode.is_empty() {
+                    next.edge_return_mode = self.top_bar_settings.edge_return_mode.clone();
+                }
                 let _ = fileio::write_json(&self.directory.join("top-bar.json"), &next.json());
                 self.top_bar_settings = next;
                 self.top_bar_capturing = false;
