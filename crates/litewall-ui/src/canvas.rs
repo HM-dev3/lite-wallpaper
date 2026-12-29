@@ -26,15 +26,24 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteFontCollection1, IDWriteFontFileLoader, IDWriteFontSetBuilder1,
+    IDWriteInMemoryFontFileLoader, IDWriteRenderingParams, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC;
+use windows_core::BOOL;
 use windows_numerics::{Matrix3x2, Vector2};
+
+const RUBIK_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Rubik-Regular.ttf");
+const RUBIK_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Rubik-SemiBold.ttf");
+const EMBEDDED_FONT_FAMILY: &str = "Rubik";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveKind {
@@ -46,6 +55,10 @@ enum ActiveKind {
 pub struct Canvas {
     factory: Option<ID2D1Factory>,
     text: Option<IDWriteFactory>,
+    font_loader: Option<IDWriteInMemoryFontFileLoader>,
+    font_collection: Option<IDWriteFontCollection>,
+    text_params: Option<IDWriteRenderingParams>,
+    use_cleartype: bool,
     hwnd_target: Option<ID2D1HwndRenderTarget>,
     hwnd_size: (u32, u32),
     dc_target: Option<ID2D1DCRenderTarget>,
@@ -71,6 +84,10 @@ impl Canvas {
         Self {
             factory: None,
             text: None,
+            font_loader: None,
+            font_collection: None,
+            text_params: None,
+            use_cleartype: true,
             hwnd_target: None,
             hwnd_size: (0, 0),
             dc_target: None,
@@ -99,6 +116,19 @@ impl Canvas {
             match unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) } {
                 Ok(factory) => self.text = Some(factory),
                 Err(_) => return false,
+            }
+        }
+        if let Some(text) = self.text.clone() {
+            if self.font_collection.is_none() && self.font_loader.is_none() {
+                if let Some((loader, collection)) = load_embedded_rubik(&text) {
+                    self.font_loader = Some(loader);
+                    self.font_collection = Some(collection);
+                }
+            }
+            if self.text_params.is_none() {
+                let (params, use_cleartype) = build_text_rendering_params(&text);
+                self.text_params = params;
+                self.use_cleartype = use_cleartype;
             }
         }
         true
@@ -214,6 +244,8 @@ impl Canvas {
         }
         let w = (bounds.right - bounds.left) as u32;
         let h = (bounds.bottom - bounds.top) as u32;
+        let dpi_f = dpi.max(96) as f32;
+        self.scale = dpi_f / 96.0;
         if self.active_kind != ActiveKind::Hwnd {
             self.clear_device_caches();
             self.active_rt = None;
@@ -226,8 +258,8 @@ impl Canvas {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_IGNORE,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: dpi_f,
+                dpiY: dpi_f,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
@@ -245,7 +277,7 @@ impl Canvas {
             match unsafe { factory.CreateHwndRenderTarget(&props, &hwnd_props) } {
                 Ok(rt) => {
                     unsafe {
-                        rt.SetDpi(96.0, 96.0);
+                        rt.SetDpi(dpi_f, dpi_f);
                     }
                     self.clear_device_caches();
                     self.hwnd_size = (w, h);
@@ -294,15 +326,19 @@ impl Canvas {
         let Some(target) = &self.active_rt else {
             return false;
         };
-        self.scale = dpi.max(96) as f32 / 96.0;
-        let transform = Matrix3x2 {
-            M11: self.scale,
-            M22: self.scale,
-            ..Default::default()
+        let aa_mode = if self.use_cleartype {
+            D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+        } else {
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
         };
+        let transform = Matrix3x2::identity();
         unsafe {
+            target.SetDpi(dpi_f, dpi_f);
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            target.SetTextAntialiasMode(aa_mode);
+            if let Some(params) = &self.text_params {
+                target.SetTextRenderingParams(params);
+            }
             target.SetTransform(&transform);
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F {
@@ -322,6 +358,8 @@ impl Canvas {
         if !self.ensure_factories() {
             return false;
         }
+        let dpi_f = dpi.max(96) as f32;
+        self.scale = dpi_f / 96.0;
         if self.active_kind != ActiveKind::Dc {
             self.clear_device_caches();
             self.active_rt = None;
@@ -334,8 +372,8 @@ impl Canvas {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_IGNORE,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: dpi_f,
+                dpiY: dpi_f,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
@@ -378,16 +416,20 @@ impl Canvas {
         let Some(target) = &self.active_rt else {
             return false;
         };
-        self.scale = dpi.max(96) as f32 / 96.0;
-        let transform = Matrix3x2 {
-            M11: self.scale,
-            M22: self.scale,
-            ..Default::default()
+        let aa_mode = if self.use_cleartype {
+            D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+        } else {
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
         };
+        let transform = Matrix3x2::identity();
         unsafe {
+            target.SetDpi(dpi_f, dpi_f);
             target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             target.SetTransform(&transform);
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            target.SetTextAntialiasMode(aa_mode);
+            if let Some(params) = &self.text_params {
+                target.SetTextRenderingParams(params);
+            }
             target.BeginDraw();
         }
         self.set_color(0x030303);
@@ -426,10 +468,10 @@ impl Canvas {
             return;
         };
         let transform = Matrix3x2 {
-            M11: self.scale,
-            M22: self.scale,
-            M31: x * self.scale,
-            M32: y * self.scale,
+            M11: 1.0,
+            M22: 1.0,
+            M31: x,
+            M32: y,
             ..Default::default()
         };
         unsafe { target.SetTransform(&transform) };
@@ -713,6 +755,96 @@ impl Canvas {
         self.label_rgba(value, rect, size, rgb, 1.0, bold, center);
     }
 
+    fn get_or_create_format(
+        &mut self,
+        size: f32,
+        bold: bool,
+        single_line: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let key = ((size * 10.0) as i32, bold, single_line);
+        if let Some(existing) = self.formats.get(&key) {
+            return Some(existing.clone());
+        }
+        let text = self.text.as_ref()?;
+        let weight = if bold {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        let locale = litewall_win::strings::to_wide("en-us");
+        let created = if let Some(collection) = &self.font_collection {
+            let wide = litewall_win::strings::to_wide(EMBEDDED_FONT_FAMILY);
+            unsafe {
+                text.CreateTextFormat(
+                    PCWSTR(wide.as_ptr()),
+                    collection,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    PCWSTR(locale.as_ptr()),
+                )
+            }
+            .ok()
+        } else {
+            let family = resolve_fallback_family(text);
+            let wide = litewall_win::strings::to_wide(family);
+            unsafe {
+                text.CreateTextFormat(
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    PCWSTR(locale.as_ptr()),
+                )
+            }
+            .ok()
+        };
+        let format = created?;
+        unsafe {
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = format.SetWordWrapping(if single_line {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_WRAP
+            });
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            if let Ok(sign) = text.CreateEllipsisTrimmingSign(&format) {
+                let _ = format.SetTrimming(&trimming, &sign);
+            }
+        }
+        self.formats.insert(key, format.clone());
+        Some(format)
+    }
+
+    pub fn measure_text_width(&mut self, value: &str, size: f32, bold: bool) -> f32 {
+        if value.is_empty() || !self.ensure_factories() {
+            return 0.0;
+        }
+        let Some(format) = self.get_or_create_format(size, bold, true) else {
+            return 0.0;
+        };
+        let Some(text) = &self.text else {
+            return 0.0;
+        };
+        let wide: Vec<u16> = value.encode_utf16().collect();
+        let Ok(layout) = (unsafe { text.CreateTextLayout(&wide, &format, 10_000.0, 100.0) })
+        else {
+            return 0.0;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return 0.0;
+        }
+        metrics.widthIncludingTrailingWhitespace
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn label_rgba(
         &mut self,
@@ -724,70 +856,14 @@ impl Canvas {
         bold: bool,
         center: bool,
     ) {
-        if value.is_empty() || alpha <= 0.001 {
+        if value.is_empty() || alpha <= 0.001 || self.active_rt.is_none() {
             return;
         }
-        let Some(target) = &self.active_rt else {
+        let single_line = rect.h < size * 1.85 && !value.contains('\n') && !value.contains('\r');
+        let Some(format) = self.get_or_create_format(size, bold, single_line) else {
             return;
         };
-        let single_line = rect.h < size * 1.85 && !value.contains('\n') && !value.contains('\r');
-        let key = ((size * 10.0) as i32, bold, single_line);
-        if !self.formats.contains_key(&key) {
-            let Some(text) = &self.text else {
-                return;
-            };
-            let mut format: Option<IDWriteTextFormat> = None;
-            for family in [
-                if size >= 19.0 {
-                    "Segoe UI Variable Display"
-                } else {
-                    "Segoe UI Variable Text"
-                },
-                "Segoe UI",
-            ] {
-                let wide = litewall_win::strings::to_wide(family);
-                let locale = litewall_win::strings::to_wide("en-us");
-                if let Ok(created) = unsafe {
-                    text.CreateTextFormat(
-                        PCWSTR(wide.as_ptr()),
-                        None,
-                        if bold {
-                            DWRITE_FONT_WEIGHT_SEMI_BOLD
-                        } else {
-                            DWRITE_FONT_WEIGHT_NORMAL
-                        },
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        PCWSTR(locale.as_ptr()),
-                    )
-                } {
-                    format = Some(created);
-                    break;
-                }
-            }
-            let Some(format) = format else {
-                return;
-            };
-            unsafe {
-                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let _ = format.SetWordWrapping(if single_line {
-                    DWRITE_WORD_WRAPPING_NO_WRAP
-                } else {
-                    DWRITE_WORD_WRAPPING_WRAP
-                });
-                let trimming = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                if let Ok(sign) = text.CreateEllipsisTrimmingSign(&format) {
-                    let _ = format.SetTrimming(&trimming, &sign);
-                }
-            }
-            self.formats.insert(key, format);
-        }
-        let Some(format) = self.formats.get(&key) else {
+        let Some(target) = &self.active_rt else {
             return;
         };
         unsafe {
@@ -811,7 +887,7 @@ impl Canvas {
         unsafe {
             target.DrawText(
                 &wide,
-                format,
+                &format,
                 &layout,
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1112,9 +1188,111 @@ impl Canvas {
         self.release_render_target();
         self.svg_cache.clear();
         self.formats.clear();
+        self.font_collection = None;
+        self.text_params = None;
+        if let (Some(text), Some(loader)) = (&self.text, self.font_loader.take()) {
+            if let Ok(loader_base) = loader.cast::<IDWriteFontFileLoader>() {
+                let _ = unsafe { text.UnregisterFontFileLoader(&loader_base) };
+            }
+        }
         self.text = None;
         self.factory = None;
     }
+}
+
+fn load_embedded_rubik(
+    text: &IDWriteFactory,
+) -> Option<(IDWriteInMemoryFontFileLoader, IDWriteFontCollection)> {
+    let factory5: IDWriteFactory5 = text.cast().ok()?;
+    let loader: IDWriteInMemoryFontFileLoader =
+        unsafe { factory5.CreateInMemoryFontFileLoader() }.ok()?;
+    let loader_base: IDWriteFontFileLoader = loader.cast().ok()?;
+    unsafe { text.RegisterFontFileLoader(&loader_base) }.ok()?;
+    let built = (|| -> Option<IDWriteFontCollection> {
+        let regular = unsafe {
+            loader.CreateInMemoryFontFileReference(
+                &factory5,
+                RUBIK_REGULAR.as_ptr() as *const core::ffi::c_void,
+                RUBIK_REGULAR.len() as u32,
+                None,
+            )
+        }
+        .ok()?;
+        let semibold = unsafe {
+            loader.CreateInMemoryFontFileReference(
+                &factory5,
+                RUBIK_SEMIBOLD.as_ptr() as *const core::ffi::c_void,
+                RUBIK_SEMIBOLD.len() as u32,
+                None,
+            )
+        }
+        .ok()?;
+        let builder: IDWriteFontSetBuilder1 = unsafe { factory5.CreateFontSetBuilder() }.ok()?;
+        unsafe { builder.AddFontFile(&regular) }.ok()?;
+        unsafe { builder.AddFontFile(&semibold) }.ok()?;
+        let font_set = unsafe { builder.CreateFontSet() }.ok()?;
+        let collection1: IDWriteFontCollection1 =
+            unsafe { factory5.CreateFontCollectionFromFontSet(&font_set) }.ok()?;
+        collection1.cast().ok()
+    })();
+    if let Some(collection) = built {
+        Some((loader, collection))
+    } else {
+        let _ = unsafe { text.UnregisterFontFileLoader(&loader_base) };
+        None
+    }
+}
+
+fn build_text_rendering_params(text: &IDWriteFactory) -> (Option<IDWriteRenderingParams>, bool) {
+    let Ok(base) = (unsafe { text.CreateRenderingParams() }) else {
+        return (None, true);
+    };
+    let pixel_geometry = unsafe { base.GetPixelGeometry() };
+    let gamma = unsafe { base.GetGamma() }.clamp(1.6, 2.2);
+    let enhanced_contrast = unsafe { base.GetEnhancedContrast() }.max(0.5);
+    let use_cleartype = pixel_geometry != DWRITE_PIXEL_GEOMETRY_FLAT;
+    let cleartype_level = if use_cleartype {
+        unsafe { base.GetClearTypeLevel() }.max(1.0)
+    } else {
+        0.0
+    };
+    let custom = unsafe {
+        text.CreateCustomRenderingParams(
+            gamma,
+            enhanced_contrast,
+            cleartype_level,
+            pixel_geometry,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        )
+    }
+    .ok();
+    (custom, use_cleartype)
+}
+
+fn resolve_fallback_family(text: &IDWriteFactory) -> &'static str {
+    let mut sys_collection: Option<IDWriteFontCollection> = None;
+    if unsafe { text.GetSystemFontCollection(&mut sys_collection, false) }.is_ok() {
+        if let Some(collection) = sys_collection {
+            for family in ["Segoe UI", "Segoe UI Variable Text"] {
+                let wide = litewall_win::strings::to_wide(family);
+                let mut index = 0u32;
+                let mut exists = BOOL(0);
+                if unsafe {
+                    collection.FindFamilyName(
+                        PCWSTR(wide.as_ptr()),
+                        &mut index,
+                        &mut exists,
+                    )
+                }
+                .is_ok()
+                    && exists.as_bool()
+                {
+                    return family;
+                }
+            }
+        }
+    }
+    "Segoe UI"
 }
 
 struct SvgCursor<'a> {
@@ -1463,6 +1641,40 @@ mod tests {
         // Idempotent second call before Drop.
         canvas.release_all();
         assert!(canvas.factory.is_none());
+    }
+
+    #[test]
+    fn embedded_rubik_loads_and_measures_cleanly() {
+        let mut canvas = Canvas::new();
+        assert!(canvas.ensure_factories());
+        let collection = canvas
+            .font_collection
+            .as_ref()
+            .expect("embedded Rubik font collection should load");
+        let wide = litewall_win::strings::to_wide(super::EMBEDDED_FONT_FAMILY);
+        let mut index = 0u32;
+        let mut exists = windows_core::BOOL(0);
+        unsafe {
+            collection
+                .FindFamilyName(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    &mut index,
+                    &mut exists,
+                )
+                .expect("FindFamilyName should succeed");
+        }
+        assert!(exists.as_bool(), "Rubik family must exist in embedded collection");
+        assert!(canvas.get_or_create_format(12.0, false, true).is_some());
+        assert!(canvas.get_or_create_format(21.0, true, true).is_some());
+        assert!(canvas.measure_text_width("Playlists", 21.0, true) > 20.0);
+
+        canvas.release_all();
+        assert!(canvas.font_collection.is_none());
+        assert!(canvas.font_loader.is_none());
+        assert!(canvas.text_params.is_none());
+        // Idempotent second call before Drop.
+        canvas.release_all();
+        assert!(canvas.font_collection.is_none());
     }
 
     #[test]

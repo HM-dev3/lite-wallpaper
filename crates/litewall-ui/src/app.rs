@@ -6333,7 +6333,13 @@ impl App {
                     false,
                 );
                 if component.focus && !widget.select_all {
-                    let caret = rect.x + 12.0 + (rect.w - 28.0).min(widget.text.len() as f32 * 6.4);
+                    let caret = rect.x
+                        + 12.0
+                        + (rect.w - 28.0).min(self.canvas.measure_text_width(
+                            &widget.text,
+                            11.5,
+                            false,
+                        ));
                     self.canvas.line(
                         caret,
                         rect.y + 7.0,
