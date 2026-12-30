@@ -316,7 +316,12 @@ void lw_macos_query_env(LwEnvSnapshot *out, uint32_t self_pid) {
         }
 
         // Window list for fullscreen, desktop coverage, and visible apps (Z-order: front to back)
-        CGRect main_bounds = CGDisplayBounds(CGMainDisplayID());
+        CGDirectDisplayID displays[8];
+        uint32_t dcount = 0;
+        if (CGGetActiveDisplayList(8, displays, &dcount) != kCGErrorSuccess || dcount == 0) {
+            displays[0] = CGMainDisplayID();
+            dcount = 1;
+        }
         BOOL saw_first_normal_win = NO;
         BOOL first_normal_is_finder = NO;
         CFArrayRef win_list = CGWindowListCopyWindowInfo(
@@ -341,29 +346,33 @@ void lw_macos_query_env(LwEnvSnapshot *out, uint32_t self_pid) {
                 if (alpha_num && [alpha_num doubleValue] <= 0.01) {
                     continue;
                 }
+                NSNumber *onscreen_num = w[(__bridge NSString *)kCGWindowIsOnscreen];
+                if (onscreen_num && ![onscreen_num boolValue]) {
+                    continue;
+                }
                 NSString *owner = w[(__bridge NSString *)kCGWindowOwnerName];
                 if (!owner || owner.length == 0) continue;
                 if ([owner isEqualToString:@"Dock"] ||
                     [owner isEqualToString:@"Window Server"] ||
                     [owner isEqualToString:@"WindowServer"] ||
-                    [owner isEqualToString:@"Finder"] ||
+                    [owner isEqualToString:@"WindowManager"] ||
                     [owner isEqualToString:@"Wallpaper"] ||
                     [owner isEqualToString:@"SystemUIServer"] ||
                     [owner isEqualToString:@"Control Center"] ||
-                    [owner isEqualToString:@"Notification Center"]) {
-                    // Ignore Finder desktop backdrop & system chrome unless it's a normal Finder window
-                    if ([owner isEqualToString:@"Finder"]) {
-                        NSDictionary *bdict = w[(__bridge NSString *)kCGWindowBounds];
-                        CGRect wb = CGRectZero;
-                        if (bdict && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bdict, &wb)) {
-                            if (wb.size.width >= main_bounds.size.width * 0.98 &&
-                                wb.size.height >= main_bounds.size.height * 0.98) {
-                                continue;
-                            }
-                        }
-                    } else {
-                        continue;
-                    }
+                    [owner isEqualToString:@"Control Centre"] ||
+                    [owner isEqualToString:@"Notification Center"] ||
+                    [owner isEqualToString:@"Notification Centre"] ||
+                    [owner isEqualToString:@"Spotlight"] ||
+                    [owner isEqualToString:@"Screenshot"] ||
+                    [owner isEqualToString:@"screencaptureui"] ||
+                    [owner isEqualToString:@"UniversalControl"] ||
+                    [owner isEqualToString:@"TextInputMenuAgent"] ||
+                    [owner isEqualToString:@"CoreServicesUIAgent"] ||
+                    [owner isEqualToString:@"UserNotificationCenter"] ||
+                    [owner isEqualToString:@"OSDUIHelper"] ||
+                    [owner isEqualToString:@"Lite Wallpaper"] ||
+                    [owner isEqualToString:@"LiteWallpaper"]) {
+                    continue;
                 }
 
                 NSDictionary *bdict = w[(__bridge NSString *)kCGWindowBounds];
@@ -372,6 +381,48 @@ void lw_macos_query_env(LwEnvSnapshot *out, uint32_t self_pid) {
                     continue;
                 }
                 if (wb.size.width < 32 || wb.size.height < 32) {
+                    continue;
+                }
+
+                if ([owner isEqualToString:@"Finder"]) {
+                    NSString *win_name = w[(__bridge NSString *)kCGWindowName];
+                    if (!win_name || win_name.length == 0) {
+                        continue;
+                    }
+                    BOOL finder_backdrop = NO;
+                    for (uint32_t d = 0; d < dcount; d++) {
+                        CGRect db = CGDisplayBounds(displays[d]);
+                        if (wb.size.width >= db.size.width * 0.98 &&
+                            wb.size.height >= db.size.height * 0.98) {
+                            finder_backdrop = YES;
+                            break;
+                        }
+                    }
+                    if (finder_backdrop) {
+                        continue;
+                    }
+                }
+
+                double win_area = (double)wb.size.width * (double)wb.size.height;
+                double vis_area = 0.0;
+                CGFloat max_iw = 0.0;
+                CGFloat max_ih = 0.0;
+                BOOL covers_full_display = NO;
+                for (uint32_t d = 0; d < dcount; d++) {
+                    CGRect db = CGDisplayBounds(displays[d]);
+                    CGRect inter = CGRectIntersection(wb, db);
+                    if (!CGRectIsNull(inter) && inter.size.width > 0 && inter.size.height > 0) {
+                        vis_area += (double)inter.size.width * (double)inter.size.height;
+                        if (inter.size.width > max_iw) max_iw = inter.size.width;
+                        if (inter.size.height > max_ih) max_ih = inter.size.height;
+                        if (inter.size.width >= db.size.width * 0.98 &&
+                            inter.size.height >= db.size.height * 0.98) {
+                            covers_full_display = YES;
+                        }
+                    }
+                }
+                // Ignore windows off-screen or pushed to screen margins (e.g. Reveal Desktop)
+                if (max_iw < 48.0 || max_ih < 48.0 || win_area <= 0.0 || vis_area < win_area * 0.20) {
                     continue;
                 }
 
@@ -384,19 +435,8 @@ void lw_macos_query_env(LwEnvSnapshot *out, uint32_t self_pid) {
                     [vis addObject:owner];
                 }
 
-                // Check fullscreen coverage against active displays
-                CGDirectDisplayID displays[8];
-                uint32_t dcount = 0;
-                if (CGGetActiveDisplayList(8, displays, &dcount) == kCGErrorSuccess) {
-                    for (uint32_t d = 0; d < dcount; d++) {
-                        CGRect db = CGDisplayBounds(displays[d]);
-                        CGRect inter = CGRectIntersection(wb, db);
-                        if (!CGRectIsNull(inter) &&
-                            inter.size.width >= db.size.width * 0.98 &&
-                            inter.size.height >= db.size.height * 0.98) {
-                            out->has_fullscreen = true;
-                        }
-                    }
+                if (covers_full_display) {
+                    out->has_fullscreen = true;
                 }
 
                 if (out->covered_rect_count < 32) {
@@ -412,7 +452,7 @@ void lw_macos_query_env(LwEnvSnapshot *out, uint32_t self_pid) {
             }
             CFRelease(win_list);
         }
-        out->desktop_focused = (front_is_finder && !first_normal_is_finder);
+        out->desktop_focused = !saw_first_normal_win || (front_is_finder && !first_normal_is_finder);
     }
 }
 

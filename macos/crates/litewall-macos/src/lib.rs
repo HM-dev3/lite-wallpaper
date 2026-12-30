@@ -29,36 +29,65 @@ pub fn macos_default_config() -> Config {
     cfg
 }
 
-/// Loads macOS `config.json`, migrating an unmodified legacy default once so
-/// focus-to-static pause works on upgraded installations without overriding user choices.
+/// Migrates legacy macOS defaults/presets once without overriding later user choices.
+fn migrate_macos_config_in_dir(cfg: &mut Config, path: &std::path::Path, data_dir: &std::path::Path) {
+    let mut changed = false;
+    let marker = data_dir.join(".macos-focus-v2");
+    if !marker.is_file() {
+        if cfg.settings.behavior.focus == "keep"
+            && cfg.settings.behavior.covered == "pause"
+            && cfg.settings.behavior.fullscreen == "pause"
+            && cfg.settings.behavior.power == "reduce"
+        {
+            cfg.settings.behavior.focus = "pause".into();
+            cfg.settings.behavior.fullscreen = "release".into();
+            changed = true;
+        }
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(&marker, b"1\n");
+    }
+
+    let power_marker = data_dir.join(".macos-power-v3");
+    if !power_marker.is_file() {
+        if cfg.settings.behavior.power == "pause" {
+            cfg.settings.behavior.power = "reduce".into();
+            changed = true;
+        }
+        for assign in &mut cfg.assignments {
+            if assign.settings.behavior.power == "pause" {
+                assign.settings.behavior.power = "reduce".into();
+                changed = true;
+            }
+        }
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(&power_marker, b"1\n");
+    }
+
+    if changed {
+        let _ = fileio::write_json(path, &cfg.json());
+    }
+}
+
+/// Loads macOS `config.json`, migrating unmodified legacy presets once so
+/// focus-to-static pause works on desktop without freezing live desktop playback on battery.
 pub fn load_macos_config(path: &std::path::Path) -> Option<Config> {
     let v = fileio::read_json(path, fileio::MESSAGE_LIMIT).ok()?;
     let mut cfg = Config::parse(&v).ok()?;
     if let Ok(data_dir) = paths::data_dir() {
-        let marker = data_dir.join(".macos-focus-v2");
-        if !marker.is_file() {
-            if cfg.settings.behavior.focus == "keep"
-                && cfg.settings.behavior.covered == "pause"
-                && cfg.settings.behavior.fullscreen == "pause"
-                && cfg.settings.behavior.power == "reduce"
-            {
-                cfg.settings.behavior.focus = "pause".into();
-                cfg.settings.behavior.fullscreen = "release".into();
-                let _ = fileio::write_json(path, &cfg.json());
-            }
-            let _ = std::fs::create_dir_all(&data_dir);
-            let _ = std::fs::write(&marker, b"1\n");
-        }
+        migrate_macos_config_in_dir(&mut cfg, path, &data_dir);
     }
     Some(cfg)
 }
 
-/// macOS performance presets (preserves focus-pause unless "always" is chosen).
+/// macOS performance presets (preserves focus-pause unless "always" is chosen, and keeps
+/// desktop playback active under Efficiency using reduced battery cadence).
 pub fn macos_performance_preset(name: &str) -> litewall_core::Result<PlaybackSettings> {
     let mut s = performance_preset(name)?;
     if name != "always" {
         s.behavior.focus = "pause".into();
-        if name == "balanced" {
+        if name == "efficiency" {
+            s.behavior.power = "reduce".into();
+        } else if name == "balanced" {
             s.behavior.fullscreen = "release".into();
         }
     }
@@ -202,7 +231,43 @@ mod tests {
         assert_eq!(cfg.settings.behavior.focus, "pause");
         assert_eq!(cfg.settings.behavior.covered, "pause");
         assert_eq!(cfg.settings.behavior.fullscreen, "release");
+        let eff = macos_performance_preset("efficiency").unwrap();
+        assert_eq!(eff.behavior.focus, "pause");
+        assert_eq!(eff.behavior.power, "reduce");
+        assert_eq!(eff.behavior.fullscreen, "release");
         let always = macos_performance_preset("always").unwrap();
         assert_eq!(always.behavior.focus, "keep");
+    }
+
+    #[test]
+    fn macos_power_migration_upgrades_battery_pause_once() {
+        let tmp = unique_tmp_dir("migrate-v3");
+        let cfg_path = tmp.join("config.json");
+        let mut cfg = macos_default_config();
+        cfg.settings.behavior.power = "pause".into();
+        cfg.assignments.push(litewall_core::config::OutputAssignment {
+            monitor: "display-1".into(),
+            path: "/tmp/a.mp4".into(),
+            poster: "/tmp/a.png".into(),
+            fit: "fill".into(),
+            rotation: 0,
+            playlist: String::new(),
+            identity: String::new(),
+            settings: cfg.settings.clone(),
+            playlist_index: 0,
+        });
+        fileio::write_json(&cfg_path, &cfg.json()).unwrap();
+
+        migrate_macos_config_in_dir(&mut cfg, &cfg_path, &tmp);
+        assert_eq!(cfg.settings.behavior.power, "reduce");
+        assert_eq!(cfg.assignments[0].settings.behavior.power, "reduce");
+        assert!(tmp.join(".macos-power-v3").is_file());
+
+        // Subsequent explicit user choice to "pause" must remain preserved
+        cfg.settings.behavior.power = "pause".into();
+        migrate_macos_config_in_dir(&mut cfg, &cfg_path, &tmp);
+        assert_eq!(cfg.settings.behavior.power, "pause");
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

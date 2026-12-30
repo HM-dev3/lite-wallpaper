@@ -1317,20 +1317,20 @@ void lw_macos_engine_init(LwActionCallback on_action, void *ctx) {
             }
         }];
         NSNotificationCenter *wsNc = [[NSWorkspace sharedWorkspace] notificationCenter];
-        [wsNc addObserverForName:NSWorkspaceDidActivateApplicationNotification
-                          object:nil
-                           queue:[NSOperationQueue mainQueue]
-                      usingBlock:^(NSNotification * _Nonnull note) {
-            atomic_store(&g_focus_dirty, true);
-            lw_wake_pump();
-        }];
-        [wsNc addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
-                          object:nil
-                           queue:[NSOperationQueue mainQueue]
-                      usingBlock:^(NSNotification * _Nonnull note) {
-            atomic_store(&g_focus_dirty, true);
-            lw_wake_pump();
-        }];
+        for (NSNotificationName name in @[
+            NSWorkspaceDidActivateApplicationNotification,
+            NSWorkspaceActiveSpaceDidChangeNotification,
+            NSWorkspaceDidHideApplicationNotification,
+            NSWorkspaceDidUnhideApplicationNotification,
+        ]) {
+            [wsNc addObserverForName:name
+                              object:nil
+                               queue:[NSOperationQueue mainQueue]
+                          usingBlock:^(NSNotification * _Nonnull note) {
+                atomic_store(&g_focus_dirty, true);
+                lw_wake_pump();
+            }];
+        }
 
         malloc_zone_pressure_relief(NULL, 0);
     }

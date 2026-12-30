@@ -739,7 +739,8 @@ impl Controller {
             if app_rule {
                 mask |= APP_RULE;
             }
-            let is_studio_front = env.frontmost_app == "LiteWallpaper";
+            let is_studio_front =
+                env.frontmost_app == "Lite Wallpaper" || env.frontmost_app == "LiteWallpaper";
             let desktop_focused = env.desktop_focused || is_studio_front;
             if beh.focus == "pause" && !desktop_focused {
                 mask |= FOCUSED_APP;
