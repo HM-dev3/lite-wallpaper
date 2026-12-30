@@ -638,6 +638,28 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v413_fits_budget_and_mentions_key_fixes() {
+        let msg = format_update_balloon(
+            "WinRust / 3rd-Party Explorer Fix, Transparent Flyouts & Premium Island Hub!",
+            &[
+                "3rd-Party Explorer & WinRust Fix (#93): Stops DCOM hangs when Explorer is replaced; adds WinRust support.".into(),
+                "Bounded IPC & Studio Timeouts (#93): Wall-clock polling deadlines prevent Studio UI lockups on slow shells.".into(),
+                "DisplayConfig Fallback & Smart Polling (#93): Maps monitors without Explorer COM; slows absent-shell polls.".into(),
+                "Transparent Hidden-Icons Overflow (TAP v47): Pure Liquid Glass overflow flyout with zero opaque DWM frame.".into(),
+                "Transparent Language Switcher (TAP v47): Liquid Glass InputSwitcher & Win+Space with safe tray-thread guard.".into(),
+                "Redesigned Dynamic Island Hub: Crisp monochrome Media, Shelf, Focus, Controls & System pages with vector UI.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("WinRust") || msg.contains("#93") || msg.contains("Island"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

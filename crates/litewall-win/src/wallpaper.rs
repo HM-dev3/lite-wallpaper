@@ -11,12 +11,14 @@ use litewall_core::restore_journal::{
 use litewall_core::{Error, Json, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::{
     IDesktopWallpaper, DSS_ENABLED, DWPOS_CENTER, DWPOS_FILL, DWPOS_SPAN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDESKWALLPAPER,
     SPI_SETDESKWALLPAPER,
 };
@@ -106,8 +108,88 @@ pub(crate) fn match_target_count(targets: &[OutputMapping], output: &OutputMappi
     }
 }
 
+pub fn is_explorer_exe_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| eq_ignore_case(name, "explorer.exe"))
+}
+
+fn hwnd_owned_by_explorer(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid != 0
+        && crate::desktop::process_basename(pid)
+            .is_some_and(|name| is_explorer_exe_path(&name))
+}
+
+unsafe extern "system" fn find_explorer_progman(
+    hwnd: HWND,
+    opaque: LPARAM,
+) -> windows::core::BOOL {
+    let found = &mut *(opaque.0 as *mut bool);
+    let mut class_buf = [0u16; 32];
+    let class_len = GetClassNameW(hwnd, &mut class_buf);
+    if class_len <= 0 || to_utf8_lossy(&class_buf[..class_len as usize]) != "Progman" {
+        return windows::core::BOOL(1);
+    }
+    let mut title_buf = [0u16; 64];
+    let title_len = GetWindowTextW(hwnd, &mut title_buf);
+    let title = if title_len <= 0 {
+        String::new()
+    } else {
+        to_utf8_lossy(&title_buf[..title_len as usize])
+    };
+    if !eq_ignore_case(&title, "rs-desktop") && hwnd_owned_by_explorer(hwnd) {
+        *found = true;
+        return windows::core::BOOL(0);
+    }
+    windows::core::BOOL(1)
+}
+
+/// Returns `false` when `explorer.exe` is not hosting the desktop shell (for
+/// example when replaced by WinRust), avoiding synchronous out-of-process DCOM
+/// stalls in `CoCreateInstance(&CLSID_DESKTOP_WALLPAPER)`.
+pub fn explorer_desktop_wallpaper_available() -> bool {
+    if let Ok(tray) = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None) } {
+        if !tray.0.is_null() && hwnd_owned_by_explorer(tray) {
+            return true;
+        }
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_explorer_progman),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
+}
+
+/// Updates the persisted wallpaper path without broadcasting `WM_SETTINGCHANGE`
+/// (`SPIF_SENDCHANGE`) so third-party or hung shells cannot block the caller.
+pub fn set_static_wallpaper_spi_only(image: &str) -> Result<()> {
+    let wide = to_wide(image);
+    hr(
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                Some(wide.as_ptr() as *mut _),
+                SPIF_UPDATEINIFILE,
+            )
+        },
+        "static wallpaper SPI update",
+    )
+}
+
 impl PosterApi {
     pub fn new() -> Result<Self> {
+        if !explorer_desktop_wallpaper_available() {
+            return Err(Error::new("Explorer desktop wallpaper API unavailable"));
+        }
         let api: IDesktopWallpaper = hr(
             unsafe { CoCreateInstance(&CLSID_DESKTOP_WALLPAPER, None, CLSCTX_ALL) },
             "targeted wallpaper API",
@@ -310,6 +392,9 @@ impl CorePosterApi for PosterApi {
 }
 
 pub fn set_static_wallpaper(image: &str, fit: &str) -> Result<()> {
+    if !explorer_desktop_wallpaper_available() {
+        return set_static_wallpaper_spi_only(image);
+    }
     let api: IDesktopWallpaper = hr(
         unsafe { CoCreateInstance(&CLSID_DESKTOP_WALLPAPER, None, CLSCTX_ALL) },
         "wallpaper API",
@@ -397,6 +482,9 @@ pub fn set_static_wallpaper(image: &str, fit: &str) -> Result<()> {
 }
 
 pub fn set_wallpaper_fit_fill() -> Result<()> {
+    if !explorer_desktop_wallpaper_available() {
+        return Err(Error::new("Explorer desktop wallpaper API unavailable"));
+    }
     let api: IDesktopWallpaper = hr(
         unsafe { CoCreateInstance(&CLSID_DESKTOP_WALLPAPER, None, CLSCTX_ALL) },
         "wallpaper fit",
@@ -416,6 +504,10 @@ fn position_allows_targeted_poster(api: &IDesktopWallpaper, reason: &mut String)
 }
 
 pub fn targeted_poster_allowed(reason: &mut String) -> bool {
+    if !explorer_desktop_wallpaper_available() {
+        reason.clear();
+        return true;
+    }
     match PosterApi::new() {
         Ok(api) => position_allows_targeted_poster(&api.api, reason),
         Err(_) => {
@@ -517,11 +609,13 @@ fn ours(row: &Json, current: &str) -> bool {
 
 pub fn poster_file_in_use(image: &str) -> bool {
     let check = || -> Result<bool> {
-        let mut api = PosterApi::new()?;
-        for target in api.targets()? {
-            let current = api.get(&target.monitor)?;
-            if same_image(image, &current) {
-                return Ok(true);
+        if explorer_desktop_wallpaper_available() {
+            let mut api = PosterApi::new()?;
+            for target in api.targets()? {
+                let current = api.get(&target.monitor)?;
+                if same_image(image, &current) {
+                    return Ok(true);
+                }
             }
         }
         let rows = journal()?;
@@ -679,6 +773,10 @@ pub fn restore_managed_wallpapers(keep_output: &str, keep_all: bool) -> Json {
         return result;
     };
     if array.is_empty() {
+        return result;
+    }
+    if !explorer_desktop_wallpaper_available() {
+        result.set("pending", array.len() as f64);
         return result;
     }
     let Ok(mut api) = PosterApi::new() else {
@@ -843,5 +941,15 @@ mod tests {
             assert!(is_managed_poster_path(&p.to_string_lossy()));
         }
         assert!(!is_managed_poster_path(""));
+    }
+
+    #[test]
+    fn is_explorer_exe_path_matches_case_insensitively() {
+        assert!(is_explorer_exe_path(r"C:\Windows\explorer.exe"));
+        assert!(is_explorer_exe_path(r"C:\Windows\SysWOW64\Explorer.EXE"));
+        assert!(is_explorer_exe_path("explorer.exe"));
+        assert!(!is_explorer_exe_path(r"C:\Tools\rust-explorer.exe"));
+        assert!(!is_explorer_exe_path(r"C:\Tools\rustyfiles.exe"));
+        assert!(!is_explorer_exe_path(""));
     }
 }

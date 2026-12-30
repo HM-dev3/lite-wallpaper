@@ -43,12 +43,11 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, GetProcessTimes, OpenEventW, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    EnumWindows, FindWindowW, GetClassNameW, IsWindow, IsWindowVisible,
 };
 
 const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
@@ -1195,7 +1194,10 @@ fn aux_flyout_accent_policy(_style: &str, opacity_pct: u8, _wallpaper_is_light: 
 }
 
 fn is_swca_aux_flyout_class(class_name: &str) -> bool {
-    class_name == "NotifyIconOverflowWindow" || class_name == "Shell_InputSwitchTopLevelWindow"
+    // Win11 XAML flyouts (`TopLevelWindowForOverflowXamlIsland`, `Shell_InputSwitchTopLevelWindow`)
+    // are styled directly via XAML in `litewall_taskbar_tap.dll`; legacy SWCA stays Win10-only.
+    class_name == "NotifyIconOverflowWindow"
+        || (class_name == "Shell_InputSwitchTopLevelWindow" && windows_build() < 22000)
 }
 
 fn find_overflow_xaml_island_hwnds() -> Vec<HWND> {
@@ -1223,15 +1225,12 @@ fn sync_overflow_xaml_island_dwm(enable: bool) {
     } else {
         i32::from(!crate::taskbar::read_system_uses_light_theme())
     };
-    let corner: u32 = if enable {
-        DWMWCP_ROUND.0 as u32
-    } else {
-        DWMWCP_DEFAULT.0 as u32
-    };
-    // DWMWA_SYSTEMBACKDROP_TYPE (38): DWMSBT_TRANSIENTWINDOW (3 = Acrylic) when enabled on
-    // Win11 22H2+ (build >= 22621), or DWMSBT_AUTO (0) on restore. Zero SWCA white box & zero
-    // cross-tree XAML mutation inside Explorer.EXE.
-    let backdrop: u32 = if enable && windows_build() >= 22621 { 3 } else { 0 };
+    // Always keep DWMWA_SYSTEMBACKDROP_TYPE = 0 (DWMSBT_AUTO) and SWCA = 0 and corner = DEFAULT
+    // on TopLevelWindowForOverflowXamlIsland so the transparent drop-shadow margin stays 100%
+    // invisible (no solid grey outer halo). OverflowFlyoutBackgroundBorder paints rounded Liquid
+    // Glass inside Explorer's XAML tree via Taskbar TAP.
+    let corner: u32 = DWMWCP_DEFAULT.0 as u32;
+    let backdrop: u32 = 0;
     for hwnd in find_overflow_xaml_island_hwnds() {
         if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             continue;
@@ -1299,28 +1298,6 @@ unsafe fn set_window_accent_policy(hwnd: HWND, state: u32, abgr_color: u32) {
     let _ = swca(hwnd, &mut data);
 }
 
-fn process_basename_for_hwnd(hwnd: HWND) -> Option<String> {
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    if pid == 0 {
-        return None;
-    }
-    let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
-    };
-    unsafe {
-        let _ = CloseHandle(proc_h);
-    }
-    ok.ok()?;
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    full.rsplit(['\\', '/']).next().map(str::to_string)
-}
-
 fn find_aux_shell_flyout_hwnds() -> Vec<HWND> {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -1332,18 +1309,9 @@ fn find_aux_shell_flyout_hwnds() -> Vec<HWND> {
             return true.into();
         }
         let class_name = String::from_utf16_lossy(&cls[..n as usize]);
-        let matched = if is_swca_aux_flyout_class(class_name.as_str()) {
-            true
-        } else if class_name == "Windows.UI.Core.CoreWindow" {
-            process_basename_for_hwnd(hwnd).is_some_and(|exe| {
-                exe.eq_ignore_ascii_case("TextInputHost.exe")
-                    || exe.eq_ignore_ascii_case("InputApp.exe")
-                    || exe.eq_ignore_ascii_case("Widgets.exe")
-            })
-        } else {
-            false
-        };
-        if matched {
+        // Only target legacy Win32 overflow / Win10 input switch windows. Never apply SWCA to
+        // `TextInputHost.exe`'s full-screen `Windows.UI.Core.CoreWindow` or Win11 XAML Islands.
+        if is_swca_aux_flyout_class(class_name.as_str()) {
             let out = &mut *(lp.0 as *mut Vec<HWND>);
             out.push(hwnd);
         }
@@ -1376,7 +1344,10 @@ mod tests {
     fn aux_flyout_accent_policy_scales_by_opacity() {
         assert!(!is_swca_aux_flyout_class("TopLevelWindowForOverflowXamlIsland"));
         assert!(is_swca_aux_flyout_class("NotifyIconOverflowWindow"));
-        assert!(is_swca_aux_flyout_class("Shell_InputSwitchTopLevelWindow"));
+        assert_eq!(
+            is_swca_aux_flyout_class("Shell_InputSwitchTopLevelWindow"),
+            windows_build() < 22000
+        );
 
         let (low_state, low_abgr, low_dark) = aux_flyout_accent_policy("glass", 10, true);
         assert_eq!(low_state, 4);

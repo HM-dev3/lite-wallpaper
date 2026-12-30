@@ -34,16 +34,16 @@ use crate::dpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, GetClassNameW,
     GetClientRect, GetParent, GetPropW, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, RegisterClassW, SendMessageTimeoutW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_USERDATA, GWL_EXSTYLE,
-    GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE,
-    SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, RegisterClassW, SendMessageTimeoutW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWLP_USERDATA, GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV,
+    HTTRANSPARENT, HWND_BOTTOM, LWA_ALPHA, MA_NOACTIVATE, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WNDCLASSW, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 pub const HOST_DESTROYED_MESSAGE: u32 = 0x8000 + 4;
@@ -125,23 +125,91 @@ fn class_name(hwnd: HWND) -> String {
     }
 }
 
+fn window_title(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 128];
+    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    if length <= 0 {
+        String::new()
+    } else {
+        to_utf8_lossy(&buffer[..length as usize])
+    }
+}
+
 struct Inventory {
-    shells: Vec<HWND>,
-    progs: u32,
-    views: u32,
-    owner: HWND,
+    progs: Vec<HWND>,
+    workers: Vec<HWND>,
 }
 
 unsafe extern "system" fn collect_shells(hwnd: HWND, opaque: LPARAM) -> windows::core::BOOL {
     let inventory = &mut *(opaque.0 as *mut Inventory);
     let class = class_name(hwnd);
-    if class == "Progman" || class == "WorkerW" {
-        inventory.shells.push(hwnd);
-        if class == "Progman" {
-            inventory.progs += 1;
-        }
+    if class == "Progman" {
+        inventory.progs.push(hwnd);
+    } else if class == "WorkerW" {
+        inventory.workers.push(hwnd);
     }
     windows::core::BOOL(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProgmanCandidate {
+    shell_kind: Option<&'static str>,
+    visible: bool,
+    covers: bool,
+    is_rs_desktop: bool,
+}
+
+fn select_desktop_progman(candidates: &[ProgmanCandidate]) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return candidates[0].shell_kind.map(|_| 0);
+    }
+    let active_winrust: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.shell_kind == Some("rust-explorer.exe")
+                && c.is_rs_desktop
+                && c.visible
+                && c.covers
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if active_winrust.len() == 1 {
+        return Some(active_winrust[0]);
+    }
+    if active_winrust.len() > 1 {
+        return None;
+    }
+    let fallback_supported: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.shell_kind.is_some() && !(c.is_rs_desktop && (!c.visible || !c.covers)))
+        .map(|(i, _)| i)
+        .collect();
+    if fallback_supported.len() == 1 {
+        return Some(fallback_supported[0]);
+    }
+    None
+}
+
+fn find_direct_defview_for_pid(parent: HWND, pid: u32) -> Option<HWND> {
+    let mut child = unsafe { GetWindow(parent, GW_CHILD) }.ok();
+    while let Some(window) = child.filter(|value| !value.0.is_null()) {
+        if class_name(window) == "SHELLDLL_DefView" {
+            let mut view_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut view_pid));
+            }
+            if view_pid == pid {
+                return Some(window);
+            }
+        }
+        child = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+    }
+    None
 }
 
 unsafe extern "system" fn count_monitors(
@@ -275,6 +343,14 @@ fn executable_name(pid: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&heap[..chars as usize]))
 }
 
+pub(crate) fn process_basename(pid: u32) -> Option<String> {
+    let full = executable_name(pid)?;
+    std::path::Path::new(&full)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
 /// Returns the lowercase executable basename (e.g. "valorant.exe") of a visible window.
 pub fn foreground_process_name(window: HWND) -> Option<String> {
     if window.0.is_null() || !unsafe { IsWindow(Some(window)) }.as_bool() {
@@ -287,11 +363,7 @@ pub fn foreground_process_name(window: HWND) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let full = executable_name(pid)?;
-    std::path::Path::new(&full)
-        .file_name()
-        .and_then(|v| v.to_str())
-        .map(|s| s.to_ascii_lowercase())
+    process_basename(pid)
 }
 
 /// True when Windows reports an exclusive D3D fullscreen app (e.g. non-native game res).
@@ -379,6 +451,30 @@ fn find_worker(
             worker = hidden_worker;
         }
     }
+    if !raised_style {
+        let mut child_hidden = HWND::default();
+        let mut current = unsafe { GetWindow(shell.progman, GW_CHILD) }.ok();
+        while let Some(window) = current.filter(|value| !value.0.is_null()) {
+            let (matched, visible) = is_wallpaper_worker(window, shell);
+            if matched {
+                classic_workers += 1;
+                if visible && worker.0.is_null() {
+                    worker = window;
+                } else if !visible && child_hidden.0.is_null() {
+                    child_hidden = window;
+                }
+            }
+            current = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+        }
+        if worker.0.is_null() && !child_hidden.0.is_null() && prepare_host {
+            unsafe {
+                let _ = ShowWindow(child_hidden, SW_SHOWNOACTIVATE);
+            }
+            if unsafe { IsWindowVisible(child_hidden) }.as_bool() {
+                worker = child_hidden;
+            }
+        }
+    }
     if worker.0.is_null() {
         let mut classic_hidden = HWND::default();
         let mut current = unsafe { GetWindow(icon_owner, GW_HWNDNEXT) }.ok();
@@ -438,10 +534,8 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
     topology.build = crate::session::windows_build();
     topology.sdr = crate::mapping::all_active_sdr();
     let mut inventory = Inventory {
-        shells: Vec::new(),
-        progs: 0,
-        views: 0,
-        owner: HWND::default(),
+        progs: Vec::new(),
+        workers: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(
@@ -449,46 +543,78 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
             LPARAM(&mut inventory as *mut Inventory as isize),
         );
     }
-    for shell in &inventory.shells {
-        if class_name(*shell) == "Progman" {
-            topology.progman = *shell;
+    let mut prog_pids = Vec::with_capacity(inventory.progs.len());
+    let mut candidates = Vec::with_capacity(inventory.progs.len());
+    for &prog in &inventory.progs {
+        let mut prog_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(prog, Some(&mut prog_pid));
         }
-        let mut child = unsafe { GetWindow(*shell, GW_CHILD) }.ok();
-        while let Some(window) = child.filter(|value| !value.0.is_null()) {
-            if class_name(window) == "SHELLDLL_DefView" {
-                inventory.views += 1;
-                topology.defview = window;
-                inventory.owner = *shell;
-            }
-            child = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
-        }
+        let image = if prog_pid != 0 {
+            executable_name(prog_pid)
+        } else {
+            None
+        };
+        let shell_kind = image.as_deref().and_then(supported_shell_process);
+        let mut prog_rect = RECT::default();
+        let covers = unsafe { GetWindowRect(prog, &mut prog_rect) }.is_ok()
+            && cover(topology.bounds, prog_rect);
+        let visible = unsafe { IsWindowVisible(prog) }.as_bool();
+        let is_rs_desktop = eq_ignore_case(&window_title(prog), "rs-desktop");
+        prog_pids.push(prog_pid);
+        candidates.push(ProgmanCandidate {
+            shell_kind,
+            visible,
+            covers,
+            is_rs_desktop,
+        });
     }
-    if inventory.progs != 1
-        || inventory.views != 1
-        || topology.progman.0.is_null()
-        || topology.defview.0.is_null()
-    {
-        topology.shell_pending = inventory.progs <= 2 && inventory.views <= 2;
+    let Some(selected) = select_desktop_progman(&candidates) else {
+        topology.shell_pending = inventory.progs.len() <= 2;
         topology.reason = "missing or ambiguous shell".into();
+        if !topology.shell_pending {
+            topology.outputs = crate::mapping::inspect_output_mapping(&topology);
+        }
         return topology;
-    }
-    let mut pid = 0u32;
-    let mut view_pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(topology.progman, Some(&mut pid));
-        GetWindowThreadProcessId(topology.defview, Some(&mut view_pid));
-    }
+    };
+    topology.progman = inventory.progs[selected];
+    let pid = prog_pids[selected];
+    let shell_kind = candidates[selected].shell_kind;
     topology.pid = pid;
-    let image = executable_name(pid);
-    let shell_kind = image.as_deref().and_then(supported_shell_process);
     let birth = shell_birth(pid);
-    if birth.is_none() || shell_kind.is_none() || view_pid != pid {
+    if birth.is_none() || shell_kind.is_none() {
         topology.shell_pending = birth.is_none();
         topology.kind = "ThirdPartyModifiedDesktop".into();
         topology.reason = "shell identity mismatch or unavailable".into();
         return topology;
     }
+    let mut icon_owner = HWND::default();
+    if let Some(defview) = find_direct_defview_for_pid(topology.progman, pid) {
+        topology.defview = defview;
+        icon_owner = topology.progman;
+    } else {
+        for &worker in &inventory.workers {
+            let mut worker_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(worker, Some(&mut worker_pid));
+            }
+            if worker_pid != pid {
+                continue;
+            }
+            if let Some(defview) = find_direct_defview_for_pid(worker, pid) {
+                topology.defview = defview;
+                icon_owner = worker;
+                break;
+            }
+        }
+    }
+    if topology.defview.0.is_null() {
+        topology.shell_pending = true;
+        topology.reason = "missing or ambiguous shell".into();
+        return topology;
+    }
     let is_rustyfiles_shell = shell_kind == Some("rustyfiles.exe");
+    let is_winrust_shell = shell_kind == Some("rust-explorer.exe");
     topology.birth = birth.unwrap_or(0);
     startup_trace().explorer_created(topology.birth);
     startup_trace().mark(Stage::Shell);
@@ -504,16 +630,20 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
         & (WS_EX_LAYERED.0 as isize)
         != 0;
     let covers = cover(topology.bounds, view)
-        || (is_rustyfiles_shell && {
+        || ((is_rustyfiles_shell || is_winrust_shell) && {
             let mut prog_rect = RECT::default();
             unsafe { GetWindowRect(topology.progman, &mut prog_rect) }.is_ok()
                 && cover(topology.bounds, prog_rect)
         });
-    topology.raised =
-        inventory.owner == topology.progman && progman_noredir && defview_layered && covers;
-    topology.icon_owner = inventory.owner;
+    topology.raised = icon_owner == topology.progman
+        && progman_noredir
+        && defview_layered
+        && covers
+        && !is_winrust_shell;
+    topology.icon_owner = icon_owner;
+    let worker_raised_style = progman_noredir && !is_winrust_shell;
     let (mut worker, _, _) =
-        find_worker(&topology, progman_noredir, inventory.owner, prepare_host)
+        find_worker(&topology, worker_raised_style, icon_owner, prepare_host)
             .unwrap_or((HWND::default(), 0, 0));
     // Bounded Explorer preparation, once per observed absence in a shell
     // incarnation, only in a host transaction.
@@ -541,14 +671,14 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
                 WPARAM(0xD),
                 LPARAM(1),
                 SMTO_NORMAL | SMTO_ABORTIFHUNG,
-                1000,
+                500,
                 None,
             );
         }
         for _ in 0..3 {
             std::thread::sleep(std::time::Duration::from_millis(25));
             let (found, _, _) =
-                find_worker(&topology, progman_noredir, inventory.owner, true)
+                find_worker(&topology, worker_raised_style, icon_owner, true)
                     .unwrap_or((HWND::default(), 0, 0));
             if !found.0.is_null() {
                 worker = found;
@@ -563,7 +693,7 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
                     WPARAM(0),
                     LPARAM(0),
                     SMTO_NORMAL | SMTO_ABORTIFHUNG,
-                    1000,
+                    500,
                     None,
                 );
             }
@@ -577,8 +707,8 @@ pub fn inspect_topology(prepare_host: bool) -> Topology {
         unique: true,
         icons_visible: unsafe { IsWindowVisible(topology.defview) }.as_bool(),
         icons_cover: covers,
-        direct_icons: inventory.owner == topology.progman,
-        raised: progman_noredir && (!is_rustyfiles_shell || defview_layered),
+        direct_icons: icon_owner == topology.progman,
+        raised: progman_noredir && (!is_rustyfiles_shell || defview_layered) && !is_winrust_shell,
         layered_icons: defview_layered,
         worker_behind: !worker.0.is_null(),
     });
@@ -1060,6 +1190,8 @@ fn supported_shell_process(image_path: &str) -> Option<&'static str> {
         Some("explorer.exe")
     } else if eq_ignore_case(file.as_ref(), "rustyfiles.exe") {
         Some("rustyfiles.exe")
+    } else if eq_ignore_case(file.as_ref(), "rust-explorer.exe") {
+        Some("rust-explorer.exe")
     } else {
         None
     }
@@ -1083,7 +1215,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         return result;
     }
     let class = class_name(window);
-    const EXCLUDED: [&str; 14] = [
+    const EXCLUDED: [&str; 15] = [
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
@@ -1098,6 +1230,7 @@ pub fn observe_foreground(window: HWND, bounds: RECT, runtime_pid: u32) -> Foreg
         "XamlExplorerHostIslandWindow",
         "MultitaskingViewFrame",
         "Shell_LightDismissOverlay",
+        "topbar",
     ];
     if EXCLUDED.contains(&class.as_str()) {
         return result;
@@ -1205,7 +1338,8 @@ pub const CONTROLLER_CLASS: &str = "QuietWallRuntimeController";
 #[cfg(test)]
 mod tests {
     use super::{
-        cover, is_desktop_shell_overlay, is_non_app_toolwindow, supported_shell_process,
+        cover, is_desktop_shell_overlay, is_non_app_toolwindow, select_desktop_progman,
+        supported_shell_process, ProgmanCandidate,
     };
     use litewall_core::coverage::Rect;
     use windows::Win32::Foundation::{HANDLE, RECT};
@@ -1247,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn supported_shell_process_accepts_explorer_and_rustyfiles() {
+    fn supported_shell_process_accepts_explorer_rustyfiles_and_winrust() {
         assert_eq!(
             supported_shell_process(r"C:\Windows\explorer.exe"),
             Some("explorer.exe")
@@ -1256,8 +1390,55 @@ mod tests {
             supported_shell_process(r"C:\Program Files\RustyFiles\RustyFiles.EXE"),
             Some("rustyfiles.exe")
         );
+        assert_eq!(
+            supported_shell_process(r"C:\Users\dev\WinRust\rust-explorer.exe"),
+            Some("rust-explorer.exe")
+        );
         assert_eq!(supported_shell_process(r"C:\Windows\System32\cmd.exe"), None);
         assert_eq!(supported_shell_process(""), None);
+    }
+
+    #[test]
+    fn select_desktop_progman_handles_single_overlay_hidden_and_ambiguous_shells() {
+        let explorer = ProgmanCandidate {
+            shell_kind: Some("explorer.exe"),
+            visible: true,
+            covers: true,
+            is_rs_desktop: false,
+        };
+        let winrust_active = ProgmanCandidate {
+            shell_kind: Some("rust-explorer.exe"),
+            visible: true,
+            covers: true,
+            is_rs_desktop: true,
+        };
+        let winrust_hidden = ProgmanCandidate {
+            shell_kind: Some("rust-explorer.exe"),
+            visible: false,
+            covers: true,
+            is_rs_desktop: true,
+        };
+        let unknown = ProgmanCandidate {
+            shell_kind: None,
+            visible: true,
+            covers: true,
+            is_rs_desktop: false,
+        };
+
+        assert_eq!(select_desktop_progman(&[]), None);
+        assert_eq!(select_desktop_progman(&[explorer]), Some(0));
+        assert_eq!(select_desktop_progman(&[winrust_active]), Some(0));
+        assert_eq!(select_desktop_progman(&[unknown]), None);
+        // WinRust --overlay running alongside explorer.exe selects rs-desktop.
+        assert_eq!(select_desktop_progman(&[explorer, winrust_active]), Some(1));
+        // Hidden rs-desktop falls back to explorer.exe.
+        assert_eq!(select_desktop_progman(&[explorer, winrust_hidden]), Some(0));
+        // Ambiguous duplicate shells return None.
+        assert_eq!(select_desktop_progman(&[explorer, explorer]), None);
+        assert_eq!(
+            select_desktop_progman(&[winrust_active, winrust_active]),
+            None
+        );
     }
 
     #[test]

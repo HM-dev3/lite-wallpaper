@@ -840,8 +840,11 @@ impl Controller {
             }
         }
         if self.shell_panels_settings.enabled {
+            self.taskbar.set_flyout_glass(&self.shell_panels_settings);
             self.shell_panels.apply(&self.shell_panels_settings);
             self.shell_panels_last_eval = Some(Instant::now());
+        } else {
+            self.taskbar.set_flyout_glass(&self.shell_panels_settings);
         }
         let ex_path = self.directory.join("explorer.json");
         if ex_path.is_file() {
@@ -1301,6 +1304,7 @@ impl Controller {
         if self.shutdown {
             return;
         }
+        self.taskbar.set_flyout_glass(&self.shell_panels_settings);
         self.shell_panels.apply(&self.shell_panels_settings);
         self.shell_panels_last_eval = Some(Instant::now());
     }
@@ -3420,6 +3424,9 @@ impl Controller {
             assignment.rotation,
             None,
         )?;
+        if !wallpaper::explorer_desktop_wallpaper_available() {
+            return wallpaper::set_static_wallpaper_spi_only(&image.to_string_lossy());
+        }
         if let Err(reason) = wallpaper::install_managed_poster_detailed(mapping, &image.to_string_lossy())? {
             return Err(Error::new(reason));
         }
@@ -3783,6 +3790,15 @@ impl Controller {
             .iter()
             .map(|target| (target.mapping.clone(), target.assignment.clone()))
             .collect();
+        let unchanged = self.state == "static-fallback"
+            && self.error == reason
+            && self.recovery_reason == reason
+            && posters.is_empty()
+            && self.media.is_none()
+            && self.targets.is_empty();
+        if unchanged {
+            return;
+        }
         self.stop_domain();
         self.error = reason.to_string();
         self.recovery_reason = reason.to_string();
@@ -3839,7 +3855,11 @@ impl Controller {
             self.fallback_internal(&reason);
             self.attach_tray();
             self.sync_hotkeys();
-            let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
+            if !self.topology.qualified() && !self.topology.shell_pending {
+                let _ = self.schedule_auto_recovery("Waiting for desktop host", &reason);
+            } else {
+                let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
+            }
             return Ok(());
         }
         startup_trace().mark(Stage::Mapping);
@@ -3984,7 +4004,11 @@ impl Controller {
             self.fallback_internal(&reason);
             self.attach_tray();
             self.sync_hotkeys();
-            let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
+            if !self.topology.qualified() && !self.topology.shell_pending {
+                let _ = self.schedule_auto_recovery("Waiting for desktop host", &reason);
+            } else {
+                let _ = self.schedule_fast_host_recovery("Waiting for desktop host", &reason);
+            }
             return Ok(());
         }
         let shell = hr(
@@ -4323,10 +4347,13 @@ impl Controller {
 
     fn fast_host_wait_delay(attempt: u32) -> Duration {
         let ms = match attempt {
-            0..=15 => 15,
-            16..=30 => 30,
-            31..=45 => 75,
-            _ => 150,
+            0..=3 => 25,
+            4..=8 => 50,
+            9..=15 => 150,
+            16..=25 => 500,
+            26..=35 => 2_000,
+            36..=45 => 5_000,
+            _ => 15_000,
         };
         Duration::from_millis(ms)
     }
@@ -5926,6 +5953,7 @@ impl Controller {
                 if self.shell_panels_settings.enabled {
                     self.shell_panels.reset_retries();
                 }
+                self.taskbar.set_flyout_glass(&self.shell_panels_settings);
                 self.shell_panels.apply(&self.shell_panels_settings);
                 self.shell_panels_last_eval = Some(Instant::now());
                 self.shell_panels_dirty = false;
@@ -5946,6 +5974,7 @@ impl Controller {
                     &self.directory.join("shell-panels.json"),
                     &self.shell_panels_settings.json(),
                 );
+                self.taskbar.set_flyout_glass(&self.shell_panels_settings);
                 self.shell_panels.restore();
                 self.shell_panels_dirty = false;
                 self.persist_status();
@@ -7353,10 +7382,15 @@ impl Controller {
                             && fills == 0
                             && self.taskbar_recheck_until.is_some_and(|d| Instant::now() < d)))
                 {
+                    let effective_tap_poll_ms = if !self.taskbar.has_explorer_shell() {
+                        3_000
+                    } else {
+                        tap_fast_ms
+                    };
                     let tap_poll = self
                         .taskbar_last_eval
                         .unwrap_or_else(Instant::now)
-                        + Duration::from_millis(tap_fast_ms);
+                        + Duration::from_millis(effective_tap_poll_ms);
                     if Instant::now() >= tap_poll {
                         self.taskbar_dirty = true;
                     } else {
@@ -7417,10 +7451,15 @@ impl Controller {
                         && surfaces == 0
                         && self.start_menu_recheck_until.is_some_and(|d| Instant::now() < d))
                 {
+                    let effective_sm_poll_ms = if !self.start_menu.has_live_host() {
+                        3_000
+                    } else {
+                        sm_poll_ms
+                    };
                     let tap_poll = self
                         .start_menu_last_eval
                         .unwrap_or_else(Instant::now)
-                        + Duration::from_millis(sm_poll_ms);
+                        + Duration::from_millis(effective_sm_poll_ms);
                     if Instant::now() >= tap_poll {
                         self.start_menu_dirty = true;
                     } else {
@@ -9135,6 +9174,18 @@ mod tests {
         ));
         assert!(Controller::is_transient_gpu_reason("presenter capacity"));
         assert!(!Controller::is_transient_gpu_reason("unsupported codec"));
+    }
+
+    #[test]
+    fn fast_host_wait_delay_backs_off_to_15s_cap() {
+        assert_eq!(Controller::fast_host_wait_delay(0).as_millis(), 25);
+        assert_eq!(Controller::fast_host_wait_delay(4).as_millis(), 50);
+        assert_eq!(Controller::fast_host_wait_delay(9).as_millis(), 150);
+        assert_eq!(Controller::fast_host_wait_delay(16).as_millis(), 500);
+        assert_eq!(Controller::fast_host_wait_delay(26).as_millis(), 2_000);
+        assert_eq!(Controller::fast_host_wait_delay(36).as_millis(), 5_000);
+        assert_eq!(Controller::fast_host_wait_delay(46).as_millis(), 15_000);
+        assert_eq!(Controller::fast_host_wait_delay(200).as_millis(), 15_000);
     }
 
     #[test]

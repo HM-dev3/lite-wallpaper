@@ -81,7 +81,7 @@ use litewall_core::updates::UpdateInfo;
 use litewall_core::{Error, Result};
 use litewall_win::fileio;
 use litewall_win::imaging::Still;
-use litewall_win::ipc::{local_identity, send_command, status};
+use litewall_win::ipc::{local_identity, send_command, status_timeout};
 use litewall_win::startup_task;
 use litewall_win::strings::to_wide;
 use litewall_win::widgets::render_widget_preview_still;
@@ -14022,6 +14022,51 @@ fn load_or_cache_library_thumb(directory: &Path, poster_path: &str) -> Option<im
     Some(still)
 }
 
+fn wait_for_runtime_ready_with<F>(
+    max_wait: Duration,
+    poll_interval: Duration,
+    mut probe: F,
+) -> Json
+where
+    F: FnMut() -> Json,
+{
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let current = probe();
+        if text(&current, "state", "not-running") != "not-running" || Instant::now() >= deadline {
+            return current;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(poll_interval));
+    }
+}
+
+fn wait_for_runtime_ready(identity: &litewall_win::ipc::Identity, max_wait: Duration) -> Json {
+    wait_for_runtime_ready_with(max_wait, Duration::from_millis(25), || {
+        status_timeout(identity, Duration::from_millis(1500)).unwrap_or_else(|_| {
+            let mut value = Json::object();
+            value.set("state", "not-running");
+            value
+        })
+    })
+}
+
+fn wait_while_video_starting(identity: &litewall_win::ipc::Identity, max_wait: Duration) -> Json {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let polled = status_timeout(identity, Duration::from_millis(1500)).unwrap_or_else(|_| {
+            let mut value = Json::object();
+            value.set("state", "not-running");
+            value
+        });
+        if text(&polled, "state", "not-running") != "video-starting" || Instant::now() >= deadline {
+            return polled;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
 fn run_job(
     action: &str,
     context: &JobContext,
@@ -14046,7 +14091,7 @@ fn run_job(
         stills: Vec::new(),
     };
     let status_value = |identity: &litewall_win::ipc::Identity| {
-        status(identity).unwrap_or_else(|_| {
+        status_timeout(identity, Duration::from_millis(2500)).unwrap_or_else(|_| {
             let mut value = Json::object();
             value.set("state", "not-running");
             value
@@ -14266,25 +14311,11 @@ fn run_job(
                         .map_err(|error| {
                             Error::new(format!("Launch Lite Wallpaper runtime: {error}"))
                         })?;
-                    for _ in 0..400 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    let current = status_value(identity);
+                    let current = wait_for_runtime_ready(identity, Duration::from_secs(6));
                     if text(&current, "product", "") != "Lite Wallpaper" {
                         return Err(Error::new("Packaged runtime did not become ready"));
                     }
-                    for _ in 0..200 {
-                        let polled = status_value(identity);
-                        if text(&polled, "state", "not-running") != "video-starting" {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_while_video_starting(identity, Duration::from_secs(4));
                     Ok(())
                 } else {
                     if context.fix_fit {
@@ -14538,14 +14569,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     litewall_win::taskbar::TaskbarController::new().restore();
                     result.reply = status_value(identity);
@@ -14583,14 +14607,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -14638,14 +14655,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -14683,15 +14693,8 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = send_command(identity, &command)
-                        .unwrap_or_else(|_| status_value(identity));
+                    let ready = wait_for_runtime_ready(identity, Duration::from_secs(4));
+                    result.reply = send_command(identity, &command).unwrap_or(ready);
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -14718,15 +14721,8 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = send_command(identity, &command)
-                        .unwrap_or_else(|_| status_value(identity));
+                    let ready = wait_for_runtime_ready(identity, Duration::from_secs(4));
+                    result.reply = send_command(identity, &command).unwrap_or(ready);
                 }
             }
             "taskbar-hud-config" => {
@@ -14754,14 +14750,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -14801,14 +14790,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     litewall_win::start_menu::StartMenuController::new().restore();
                     result.reply = status_value(identity);
@@ -14849,14 +14831,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     litewall_win::shell_panels::ShellPanelsController::new().restore();
                     result.reply = status_value(identity);
@@ -14894,14 +14869,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     litewall_win::explorer::ExplorerController::new().restore();
                     result.reply = status_value(identity);
@@ -14963,14 +14931,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -14989,14 +14950,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Open Radial Wheel: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 }
             }
             "widgets-config" => {
@@ -15021,14 +14975,7 @@ fn run_job(
                         .creation_flags(0x08000000)
                         .spawn()
                         .map_err(|error| Error::new(format!("Launch desktop runtime: {error}")))?;
-                    for _ in 0..200 {
-                        std::thread::sleep(Duration::from_millis(10));
-                        let current = status_value(identity);
-                        if text(&current, "state", "not-running") != "not-running" {
-                            break;
-                        }
-                    }
-                    result.reply = status_value(identity);
+                    result.reply = wait_for_runtime_ready(identity, Duration::from_secs(4));
                 } else {
                     result.reply = status_value(identity);
                 }
@@ -15910,5 +15857,29 @@ mod startup_toggle_tests {
         assert_eq!(last_cached2.as_deref(), Some("y.png"));
         assert_eq!(first_needed2, None);
         assert!(all_cached.is_empty());
+    }
+
+    #[test]
+    fn wait_for_runtime_ready_respects_wall_clock_deadline() {
+        let mut calls = 0u32;
+        let started = std::time::Instant::now();
+        let value = super::wait_for_runtime_ready_with(
+            std::time::Duration::from_millis(150),
+            std::time::Duration::from_millis(25),
+            || {
+                calls += 1;
+                let mut v = litewall_core::Json::object();
+                v.set("state", "not-running");
+                v
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(super::text(&value, "state", ""), "not-running");
+        assert!(calls >= 2);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(130)
+                && elapsed < std::time::Duration::from_millis(500),
+            "unexpected wait duration: {elapsed:?}"
+        );
     }
 }

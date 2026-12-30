@@ -8,6 +8,7 @@
 
 use crate::session::windows_build;
 use crate::strings::to_wide;
+use litewall_core::shell_panels::{shell_panel_style_code, ShellPanelsSettings};
 use litewall_core::taskbar::{accent_abgr, effective_style, taskbar_tint_argb, TaskbarSettings};
 use litewall_core::Json;
 use std::collections::{HashMap, HashSet};
@@ -67,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 45;
+const TAP_SHARED_VERSION: u32 = 47;
 const TAP_SHARED_SIZE: usize = 528;
 const TAP_BAR_SLOTS: usize = 8;
 pub(crate) const MAX_TAP_RETRIES: u32 = 6;
@@ -147,9 +148,19 @@ struct TapSharedState {
     bars: [TapBarMetricsSlot; TAP_BAR_SLOTS],
     smooth_hud_left_w_x10: AtomicU32,
     smooth_hud_right_w_x10: AtomicU32,
-    _tail_pad: [u32; 2],
+    flyout_glass_packed: AtomicU32,
+    _tail_pad: [u32; 1],
 }
 const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
+
+pub fn pack_flyout_glass(s: &ShellPanelsSettings) -> u32 {
+    let en = u32::from(s.enabled);
+    let op = u32::from(s.opacity.min(100)) & 0x7F;
+    let bl = u32::from(s.blur_amount.min(40)) & 0x3F;
+    let cr = u32::from(s.corner_radius.min(28)) & 0x1F;
+    let st = shell_panel_style_code(&s.style) & 0x07;
+    en | (op << 1) | (bl << 8) | (cr << 14) | (st << 19)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskbarLiveBounds {
@@ -672,6 +683,7 @@ struct TapConfigParams {
     paused_for_fullscreen: bool,
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
+    flyout_glass_packed: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -810,6 +822,9 @@ pub(crate) fn classify_tap_terminal_status(
 }
 
 pub(crate) fn is_taskbar_auto_hide_enabled() -> bool {
+    if TapBridge::current_shell_pid() == 0 {
+        return false;
+    }
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         ..Default::default()
@@ -1239,7 +1254,14 @@ impl TapBridge {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
-        pid
+        if pid != 0
+            && crate::desktop::process_basename(pid)
+                .is_some_and(|name| crate::wallpaper::is_explorer_exe_path(&name))
+        {
+            pid
+        } else {
+            0
+        }
     }
 
     fn shared(&self) -> Option<&TapSharedState> {
@@ -1407,6 +1429,7 @@ impl TapBridge {
                     || s.mode.load(Ordering::Acquire) != cfg.mode
                     || s.paused_for_fullscreen.load(Ordering::Acquire)
                         != u32::from(cfg.paused_for_fullscreen)
+                    || s.flyout_glass_packed.load(Ordering::Acquire) != cfg.flyout_glass_packed
             });
             if force || shm_drifted || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
                 if let Some(cur_seq) = self.shared().map(|s| s.seq.load(Ordering::Acquire)) {
@@ -1441,6 +1464,8 @@ impl TapBridge {
                             .store(cfg.smooth_hud_left_w_x10, Ordering::Release);
                         s.smooth_hud_right_w_x10
                             .store(cfg.smooth_hud_right_w_x10, Ordering::Release);
+                        s.flyout_glass_packed
+                            .store(cfg.flyout_glass_packed, Ordering::Release);
                         s.seq.store(next_seq, Ordering::Release);
                         if !self.config_event.0.is_null() {
                             unsafe {
@@ -2576,6 +2601,7 @@ pub struct TaskbarController {
     wallpaper_is_light: bool,
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
+    flyout_glass_packed: u32,
     last_swca_ok: bool,
     last_swca_err: u32,
     swca_missing: bool,
@@ -2605,6 +2631,7 @@ impl TaskbarController {
             wallpaper_is_light: false,
             smooth_hud_left_w_x10: 0,
             smooth_hud_right_w_x10: 0,
+            flyout_glass_packed: 0,
             last_swca_ok: true,
             last_swca_err: 0,
             swca_missing: false,
@@ -2619,6 +2646,28 @@ impl TaskbarController {
             self.adaptive_tint_rgb = masked;
             self.wallpaper_is_light = is_light;
             self.force_reapply = true;
+        }
+    }
+
+    pub fn set_flyout_glass(&mut self, s: &ShellPanelsSettings) {
+        let packed = pack_flyout_glass(s);
+        if self.flyout_glass_packed != packed {
+            self.flyout_glass_packed = packed;
+            self.force_reapply = true;
+            // Push immediately into an already-attached TAP even when taskbar styling is off.
+            if let Some(cur_seq) = self.tap.shared().map(|sh| sh.seq.load(Ordering::Acquire)) {
+                let next_seq = next_tap_seq(cur_seq, self.tap.seq);
+                self.tap.seq = next_seq;
+                if let Some(sh) = self.tap.shared() {
+                    sh.flyout_glass_packed.store(packed, Ordering::Release);
+                    sh.seq.store(next_seq, Ordering::Release);
+                    if !self.tap.config_event.0.is_null() {
+                        unsafe {
+                            let _ = SetEvent(self.tap.config_event);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2654,6 +2703,10 @@ impl TaskbarController {
 
     pub fn is_tap_attached(&self) -> bool {
         self.tap.telemetry(self.tap_wanted).status == TapStatus::Attached
+    }
+
+    pub fn has_explorer_shell(&self) -> bool {
+        TapBridge::current_shell_pid() != 0
     }
 
     /// Returns `(needs_poll, fast_autohide_poll)` so Windows 11 retries failed XAML TAP attaches
@@ -2769,6 +2822,7 @@ impl TaskbarController {
                 paused_for_fullscreen: false,
                 smooth_hud_left_w_x10: self.smooth_hud_left_w_x10,
                 smooth_hud_right_w_x10: self.smooth_hud_right_w_x10,
+                flyout_glass_packed: self.flyout_glass_packed,
             };
             self.tap_wanted = settings.win11_xaml_tap;
             let pre_status = self.tap.telemetry(settings.win11_xaml_tap).status;
@@ -3327,13 +3381,14 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 45);
+        assert_eq!(TAP_SHARED_VERSION, 47);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, shutdown), 40);
         assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_left_w_x10), 512);
         assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_right_w_x10), 516);
+        assert_eq!(std::mem::offset_of!(TapSharedState, flyout_glass_packed), 520);
         assert_eq!(std::mem::offset_of!(TapSharedState, tap_attached), 44);
         assert_eq!(std::mem::offset_of!(TapSharedState, styled_bars), 48);
         assert_eq!(std::mem::offset_of!(TapSharedState, runtime_pid), 60);

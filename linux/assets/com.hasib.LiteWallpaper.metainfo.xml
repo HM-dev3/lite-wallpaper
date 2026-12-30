@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.1.3" date="2026-12-30">
+      <description>
+        <p>Community compatibility and visual polish release: fixed hangs with third-party Explorers such as WinRust (rust-explorer.exe) by guarding out-of-process IDesktopWallpaper DCOM calls with a non-blocking Explorer shell check and SPI-only fallback, adding DisplayConfig and GDI monitor mapping fallback, supporting WinRust single and overlay desktop topologies, bounding IPC and Studio polling loops with strict wall-clock deadlines, verifying Shell_TrayWnd ownership, slowing absent-shell polling, and backing off host recovery (#93); delivered true transparent Liquid Glass hidden-icons overflow and InputSwitcher / Win+Space language switcher flyouts with safe tray-thread guards (Taskbar TAP v47); and redesigned all five expanded Dynamic Island Hub pages (Media, Shelf, Focus, Controls, System) with crisp monochrome vector UI.</p>
+      </description>
+    </release>
     <release version="4.1.2" date="2026-12-29">
       <description>
         <p>Community fixes and usability release: added Bulk Folder Import (+ Folder recursive scan, IFileOpenDialog multi-select) and raised library/playlist caps from 64 to 2,048 items (#82); fixed Dynamic Island rapid mouse-sweep hover lockout and wired the Controls tab to active media playback (#91); improved Chromium/YouTube fullscreen detection with Auto-Hide Taskbar (#88) and prevented bare Windhawk detection from pausing Taskbar styling (#84, #85); fixed Quote/Note inline keyboard focus (#83) and prevented widget resets on corrupt files or same-wallpaper applies (#90); styled File Explorer Details Pane, split Quick Settings pill tiles, hidden-icons overflow and InputSwitcher flyouts, fixed File Explorer drag-and-drop, and burst-limited Start Menu re-applies (#87, #91); and added monochrome Studio Light Mode with Snowfall defaulting OFF (#85).</p>

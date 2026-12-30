@@ -1380,6 +1380,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_v413_release_manifest_and_highlights_for_all_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.1.3","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1000006","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.3","body":"## WinRust / 3rd-Party Explorer Fix, Transparent Flyouts & Premium Island Hub!\n\n### Highlights in 4.1.3\n- **3rd-Party Explorer & WinRust Fix (#93):** Stops DCOM hangs when Explorer is replaced; adds WinRust support.\n- **Bounded IPC & Studio Timeouts (#93):** Wall-clock polling deadlines prevent Studio UI lockups on slow shells.\n- **DisplayConfig Fallback & Smart Polling (#93):** Maps monitors without Explorer COM; slows absent-shell polls.\n- **Transparent Hidden-Icons Overflow (TAP v47):** Pure Liquid Glass overflow flyout with zero opaque DWM frame.\n- **Transparent Language Switcher (TAP v47):** Liquid Glass InputSwitcher & Win+Space with safe tray-thread guard.\n- **Redesigned Dynamic Island Hub:** Crisp monochrome Media, Shelf, Focus, Controls & System pages with vector UI.","assets":[{{"name":"LiteWallpaper-4.1.3-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.3/LiteWallpaper-4.1.3-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.3/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.1.3 manifest");
+        assert_eq!(info.version, "4.1.3");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.3"
+        );
+        for old in [
+            "4.1.2", "4.1.1", "4.1.0", "4.0.6", "4.0.5", "4.0.4", "4.0.3", "4.0.2", "4.0.1",
+            "4.0.0", "3.0.4", "3.0.0", "2.1.0", "2.0.0",
+        ] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert!(info.notes.chars().count() <= 117);
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.1.3-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),

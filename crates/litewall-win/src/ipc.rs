@@ -110,8 +110,9 @@ fn finish_overlapped(
     event: HANDLE,
     overlapped: &mut OVERLAPPED,
     action: &str,
+    timeout_ms: u32,
 ) -> Result<u32> {
-    if unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, 5000) }
+    if unsafe { windows::Win32::System::Threading::WaitForSingleObject(event, timeout_ms) }
         != WAIT_OBJECT_0
     {
         unsafe {
@@ -137,6 +138,7 @@ fn finish_io(
     overlapped: &mut OVERLAPPED,
     issued: windows::core::Result<()>,
     action: &str,
+    timeout_ms: u32,
 ) -> Result<u32> {
     match issued {
         Ok(()) => {
@@ -148,18 +150,30 @@ fn finish_io(
             Ok(bytes)
         }
         Err(error) if error_win32(&error) == 997 => {
-            finish_overlapped(pipe, event, overlapped, action)
+            finish_overlapped(pipe, event, overlapped, action, timeout_ms)
         }
         Err(error) => Err(win32_error("IPC I/O", error_win32(&error))),
     }
 }
 
-pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
+pub fn send_command_timeout(
+    identity: &Identity,
+    command: &Command,
+    timeout: Duration,
+) -> Result<Json> {
     let payload = command.json().dump();
     require(payload.len() <= MESSAGE_LIMIT, "IPC size")?;
-    let availability_end = Instant::now() + Duration::from_secs(5);
+    let timeout_ms = timeout.as_millis().clamp(50, u32::MAX as u128) as u32;
+    let availability_end = Instant::now() + timeout;
     let pipe = loop {
-        if unsafe { WaitNamedPipeW(windows::core::PCWSTR(identity.pipe.as_ptr()), 100) }.as_bool() {
+        if unsafe {
+            WaitNamedPipeW(
+                windows::core::PCWSTR(identity.pipe.as_ptr()),
+                timeout_ms.min(100),
+            )
+        }
+        .as_bool()
+        {
             let opened = unsafe {
                 CreateFileW(
                     windows::core::PCWSTR(identity.pipe.as_ptr()),
@@ -226,6 +240,7 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
         &mut overlapped,
         write,
         "IPC completion",
+        timeout_ms,
     )?;
     event.reset();
     reset_overlapped(&mut overlapped, event.get());
@@ -237,9 +252,14 @@ pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
         &mut overlapped,
         read,
         "IPC completion",
+        timeout_ms,
     )?;
     let text = String::from_utf8_lossy(&response[..size as usize]).to_string();
     Json::parse(&text).map_err(|_| Error::new("invalid IPC reply"))
+}
+
+pub fn send_command(identity: &Identity, command: &Command) -> Result<Json> {
+    send_command_timeout(identity, command, Duration::from_secs(5))
 }
 
 fn absent_status() -> Json {
@@ -274,13 +294,13 @@ pub fn pipe_present(identity: &Identity) -> bool {
         || crate::error::last_error() != 2
 }
 
-pub fn status(identity: &Identity) -> Result<Json> {
+pub fn status_timeout(identity: &Identity, timeout: Duration) -> Result<Json> {
     let available =
         unsafe { WaitNamedPipeW(windows::core::PCWSTR(identity.pipe.as_ptr()), 1) }.as_bool();
     if !available && crate::error::last_error() == 2 {
         return Ok(absent_status());
     }
-    match send_command(identity, &Command::default()) {
+    match send_command_timeout(identity, &Command::default(), timeout) {
         Ok(value) => Ok(value),
         Err(error) => {
             let available =
@@ -293,6 +313,10 @@ pub fn status(identity: &Identity) -> Result<Json> {
             }
         }
     }
+}
+
+pub fn status(identity: &Identity) -> Result<Json> {
+    status_timeout(identity, Duration::from_secs(5))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -582,5 +606,38 @@ impl Drop for PipeServer {
             }
             let _ = unsafe { DisconnectNamedPipe(self.pipe.get()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_command_timeout_fails_promptly_when_pipe_absent() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let identity = Identity {
+            mutex: to_wide(&format!("Local\\QuietWall-test-{nanos}")),
+            pipe: to_wide(&format!(
+                "\\\\.\\pipe\\QuietWall-timeout-test-{}-{nanos}",
+                std::process::id()
+            )),
+            sddl: Vec::new(),
+        };
+        let started = Instant::now();
+        let result = send_command_timeout(
+            &identity,
+            &Command::default(),
+            Duration::from_millis(150),
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "expected prompt timeout, took {:?}",
+            started.elapsed()
+        );
     }
 }

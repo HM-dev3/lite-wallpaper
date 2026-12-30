@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.1.3 — Release Notes
+
+WinRust / 3rd-Party Explorer Fix, Transparent Flyouts & Premium Island Hub!
+
+## Highlights in 4.1.3
+
+- **3rd-Party Explorer & WinRust Fix (#93):** Stops DCOM hangs when Explorer is replaced; adds WinRust support.
+- **Bounded IPC & Studio Timeouts (#93):** Wall-clock polling deadlines prevent Studio UI lockups on slow shells.
+- **DisplayConfig Fallback & Smart Polling (#93):** Maps monitors without Explorer COM; slows absent-shell polls.
+- **Transparent Hidden-Icons Overflow (TAP v47):** Pure Liquid Glass overflow flyout with zero opaque DWM frame.
+- **Transparent Language Switcher (TAP v47):** Liquid Glass InputSwitcher & Win+Space with safe tray-thread guard.
+- **Redesigned Dynamic Island Hub:** Crisp monochrome Media, Shelf, Focus, Controls & System pages with vector UI.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with Dark/Light mode & native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v47` / Start `v31` / Panels `v8` / Explorer `v8`).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.1.3-Setup.exe` — Hardened monochrome Setup Wizard built directly on GitHub Actions CI embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.1.2 — Release Notes
 
 Bulk Folder Import, Island Hover Fix, Fullscreen, Widgets, Explorer & Light Mode!

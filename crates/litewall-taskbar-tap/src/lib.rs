@@ -76,9 +76,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetAncestor, GetClientRect, GetWindowThreadProcessId,
-    IsWindowVisible, SetWindowPos, GA_ROOT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER,
+    FindWindowExW, FindWindowW, GetAncestor, GetClientRect,
+    GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, GA_ROOT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 #[link(name = "oleaut32")]
@@ -88,7 +88,7 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 45;
+pub const TAP_SHARED_VERSION: u32 = 47;
 pub const TAP_SHARED_SIZE: usize = 528;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -143,6 +143,7 @@ pub(crate) const IID_IBORDER_STATICS: GUID =
 pub(crate) const IID_ICONTROL_STATICS: GUID =
     GUID::from_u128(0x473B305B_877D_4C35_8FCA_46A05F96607A);
 const IID_IUI_ELEMENT: GUID = GUID::from_u128(0x676D0BE9_B65C_41C6_BA40_58CF87F201C1);
+const IID_IUI_ELEMENT10: GUID = GUID::from_u128(0xD531C629_AD2C_5F6B_ADCF_FB87287D18D7);
 const IID_IGENERAL_TRANSFORM: GUID =
     GUID::from_u128(0xA06798B7_A2EC_415F_ADE2_EADE9333F2C7);
 const IID_IELEMENT_COMPOSITION_PREVIEW_STATICS: GUID =
@@ -242,10 +243,86 @@ pub struct TapSharedState {
     pub bars: [TapBarMetricsSlot; TAP_BAR_SLOTS],
     pub smooth_hud_left_w_x10: AtomicU32,
     pub smooth_hud_right_w_x10: AtomicU32,
-    pub _tail_pad: [u32; 2],
+    pub flyout_glass_packed: AtomicU32,
+    pub _tail_pad: [u32; 1],
 }
 
 const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlyoutGlassConfig {
+    pub enabled: bool,
+    pub opacity: u32,
+    pub blur_amount: u32,
+    pub corner_radius: u32,
+    pub style: u32,
+}
+
+#[cfg(test)]
+pub(crate) fn pack_flyout_glass(cfg: FlyoutGlassConfig) -> u32 {
+    u32::from(cfg.enabled)
+        | ((cfg.opacity.min(100) & 0x7F) << 1)
+        | ((cfg.blur_amount.min(40) & 0x3F) << 8)
+        | ((cfg.corner_radius.min(28) & 0x1F) << 14)
+        | ((cfg.style & 0x07) << 19)
+}
+
+pub(crate) fn unpack_flyout_glass(packed: u32) -> FlyoutGlassConfig {
+    FlyoutGlassConfig {
+        enabled: (packed & 1) != 0,
+        opacity: ((packed >> 1) & 0x7F).min(100),
+        blur_amount: ((packed >> 8) & 0x3F).min(40),
+        corner_radius: ((packed >> 14) & 0x1F).min(28),
+        style: (packed >> 19) & 0x07,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FlyoutGlassParams {
+    blur_sigma: f32,
+    saturation: f32,
+    tint_rgb: u32,
+    tint_alpha: f32,
+    acrylic_tint_op: f64,
+    acrylic_lum_op: f64,
+    fallback_argb: u32,
+    corner_radius: u32,
+    rim_top: u32,
+    rim_upper: u32,
+    rim_lower: u32,
+    rim_bot: u32,
+}
+
+fn compute_flyout_glass_params(cfg: &TapConfigSnapshot) -> FlyoutGlassParams {
+    let fg = unpack_flyout_glass(cfg.flyout_glass_packed);
+    let op = (fg.opacity.min(100) as f32) / 100.0;
+    let u = (fg.blur_amount.min(40) as f32) / 40.0;
+    let blur_sigma = if fg.blur_amount == 0 {
+        0.0
+    } else {
+        (u * u * 24.0 + u * 4.0).clamp(0.5, 28.0)
+    };
+    let saturation = 1.15 + 0.38 * u;
+    let tint_rgb = smooth_obsidian_tint(cfg.adaptive_tint_rgb, cfg.adaptive_frost);
+    let light_boost = if cfg.wallpaper_is_light { 0.06 } else { 0.0 };
+    let tint_alpha = (0.10 + op * 0.28 + light_boost).clamp(0.10, 0.44);
+    let fallback_argb = glass_fallback_argb(tint_rgb, f64::from(op) * 0.42 + 0.14, 0x22);
+    let corner_radius = fg.corner_radius.clamp(8, 12);
+    FlyoutGlassParams {
+        blur_sigma,
+        saturation,
+        tint_rgb,
+        tint_alpha,
+        acrylic_tint_op: (0.16 + f64::from(op) * 0.24).clamp(0.16, 0.42),
+        acrylic_lum_op: (0.22 + f64::from(op) * 0.28 + f64::from(u) * 0.10).clamp(0.22, 0.60),
+        fallback_argb,
+        corner_radius,
+        rim_top: 0x52FF_FFFF,
+        rim_upper: 0x1EFF_FFFF,
+        rim_lower: 0x10FF_FFFF,
+        rim_bot: 0x2AFF_FFFF,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct TapConfigSnapshot {
@@ -268,6 +345,13 @@ struct TapConfigSnapshot {
     shutdown: bool,
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
+    flyout_glass_packed: u32,
+}
+
+impl TapConfigSnapshot {
+    fn flyout_enabled(&self) -> bool {
+        (self.flyout_glass_packed & 1) != 0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,6 +372,7 @@ struct TargetApplySig {
     wallpaper_is_light: bool,
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
+    flyout_glass_packed: u32,
 }
 
 impl TargetApplySig {
@@ -309,6 +394,7 @@ impl TargetApplySig {
             wallpaper_is_light: cfg.wallpaper_is_light,
             smooth_hud_left_w_x10: cfg.smooth_hud_left_w_x10,
             smooth_hud_right_w_x10: cfg.smooth_hud_right_w_x10,
+            flyout_glass_packed: cfg.flyout_glass_packed,
         }
     }
 }
@@ -335,6 +421,7 @@ impl TapConfigSnapshot {
             shutdown: s.shutdown.load(Ordering::Acquire) != 0,
             smooth_hud_left_w_x10: s.smooth_hud_left_w_x10.load(Ordering::Acquire),
             smooth_hud_right_w_x10: s.smooth_hud_right_w_x10.load(Ordering::Acquire),
+            flyout_glass_packed: s.flyout_glass_packed.load(Ordering::Acquire),
         }
     }
 }
@@ -481,9 +568,23 @@ fn diag_should_log_vtc(elem_type: &str, elem_name: &str) -> bool {
     if t_low.contains("taskbar")
         || t_low.contains("desktopwindowxamlsource")
         || t_low.contains("scroll")
+        || t_low.contains("overflow")
+        || t_low.contains("inputswitch")
+        || t_low.contains("languageswitch")
         || n_low.contains("taskbar")
         || n_low.contains("background")
         || n_low.contains("flyout")
+        || n_low.contains("overflow")
+        || matches!(
+            n_low.as_str(),
+            "flatcontent"
+                | "overlaypanel"
+                | "headerpanel"
+                | "footer"
+                | "contentrootgrid"
+                | "tailocclusiongrid"
+                | "overlaygrid"
+        )
     {
         return true;
     }
@@ -852,6 +953,88 @@ enum TargetKind {
     TaskButtonBg,
     SearchPillBg,
     RunningIndicator,
+    OverflowFlyoutBorder,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InputSwitcherNodeKind {
+    OuterCard,
+    InnerPlate,
+}
+
+fn is_input_switcher_tag(elem_type: &str, elem_name: &str) -> bool {
+    let t = elem_type.to_ascii_lowercase();
+    let n = elem_name.to_ascii_lowercase();
+    t.contains("inputswitcher")
+        || t.contains("languageswitcher")
+        || t.contains("inputswitch.")
+        || n.contains("inputswitcher")
+        || n.contains("languageswitcher")
+        || n.contains("inputswitch")
+}
+
+fn is_in_input_switcher_tree(
+    elem_type: &str,
+    elem_name: &str,
+    ancestors: &[(String, String)],
+) -> bool {
+    is_input_switcher_tag(elem_type, elem_name)
+        || ancestors
+            .iter()
+            .any(|(at, an)| is_input_switcher_tag(at, an))
+}
+
+fn classify_input_switcher_node(
+    elem_type: &str,
+    elem_name: &str,
+    ancestors: &[(&str, &str)],
+) -> Option<InputSwitcherNodeKind> {
+    let in_switcher = is_input_switcher_tag(elem_type, elem_name)
+        || ancestors
+            .iter()
+            .any(|&(at, an)| is_input_switcher_tag(at, an));
+    if !in_switcher {
+        return None;
+    }
+    let is_border_or_grid = elem_type.ends_with("Border") || elem_type.ends_with("Grid");
+    let is_panel_like = is_border_or_grid
+        || elem_type.ends_with("StackPanel")
+        || elem_type.ends_with("Panel");
+    if elem_type.ends_with("Grid")
+        && ancestors.len() >= 3
+        && ancestors[0].0.ends_with("ContentPresenter")
+        && ancestors[1].0.ends_with("ContentControl")
+        && is_input_switcher_tag(ancestors[2].0, ancestors[2].1)
+    {
+        return Some(InputSwitcherNodeKind::OuterCard);
+    }
+    if is_border_or_grid
+        && ancestors.len() >= 4
+        && ancestors[0].0.ends_with("Grid")
+        && ancestors[1].0.ends_with("ContentPresenter")
+        && ancestors[2].0.ends_with("ContentControl")
+        && is_input_switcher_tag(ancestors[3].0, ancestors[3].1)
+    {
+        return Some(InputSwitcherNodeKind::InnerPlate);
+    }
+    match elem_name {
+        "FlatContent" if is_border_or_grid => Some(InputSwitcherNodeKind::OuterCard),
+        "ContentRootGrid"
+            if is_border_or_grid
+                && ancestors.iter().any(|&(at, an)| {
+                    at.contains("FloatingContentControl") || an.contains("FloatingContentControl")
+                }) =>
+        {
+            Some(InputSwitcherNodeKind::OuterCard)
+        }
+        "InputSwitcherPopupBorder" if elem_type.ends_with("Border") => {
+            Some(InputSwitcherNodeKind::OuterCard)
+        }
+        "OverlayPanel" | "HeaderPanel" | "Footer" | "TailOcclusionGrid" if is_panel_like => {
+            Some(InputSwitcherNodeKind::InnerPlate)
+        }
+        _ => None,
+    }
 }
 
 fn is_non_search_rejected(elem_type: &str, elem_name: &str) -> bool {
@@ -951,6 +1134,9 @@ fn classify_target(elem_type: &str, elem_name: &str) -> Option<TargetKind> {
         "RunningIndicator" if elem_type.ends_with("Rectangle") => {
             Some(TargetKind::RunningIndicator)
         }
+        "OverflowFlyoutBackgroundBorder" if elem_type.ends_with("Border") => {
+            Some(TargetKind::OverflowFlyoutBorder)
+        }
         _ => None,
     }
 }
@@ -963,6 +1149,7 @@ struct AncestorVerdict {
     saw_tray_tile_owner: bool,
     saw_task_button: bool,
     direct_is_taskbar_frame: bool,
+    saw_overflow_root: bool,
 }
 
 impl AncestorVerdict {
@@ -1035,6 +1222,16 @@ impl AncestorVerdict {
                     return false;
                 }
             }
+            TargetKind::OverflowFlyoutBorder => {
+                if p_name.eq_ignore_ascii_case("OverflowRootGrid")
+                    || p_type
+                        .to_ascii_lowercase()
+                        .contains("notificationareaoverflow")
+                {
+                    self.saw_overflow_root = true;
+                    return false;
+                }
+            }
         }
         true
     }
@@ -1054,6 +1251,7 @@ impl AncestorVerdict {
             TargetKind::TaskButtonBg | TargetKind::RunningIndicator => {
                 self.saw_task_button && self.saw_taskbar_frame
             }
+            TargetKind::OverflowFlyoutBorder => self.saw_overflow_root,
         }
     }
 }
@@ -1106,6 +1304,24 @@ impl TreeRegistry {
             cursor = parent;
         }
         false
+    }
+
+    fn ancestor_chain_strings(&self, handle: u64, limit: usize) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut cursor = handle;
+        for _ in 0..limit {
+            let Some(&parent) = self.parents.get(&cursor) else {
+                break;
+            };
+            if parent == 0 || parent == cursor {
+                break;
+            }
+            if let Some((t, n)) = self.descriptors.get(&parent) {
+                out.push((t.clone(), n.clone()));
+            }
+            cursor = parent;
+        }
+        out
     }
 
     fn find_desktop_xaml_source_handle(&self, handle: u64) -> Option<u64> {
@@ -2399,17 +2615,17 @@ unsafe extern "system" fn pcb_invoke(
                 }
             }
             target.applied_sig = None;
+            let want_active = if cb_kind == TargetKind::OverflowFlyoutBorder {
+                cfg.flyout_enabled() && !cfg.shutdown
+            } else {
+                cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen
+            };
             let needs_reapply = target_kind_is_styled(cb_kind, &cfg)
                 || target.tile_modified
                 || target.capsule_inset_modified
                 || target.panel_modified
                 || target.fill_modified;
-            if cfg.enabled
-                && !cfg.shutdown
-                && !cfg.paused_for_fullscreen
-                && needs_reapply
-                && !target.reapply_pending
-            {
+            if want_active && needs_reapply && !target.reapply_pending {
                 target.reapply_pending = true;
                 should_enqueue = true;
             }
@@ -2444,7 +2660,14 @@ unsafe extern "system" fn pcb_invoke(
             });
             if !GLOBAL_SHUTDOWN.load(Ordering::Acquire) && !ctx_c.shutdown.load(Ordering::Acquire) {
                 let latest_cfg = ctx_c.snapshot();
-                if latest_cfg.enabled && !latest_cfg.shutdown && !latest_cfg.paused_for_fullscreen {
+                let should_apply = if cb_kind == TargetKind::OverflowFlyoutBorder {
+                    latest_cfg.flyout_enabled() && !latest_cfg.shutdown
+                } else {
+                    latest_cfg.enabled
+                        && !latest_cfg.shutdown
+                        && !latest_cfg.paused_for_fullscreen
+                };
+                if should_apply {
                     apply_target_on_ui_thread(&ctx_c, key, &latest_cfg);
                     if cb_kind == TargetKind::BgFill {
                         set_all_taskbars_swca(true);
@@ -4776,6 +4999,7 @@ unsafe fn try_composition_liquid_glass_brush(
     tint_alpha: f32,
     fallback_argb: u32,
     use_host_backdrop: bool,
+    cache_factory: bool,
 ) -> std::result::Result<*mut c_void, (&'static str, HRESULT)> {
     let Some(compositor) = compositor_for_element(elem_insp) else {
         return Err(("compositor_for_element", E_FAIL));
@@ -4789,11 +5013,15 @@ unsafe fn try_composition_liquid_glass_brush(
         tint_rgb & 0x00FF_FFFF,
         alpha_q,
     );
-    let cached_factory = UI_STATE.with(|cell| {
-        cell.try_borrow()
-            .ok()
-            .and_then(|s| s.effect_factories.get(&factory_key).cloned())
-    });
+    let cached_factory = if cache_factory {
+        UI_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|s| s.effect_factories.get(&factory_key).cloned())
+        })
+    } else {
+        None
+    };
     let factory = if let Some(f) = cached_factory {
         f
     } else {
@@ -4958,14 +5186,16 @@ unsafe fn try_composition_liquid_glass_brush(
                 return Err(("CreateEffectFactory::LoadStatus", err_hr));
             }
         }
-        UI_STATE.with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                if state.effect_factories.len() >= 16 {
-                    state.effect_factories.clear();
+        if cache_factory {
+            UI_STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if state.effect_factories.len() >= 16 {
+                        state.effect_factories.clear();
+                    }
+                    state.effect_factories.insert(factory_key, built.clone());
                 }
-                state.effect_factories.insert(factory_key, built.clone());
-            }
-        });
+            });
+        }
         built
     };
     let effect_brush = match factory.CreateBrush() {
@@ -5131,6 +5361,7 @@ pub(crate) unsafe fn liquid_glass_brush_ex(
         tint_alpha,
         fallback_argb,
         use_host_backdrop,
+        true,
     ) {
         Ok(brush) => {
             if !LOGGED_LIQUID_BRUSH_MODE.swap(true, Ordering::AcqRel) {
@@ -5679,7 +5910,10 @@ unsafe fn register_target_on_ui_thread(
         }
     }
 
-    let bar_hwnd = if matches!(kind, TargetKind::BgFill | TargetKind::SystemTrayGrid) {
+    let bar_hwnd = if matches!(
+        kind,
+        TargetKind::BgFill | TargetKind::SystemTrayGrid | TargetKind::OverflowFlyoutBorder
+    ) {
         resolve_bar_hwnd_for_handle(ctx.diag_ptr as *mut c_void, &ctx.registry, handle)
     } else {
         0
@@ -5769,7 +6003,9 @@ unsafe fn register_target_on_ui_thread(
         drop(unused);
         return Some(key);
     }
-    ensure_tray_subclasses_on_ui_thread();
+    if kind != TargetKind::OverflowFlyoutBorder {
+        ensure_tray_subclasses_on_ui_thread();
+    }
     match kind {
         TargetKind::BgFill => {
             let count = ctx.set_bg_fill_present(key, true);
@@ -5779,7 +6015,7 @@ unsafe fn register_target_on_ui_thread(
         }
         _ => {
             diag_log(&format!(
-                "Registered {kind:?} target key=0x{key:X} handle={handle}"
+                "Registered {kind:?} target key=0x{key:X} handle={handle} hwnd=0x{bar_hwnd:X}"
             ));
         }
     }
@@ -5909,6 +6145,7 @@ fn target_kind_is_styled(kind: TargetKind, cfg: &TapConfigSnapshot) -> bool {
             TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_TILES | TAP_MODE_DOCK | TAP_MODE_NOTCH
         ),
         TargetKind::TaskbarFrame | TargetKind::RootGrid => false,
+        TargetKind::OverflowFlyoutBorder => cfg.flyout_enabled(),
     }
 }
 
@@ -8037,6 +8274,22 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     .orig_radius_y
                     .ensure_captured(target.do_iface, rect_radius_y, unset_key);
             }
+            TargetKind::OverflowFlyoutBorder => {
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, border_bg, unset_key);
+                target
+                    .orig_border_brush
+                    .ensure_captured(target.do_iface, border_brush, unset_key);
+                target.orig_border_thickness.ensure_captured(
+                    target.do_iface,
+                    border_thickness,
+                    unset_key,
+                );
+                target
+                    .orig_corner_radius
+                    .ensure_captured(target.do_iface, border_corner_radius, unset_key);
+            }
         }
 
         // Ensure PropertyChangedCallbacks are installed once per target.
@@ -8074,7 +8327,10 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                 TargetKind::RootGrid | TargetKind::SystemTrayGrid | TargetKind::TrayTile => {
                     watch(panel_bg, PROP_PANEL_BG);
                 }
-                TargetKind::TaskButtonBg | TargetKind::TrayInnerBg | TargetKind::SearchPillBg => {
+                TargetKind::TaskButtonBg
+                | TargetKind::TrayInnerBg
+                | TargetKind::SearchPillBg
+                | TargetKind::OverflowFlyoutBorder => {
                     watch(border_bg, PROP_BORDER_BG);
                 }
                 TargetKind::RunningIndicator => {
@@ -8984,6 +9240,88 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                         target.orig_radius_y.restore(target.do_iface, rect_radius_y, false);
                         target.floating_modified = false;
                     }
+                }
+            }
+            TargetKind::OverflowFlyoutBorder => {
+                let want_flyout = cfg.flyout_enabled() && !cfg.shutdown;
+                if want_flyout {
+                    if target.bar_hwnd != 0 {
+                        let ov_hwnd = HWND(target.bar_hwnd as *mut c_void);
+                        if let Some(swca) = swca_fn() {
+                            let mut policy = TapAccentPolicy {
+                                accent_state: 0,
+                                accent_flags: 0,
+                                gradient_color: 0,
+                                animation_id: 0,
+                            };
+                            let mut data = TapWindowCompositionAttribData {
+                                attrib: 19,
+                                pv_data: (&mut policy as *mut TapAccentPolicy).cast(),
+                                cb_data: std::mem::size_of::<TapAccentPolicy>(),
+                            };
+                            let _ = swca(ov_hwnd, &mut data);
+                        }
+                        if let Some(dwm_set) = dwm_set_window_attr_fn() {
+                            let zero_u32 = 0u32;
+                            let dark_i32 = 1i32;
+                            let _ = dwm_set(ov_hwnd, 38, (&zero_u32 as *const u32).cast(), 4);
+                            let _ = dwm_set(ov_hwnd, 33, (&zero_u32 as *const u32).cast(), 4);
+                            let _ = dwm_set(ov_hwnd, 20, (&dark_i32 as *const i32).cast(), 4);
+                        }
+                    }
+                    let p = compute_flyout_glass_params(cfg);
+                    let (fill_brush, mode_used) = liquid_glass_brush(
+                        target.insp,
+                        p.blur_sigma,
+                        p.saturation,
+                        p.tint_rgb,
+                        p.tint_alpha,
+                        p.fallback_argb,
+                    );
+                    let hr = set_brush_dp(target.do_iface, border_bg, fill_brush);
+                    if let Some(rim) =
+                        liquid_rim_brush(p.rim_top, p.rim_upper, p.rim_lower, p.rim_bot)
+                    {
+                        let _ = set_brush_dp(target.do_iface, border_brush, Some(rim));
+                    }
+                    set_boxed_thickness_dp(
+                        target.do_iface,
+                        border_thickness,
+                        border_thickness,
+                        1,
+                        1,
+                        1,
+                        1,
+                    );
+                    set_corner_radius_dp(
+                        target.do_iface,
+                        border_corner_radius,
+                        border_corner_radius,
+                        p.corner_radius,
+                    );
+                    target.panel_modified = hr.is_ok();
+                    let log_sig = Some((true, p.corner_radius, cfg.flyout_glass_packed));
+                    if hr.is_err() || target.last_log_sig != log_sig {
+                        target.last_log_sig = log_sig;
+                        diag_log(&format!(
+                            "Apply OverflowFlyoutBorder key=0x{:X} hwnd=0x{:X} mode={mode_used} sigma={:.1} a={:.3} r={} hr=0x{:08X}",
+                            target.key, target.bar_hwnd, p.blur_sigma, p.tint_alpha, p.corner_radius, hr.0 as u32
+                        ));
+                    }
+                } else if target.panel_modified {
+                    target.orig_bg.restore(target.do_iface, border_bg, false);
+                    target
+                        .orig_border_brush
+                        .restore(target.do_iface, border_brush, false);
+                    target.orig_border_thickness.restore(
+                        target.do_iface,
+                        border_thickness,
+                        false,
+                    );
+                    target
+                        .orig_corner_radius
+                        .restore(target.do_iface, border_corner_radius, false);
+                    target.panel_modified = false;
                 }
             }
         }
@@ -9936,6 +10274,7 @@ unsafe extern "system" fn cb_on_visual_tree_change(
         }
 
         let mut item_geom_trigger = is_taskbar_item_geometry_trigger(&elem_type, &elem_name);
+        let mut ancestors: Vec<(String, String)> = Vec::new();
         if let Ok(mut reg) = cb.registry.lock() {
             if !item_geom_trigger && rel.parent != 0 {
                 item_geom_trigger = reg
@@ -9945,7 +10284,80 @@ unsafe extern "system" fn cb_on_visual_tree_change(
                     || reg.is_descendant_of_repeater(rel.parent);
             }
             let _ = reg.record_add(rel.parent, elem.handle, &elem_type, &elem_name);
+            ancestors = reg.ancestor_chain_strings(elem.handle, 16);
         }
+
+        // Transient InputSwitcher (Language / Keyboard Layout flyout inside explorer.exe) runs on
+        // a brand-new thread torn down on dismiss. NEVER register that thread in ctx.dispatcher_queues
+        // or touch UI_STATE / LiquidGlassBrushOuter / effect_factories (prevents 0xc000027b on exit).
+        if is_in_input_switcher_tree(&elem_type, &elem_name, &ancestors) {
+            let snap_now = cb.ctx.snapshot();
+            let anc_refs: Vec<(&str, &str)> = ancestors
+                .iter()
+                .map(|(t, n)| (t.as_str(), n.as_str()))
+                .collect();
+            if let Some(is_kind) = classify_input_switcher_node(&elem_type, &elem_name, &anc_refs) {
+                if snap_now.flyout_enabled() && !snap_now.shutdown {
+                    let diag = cb.ctx.diag_ptr as *mut c_void;
+                    if !diag.is_null() {
+                        let diag_vtbl = &**(diag as *const *const IXamlDiagnosticsVtbl);
+                        let mut elem_insp = std::ptr::null_mut();
+                        let hr = (diag_vtbl.get_iinspectable_from_handle)(
+                            diag,
+                            elem.handle,
+                            &mut elem_insp,
+                        );
+                        if hr.is_ok() && !elem_insp.is_null() {
+                            let root_hwnd = resolve_bar_hwnd_for_handle(
+                                diag,
+                                &cb.registry,
+                                elem.handle,
+                            );
+                            let params = compute_flyout_glass_params(&snap_now);
+                            let elem_addr = elem_insp as usize;
+                            let name_copy = elem_name.clone();
+                            let type_copy = elem_type.clone();
+                            let dispatched = DispatcherQueue::GetForCurrentThread()
+                                .ok()
+                                .is_some_and(|dq| {
+                                    let handler = DispatcherQueueHandler::new(move || {
+                                        let insp = elem_addr as *mut c_void;
+                                        apply_input_switcher_node_zero_tls(
+                                            insp,
+                                            root_hwnd,
+                                            is_kind,
+                                            params,
+                                            &type_copy,
+                                            &name_copy,
+                                        );
+                                        com_release(insp);
+                                        Ok(())
+                                    });
+                                    matches!(
+                                        dq.TryEnqueueWithPriority(
+                                            DispatcherQueuePriority::Normal,
+                                            &handler,
+                                        ),
+                                        Ok(true)
+                                    )
+                                });
+                            if !dispatched {
+                                com_release(elem_insp);
+                            }
+                        }
+                    }
+                }
+            }
+            return S_OK;
+        }
+
+        // Transient Explorer XAML threads (e.g. Shell_InputSwitchTopLevelWindow, Alt+Tab, Snap
+        // Layouts) emit root nodes BEFORE their identifying child enters `ancestors`. Never
+        // register their dispatchers or touch `UI_STATE` TLS from any non-taskbar thread.
+        if !is_current_thread_taskbar_tray_thread() {
+            return S_OK;
+        }
+
         let snap_now = cb.ctx.snapshot();
         if item_geom_trigger && snap_now.enabled && !snap_now.shutdown && !snap_now.paused_for_fullscreen {
             cb.ctx.request_island_geom_refresh();
@@ -10104,7 +10516,9 @@ unsafe extern "system" fn cb_on_visual_tree_change(
                 || (rel.parent != 0 && reg.is_descendant_of_repeater(rel.parent));
             reg.record_remove(elem.handle);
         }
-        remove_handle_on_ui_thread(&cb.ctx, elem.handle);
+        if is_current_thread_taskbar_tray_thread() {
+            remove_handle_on_ui_thread(&cb.ctx, elem.handle);
+        }
         let snap_now = cb.ctx.snapshot();
         if item_geom_trigger && snap_now.enabled && !snap_now.shutdown && !snap_now.paused_for_fullscreen {
             cb.ctx.request_island_geom_refresh();
@@ -10112,6 +10526,225 @@ unsafe extern "system" fn cb_on_visual_tree_change(
     }
 
     S_OK
+}
+
+static PRIMARY_TRAY_TID: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn is_current_thread_taskbar_tray_thread() -> bool {
+    let cur = GetCurrentThreadId();
+    if cur == 0 {
+        return false;
+    }
+    if cur == PRIMARY_TRAY_TID.load(Ordering::Acquire) {
+        return true;
+    }
+    let primary_cls = wide_z("Shell_TrayWnd");
+    if let Ok(primary) = FindWindowW(PCWSTR(primary_cls.as_ptr()), None) {
+        if !primary.0.is_null() {
+            let tid = GetWindowThreadProcessId(primary, None);
+            if tid != 0 {
+                PRIMARY_TRAY_TID.store(tid, Ordering::Release);
+                if tid == cur {
+                    return true;
+                }
+            }
+        }
+    }
+    for hwnd in collect_taskbar_hwnds() {
+        if GetWindowThreadProcessId(hwnd, None) == cur {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn clear_ui_element_shadow(insp: *mut c_void) {
+    if insp.is_null() {
+        return;
+    }
+    let ui10 = com_qi(insp, &IID_IUI_ELEMENT10);
+    if ui10.is_null() {
+        return;
+    }
+    // IUIElement10 inherits IInspectable (0..5): get_ActualOffset(6), get_ActualSize(7),
+    // get_XamlRoot(8), put_XamlRoot(9), get_UIContext(10), get_Shadow(11), put_Shadow(12).
+    type PutShadowFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
+    let put_shadow: PutShadowFn = vtable_slot(ui10, 12);
+    let _ = put_shadow(ui10, std::ptr::null_mut());
+    com_release(ui10);
+}
+
+/// Strictly zero-TLS / zero-persistent-state styler for Explorer's transient `InputSwitcher`
+/// (`Shell_InputSwitchTopLevelWindow`) XAML thread. Every COM pointer is acquired and released
+/// before this function returns so thread teardown never triggers `0xc000027b`.
+unsafe fn apply_input_switcher_node_zero_tls(
+    elem_insp: *mut c_void,
+    root_hwnd: isize,
+    kind: InputSwitcherNodeKind,
+    params: FlyoutGlassParams,
+    elem_type: &str,
+    elem_name: &str,
+) {
+    if elem_insp.is_null() {
+        return;
+    }
+    if root_hwnd != 0 {
+        let hwnd = HWND(root_hwnd as *mut c_void);
+        if let Some(swca) = swca_fn() {
+            let mut policy = TapAccentPolicy {
+                accent_state: 0,
+                accent_flags: 0,
+                gradient_color: 0,
+                animation_id: 0,
+            };
+            let mut data = TapWindowCompositionAttribData {
+                attrib: 19,
+                pv_data: (&mut policy as *mut TapAccentPolicy).cast(),
+                cb_data: std::mem::size_of::<TapAccentPolicy>(),
+            };
+            let _ = swca(hwnd, &mut data);
+        }
+        if let Some(dwm_set) = dwm_set_window_attr_fn() {
+            let zero_u32 = 0u32;
+            let dark_i32 = 1i32;
+            let _ = dwm_set(hwnd, 38, (&zero_u32 as *const u32).cast(), 4);
+            let _ = dwm_set(hwnd, 33, (&zero_u32 as *const u32).cast(), 4);
+            let _ = dwm_set(hwnd, 20, (&dark_i32 as *const i32).cast(), 4);
+        }
+    }
+
+    let do_iface = com_qi(elem_insp, &IID_IDEPENDENCY_OBJECT);
+    if do_iface.is_null() {
+        return;
+    }
+    let runtime_cls = insp_get_class_name(elem_insp);
+    let mut bg_dp: *mut c_void = std::ptr::null_mut();
+    let mut bb_dp: *mut c_void = std::ptr::null_mut();
+    let mut bt_dp: *mut c_void = std::ptr::null_mut();
+    let mut cr_dp: *mut c_void = std::ptr::null_mut();
+    let mut box_bt_dp: *mut c_void = std::ptr::null_mut();
+    let mut box_cr_dp: *mut c_void = std::ptr::null_mut();
+
+    let border_s = ro_get_static("Windows.UI.Xaml.Controls.Border", &IID_IBORDER_STATICS);
+    if !border_s.is_null() {
+        box_bt_dp = static_get_dp(border_s, 7);
+        box_cr_dp = static_get_dp(border_s, 9);
+        if runtime_cls.ends_with("Border") {
+            bb_dp = static_get_dp(border_s, 6);
+            bt_dp = static_get_dp(border_s, 7);
+            bg_dp = static_get_dp(border_s, 8);
+            cr_dp = static_get_dp(border_s, 9);
+        }
+        com_release(border_s);
+    }
+    if bg_dp.is_null() && runtime_cls.ends_with("Grid") {
+        let panel_s = ro_get_static("Windows.UI.Xaml.Controls.Panel", &IID_IPANEL_STATICS);
+        if !panel_s.is_null() {
+            bg_dp = static_get_dp(panel_s, 6);
+            com_release(panel_s);
+        }
+        let grid_s = ro_get_static("Windows.UI.Xaml.Controls.Grid", &IID_IGRID_STATICS2);
+        if !grid_s.is_null() {
+            bb_dp = static_get_dp(grid_s, 6);
+            bt_dp = static_get_dp(grid_s, 7);
+            cr_dp = static_get_dp(grid_s, 8);
+            com_release(grid_s);
+        }
+    } else if bg_dp.is_null() && runtime_cls.ends_with("StackPanel") {
+        let panel_s = ro_get_static("Windows.UI.Xaml.Controls.Panel", &IID_IPANEL_STATICS);
+        if !panel_s.is_null() {
+            bg_dp = static_get_dp(panel_s, 6);
+            com_release(panel_s);
+        }
+        let sp_s = ro_get_static(
+            "Windows.UI.Xaml.Controls.StackPanel",
+            &IID_ISTACK_PANEL_STATICS2,
+        );
+        if !sp_s.is_null() {
+            bb_dp = static_get_dp(sp_s, 6);
+            bt_dp = static_get_dp(sp_s, 7);
+            cr_dp = static_get_dp(sp_s, 8);
+            com_release(sp_s);
+        }
+    } else if bg_dp.is_null() && runtime_cls.ends_with("Panel") {
+        let panel_s = ro_get_static("Windows.UI.Xaml.Controls.Panel", &IID_IPANEL_STATICS);
+        if !panel_s.is_null() {
+            bg_dp = static_get_dp(panel_s, 6);
+            com_release(panel_s);
+        }
+    }
+
+    let mut hr = HRESULT(0);
+    let mut brush_mode = 0u32;
+    match kind {
+        InputSwitcherNodeKind::OuterCard => {
+            clear_ui_element_shadow(elem_insp);
+            if !bg_dp.is_null() {
+                let brush_opt = match try_composition_liquid_glass_brush(
+                    elem_insp,
+                    params.blur_sigma,
+                    params.saturation,
+                    params.tint_rgb,
+                    params.tint_alpha,
+                    params.fallback_argb,
+                    false,
+                    false,
+                ) {
+                    Ok(b) => {
+                        brush_mode = 1;
+                        Some(b)
+                    }
+                    Err((stage, err_hr)) => {
+                        diag_log(&format!(
+                            "InputSwitcher CompositionLiquidGlass fallback at {stage} hr=0x{:08X}",
+                            err_hr.0 as u32
+                        ));
+                        brush_mode = 3;
+                        let top = ((params.fallback_argb >> 1) & 0xFF00_0000).max(0x0A00_0000)
+                            | (params.tint_rgb & 0x00FF_FFFF);
+                        linear_glass_brush(top, params.fallback_argb)
+                    }
+                };
+                hr = set_brush_dp(do_iface, bg_dp, brush_opt);
+            }
+            if !bb_dp.is_null() {
+                if let Some(rim) = liquid_rim_brush(
+                    params.rim_top,
+                    params.rim_upper,
+                    params.rim_lower,
+                    params.rim_bot,
+                ) {
+                    let _ = set_brush_dp(do_iface, bb_dp, Some(rim));
+                }
+            }
+            if !bt_dp.is_null() && !box_bt_dp.is_null() {
+                set_boxed_thickness_dp(do_iface, bt_dp, box_bt_dp, 1, 1, 1, 1);
+            }
+            if !cr_dp.is_null() && !box_cr_dp.is_null() {
+                set_corner_radius_dp(do_iface, cr_dp, box_cr_dp, params.corner_radius);
+            }
+        }
+        InputSwitcherNodeKind::InnerPlate => {
+            if !bg_dp.is_null() {
+                hr = set_solid_brush_dp(do_iface, bg_dp, 0x0000_0000);
+            }
+            if !bb_dp.is_null() {
+                let _ = set_solid_brush_dp(do_iface, bb_dp, 0x0000_0000);
+            }
+        }
+    }
+    diag_log(&format!(
+        "InputSwitcher {kind:?} {elem_type}#{elem_name} cls={runtime_cls} hwnd=0x{root_hwnd:X} mode={brush_mode} hr=0x{:08X}",
+        hr.0 as u32
+    ));
+
+    com_release(bg_dp);
+    com_release(bb_dp);
+    com_release(bt_dp);
+    com_release(cr_dp);
+    com_release(box_bt_dp);
+    com_release(box_cr_dp);
+    com_release(do_iface);
 }
 
 // ---------- Worker Thread ----------
@@ -11584,10 +12217,22 @@ mod tests {
             .record_add(26, 27, "Windows.UI.Xaml.Shapes.Rectangle", "BackgroundFill")
             .is_none());
 
-        // Hidden-icons overflow & InputSwitcher flyouts must stay excluded from Taskbar TAP
-        // (they are styled safely via Win32 DWM/SWCA in shell_panels.rs without risking XAML crashes).
+        // Hidden-icons overflow root & InputSwitcher flyout borders must stay excluded from taskbar
+        // BgFill/RootGrid/TrayTile; OverflowFlyoutBackgroundBorder matches only OverflowFlyoutBorder!
         assert!(reg
             .record_add(0, 70, "Windows.UI.Xaml.Controls.Grid", "OverflowRootGrid")
+            .is_none());
+        assert_eq!(
+            reg.record_add(
+                70,
+                72,
+                "Windows.UI.Xaml.Controls.Border",
+                "OverflowFlyoutBackgroundBorder"
+            ),
+            Some(TargetKind::OverflowFlyoutBorder)
+        );
+        assert!(reg
+            .record_add(0, 73, "Windows.UI.Xaml.Controls.Border", "OverflowFlyoutBackgroundBorder")
             .is_none());
         assert!(reg
             .record_add(0, 71, "Windows.UI.Xaml.Controls.Border", "InputSwitcher.FlyoutBorder")
@@ -11633,7 +12278,141 @@ mod tests {
             .record_add(57, 58, "Windows.UI.Xaml.Controls.Grid", "Content")
             .is_none());
 
-        assert_eq!(reg.targets.len(), 12);
+        assert_eq!(reg.targets.len(), 13);
+    }
+
+    #[test]
+    fn flyout_glass_pack_and_input_switcher_classifier() {
+        let orig = FlyoutGlassConfig {
+            enabled: true,
+            opacity: 73,
+            blur_amount: 36,
+            corner_radius: 18,
+            style: 3,
+        };
+        assert_eq!(unpack_flyout_glass(pack_flyout_glass(orig)), orig);
+
+        let sw_anc = [(
+            "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher",
+            "",
+        )];
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Border", "FlatContent", &sw_anc),
+            Some(InputSwitcherNodeKind::OuterCard)
+        );
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Grid", "OverlayPanel", &sw_anc),
+            Some(InputSwitcherNodeKind::InnerPlate)
+        );
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.StackPanel", "Footer", &sw_anc),
+            Some(InputSwitcherNodeKind::InnerPlate)
+        );
+        assert_eq!(
+            classify_input_switcher_node(
+                "Windows.UI.Xaml.Controls.HyperlinkButton",
+                "Footer",
+                &sw_anc
+            ),
+            None
+        );
+        assert_eq!(
+            classify_input_switcher_node(
+                "Windows.UI.Xaml.Controls.Border",
+                "InputSwitcherPopupBorder",
+                &sw_anc
+            ),
+            Some(InputSwitcherNodeKind::OuterCard)
+        );
+        // Real Windows 11 Build 26300 unnamed InputSwitcher hierarchy:
+        // InputSwitcher > ContentControl > ContentPresenter > Grid (OuterCard) > Grid/Border (InnerPlate)
+        let outer_anc = [
+            ("Windows.UI.Xaml.Controls.ContentPresenter", ""),
+            ("Windows.UI.Xaml.Controls.ContentControl", ""),
+            (
+                "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher",
+                "",
+            ),
+        ];
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Grid", "", &outer_anc),
+            Some(InputSwitcherNodeKind::OuterCard)
+        );
+        let inner_anc = [
+            ("Windows.UI.Xaml.Controls.Grid", ""),
+            ("Windows.UI.Xaml.Controls.ContentPresenter", ""),
+            ("Windows.UI.Xaml.Controls.ContentControl", ""),
+            (
+                "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher",
+                "",
+            ),
+        ];
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Grid", "", &inner_anc),
+            Some(InputSwitcherNodeKind::InnerPlate)
+        );
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Grid", "OverlayPanel", &inner_anc),
+            Some(InputSwitcherNodeKind::InnerPlate)
+        );
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Border", "", &inner_anc),
+            Some(InputSwitcherNodeKind::InnerPlate)
+        );
+        // Deeper ListViewItem selection pill MUST NOT be stripped!
+        let deep_item_anc = [
+            ("Windows.UI.Xaml.Controls.ListViewItem", ""),
+            ("Windows.UI.Xaml.Controls.ListView", ""),
+            ("Windows.UI.Xaml.Controls.Grid", ""),
+            ("Windows.UI.Xaml.Controls.Grid", ""),
+            ("Windows.UI.Xaml.Controls.ContentPresenter", ""),
+            ("Windows.UI.Xaml.Controls.ContentControl", ""),
+            (
+                "WindowsInternal.ComposableShell.Experiences.TextInput.Common.InputSwitcher",
+                "",
+            ),
+        ];
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Grid", "", &deep_item_anc),
+            None
+        );
+        let float_anc = [
+            ("Windows.UI.Xaml.Controls.Grid", "FloatingContentControl"),
+            (
+                "WindowsInternal.ComposableShell.Experiences.TextInput.Common.DirectionalAwareInputSwitcher",
+                "",
+            ),
+        ];
+        assert_eq!(
+            classify_input_switcher_node(
+                "Windows.UI.Xaml.Controls.Grid",
+                "ContentRootGrid",
+                &float_anc
+            ),
+            Some(InputSwitcherNodeKind::OuterCard)
+        );
+        // Same element names outside InputSwitcher must NEVER match!
+        let other_anc = [("Taskbar.TaskbarFrame", "TaskbarFrame")];
+        assert_eq!(
+            classify_input_switcher_node(
+                "Windows.UI.Xaml.Controls.Border",
+                "FlatContent",
+                &other_anc
+            ),
+            None
+        );
+        assert_eq!(
+            classify_input_switcher_node(
+                "Windows.UI.Xaml.Controls.Grid",
+                "OverlayPanel",
+                &other_anc
+            ),
+            None
+        );
+        assert_eq!(
+            classify_input_switcher_node("Windows.UI.Xaml.Controls.Grid", "Footer", &other_anc),
+            None
+        );
     }
 
     #[test]
@@ -11697,9 +12476,10 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 45);
+        assert_eq!(TAP_SHARED_VERSION, 47);
         assert_eq!(TAP_SHARED_SIZE, 528);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
+        assert_eq!(std::mem::offset_of!(TapSharedState, flyout_glass_packed), 520);
         assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
         assert_eq!(std::mem::offset_of!(TapSharedState, bar_count), 104);
         assert_eq!(std::mem::offset_of!(TapSharedState, rim_intensity), 108);

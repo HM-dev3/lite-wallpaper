@@ -1211,6 +1211,10 @@ impl StartMenuController {
         self.last_opacity = 0;
     }
 
+    pub fn has_live_host(&self) -> bool {
+        self.tap.host_pid != 0
+    }
+
     pub fn has_dormant_host(&self) -> bool {
         self.active
             && windows_build() >= 22000

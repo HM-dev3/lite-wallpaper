@@ -178,7 +178,14 @@ fn shell_explorer_pid() -> u32 {
             }
         }
     }
-    pid
+    if pid != 0
+        && crate::desktop::process_basename(pid)
+            .is_some_and(|name| crate::wallpaper::is_explorer_exe_path(&name))
+    {
+        pid
+    } else {
+        0
+    }
 }
 
 fn should_retire_bridge(

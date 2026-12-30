@@ -292,15 +292,24 @@ fn match_poster_target<'a>(
     None
 }
 
+fn fallback_monitor_id(device_path: &str, gdi_name: &str) -> Option<String> {
+    let device = device_path.trim();
+    if !device.is_empty() {
+        return Some(device.to_lowercase());
+    }
+    let gdi = gdi_name.trim();
+    if !gdi.is_empty() {
+        return Some(gdi.to_lowercase());
+    }
+    None
+}
+
 pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
     let _dpi_guard = DpiContextGuard::push(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let Some((paths, modes)) = active_paths() else {
         return Vec::new();
     };
-    let targets = match output_mapping_targets() {
-        Ok(targets) => targets,
-        Err(_) => return Vec::new(),
-    };
+    let targets = output_mapping_targets().unwrap_or_default();
     let gdi_monitors = enumerate_gdi_monitors();
     let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
         match unsafe { CreateDXGIFactory1() } {
@@ -414,14 +423,27 @@ pub fn inspect_output_mapping(shell: &Topology) -> Vec<OutputMapping> {
         } else {
             swapped_bounds
         };
-        let Some(matched_target) = match_poster_target(&targets, &monitor, bounds, alt_bounds)
-            .or_else(|| (targets.len() == 1 && gdi_monitors.len() == 1).then(|| &targets[0]))
-        else {
+        let monitor_id = if let Some(matched_target) =
+            match_poster_target(&targets, &monitor, bounds, alt_bounds)
+                .or_else(|| (targets.len() == 1 && gdi_monitors.len() == 1).then(|| &targets[0]))
+        {
+            matched_target.monitor.clone()
+        } else if targets.is_empty() {
+            let fallback_gdi = if gdi_name.is_empty() {
+                gdi.gdi_name.as_str()
+            } else {
+                gdi_name.as_str()
+            };
+            let Some(id) = fallback_monitor_id(&monitor, fallback_gdi) else {
+                continue;
+            };
+            id
+        } else {
             continue;
         };
 
         let mut output = OutputMapping::default();
-        output.monitor = matched_target.monitor.clone();
+        output.monitor = monitor_id;
         output.bounds = bounds;
         let src_adapter = luid(path.sourceInfo.adapterId);
         output.adapter = src_adapter;
@@ -693,5 +715,18 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].primary);
         assert!(list[0].supported);
+    }
+
+    #[test]
+    fn fallback_monitor_id_prefers_device_path_then_gdi_name() {
+        assert_eq!(
+            super::fallback_monitor_id(r"\\?\DISPLAY#MON1", r"\\.\DISPLAY1"),
+            Some(r"\\?\display#mon1".into())
+        );
+        assert_eq!(
+            super::fallback_monitor_id("  ", r"\\.\DISPLAY2"),
+            Some(r"\\.\display2".into())
+        );
+        assert_eq!(super::fallback_monitor_id("", "  "), None);
     }
 }
