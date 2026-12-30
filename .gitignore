@@ -11,3 +11,5 @@ LiteWallpaper-*-Launch-Promo-*.mp4
 !docs/media/*.mp4
 /linux/target/
 /linux/dist/
+/macos/target/
+/macos/dist/
