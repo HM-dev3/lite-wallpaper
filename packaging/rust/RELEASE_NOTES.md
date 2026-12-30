@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.1.4 — Release Notes
+
+Quick Settings Split Pills, Taskbar Hover/Contrast, Win10 Fix & Instant Glass Explorer!
+
+## Highlights in 4.1.4
+
+- **Quick Settings Split Pills (#98):** 0px Wi-Fi & Bluetooth inner seam across pill, rounded & square.
+- **Taskbar Hover Orb Fix (#98):** Removes circular orbs on app icons & Start button across all styles.
+- **Taskbar Contrast & Win10 (#96, #97):** Light/dark icon fonts and Win10 border/acrylic fix.
+- **Start Menu Recovery Fix (#96):** Fixes overlay flapping after Explorer restart via burst reapply.
+- **Instant Glass File Explorer (#96):** Fast WinUI attach on open; removes header bar & separator.
+- **Explorer Text Contrast (#96):** Crisp alpha-preserving ink across nav tree, list & caption.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with Dark/Light mode & native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v48` / Start `v32` / Panels `v9` / Explorer `v9`).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.1.4-Setup.exe` — Hardened monochrome Setup Wizard built directly on GitHub Actions CI embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.1.3 — Release Notes
 
 WinRust / 3rd-Party Explorer Fix, Transparent Flyouts & Premium Island Hub!

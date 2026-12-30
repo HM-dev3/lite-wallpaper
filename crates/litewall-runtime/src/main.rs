@@ -625,7 +625,7 @@ fn main() {
         .skip(1)
         .map(|value| value.to_string_lossy().to_string())
         .collect();
-    if (args.len() == 5 || args.len() == 6) && args[0] == "--tap-inject-winui" {
+    if (5..=8).contains(&args.len()) && args[0] == "--tap-inject-winui" {
         let pid = args[1].parse::<u32>().unwrap_or(0);
         let dll = std::path::PathBuf::from(&args[2]);
         let init_data = &args[3];
@@ -634,12 +634,22 @@ fn main() {
             .get(5)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        let hr = litewall_win::taskbar::invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+        let start_endpoint = args
+            .get(6)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        let skip_endpoint = args
+            .get(7)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let hr = litewall_win::taskbar::invoke_initialize_xaml_diagnostics_winui_inproc_wait_from(
             pid,
             &dll,
             init_data,
+            start_endpoint,
             max_endpoints,
             wait_ms,
+            skip_endpoint,
         );
         println!("HR={}", hr.0);
         let _ = std::io::Write::flush(&mut std::io::stdout());

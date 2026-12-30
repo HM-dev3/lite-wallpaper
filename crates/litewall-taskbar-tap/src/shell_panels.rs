@@ -51,7 +51,7 @@ const IID_ICONTROL: GUID = GUID::from_u128(0xA8912263_2951_4F58_A9C5_5A134EAA7F0
 const IID_ICONTROL_STATICS7: GUID = GUID::from_u128(0xAEE1CA45_C910_5DAB_A266_FDF50C0BEDD2);
 
 pub(crate) const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 8;
+pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 9;
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PANEL_STYLE_CLEAR: u32 = 0;
@@ -255,10 +255,20 @@ fn is_potential_panel_node(elem_type: &str, elem_name: &str) -> bool {
         )
 }
 
+#[cfg(test)]
 pub(crate) fn classify_panel_node(
     elem_type: &str,
     elem_name: &str,
     parent_chain: &[(&str, &str)],
+) -> Option<PanelTargetKind> {
+    classify_panel_node_with_split_hint(elem_type, elem_name, parent_chain, false)
+}
+
+pub(crate) fn classify_panel_node_with_split_hint(
+    elem_type: &str,
+    elem_name: &str,
+    parent_chain: &[(&str, &str)],
+    has_split_l2_sibling: bool,
 ) -> Option<PanelTargetKind> {
     if elem_type.ends_with(".ToolTip") || elem_type == "ToolTip" {
         return Some(PanelTargetKind::ToolTip);
@@ -348,11 +358,13 @@ pub(crate) fn classify_panel_node(
         let under_split = parent_chain
             .iter()
             .any(|&(pt, pn)| pt.contains("Split") || pn.contains("Split"));
-        if direct_parent.1 == "SplitL2Button" {
+        if matches!(direct_parent.1, "SplitL2Button" | "L2Button") {
             return Some(PanelTargetKind::QuickSettingsSplitRight);
         }
-        if direct_parent.1 == "ToggleButton"
-            && (under_split || !direct_parent.0.contains("PaginatedToggleButton"))
+        if (direct_parent.1 == "ToggleButton" || direct_parent.0.contains("ToggleButton"))
+            && (has_split_l2_sibling
+                || under_split
+                || !direct_parent.0.contains("PaginatedToggleButton"))
         {
             return Some(PanelTargetKind::QuickSettingsSplitLeft);
         }
@@ -1017,6 +1029,17 @@ unsafe fn restore_saved_target(t: &mut SavedPanelTarget, p: &PanelUiProps) {
     t.last_sig = 0;
 }
 
+#[inline]
+fn quick_settings_tile_corners(kind: PanelTargetKind, outer: u32) -> (u32, u32, u32, u32, u32) {
+    // Inner seam radius is strictly 0 across all tile shapes so Wi-Fi/Bluetooth split halves
+    // always join flush into one seamless capsule (issue #98).
+    match kind {
+        PanelTargetKind::QuickSettingsSplitLeft => (outer, 0, 0, outer, 0),
+        PanelTargetKind::QuickSettingsSplitRight => (0, outer, outer, 0, 1),
+        _ => (outer, outer, outer, outer, 1),
+    }
+}
+
 unsafe fn apply_panel_target_on_ui(
     ctx: &PanelTapContext,
     key: usize,
@@ -1291,33 +1314,38 @@ unsafe fn apply_panel_target_on_ui(
             | PanelTargetKind::QuickSettingsSplitLeft
             | PanelTargetKind::QuickSettingsSplitRight => {
                 if cfg.style_control_center {
+                    if t.kind == PanelTargetKind::QuickSettingsTile
+                        && detect_split_l2_sibling(p.vth_statics, t.insp)
+                    {
+                        t.kind = PanelTargetKind::QuickSettingsSplitLeft;
+                    }
                     // Never write a local Background DP on Quick Settings tiles: doing so
                     // overrides VisualStateManager Checked/Active accent brushes and makes
                     // active Wi-Fi/Bluetooth split tiles show a dark icon on a dark grey fill.
                     let _ = set_solid_brush_dp(do_iface, bb_dp, params.tile_border_argb);
-                    if !bt_dp.is_null() {
-                        set_boxed_thickness_dp(do_iface, bt_dp, p.border_thickness, 1, 1, 1, 1);
-                    }
                     let r = params.tile_radius;
-                    let inner = match cfg.tile_shape {
-                        TILE_PILL => 4,
-                        TILE_ROUNDED => 2,
-                        _ => 0,
-                    };
-                    match t.kind {
-                        PanelTargetKind::QuickSettingsSplitLeft => {
-                            crate::set_corner_radius_4_dp(
-                                do_iface, cr_dp, p.border_corner, r, inner, inner, r,
-                            );
-                        }
-                        PanelTargetKind::QuickSettingsSplitRight => {
-                            crate::set_corner_radius_4_dp(
-                                do_iface, cr_dp, p.border_corner, inner, r, r, inner,
-                            );
-                        }
-                        _ => {
-                            set_corner_radius_dp(do_iface, cr_dp, p.border_corner, r);
-                        }
+                    let (tl, tr, br, bl, right_border) = quick_settings_tile_corners(t.kind, r);
+                    if !bt_dp.is_null() {
+                        set_boxed_thickness_dp(
+                            do_iface,
+                            bt_dp,
+                            p.border_thickness,
+                            1,
+                            1,
+                            right_border,
+                            1,
+                        );
+                    }
+                    if matches!(
+                        t.kind,
+                        PanelTargetKind::QuickSettingsSplitLeft
+                            | PanelTargetKind::QuickSettingsSplitRight
+                    ) {
+                        crate::set_corner_radius_4_dp(
+                            do_iface, cr_dp, p.border_corner, tl, tr, br, bl,
+                        );
+                    } else {
+                        set_corner_radius_dp(do_iface, cr_dp, p.border_corner, r);
                     }
                     styled_now = !cr_dp.is_null() || !bb_dp.is_null();
                 } else {
@@ -1740,6 +1768,97 @@ unsafe extern "system" fn ptc_on_state_changed(
     S_OK
 }
 
+unsafe fn detect_split_l2_sibling(vth: *mut c_void, start_insp: *mut c_void) -> bool {
+    if vth.is_null() || start_insp.is_null() || !is_ui_element(start_insp) {
+        return false;
+    }
+    let mut toggle_do = std::ptr::null_mut();
+    let mut cur = com_qi(start_insp, &IID_IDEPENDENCY_OBJECT);
+    for _ in 0..3 {
+        if cur.is_null() {
+            break;
+        }
+        if !is_ui_element(cur) {
+            com_release(cur);
+            break;
+        }
+        let parent = vth_get_parent(vth, cur);
+        com_release(cur);
+        if parent.is_null() {
+            break;
+        }
+        if !is_ui_element(parent) {
+            com_release(parent);
+            break;
+        }
+        let cls = insp_get_class_name(parent);
+        let name = fe_get_name(parent);
+        if name == "ToggleButton" || cls.contains("ToggleButton") {
+            toggle_do = parent;
+            break;
+        }
+        cur = parent;
+    }
+    if toggle_do.is_null() {
+        return false;
+    }
+    let (tw, th) = crate::fe_get_actual_size(toggle_do);
+    if (10.0..=68.0).contains(&tw) && th >= 32.0 {
+        com_release(toggle_do);
+        return true;
+    }
+    let toggle_key = canonical_iunknown_key(toggle_do);
+    let mut found = false;
+    let mut check_container = toggle_do;
+    let mut owned_container: *mut c_void = std::ptr::null_mut();
+    for _hop in 0..2 {
+        let parent = vth_get_parent(vth, check_container);
+        if !owned_container.is_null() {
+            com_release(owned_container);
+            owned_container = std::ptr::null_mut();
+        }
+        if parent.is_null() || !is_ui_element(parent) {
+            if !parent.is_null() {
+                com_release(parent);
+            }
+            break;
+        }
+        let count = crate::vth_get_children_count(vth, parent).min(12);
+        for idx in 0..count {
+            let child = crate::vth_get_child(vth, parent, idx);
+            if child.is_null() {
+                continue;
+            }
+            let ckey = canonical_iunknown_key(child);
+            if ckey != 0 && ckey != toggle_key {
+                let cn = fe_get_name(child);
+                let ct = insp_get_class_name(child);
+                if matches!(cn.as_str(), "SplitL2Button" | "L2Button")
+                    || cn.contains("SplitL2")
+                    || cn.contains("Split")
+                    || ct.contains("SplitL2")
+                {
+                    found = true;
+                    com_release(child);
+                    break;
+                }
+            }
+            com_release(child);
+        }
+        if found {
+            com_release(parent);
+            break;
+        }
+        owned_container = parent;
+        check_container = parent;
+    }
+    if !owned_container.is_null() {
+        com_release(owned_container);
+    }
+    com_release(toggle_do);
+    found
+}
+
 unsafe fn gather_parent_chain(
     vth: *mut c_void,
     start_insp: *mut c_void,
@@ -1923,7 +2042,13 @@ unsafe extern "system" fn ptc_on_vtc(
         .iter()
         .map(|(t, n)| (t.as_str(), n.as_str()))
         .collect();
-    let Some(kind) = classify_panel_node(&elem_type, &elem_name, &chain_refs) else {
+    let direct_parent = chain_refs.first().copied().unwrap_or(("", ""));
+    let has_split_l2_sibling = elem_name == "ContentPresenter"
+        && (direct_parent.1 == "ToggleButton" || direct_parent.0.contains("ToggleButton"))
+        && detect_split_l2_sibling(vth, insp);
+    let Some(kind) =
+        classify_panel_node_with_split_hint(&elem_type, &elem_name, &chain_refs, has_split_l2_sibling)
+    else {
         com_release(insp);
         return S_OK;
     };
@@ -2058,6 +2183,39 @@ unsafe extern "system" fn ptc_on_vtc(
     );
     let cfg = ctx.snapshot();
     apply_panel_target_on_ui(ctx, key, &cfg);
+    if kind == PanelTargetKind::QuickSettingsSplitRight {
+        let tile_keys: Vec<usize> = PANEL_UI_STATE.with(|cell| {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let mut dirty = Vec::new();
+            for (&tkey, t) in st.targets.iter_mut() {
+                if t.kind == PanelTargetKind::QuickSettingsTile {
+                    t.last_sig = 0;
+                    dirty.push(tkey);
+                }
+            }
+            dirty
+        });
+        if !tile_keys.is_empty() {
+            let ctx_c = Arc::clone(ctx);
+            let tid = unsafe { GetCurrentThreadId() };
+            let keys_for_q = tile_keys.clone();
+            if !ctx.enqueue_on_tid(tid, move || {
+                let latest = ctx_c.snapshot();
+                for &tkey in &keys_for_q {
+                    unsafe {
+                        apply_panel_target_on_ui(&ctx_c, tkey, &latest);
+                    }
+                }
+            }) {
+                let latest = ctx.snapshot();
+                for tkey in tile_keys {
+                    apply_panel_target_on_ui(ctx, tkey, &latest);
+                }
+            }
+        }
+    }
     S_OK
 }
 
@@ -2477,7 +2635,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
         assert_eq!(PANELS_TAP_SHARED_MAGIC, 0x4C57_504E);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 8);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 9);
     }
 
     #[test]
@@ -2586,6 +2744,16 @@ mod tests {
             ),
             Some(PanelTargetKind::QuickSettingsTile)
         );
+        // Sibling SplitL2Button on Wi-Fi/Bluetooth classifies left half as QuickSettingsSplitLeft.
+        assert_eq!(
+            classify_panel_node_with_split_hint(
+                "Windows.UI.Xaml.Controls.ContentPresenter",
+                "ContentPresenter",
+                &[("ControlCenter.PaginatedToggleButton", "ToggleButton")],
+                true
+            ),
+            Some(PanelTargetKind::QuickSettingsSplitLeft)
+        );
         assert_eq!(
             classify_panel_node(
                 "Windows.UI.Xaml.Controls.ContentPresenter",
@@ -2596,6 +2764,18 @@ mod tests {
                 ]
             ),
             Some(PanelTargetKind::QuickSettingsSplitLeft)
+        );
+        assert_eq!(
+            quick_settings_tile_corners(PanelTargetKind::QuickSettingsSplitLeft, 24),
+            (24, 0, 0, 24, 0)
+        );
+        assert_eq!(
+            quick_settings_tile_corners(PanelTargetKind::QuickSettingsSplitRight, 24),
+            (0, 24, 24, 0, 1)
+        );
+        assert_eq!(
+            quick_settings_tile_corners(PanelTargetKind::QuickSettingsTile, 24),
+            (24, 24, 24, 24, 1)
         );
         assert_eq!(
             classify_panel_node(

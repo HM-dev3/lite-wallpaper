@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v4.1.3-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.3" />
+    <img src="https://img.shields.io/badge/Release-v4.1.4-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.4" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />

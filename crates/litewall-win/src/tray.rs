@@ -660,6 +660,28 @@ mod tests {
     }
 
     #[test]
+    fn format_update_balloon_v414_fits_budget_and_mentions_key_fixes() {
+        let msg = format_update_balloon(
+            "Quick Settings Split Pills, Taskbar Hover/Contrast, Win10 Fix & Instant Glass Explorer!",
+            &[
+                "Quick Settings Split Pills (#98): 0px Wi-Fi & Bluetooth inner seam across pill, rounded & square.".into(),
+                "Taskbar Hover Orb Fix (#98): Removes circular orbs on app icons & Start button across all styles.".into(),
+                "Taskbar Contrast & Win10 (#96, #97): Light/dark icon fonts and Win10 border/acrylic fix.".into(),
+                "Start Menu Recovery Fix (#96): Fixes overlay flapping after Explorer restart via burst reapply.".into(),
+                "Instant Glass File Explorer (#96): Fast WinUI attach on open; removes header bar & separator.".into(),
+                "Explorer Text Contrast (#96): Crisp alpha-preserving ink across nav tree, list & caption.".into(),
+            ],
+        );
+        assert!(
+            msg.encode_utf16().count() <= 248,
+            "balloon too long: {} units\n{msg}",
+            msg.encode_utf16().count()
+        );
+        assert!(msg.contains("#98") || msg.contains("#96") || msg.contains("Explorer"));
+        assert!(msg.contains("Click to see changes & update."));
+    }
+
+    #[test]
     fn version4_tray_events_do_not_double_fire() {
         assert!(!is_open_event(LPARAM(
             windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP as isize

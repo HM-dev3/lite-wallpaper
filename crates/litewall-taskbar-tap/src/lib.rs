@@ -88,7 +88,7 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 47;
+pub const TAP_SHARED_VERSION: u32 = 48;
 pub const TAP_SHARED_SIZE: usize = 528;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
@@ -125,6 +125,9 @@ pub(crate) const IID_IUI_ELEMENT_STATICS: GUID =
     GUID::from_u128(0x58D3573B_F52C_45BE_988B_A5869564873C);
 pub(crate) const IID_IFRAMEWORK_ELEMENT: GUID =
     GUID::from_u128(0xA391D09B_4A99_4B7C_9D8D_6FA5D01F6FBF);
+// Verified against Windows SDK 10.0.26100.0 windows.ui.xaml.h:13061 (slot 6 = get, slot 7 = put).
+pub(crate) const IID_IFRAMEWORK_ELEMENT2: GUID =
+    GUID::from_u128(0xF19104BE_422A_4904_A52F_EE72010429E5);
 pub(crate) const IID_IFRAMEWORK_ELEMENT_STATICS: GUID =
     GUID::from_u128(0x48383032_FBEB_4F8A_AED2_EE21FB27A57B);
 const IID_ISHAPE_STATICS: GUID = GUID::from_u128(0x1D7B4C55_9DF3_48DC_9194_9D306FAA6089);
@@ -1529,6 +1532,66 @@ pub(crate) unsafe fn fe_get_name(insp: *mut c_void) -> String {
     };
     com_release(fe);
     out
+}
+
+pub(crate) unsafe fn fe2_get_requested_theme(insp: *mut c_void) -> Option<i32> {
+    if insp.is_null() {
+        return None;
+    }
+    let fe2 = com_qi(insp, &IID_IFRAMEWORK_ELEMENT2);
+    if fe2.is_null() {
+        return None;
+    }
+    type GetThemeFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
+    let get_theme: GetThemeFn = vtable_slot(fe2, 6);
+    let mut theme = 0i32;
+    let hr = get_theme(fe2, &mut theme);
+    com_release(fe2);
+    hr.is_ok().then_some(theme)
+}
+
+pub(crate) unsafe fn fe2_put_requested_theme(insp: *mut c_void, theme: i32) -> bool {
+    if insp.is_null() {
+        return false;
+    }
+    let fe2 = com_qi(insp, &IID_IFRAMEWORK_ELEMENT2);
+    if fe2.is_null() {
+        return false;
+    }
+    type PutThemeFn = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
+    let put_theme: PutThemeFn = vtable_slot(fe2, 7);
+    let ok = put_theme(fe2, theme).is_ok();
+    com_release(fe2);
+    ok
+}
+
+pub(crate) fn desired_taskbar_element_theme(
+    active: bool,
+    mode: u32,
+    wallpaper_is_light: bool,
+    adaptive_frost: bool,
+    tint_argb: u32,
+) -> Option<i32> {
+    if !active {
+        return None;
+    }
+    match resolve_effective_mode(mode) {
+        TAP_MODE_SOLID => None,
+        TAP_MODE_NOTCH | TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_DOCK => Some(2),
+        TAP_MODE_TILES => Some(if adaptive_frost && wallpaper_is_light { 1 } else { 2 }),
+        TAP_MODE_CLEAR => {
+            if tint_strength_t(tint_argb) < 0.55 {
+                Some(if wallpaper_is_light { 1 } else { 2 })
+            } else {
+                let r = (tint_argb >> 16) & 0xFF;
+                let g = (tint_argb >> 8) & 0xFF;
+                let b = tint_argb & 0xFF;
+                let luma = (r + (g << 1) + b) >> 2;
+                Some(if luma >= 140 { 1 } else { 2 })
+            }
+        }
+        _ => None,
+    }
 }
 
 pub(crate) unsafe fn is_ui_element(ptr: *mut c_void) -> bool {
@@ -4187,6 +4250,8 @@ struct TrackedTarget {
     frame_modified: bool,
     tile_modified: bool,
     capsule_inset_modified: bool,
+    orig_theme: Option<i32>,
+    theme_modified: bool,
     bar_hwnd: isize,
     last_handle: u64,
     island_rect: Option<(u32, u32)>,
@@ -5953,6 +6018,8 @@ unsafe fn register_target_on_ui_thread(
         frame_modified: false,
         tile_modified: false,
         capsule_inset_modified: false,
+        orig_theme: None,
+        theme_modified: false,
         bar_hwnd,
         last_handle: handle,
         island_rect: None,
@@ -6134,7 +6201,12 @@ fn target_kind_is_styled(kind: TargetKind, cfg: &TapConfigSnapshot) -> bool {
         TargetKind::TrayTile => mode == TAP_MODE_TILES,
         TargetKind::TaskButtonBg | TargetKind::RunningIndicator => matches!(
             mode,
-            TAP_MODE_TILES | TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_DOCK | TAP_MODE_NOTCH
+            TAP_MODE_CLEAR
+                | TAP_MODE_TILES
+                | TAP_MODE_ISLANDS
+                | TAP_MODE_SHELF
+                | TAP_MODE_DOCK
+                | TAP_MODE_NOTCH
         ),
         TargetKind::TrayInnerBg => matches!(
             mode,
@@ -6959,14 +7031,14 @@ fn tiles_frost_palette(cfg: &TapConfigSnapshot) -> TilesFrostPalette {
         (((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24) | (rgb & 0x00FF_FFFF)
     };
     if cfg.adaptive_frost && cfg.wallpaper_is_light {
-        let base_rgb = blend_adaptive_tint(0x8E949E, adaptive_rgb, 0.20);
+        let base_rgb = blend_adaptive_tint(0xDCE0E8, adaptive_rgb, 0.16);
         TilesFrostPalette {
             base_rgb,
-            tray_alpha: (0.38 + 0.24 * t).clamp(0.38, 0.70),
-            slot_tint_top_argb: pack(base_rgb, (0.34 + 0.22 * t).clamp(0.34, 0.66)),
-            slot_tint_bot_argb: pack(base_rgb, (0.44 + 0.24 * t).clamp(0.44, 0.74)),
-            rim_top_argb: scale_rim_alpha(0x54FF_FFFF, cfg.rim_intensity),
-            rim_mid_argb: scale_rim_alpha(0x2CFF_FFFF, cfg.rim_intensity),
+            tray_alpha: (0.42 + 0.24 * t).clamp(0.42, 0.72),
+            slot_tint_top_argb: pack(base_rgb, (0.38 + 0.22 * t).clamp(0.38, 0.68)),
+            slot_tint_bot_argb: pack(base_rgb, (0.48 + 0.24 * t).clamp(0.48, 0.76)),
+            rim_top_argb: scale_rim_alpha(0x58FF_FFFF, cfg.rim_intensity),
+            rim_mid_argb: scale_rim_alpha(0x2EFF_FFFF, cfg.rim_intensity),
             rim_bot_argb: scale_rim_alpha(0x22FF_FFFF, cfg.rim_intensity),
             blur_sigma: 20.0,
             saturation: 1.35,
@@ -8669,6 +8741,24 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     target.orig_width.restore(target.do_iface, fe_width, false);
                     target.frame_modified = false;
                 }
+                let want_theme = desired_taskbar_element_theme(
+                    active,
+                    cfg.mode,
+                    cfg.wallpaper_is_light,
+                    cfg.adaptive_frost,
+                    cfg.tint_argb,
+                );
+                if let Some(theme) = want_theme {
+                    if target.orig_theme.is_none() {
+                        target.orig_theme = fe2_get_requested_theme(target.insp);
+                    }
+                    if fe2_put_requested_theme(target.insp, theme) {
+                        target.theme_modified = true;
+                    }
+                } else if target.theme_modified {
+                    let _ = fe2_put_requested_theme(target.insp, target.orig_theme.unwrap_or(0));
+                    target.theme_modified = false;
+                }
             }
             TargetKind::RootGrid => {
                 // Keep RootGrid untouched so Taskbar.TaskbarFrame.SystemTrayExtent never enters E_LAYOUTCYCLE (0x800F1000).
@@ -8702,6 +8792,24 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                 }
             }
             TargetKind::SystemTrayGrid => {
+                let want_theme = desired_taskbar_element_theme(
+                    active,
+                    cfg.mode,
+                    cfg.wallpaper_is_light,
+                    cfg.adaptive_frost,
+                    cfg.tint_argb,
+                );
+                if let Some(theme) = want_theme {
+                    if target.orig_theme.is_none() {
+                        target.orig_theme = fe2_get_requested_theme(target.insp);
+                    }
+                    if fe2_put_requested_theme(target.insp, theme) {
+                        target.theme_modified = true;
+                    }
+                } else if target.theme_modified {
+                    let _ = fe2_put_requested_theme(target.insp, target.orig_theme.unwrap_or(0));
+                    target.theme_modified = false;
+                }
                 let effective_mode = resolve_effective_mode(cfg.mode);
                 let in_smooth_comp = effective_mode == TAP_MODE_ISLANDS && {
                     let caps = ctx
@@ -8964,15 +9072,21 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
             }
             TargetKind::TaskButtonBg => {
                 let effective_mode = resolve_effective_mode(cfg.mode);
-                let want_app_tile = active && effective_mode == TAP_MODE_TILES;
-                let want_capsule_inset = active
+                let want_clear_bg = active
                     && matches!(
                         effective_mode,
-                        TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_DOCK | TAP_MODE_NOTCH
+                        TAP_MODE_CLEAR
+                            | TAP_MODE_TILES
+                            | TAP_MODE_ISLANDS
+                            | TAP_MODE_SHELF
+                            | TAP_MODE_DOCK
+                            | TAP_MODE_NOTCH
                     );
-                if want_app_tile {
-                    // Transparentize native border using type-matched brushes so VisualStateManager
-                    // hover Storyboards never throw 0x800F1000 while our frosted GPU tiles shine through.
+                let want_app_tile = active && effective_mode == TAP_MODE_TILES;
+                if want_clear_bg {
+                    // Transparentize native BackgroundElement across all active custom modes so
+                    // Windows 11's hover/active square never renders as a faint circular orb inside
+                    // glass capsules (issue #98).
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
                         border_bg,
@@ -8996,52 +9110,33 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                         0,
                         0,
                     );
-                    set_corner_radius_dp(
-                        target.do_iface,
-                        border_corner_radius,
-                        border_corner_radius,
-                        9,
-                    );
-                    set_boxed_thickness_dp(
-                        target.do_iface,
-                        fe_margin,
-                        border_thickness,
-                        2,
-                        5,
-                        2,
-                        5,
-                    );
-                    target.tile_modified = true;
-                    target.capsule_inset_modified = false;
-                } else if want_capsule_inset {
-                    if target.tile_modified {
-                        target.orig_bg.restore(target.do_iface, border_bg, false);
-                        target
-                            .orig_border_brush
-                            .restore(target.do_iface, border_brush, false);
-                        target.orig_border_thickness.restore(
+                    if want_app_tile {
+                        set_corner_radius_dp(
                             target.do_iface,
-                            border_thickness,
-                            false,
+                            border_corner_radius,
+                            border_corner_radius,
+                            9,
                         );
-                        target.tile_modified = false;
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            fe_margin,
+                            border_thickness,
+                            2,
+                            5,
+                            2,
+                            5,
+                        );
+                        target.capsule_inset_modified = true;
+                    } else if target.capsule_inset_modified {
+                        target
+                            .orig_corner_radius
+                            .restore(target.do_iface, border_corner_radius, false);
+                        target
+                            .orig_margin
+                            .restore(target.do_iface, fe_margin, false);
+                        target.capsule_inset_modified = false;
                     }
-                    set_corner_radius_dp(
-                        target.do_iface,
-                        border_corner_radius,
-                        border_corner_radius,
-                        12,
-                    );
-                    set_boxed_thickness_dp(
-                        target.do_iface,
-                        fe_margin,
-                        border_thickness,
-                        3,
-                        6,
-                        3,
-                        6,
-                    );
-                    target.capsule_inset_modified = true;
+                    target.tile_modified = true;
                 } else if target.tile_modified || target.capsule_inset_modified {
                     if target.tile_modified {
                         target.orig_bg.restore(target.do_iface, border_bg, false);
@@ -12476,7 +12571,7 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 47);
+        assert_eq!(TAP_SHARED_VERSION, 48);
         assert_eq!(TAP_SHARED_SIZE, 528);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, flyout_glass_packed), 520);
@@ -12486,7 +12581,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TapSharedState, adaptive_frost), 112);
         assert_eq!(std::mem::offset_of!(TapSharedState, compact_height), 116);
         assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
-        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 31);
+        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 32);
         assert_eq!(
             blend_adaptive_tint(0x000000, 0xFFFFFF, 0.78),
             0xC7C7C7
@@ -12744,7 +12839,7 @@ mod tests {
         assert!(!target_kind_is_styled(TargetKind::SystemTrayGrid, &cfg));
         assert!(target_kind_is_styled(TargetKind::TrayInnerBg, &cfg));
         assert!(!target_kind_is_styled(TargetKind::SearchPillBg, &cfg));
-        assert!(!target_kind_is_styled(TargetKind::TaskButtonBg, &cfg));
+        assert!(target_kind_is_styled(TargetKind::TaskButtonBg, &cfg));
 
         cfg.mode = TAP_MODE_SHELF;
         assert!(target_kind_is_styled(TargetKind::BgFill, &cfg));
@@ -13096,5 +13191,54 @@ mod tests {
             assert!(super::is_modifying());
         }
         assert!(!super::is_modifying());
+    }
+
+    #[test]
+    fn desired_taskbar_element_theme_matches_light_and_dark_surfaces() {
+        assert_eq!(
+            desired_taskbar_element_theme(false, TAP_MODE_TILES, true, true, 0),
+            None
+        );
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_SOLID, true, true, 0xFF00_0000),
+            None
+        );
+        // Dark obsidian glass modes always request Dark element theme (white text/icons).
+        for m in [TAP_MODE_NOTCH, TAP_MODE_ISLANDS, TAP_MODE_SHELF, TAP_MODE_DOCK] {
+            assert_eq!(
+                desired_taskbar_element_theme(true, m, true, true, 0),
+                Some(2)
+            );
+            assert_eq!(
+                desired_taskbar_element_theme(true, m, false, true, 0),
+                Some(2)
+            );
+        }
+        // Tiles switches to Light theme (black text) on light wallpapers when adaptive frost is on.
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_TILES, true, true, 0),
+            Some(1)
+        );
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_TILES, true, false, 0),
+            Some(2)
+        );
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_TILES, false, true, 0),
+            Some(2)
+        );
+        // Clear switches to Light theme on light wallpaper at low tint; at high tint it follows tint brightness.
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_CLEAR, true, true, 0x2000_0000),
+            Some(1)
+        );
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_CLEAR, true, true, 0xCC00_0000),
+            Some(2)
+        );
+        assert_eq!(
+            desired_taskbar_element_theme(true, TAP_MODE_CLEAR, false, true, 0xCCFF_FFFF),
+            Some(1)
+        );
     }
 }

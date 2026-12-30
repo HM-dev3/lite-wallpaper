@@ -85,6 +85,10 @@ impl Default for BlurConfig {
 }
 
 /// Computes full-window translucent tint alpha (`0..=140`) from Explorer's `opacity` slider (`0..=100`).
+pub(crate) fn explorer_blur_uses_light_surface(wallpaper_is_light: bool, opacity_pct: u8) -> bool {
+    wallpaper_is_light && opacity_pct < 70
+}
+
 pub(crate) fn compute_explorer_body_tint_alpha(opacity_pct: u8) -> u8 {
     let op = f32::from(opacity_pct.min(100)) / 100.0;
     (op * 140.0).round().clamp(0.0, 140.0) as u8
@@ -144,20 +148,15 @@ unsafe fn set_header_gradient_stops(
         return;
     };
     let _ = stops.Clear();
-    let list: &[(f32, u8)] = if wallpaper_is_light {
-        &[(0.0, 156), (0.74, 132), (0.90, 68), (1.0, 0)]
+    let (r, g, b, list): (u8, u8, u8, &[(f32, u8)]) = if wallpaper_is_light {
+        (244, 246, 250, &[(0.0, 128), (0.74, 96), (0.90, 44), (1.0, 0)])
     } else {
-        &[(0.0, 76), (0.74, 52), (1.0, 0)]
+        (10, 12, 16, &[(0.0, 76), (0.74, 52), (1.0, 0)])
     };
     for &(off, a) in list {
         if let Ok(s) = compositor.CreateColorGradientStopWithOffsetAndColor(
             off,
-            Color {
-                A: a,
-                R: 10,
-                G: 12,
-                B: 16,
-            },
+            Color { A: a, R: r, G: g, B: b },
         ) {
             let _ = stops.Append(&s);
         }
@@ -551,27 +550,35 @@ impl WorkerState {
             let _ = entry.sprite.SetIsVisible(want_blur);
             entry.last_blur_vis = want_blur;
         }
+        let use_light_surface = explorer_blur_uses_light_surface(cfg.wallpaper_is_light, cfg.opacity);
         let tint_alpha = compute_explorer_body_tint_alpha(cfg.opacity);
-        if entry.last_tint_alpha != Some(tint_alpha) {
+        if entry.last_tint_alpha != Some(tint_alpha)
+            || entry.last_header_light != Some(use_light_surface)
+        {
             let _ = entry.body_tint.SetIsVisible(tint_alpha > 0);
+            let (tr, tg, tb) = if use_light_surface {
+                (240, 242, 246)
+            } else {
+                (12, 14, 18)
+            };
             let _ = entry.body_tint_brush.SetColor(Color {
                 A: tint_alpha,
-                R: 12,
-                G: 14,
-                B: 18,
+                R: tr,
+                G: tg,
+                B: tb,
             });
             entry.last_tint_alpha = Some(tint_alpha);
         }
-        if entry.last_header_light != Some(cfg.wallpaper_is_light) {
+        if entry.last_header_light != Some(use_light_surface) {
             if let Some(ref compositor) = self.compositor {
                 unsafe {
                     set_header_gradient_stops(
                         compositor,
                         &entry.header_brush,
-                        cfg.wallpaper_is_light,
+                        use_light_surface,
                     );
                 }
-                entry.last_header_light = Some(cfg.wallpaper_is_light);
+                entry.last_header_light = Some(use_light_surface);
             }
         }
         let header_h = measure_explorer_titlebar_height_px(cab, rect, maximized, scale);
@@ -1180,6 +1187,11 @@ mod tests {
 
     #[test]
     fn explorer_header_height_and_body_tint_alpha() {
+        assert!(explorer_blur_uses_light_surface(true, 0));
+        assert!(explorer_blur_uses_light_surface(true, 14));
+        assert!(explorer_blur_uses_light_surface(true, 69));
+        assert!(!explorer_blur_uses_light_surface(true, 70));
+        assert!(!explorer_blur_uses_light_surface(false, 14));
         assert_eq!(compute_explorer_body_tint_alpha(0), 0);
         assert_eq!(compute_explorer_body_tint_alpha(100), 140);
         assert!(compute_explorer_body_tint_alpha(14) > 0 && compute_explorer_body_tint_alpha(14) < 30);

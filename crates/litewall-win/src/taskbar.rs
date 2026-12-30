@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 47;
+const TAP_SHARED_VERSION: u32 = 48;
 const TAP_SHARED_SIZE: usize = 528;
 const TAP_BAR_SLOTS: usize = 8;
 pub(crate) const MAX_TAP_RETRIES: u32 = 6;
@@ -246,7 +246,7 @@ pub(crate) fn dpi_for_window(hwnd: HWND) -> u32 {
     96
 }
 
-pub(crate) fn read_system_uses_light_theme() -> bool {
+pub fn read_system_uses_light_theme() -> bool {
     let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     let value = to_wide("SystemUsesLightTheme");
     let mut dword = 0u32;
@@ -2160,6 +2160,31 @@ fn find_framework_udk_dll() -> Option<PathBuf> {
     matches.into_iter().next()
 }
 
+/// Returns the rotated WinUI 3 diagnostics endpoint sequence (`1..=max_endpoints`),
+/// optionally omitting `skip_endpoint` when more than one endpoint exists so a
+/// reprobe waiting for a real Explorer XAML island does not immediately re-bind
+/// to an endpoint that already reported zero surfaces.
+pub(crate) fn winui_endpoint_sequence(
+    start_endpoint: u32,
+    max_endpoints: u32,
+    skip_endpoint: u32,
+) -> Vec<u32> {
+    let max_ep = max_endpoints.max(1);
+    let start = start_endpoint.clamp(1, max_ep);
+    let mut seq = Vec::with_capacity(max_ep as usize);
+    for offset in 0..max_ep {
+        let idx = ((start - 1 + offset) % max_ep) + 1;
+        if skip_endpoint != 0 && max_ep > 1 && idx == skip_endpoint {
+            continue;
+        }
+        seq.push(idx);
+    }
+    if seq.is_empty() {
+        seq.push(start);
+    }
+    seq
+}
+
 /// Invokes WinUI 3 `Microsoft.Internal.FrameworkUdk.dll::InitializeXamlDiagnosticsEx`
 /// on `WinUIVisualDiagConnection1..N` (used for Windows 11 File Explorer XAML).
 pub fn invoke_initialize_xaml_diagnostics_winui_inproc_wait(
@@ -2168,6 +2193,26 @@ pub fn invoke_initialize_xaml_diagnostics_winui_inproc_wait(
     init_data: &str,
     max_endpoints: u32,
     wait_ms: u64,
+) -> HRESULT {
+    invoke_initialize_xaml_diagnostics_winui_inproc_wait_from(
+        shell_pid,
+        dll_path,
+        init_data,
+        1,
+        max_endpoints,
+        wait_ms,
+        0,
+    )
+}
+
+pub fn invoke_initialize_xaml_diagnostics_winui_inproc_wait_from(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    start_endpoint: u32,
+    max_endpoints: u32,
+    wait_ms: u64,
+    skip_endpoint: u32,
 ) -> HRESULT {
     const STILL_ACTIVE_CODE: u32 = 259;
     unsafe {
@@ -2191,9 +2236,11 @@ pub fn invoke_initialize_xaml_diagnostics_winui_inproc_wait(
         let empty = to_wide("");
         let tap_w = to_wide(&dll_path.to_string_lossy());
         let data_w = to_wide(init_data);
-        let endpoints: Vec<Vec<u16>> = (1..=max_endpoints.max(1))
-            .map(|idx| to_wide(&format!("WinUIVisualDiagConnection{idx}")))
-            .collect();
+        let endpoints: Vec<Vec<u16>> =
+            winui_endpoint_sequence(start_endpoint, max_endpoints, skip_endpoint)
+                .into_iter()
+                .map(|idx| to_wide(&format!("WinUIVisualDiagConnection{idx}")))
+                .collect();
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             let mut best_hr = HRESULT(-2147023728);
@@ -2235,12 +2282,33 @@ pub fn invoke_initialize_xaml_diagnostics_winui_inproc_wait(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait(
     shell_pid: u32,
     dll_path: &std::path::Path,
     init_data: &str,
     max_endpoints: u32,
     wait_ms: u64,
+) -> HRESULT {
+    invoke_initialize_xaml_diagnostics_winui_wait_from(
+        shell_pid,
+        dll_path,
+        init_data,
+        1,
+        max_endpoints,
+        wait_ms,
+        0,
+    )
+}
+
+pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait_from(
+    shell_pid: u32,
+    dll_path: &std::path::Path,
+    init_data: &str,
+    start_endpoint: u32,
+    max_endpoints: u32,
+    wait_ms: u64,
+    skip_endpoint: u32,
 ) -> HRESULT {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
@@ -2250,12 +2318,14 @@ pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait(
     const E_FAIL_HR: i32 = -2147467259;
 
     let Ok(exe) = std::env::current_exe() else {
-        return invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+        return invoke_initialize_xaml_diagnostics_winui_inproc_wait_from(
             shell_pid,
             dll_path,
             init_data,
+            start_endpoint,
             max_endpoints,
             wait_ms,
+            skip_endpoint,
         );
     };
     let is_runtime_exe = exe
@@ -2266,12 +2336,14 @@ pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait(
                 || n.eq_ignore_ascii_case("litewallpaperruntime.exe")
         });
     if !is_runtime_exe {
-        return invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+        return invoke_initialize_xaml_diagnostics_winui_inproc_wait_from(
             shell_pid,
             dll_path,
             init_data,
+            start_endpoint,
             max_endpoints,
             wait_ms,
+            skip_endpoint,
         );
     }
     let mut cmd = Command::new(&exe);
@@ -2281,10 +2353,10 @@ pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait(
         &dll_path.to_string_lossy(),
         init_data,
         &max_endpoints.to_string(),
+        &wait_ms.to_string(),
+        &start_endpoint.clamp(1, max_endpoints.max(1)).to_string(),
+        &skip_endpoint.to_string(),
     ]);
-    if wait_ms > 0 {
-        cmd.arg(wait_ms.to_string());
-    }
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2294,12 +2366,14 @@ pub(crate) fn invoke_initialize_xaml_diagnostics_winui_wait(
     {
         Ok(child) => child,
         Err(_) => {
-            return invoke_initialize_xaml_diagnostics_winui_inproc_wait(
+            return invoke_initialize_xaml_diagnostics_winui_inproc_wait_from(
                 shell_pid,
                 dll_path,
                 init_data,
+                start_endpoint,
                 max_endpoints,
                 wait_ms,
+                skip_endpoint,
             );
         }
     };
@@ -2460,13 +2534,32 @@ pub(crate) fn win32_floating_params(
     settings: &TaskbarSettings,
     build: u32,
 ) -> (bool, u16, u16, u16) {
-    let clamp_mx = |mx: u16| -> u16 {
-        if build < 22000 {
-            mx.min(4)
-        } else {
-            mx
+    // Issue #97: Windows 10 udwm.dll disables ACCENT_ENABLE_ACRYLICBLURBEHIND whenever a
+    // non-null SetWindowRgn clips Shell_TrayWnd. Only enable floating regions on Win10 when
+    // the user explicitly toggles `settings.floating`.
+    if build < 22000 {
+        if !settings.floating || matches!(style, "normal" | "opaque") {
+            return (false, 0, 0, 0);
         }
-    };
+        let radius = if settings.corner_radius > 0 {
+            settings.corner_radius
+        } else {
+            match style {
+                "dock" | "pill" => 16,
+                "islands" | "notch" => 14,
+                "frame" | "nothing" => 4,
+                "clear" => 12,
+                _ => 10,
+            }
+        };
+        return (
+            true,
+            settings.margin_x.min(4),
+            settings.margin_y.clamp(1, 5),
+            radius,
+        );
+    }
+    let clamp_mx = |mx: u16| mx;
     match style {
         "normal" | "opaque" => (false, 0, 0, 0),
         "clear" => {
@@ -2956,18 +3049,20 @@ impl TaskbarController {
             if index == 0 {
                 primary_style = style.to_string();
             }
-            let (accent_state, accent_flags, abgr) = win32_accent_policy_with_transparency(
-                style,
-                settings.opacity,
-                light_theme,
-                build,
-                transparency_enabled,
-            );
             let dpi = dpi_for_window(bar.hwnd);
             let w = bar.rect.right - bar.rect.left;
             let h = bar.rect.bottom - bar.rect.top;
             let (bar_floating, rgn_mx, rgn_my, rgn_radius) =
                 win32_floating_params(style, settings, build);
+            // Windows 10 udwm.dll breaks acrylic blur when paired with SetWindowRgn, so
+            // explicit floating mode on Win10 downgrades cleanly to TRANSPARENTGRADIENT.
+            let (accent_state, accent_flags, abgr) = win32_accent_policy_with_transparency(
+                style,
+                settings.opacity,
+                light_theme,
+                build,
+                transparency_enabled && !bar_floating,
+            );
             let rgn_sig = if bar_floating {
                 (true, rgn_mx, rgn_my, rgn_radius, w, h, dpi)
             } else {
@@ -3274,10 +3369,10 @@ impl TaskbarController {
                 )
             } else if !self.last_transparency_enabled {
                 format!(
-                    "Active · {style_label} (Windows 10 · enable Transparency effects in Windows Settings for blur)"
+                    "Active · {style_label} (Windows 10 Win32 Clear · enable Transparency effects in Settings for Acrylic blur)"
                 )
             } else {
-                format!("Active · {style_label} (Windows 10)")
+                format!("Active · {style_label} (Windows 10 Win32 Acrylic/Clear)")
             }
         } else {
             match tap_status {
@@ -3381,7 +3476,7 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 47);
+        assert_eq!(TAP_SHARED_VERSION, 48);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
@@ -3515,38 +3610,43 @@ mod tests {
     }
 
     #[test]
-    fn win32_floating_params_clamps_win10_margins_and_differentiates_styles() {
+    fn win32_floating_params_avoids_win10_setwindowrgn_acrylic_conflict() {
         let mut s = TaskbarSettings::default();
         s.margin_x = 12;
         s.margin_y = 4;
         s.corner_radius = 0;
+        s.floating = false;
 
-        assert_eq!(win32_floating_params("normal", &s, 19045), (false, 0, 0, 0));
-        assert_eq!(win32_floating_params("opaque", &s, 19045), (false, 0, 0, 0));
-        assert_eq!(win32_floating_params("clear", &s, 19045), (false, 0, 0, 0));
-        assert_eq!(win32_floating_params("shelf", &s, 19045), (false, 0, 0, 0));
+        // On Windows 10, default non-floating styles must NOT attach SetWindowRgn so
+        // ACCENT_ENABLE_ACRYLICBLURBEHIND works cleanly (issue #97).
+        for st in [
+            "normal", "opaque", "clear", "shelf", "pill", "islands", "prism", "tiles", "dock",
+            "rail", "frame", "notch",
+        ] {
+            assert_eq!(
+                win32_floating_params(st, &s, 19045),
+                (false, 0, 0, 0),
+                "Win10 default style '{st}' must not force SetWindowRgn"
+            );
+        }
+        let (state, _, _) =
+            win32_accent_policy_with_transparency("tiles", 25, false, 19045, true);
+        assert_eq!(state, ACCENT_ENABLE_ACRYLICBLURBEHIND);
 
-        let (pf, pmx, pmy, pr) = win32_floating_params("pill", &s, 19045);
-        let (isf, ismx, ismy, isr) = win32_floating_params("islands", &s, 19045);
-        let (prf, prmx, prmy, prr) = win32_floating_params("prism", &s, 19045);
-        let (dkf, dkmx, _, dkr) = win32_floating_params("dock", &s, 19045);
-        let (rf, _, _, _) = win32_floating_params("rail", &s, 19045);
-        let (frf, frmx, _, frr) = win32_floating_params("frame", &s, 19045);
-        let (ncf, ncmx, _, ncr) = win32_floating_params("notch", &s, 19045);
-        assert!(pf && isf && prf && dkf && !rf && frf && ncf);
-        assert!(pmx <= 4 && ismx <= 4 && prmx <= 4 && dkmx <= 4 && frmx <= 4 && ncmx <= 4);
-        assert_eq!((pmy, pr), (4, 16));
-        assert_eq!((ismy, isr), (4, 14));
-        assert_eq!((prmy, prr), (4, 10));
-        assert_eq!((dkr, frr, ncr), (16, 4, 14));
-
-        // On Windows 11 fallback, larger horizontal margin is preserved.
+        // On Windows 11 fallback, larger horizontal margin & floating styles remain preserved.
         let (pf11, pmx11, _, _) = win32_floating_params("pill", &s, 26100);
         assert!(pf11);
         assert_eq!(pmx11, 12);
 
+        // When a Windows 10 user explicitly enables floating mode, clamp margin_x <= 4 and
+        // downgrade acrylic to TRANSPARENTGRADIENT to avoid udwm.dll clipping failure.
         s.floating = true;
         assert_eq!(win32_floating_params("clear", &s, 19045), (true, 4, 4, 12));
+        assert_eq!(win32_floating_params("tiles", &s, 19045), (true, 4, 4, 10));
+        assert_eq!(win32_floating_params("normal", &s, 19045), (false, 0, 0, 0));
+        let (flt_state, _, _) =
+            win32_accent_policy_with_transparency("tiles", 25, false, 19045, false);
+        assert_eq!(flt_state, ACCENT_ENABLE_TRANSPARENTGRADIENT);
     }
 
     #[test]
@@ -3871,5 +3971,13 @@ mod tests {
             RECT { left: 1858, top: 0, right: 1920, bottom: 1080 },
             mon
         ));
+    }
+
+    #[test]
+    fn winui_endpoint_sequence_rotates_and_skips_zero_surface_endpoint() {
+        assert_eq!(winui_endpoint_sequence(1, 8, 0), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(winui_endpoint_sequence(2, 8, 1), vec![2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(winui_endpoint_sequence(3, 8, 2), vec![3, 4, 5, 6, 7, 8, 1]);
+        assert_eq!(winui_endpoint_sequence(1, 1, 1), vec![1]);
     }
 }

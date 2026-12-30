@@ -54,7 +54,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 31;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 32;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -708,9 +708,20 @@ struct StartTapContext {
     registry: Arc<Mutex<StartTreeRegistry>>,
     tree_dump_budget: AtomicU32,
     header_dump_budget: AtomicU32,
+    burst_reapply_pending: AtomicBool,
+    burst_wake_event: AtomicIsize,
 }
 
 impl StartTapContext {
+    fn schedule_burst_reapply(&self) {
+        self.burst_reapply_pending.store(true, Ordering::Release);
+        let ev = self.burst_wake_event.load(Ordering::Acquire);
+        if ev != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(ev as *mut c_void));
+            }
+        }
+    }
     fn snapshot(&self) -> StartConfigSnapshot {
         *self.config.lock().unwrap()
     }
@@ -1404,6 +1415,7 @@ unsafe extern "system" fn spcb_invoke(
                 true
             } else {
                 target.reapply_pending = false;
+                ctx.schedule_burst_reapply();
                 false
             }
         });
@@ -4267,11 +4279,18 @@ unsafe fn apply_target_on_ui_thread(
     }
 }
 
-unsafe fn apply_all_on_ui_thread(ctx: &Arc<StartTapContext>, cfg: &StartConfigSnapshot) {
+unsafe fn apply_all_on_ui_thread(ctx: &Arc<StartTapContext>, cfg: &StartConfigSnapshot, force: bool) {
     let keys: Vec<usize> = START_UI_STATE.with(|cell| {
-        cell.try_borrow()
-            .map(|s| s.targets.keys().copied().collect())
-            .unwrap_or_default()
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            if force {
+                for target in s.targets.values_mut() {
+                    target.applied_sig = None;
+                }
+            }
+            s.targets.keys().copied().collect()
+        } else {
+            Vec::new()
+        }
     });
     for key in keys {
         apply_target_on_ui_thread(ctx, key, cfg);
@@ -4279,19 +4298,12 @@ unsafe fn apply_all_on_ui_thread(ctx: &Arc<StartTapContext>, cfg: &StartConfigSn
 }
 
 unsafe fn restore_all_on_ui_thread(ctx: &Arc<StartTapContext>) {
-    START_UI_STATE.with(|cell| {
-        if let Ok(mut state) = cell.try_borrow_mut() {
-            for target in state.targets.values_mut() {
-                target.applied_sig = None;
-            }
-        }
-    });
     let off = StartConfigSnapshot {
         enabled: false,
         shutdown: false,
         ..StartConfigSnapshot::default()
     };
-    apply_all_on_ui_thread(ctx, &off);
+    apply_all_on_ui_thread(ctx, &off, true);
 }
 
 unsafe fn cleanup_all_on_ui_thread(ctx: &Arc<StartTapContext>) {
@@ -4684,8 +4696,13 @@ unsafe extern "system" fn stc_on_element_state_changed(
 
 // ---------- Worker Main Loop ----------
 
-unsafe fn dispatch_apply_sync(ctx: &Arc<StartTapContext>, wait_ms: u32) {
+unsafe fn dispatch_apply_sync(
+    ctx: &Arc<StartTapContext>,
+    wait_ms: u32,
+    force: bool,
+) -> (usize, usize) {
     let tids = ctx.ui_thread_ids();
+    let tid_count = tids.len();
     let mut wait_events = Vec::new();
     for tid in tids {
         if let Some(done_ev) = crate::SyncEvent::new() {
@@ -4694,7 +4711,7 @@ unsafe fn dispatch_apply_sync(ctx: &Arc<StartTapContext>, wait_ms: u32) {
             if ctx.enqueue_on_tid(tid, true, move || {
                 if !ctx_c.shutdown.load(Ordering::Acquire) {
                     let cfg = ctx_c.snapshot();
-                    apply_all_on_ui_thread(&ctx_c, &cfg);
+                    apply_all_on_ui_thread(&ctx_c, &cfg, force);
                 }
                 done_cb.signal();
             }) {
@@ -4702,9 +4719,11 @@ unsafe fn dispatch_apply_sync(ctx: &Arc<StartTapContext>, wait_ms: u32) {
             }
         }
     }
+    let enqueued = wait_events.len();
     for ev in wait_events {
         ev.wait(wait_ms);
     }
+    (tid_count, enqueued)
 }
 
 unsafe fn dispatch_restore_sync(ctx: &Arc<StartTapContext>, wait_ms: u32) {
@@ -4883,6 +4902,8 @@ pub(crate) fn run_start_tap_worker(
                 registry: Arc::new(Mutex::new(StartTreeRegistry::new(is_search_host))),
                 tree_dump_budget: AtomicU32::new(if is_search_host { 160 } else { 80 }),
                 header_dump_budget: AtomicU32::new(32),
+                burst_reapply_pending: AtomicBool::new(false),
+                burst_wake_event: AtomicIsize::new(config_event.0 as isize),
             });
 
             *active_start_context().lock().unwrap() = Some(Arc::clone(&ctx));
@@ -4935,6 +4956,7 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
             let mut current_rt_pid: u32 = 0;
             let mut runtime_proc: Option<HandleGuard> = None;
             let mut last_seq = 0u32;
+            let mut burst_due: Option<std::time::Instant> = None;
 
             loop {
                 if GLOBAL_SHUTDOWN.load(Ordering::Acquire)
@@ -4959,6 +4981,10 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                 if snap.shutdown {
                     break;
                 }
+                if ctx.burst_reapply_pending.swap(false, Ordering::AcqRel) {
+                    burst_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(550));
+                }
+                let mut dead_dispatchers = false;
                 if snap.seq != last_seq {
                     // Coalesce any burst that landed before wake.
                     snap = StartConfigSnapshot::from_shared(shared);
@@ -4966,9 +4992,27 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                         break;
                     }
                     last_seq = snap.seq;
+                    burst_due = None;
                     ctx.set_config(snap);
-                    dispatch_apply_sync(&ctx, 250);
+                    let (tids, enq) = dispatch_apply_sync(&ctx, 250, true);
+                    if tids > 0 && enq == 0 {
+                        dead_dispatchers = true;
+                    }
                     shared.applied_seq.store(snap.seq, Ordering::Release);
+                } else if let Some(due) = burst_due {
+                    if std::time::Instant::now() >= due {
+                        burst_due = None;
+                        if snap.enabled {
+                            let (tids, enq) = dispatch_apply_sync(&ctx, 250, true);
+                            if tids > 0 && enq == 0 {
+                                dead_dispatchers = true;
+                            }
+                        }
+                    }
+                }
+                if dead_dispatchers {
+                    diag_start_log("StartWorker: all UI dispatchers dead -> detaching for fresh attach");
+                    break;
                 }
                 shared.styled_surfaces.store(
                     ctx.styled_surfaces.load(Ordering::Acquire),
@@ -4981,7 +5025,18 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                 let poll_dead_rt = runtime_proc.is_none()
                     && current_rt_pid != 0
                     && shared.enabled.load(Ordering::Acquire) != 0;
-                let timeout_ms = if poll_dead_rt { 1000 } else { INFINITE };
+                let mut timeout_ms = if poll_dead_rt { 1000 } else { INFINITE };
+                if let Some(due) = burst_due {
+                    let rem = due
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .clamp(10, u32::MAX as u128) as u32;
+                    timeout_ms = if timeout_ms == INFINITE {
+                        rem
+                    } else {
+                        timeout_ms.min(rem)
+                    };
+                }
                 let mut handles = Vec::with_capacity(3);
                 handles.push(config_event);
                 handles.push(shutdown_wake);
@@ -5005,6 +5060,7 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                     current_rt_pid = 0;
                     shared.runtime_pid.store(0, Ordering::Release);
                     shared.enabled.store(0, Ordering::Release);
+                    burst_due = None;
                     let off = StartConfigSnapshot {
                         enabled: false,
                         shutdown: false,
@@ -5017,6 +5073,7 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                 break;
             }
 
+            ctx.burst_wake_event.store(0, Ordering::Release);
             ctx.shutdown.store(true, Ordering::Release);
             let _ = (vtbl.unadvise_visual_tree_change)(vts, callback as *mut c_void);
             dispatch_cleanup_sync(&ctx);
@@ -5041,7 +5098,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 31);
+        assert_eq!(START_TAP_SHARED_VERSION, 32);
     }
 
     #[test]
@@ -5546,5 +5603,30 @@ mod tests {
             allow_prop_cb_reapply(&mut window, &mut count, t0 + std::time::Duration::from_millis(520)),
             "callback after 500ms cooldown must be allowed again"
         );
+    }
+
+    #[test]
+    fn burst_reapply_pending_sets_deferred_convergence_flag() {
+        let ctx = StartTapContext {
+            config: Mutex::new(StartConfigSnapshot::default()),
+            shutdown: AtomicBool::new(false),
+            is_search_host: false,
+            diag_ptr: 0,
+            shared_addr: AtomicIsize::new(0),
+            styled_surfaces: AtomicU32::new(0),
+            last_hr: AtomicI32::new(0),
+            surface_keys: Mutex::new(HashSet::new()),
+            dispatcher_queues: Mutex::new(HashMap::new()),
+            core_dispatchers: Mutex::new(HashMap::new()),
+            registry: Arc::new(Mutex::new(StartTreeRegistry::new(false))),
+            tree_dump_budget: AtomicU32::new(0),
+            header_dump_budget: AtomicU32::new(0),
+            burst_reapply_pending: AtomicBool::new(false),
+            burst_wake_event: AtomicIsize::new(0),
+        };
+        assert!(!ctx.burst_reapply_pending.load(Ordering::Acquire));
+        ctx.schedule_burst_reapply();
+        assert!(ctx.burst_reapply_pending.swap(false, Ordering::AcqRel));
+        assert!(!ctx.burst_reapply_pending.load(Ordering::Acquire));
     }
 }

@@ -30,9 +30,9 @@ use windows::Win32::Foundation::{
     HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetCurrentObject, GetObjectW,
-    GetSysColor, IsRectEmpty, RedrawWindow, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, COLOR_GRADIENTINACTIVECAPTION, COLOR_INACTIVECAPTION, COLOR_WINDOW,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetClipBox, GetCurrentObject,
+    GetObjectW, GetSysColor, IsRectEmpty, RedrawWindow, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, COLOR_GRADIENTINACTIVECAPTION, COLOR_INACTIVECAPTION, COLOR_WINDOW,
     DIB_RGB_COLORS, HBRUSH, HDC, HGDIOBJ, LOGBRUSH, OBJ_BRUSH, OBJ_FONT, RDW_ALLCHILDREN,
     RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RGBQUAD,
 };
@@ -71,7 +71,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261);
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262);
 
 pub(crate) const EXPLORER_TAP_SHARED_MAGIC: u32 = 0x4C57_4558; // 'LWEX'
-pub(crate) const EXPLORER_TAP_SHARED_VERSION: u32 = 8;
+pub(crate) const EXPLORER_TAP_SHARED_VERSION: u32 = 9;
 
 pub(crate) const DRIVE_NATIVE: u32 = 0;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -472,6 +472,28 @@ struct DwmBlurBehind {
     f_transition_on_maximized: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DttOpts {
+    dw_size: u32,
+    dw_flags: u32,
+    cr_text: u32,
+    cr_border: u32,
+    cr_shadow: u32,
+    i_text_shadow_type: i32,
+    pt_shadow_offset_x: i32,
+    pt_shadow_offset_y: i32,
+    i_border_size: i32,
+    i_font_prop_id: i32,
+    i_color_prop_id: i32,
+    i_state_id: i32,
+    f_apply_overlay: i32,
+    i_glow_size: i32,
+    pfn_draw_text_callback: usize,
+    l_param: isize,
+}
+const _: () = assert!(std::mem::size_of::<DttOpts>() == 72);
+
 type DwmExtendFn = unsafe extern "system" fn(HWND, *const Margins) -> HRESULT;
 type DwmSetAttrFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
 type DwmEnableBlurBehindFn = unsafe extern "system" fn(HWND, *const DwmBlurBehind) -> HRESULT;
@@ -484,6 +506,24 @@ type DrawThemeBgFn =
     unsafe extern "system" fn(isize, HDC, i32, i32, *const RECT, *const RECT) -> HRESULT;
 type DrawThemeBgExFn =
     unsafe extern "system" fn(isize, HDC, i32, i32, *const RECT, *const c_void) -> HRESULT;
+type DrawThemeTextExFn = unsafe extern "system" fn(
+    isize,
+    HDC,
+    i32,
+    i32,
+    PCWSTR,
+    i32,
+    u32,
+    *mut RECT,
+    *const DttOpts,
+) -> HRESULT;
+type DrawThemeTextFn =
+    unsafe extern "system" fn(isize, HDC, i32, i32, PCWSTR, i32, u32, u32, *const RECT) -> HRESULT;
+type DrawTextWFn = unsafe extern "system" fn(HDC, *const u16, i32, *mut RECT, u32) -> i32;
+type DrawTextExWFn =
+    unsafe extern "system" fn(HDC, *mut u16, i32, *mut RECT, u32, *const c_void) -> i32;
+type RegGetValueWFn =
+    unsafe extern "system" fn(isize, PCWSTR, PCWSTR, u32, *mut u32, *mut c_void, *mut u32) -> i32;
 type BeginBufPaintFn =
     unsafe extern "system" fn(HDC, *const RECT, i32, *const BpPaintParams, *mut HDC) -> isize;
 type EndBufPaintFn = unsafe extern "system" fn(isize, i32) -> HRESULT;
@@ -538,6 +578,11 @@ struct DynApis {
     get_theme_class: Option<GetThemeClassFn>,
     draw_theme_bg: Option<DrawThemeBgFn>,
     draw_theme_bg_ex: Option<DrawThemeBgExFn>,
+    draw_theme_text_ex: Option<DrawThemeTextExFn>,
+    draw_theme_text: Option<DrawThemeTextFn>,
+    draw_text_w: Option<DrawTextWFn>,
+    draw_text_ex_w: Option<DrawTextExWFn>,
+    reg_get_value_w: Option<RegGetValueWFn>,
     begin_buf_paint: Option<BeginBufPaintFn>,
     end_buf_paint: Option<EndBufPaintFn>,
     get_buf_bits: Option<GetBufPaintBitsFn>,
@@ -576,6 +621,10 @@ static ORIG_PAT_BLT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_EXT_TEXT_OUT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_DRAW_THEME_BG: AtomicUsize = AtomicUsize::new(0);
 static ORIG_DRAW_THEME_BG_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DRAW_THEME_TEXT_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DRAW_THEME_TEXT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DRAW_TEXT_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_DRAW_TEXT_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BEGIN_BUF_PAINT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_END_BUF_PAINT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_DRAW_ICON_EX: AtomicUsize = AtomicUsize::new(0);
@@ -602,6 +651,7 @@ fn apis() -> &'static DynApis {
         let g32 = windows::core::w!("gdi32.dll");
         let uxt = windows::core::w!("uxtheme.dll");
         let k32 = windows::core::w!("kernel32.dll");
+        let adv = windows::core::w!("advapi32.dll");
         let fp = |a: usize| if a != 0 { Some(a) } else { None };
         let dwm_extend = fp(load_proc(dwm, c"DwmExtendFrameIntoClientArea"))
             .map(|a| std::mem::transmute(a));
@@ -619,6 +669,13 @@ fn apis() -> &'static DynApis {
             fp(load_proc(uxt, c"DrawThemeBackground")).map(|a| std::mem::transmute(a));
         let draw_theme_bg_ex =
             fp(load_proc(uxt, c"DrawThemeBackgroundEx")).map(|a| std::mem::transmute(a));
+        let draw_theme_text_ex =
+            fp(load_proc(uxt, c"DrawThemeTextEx")).map(|a| std::mem::transmute(a));
+        let draw_theme_text =
+            fp(load_proc(uxt, c"DrawThemeText")).map(|a| std::mem::transmute(a));
+        let draw_text_w = fp(load_proc(u32d, c"DrawTextW")).map(|a| std::mem::transmute(a));
+        let draw_text_ex_w = fp(load_proc(u32d, c"DrawTextExW")).map(|a| std::mem::transmute(a));
+        let reg_get_value_w = fp(load_proc(adv, c"RegGetValueW")).map(|a| std::mem::transmute(a));
         let begin_buf_paint =
             fp(load_proc(uxt, c"BeginBufferedPaint")).map(|a| std::mem::transmute(a));
         let end_buf_paint = fp(load_proc(uxt, c"EndBufferedPaint")).map(|a| std::mem::transmute(a));
@@ -685,6 +742,18 @@ fn apis() -> &'static DynApis {
         if let Some(f) = draw_theme_bg_ex {
             ORIG_DRAW_THEME_BG_EX.store(f as usize, Ordering::Release);
         }
+        if let Some(f) = draw_theme_text_ex {
+            ORIG_DRAW_THEME_TEXT_EX.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = draw_theme_text {
+            ORIG_DRAW_THEME_TEXT.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = draw_text_w {
+            ORIG_DRAW_TEXT_W.store(f as usize, Ordering::Release);
+        }
+        if let Some(f) = draw_text_ex_w {
+            ORIG_DRAW_TEXT_EX_W.store(f as usize, Ordering::Release);
+        }
         if let Some(f) = begin_buf_paint {
             ORIG_BEGIN_BUF_PAINT.store(f as usize, Ordering::Release);
         }
@@ -706,6 +775,11 @@ fn apis() -> &'static DynApis {
             get_theme_class,
             draw_theme_bg,
             draw_theme_bg_ex,
+            draw_theme_text_ex,
+            draw_theme_text,
+            draw_text_w,
+            draw_text_ex_w,
+            reg_get_value_w,
             begin_buf_paint,
             end_buf_paint,
             get_buf_bits,
@@ -748,7 +822,7 @@ struct TlsPaintState {
     veil_bmp: isize,
     veil_old: isize,
     veil_bits: usize,
-    icon_pills: HashMap<(i32, i32), (isize, isize, isize)>,
+    icon_pills: HashMap<(i32, i32, bool), (isize, isize, isize)>,
 }
 
 impl Drop for TlsPaintState {
@@ -932,11 +1006,11 @@ unsafe fn is_window_bg_color(color: u32) -> bool {
     {
         return true;
     }
-    // Common Windows 11 dark-mode active & inactive Explorer fills (#161616..#363636)
+    // Common Windows 11 dark-mode active & inactive Explorer fills (#121212..#363636, incl. ProperTree #131313)
     let r = color & 0xFF;
     let g = (color >> 8) & 0xFF;
     let b = (color >> 16) & 0xFF;
-    if r == g && g == b && (0x16..=0x36).contains(&r) {
+    if r == g && g == b && (0x12..=0x36).contains(&r) {
         return true;
     }
     if matches!(
@@ -1300,16 +1374,73 @@ pub(crate) fn render_drive_bar_rgba(
     out
 }
 
+pub(crate) fn explorer_wants_dark_text(wallpaper_is_light: bool, opacity: u32) -> bool {
+    wallpaper_is_light && opacity < 70
+}
+
+pub(crate) fn adapt_explorer_text_rgb(tc_colorref: u32, want_dark_text: bool) -> (u32, u32, u32) {
+    let r = tc_colorref & 0xFF;
+    let g = (tc_colorref >> 8) & 0xFF;
+    let b = (tc_colorref >> 16) & 0xFF;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    // Preserve saturated/colorful accent text (e.g. hyperlinks, status warnings).
+    if max_c - min_c > 32 {
+        return (r, g, b);
+    }
+    let luma = (r + (g << 1) + b) >> 2;
+    if want_dark_text && luma > 135 {
+        let v = 255u32.saturating_sub(luma).clamp(16, 92);
+        (v, v, v)
+    } else if !want_dark_text && luma < 120 {
+        let v = 255u32.saturating_sub(luma).clamp(168, 246);
+        (v, v, v)
+    } else {
+        (r, g, b)
+    }
+}
+
+pub(crate) fn adapt_explorer_colorref(tc_colorref: u32, want_dark_text: bool) -> u32 {
+    let (r, g, b) = adapt_explorer_text_rgb(tc_colorref, want_dark_text);
+    (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16)
+}
+
+pub(crate) fn explorer_dwm_dark_mode_value(wallpaper_is_light: bool, opacity: u32) -> i32 {
+    i32::from(!explorer_wants_dark_text(wallpaper_is_light, opacity))
+}
+
+unsafe fn read_apps_use_light_theme() -> bool {
+    let Some(reg_get) = apis().reg_get_value_w else {
+        return false;
+    };
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let subkey = wide_z(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide_z("AppsUseLightTheme");
+    let mut data = 0u32;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    let status = reg_get(
+        HKEY_CURRENT_USER,
+        PCWSTR(subkey.as_ptr()),
+        PCWSTR(value.as_ptr()),
+        RRF_RT_REG_DWORD,
+        std::ptr::null_mut(),
+        (&mut data as *mut u32).cast(),
+        &mut cb,
+    );
+    status == 0 && data != 0
+}
+
 fn explorer_veil_argb(cfg: &ExplorerCfg) -> u32 {
     if cfg.opacity == 0 {
         return 0x0000_0000;
     }
+    if explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity) {
+        let a = ((cfg.opacity + 18).min(100) * 196 / 100).clamp(44, 196);
+        return (a << 24) | 0x00F0_F2F6;
+    }
     let rgb = smooth_explorer_tint_rgb(cfg.adaptive_tint_rgb);
-    let a = if cfg.wallpaper_is_light {
-        ((cfg.opacity + 18).min(100) * 196 / 100).clamp(44, 196)
-    } else {
-        (cfg.opacity * 196 / 100).clamp(8, 196)
-    };
+    let a = (cfg.opacity * 196 / 100).clamp(8, 196);
     (a << 24) | rgb
 }
 
@@ -1456,6 +1587,8 @@ unsafe fn apply_explorer_window_backdrop(hwnd: HWND, cfg: &ExplorerCfg) {
         let _ = dwm_attr(hwnd, 34, (&def_border as *const u32).cast(), 4);
         let def_corner: i32 = 0; // DWMWCP_DEFAULT
         let _ = dwm_attr(hwnd, 33, (&def_corner as *const i32).cast(), 4);
+        let sys_dark: i32 = i32::from(!read_apps_use_light_theme());
+        let _ = dwm_attr(hwnd, 20, (&sys_dark as *const i32).cast(), 4);
         return;
     }
     // Always clear legacy SWCA first: on Win11 Build 26300 SWCA ignores alpha on CabinetWClass
@@ -1471,7 +1604,15 @@ unsafe fn apply_explorer_window_backdrop(hwnd: HWND, cfg: &ExplorerCfg) {
     let corner_pref: i32 = if cfg.corner_radius <= 3 { 1 } else { 2 }; // DONOTROUND / ROUND
     let _ = dwm_attr(hwnd, 33, (&corner_pref as *const i32).cast(), 4);
 
-    let border_abgr: u32 = 0x004A_4642;
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    let dark_mode: i32 = explorer_dwm_dark_mode_value(cfg.wallpaper_is_light, cfg.opacity);
+    let _ = dwm_attr(hwnd, 20, (&dark_mode as *const i32).cast(), 4);
+
+    let border_abgr: u32 = if want_dark_text {
+        0x00C4_C0BC
+    } else {
+        0x004A_4642
+    };
     let _ = dwm_attr(hwnd, 34, (&border_abgr as *const u32).cast(), 4);
 
     // Crystal mode: DWMSBT_NONE + DwmEnableBlurBehindWindow lets both live wallpaper and our
@@ -1565,6 +1706,12 @@ unsafe extern "system" fn hook_dwm_set_attr(
         let cfg = current_cfg();
         if cfg.enabled && !cfg.shutdown {
             ensure_cabinet_styled(hwnd);
+            if attr == 20 {
+                // DWMWA_USE_IMMERSIVE_DARK_MODE -> keep caption glyphs matched to active glass polarity.
+                let dark_mode: i32 =
+                    explorer_dwm_dark_mode_value(cfg.wallpaper_is_light, cfg.opacity);
+                return orig_fn(hwnd, attr, (&dark_mode as *const i32).cast(), 4);
+            }
             if attr == 35 {
                 // Suppress opaque inactive DWMWA_CAPTION_COLOR writes on CabinetWClass.
                 return S_OK;
@@ -1874,7 +2021,8 @@ unsafe extern "system" fn hook_ext_text_out(
             } else {
                 RECT::default()
             };
-            if tr.right > tr.left && tr.bottom > tr.top && (tr.right - tr.left) <= 2048 && (tr.bottom - tr.top) <= 256 {
+            let tr = clip_and_clamp_text_rect(hdc, tr, 2048, 256);
+            if tr.right > tr.left && tr.bottom > tr.top {
                 let blend = BLENDFUNCTION {
                     BlendOp: 0,
                     BlendFlags: 0,
@@ -1888,7 +2036,7 @@ unsafe extern "system" fn hook_ext_text_out(
                     p_blend: &blend,
                 };
                 let mut mem_dc = HDC::default();
-                let hpb = begin_bp(hdc, &tr, 1 /* BPBF_TOPDOWNDIB */, &bp, &mut mem_dc);
+                let hpb = begin_bp(hdc, &tr, 2 /* BPBF_TOPDOWNDIB */, &bp, &mut mem_dc);
                 if hpb != 0 && !mem_dc.0.is_null() {
                     let prev_f = SelectObject(mem_dc, GetCurrentObject(hdc, OBJ_FONT));
                     set_ta(mem_dc, ta);
@@ -1901,9 +2049,9 @@ unsafe extern "system" fn hook_ext_text_out(
                     let mut stride = 0i32;
                     if get_bits(hpb, &mut px_ptr, &mut stride).is_ok() && !px_ptr.is_null() {
                         let tc = get_tc(hdc);
-                        let tr_c = tc & 0xFF;
-                        let tg_c = (tc >> 8) & 0xFF;
-                        let tb_c = (tc >> 16) & 0xFF;
+                        let want_dark_text =
+                            explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+                        let (tr_c, tg_c, tb_c) = adapt_explorer_text_rgb(tc, want_dark_text);
                         let h_px = (tr.bottom - tr.top).max(0);
                         let w_px = (tr.right - tr.left).max(0);
                         for row in 0..h_px {
@@ -1938,6 +2086,585 @@ unsafe extern "system" fn hook_ext_text_out(
         res = orig_fn(hdc, x, y, options, lprect, lp_str, c, lp_dx);
     }
     res
+}
+
+const DTT_TEXTCOLOR: u32 = 0x0001;
+const DTT_BORDERCOLOR: u32 = 0x0002;
+const DTT_SHADOWCOLOR: u32 = 0x0004;
+const DTT_SHADOWTYPE: u32 = 0x0008;
+const DTT_COLORPROP: u32 = 0x0080;
+const DTT_STATEID: u32 = 0x0100;
+const DTT_CALCRECT: u32 = 0x0200;
+const DTT_GLOWSIZE: u32 = 0x0800;
+const DTT_COMPOSITED: u32 = 0x2000;
+
+#[inline]
+pub(crate) fn dtt_is_calcrect(dw_text_flags: u32, dtt_flags: u32) -> bool {
+    (dw_text_flags & 0x0400) != 0 || (dtt_flags & DTT_CALCRECT) != 0
+}
+
+#[inline]
+pub(crate) fn dtt_white_mask_flags(dtt_flags: u32) -> u32 {
+    (dtt_flags
+        & !(DTT_BORDERCOLOR
+            | DTT_SHADOWCOLOR
+            | DTT_SHADOWTYPE
+            | DTT_COLORPROP
+            | DTT_GLOWSIZE
+            | DTT_COMPOSITED))
+        | DTT_TEXTCOLOR
+}
+
+#[inline]
+fn is_in_text_hook() -> bool {
+    TLS_PAINT.with(|cell| cell.try_borrow().map_or(true, |st| st.in_text_hook))
+}
+
+unsafe extern "system" fn hook_draw_theme_text_ex(
+    h_theme: isize,
+    hdc: HDC,
+    part_id: i32,
+    state_id: i32,
+    psz_text: PCWSTR,
+    cch_text: i32,
+    dw_text_flags: u32,
+    p_rect: *mut RECT,
+    p_options: *const DttOpts,
+) -> HRESULT {
+    let orig = ORIG_DRAW_THEME_TEXT_EX.load(Ordering::Acquire);
+    if orig == 0 {
+        return S_OK;
+    }
+    let orig_fn: DrawThemeTextExFn = std::mem::transmute(orig);
+    let p_opts_flags = if !p_options.is_null() {
+        (*p_options).dw_flags
+    } else {
+        0
+    };
+    if !EXPLORER_HOOKS_ACTIVE.load(Ordering::Relaxed)
+        || is_in_text_hook()
+        || psz_text.0.is_null()
+        || cch_text == 0
+        || p_rect.is_null()
+        || dtt_is_calcrect(dw_text_flags, p_opts_flags)
+    {
+        return orig_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            p_rect,
+            p_options,
+        );
+    }
+    let Some(hwnd) = get_explorer_dc_wnd(hdc) else {
+        return orig_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            p_rect,
+            p_options,
+        );
+    };
+    if is_edit_control(hwnd) {
+        return orig_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            p_rect,
+            p_options,
+        );
+    }
+    let mut opts = DttOpts {
+        dw_size: std::mem::size_of::<DttOpts>() as u32,
+        ..Default::default()
+    };
+    if !p_options.is_null() {
+        let copy_len = ((*p_options).dw_size as usize).min(std::mem::size_of::<DttOpts>());
+        if copy_len > 0 {
+            std::ptr::copy_nonoverlapping(
+                p_options.cast::<u8>(),
+                (&mut opts as *mut DttOpts).cast::<u8>(),
+                copy_len,
+            );
+        }
+        opts.dw_size = std::mem::size_of::<DttOpts>() as u32;
+    }
+    let a = apis();
+    let src_cr = if (opts.dw_flags & DTT_TEXTCOLOR) != 0 {
+        opts.cr_text
+    } else {
+        let eff_state = if (opts.dw_flags & DTT_STATEID) != 0 {
+            opts.i_state_id
+        } else {
+            state_id
+        };
+        let eff_prop = if (opts.dw_flags & DTT_COLORPROP) != 0 {
+            opts.i_color_prop_id
+        } else {
+            3803 // TMT_TEXTCOLOR
+        };
+        let mut c = 0u32;
+        if let Some(get_tc_theme) = a.get_theme_color {
+            if get_tc_theme(h_theme, part_id, eff_state, eff_prop, &mut c).is_ok() {
+                c
+            } else {
+                a.get_text_color.map_or(0x00FF_FFFF, |f| f(hdc))
+            }
+        } else {
+            a.get_text_color.map_or(0x00FF_FFFF, |f| f(hdc))
+        }
+    };
+    let cfg = current_cfg();
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    let rgb = adapt_explorer_text_rgb(src_cr, want_dark_text);
+    let mut white_opts = opts;
+    white_opts.dw_flags = dtt_white_mask_flags(opts.dw_flags);
+    white_opts.cr_text = 0x00FF_FFFF;
+    if render_draw_text_composited_rgb(hdc, p_rect, dw_text_flags, rgb, |mem_dc, rc, fmt| {
+        let mut wo = white_opts;
+        if (fmt & 0x0400) != 0 {
+            wo.dw_flags |= DTT_CALCRECT;
+        }
+        let _ = orig_fn(
+            h_theme,
+            mem_dc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            fmt,
+            rc,
+            &wo,
+        );
+        1
+    })
+    .is_some()
+    {
+        return S_OK;
+    }
+    opts.dw_flags = (opts.dw_flags & !DTT_COLORPROP) | DTT_TEXTCOLOR | DTT_COMPOSITED;
+    opts.cr_text = adapt_explorer_colorref(src_cr, want_dark_text);
+    orig_fn(
+        h_theme,
+        hdc,
+        part_id,
+        state_id,
+        psz_text,
+        cch_text,
+        dw_text_flags,
+        p_rect,
+        &opts,
+    )
+}
+
+unsafe extern "system" fn hook_draw_theme_text(
+    h_theme: isize,
+    hdc: HDC,
+    part_id: i32,
+    state_id: i32,
+    psz_text: PCWSTR,
+    cch_text: i32,
+    dw_text_flags: u32,
+    dw_text_flags2: u32,
+    p_rect: *const RECT,
+) -> HRESULT {
+    let orig = ORIG_DRAW_THEME_TEXT.load(Ordering::Acquire);
+    if orig == 0 {
+        return S_OK;
+    }
+    let orig_fn: DrawThemeTextFn = std::mem::transmute(orig);
+    if !EXPLORER_HOOKS_ACTIVE.load(Ordering::Relaxed)
+        || is_in_text_hook()
+        || psz_text.0.is_null()
+        || cch_text == 0
+        || p_rect.is_null()
+        || (dw_text_flags & 0x0400) != 0
+    {
+        return orig_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            dw_text_flags2,
+            p_rect,
+        );
+    }
+    let Some(hwnd) = get_explorer_dc_wnd(hdc) else {
+        return orig_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            dw_text_flags2,
+            p_rect,
+        );
+    };
+    if is_edit_control(hwnd) {
+        return orig_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            dw_text_flags2,
+            p_rect,
+        );
+    }
+    let a = apis();
+    let mut c = 0u32;
+    let src_cr = if let Some(get_tc_theme) = a.get_theme_color {
+        if get_tc_theme(h_theme, part_id, state_id, 3803, &mut c).is_ok() {
+            c
+        } else {
+            a.get_text_color.map_or(0x00FF_FFFF, |f| f(hdc))
+        }
+    } else {
+        a.get_text_color.map_or(0x00FF_FFFF, |f| f(hdc))
+    };
+    let cfg = current_cfg();
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    let rgb = adapt_explorer_text_rgb(src_cr, want_dark_text);
+    let orig_ex = ORIG_DRAW_THEME_TEXT_EX.load(Ordering::Acquire);
+    if orig_ex != 0 {
+        let orig_ex_fn: DrawThemeTextExFn = std::mem::transmute(orig_ex);
+        let mut rc = *p_rect;
+        let white_opts = DttOpts {
+            dw_size: std::mem::size_of::<DttOpts>() as u32,
+            dw_flags: DTT_TEXTCOLOR,
+            cr_text: 0x00FF_FFFF,
+            ..Default::default()
+        };
+        if render_draw_text_composited_rgb(hdc, &mut rc, dw_text_flags, rgb, |mem_dc, drc, fmt| {
+            let mut wo = white_opts;
+            if (fmt & 0x0400) != 0 {
+                wo.dw_flags |= DTT_CALCRECT;
+            }
+            let _ = orig_ex_fn(
+                h_theme,
+                mem_dc,
+                part_id,
+                state_id,
+                psz_text,
+                cch_text,
+                fmt,
+                drc,
+                &wo,
+            );
+            1
+        })
+        .is_some()
+        {
+            return S_OK;
+        }
+        let mut rc_fb = *p_rect;
+        let opts = DttOpts {
+            dw_size: std::mem::size_of::<DttOpts>() as u32,
+            dw_flags: DTT_TEXTCOLOR | DTT_COMPOSITED,
+            cr_text: adapt_explorer_colorref(src_cr, want_dark_text),
+            ..Default::default()
+        };
+        let hr = orig_ex_fn(
+            h_theme,
+            hdc,
+            part_id,
+            state_id,
+            psz_text,
+            cch_text,
+            dw_text_flags,
+            &mut rc_fb,
+            &opts,
+        );
+        if hr.is_ok() {
+            return hr;
+        }
+    }
+    orig_fn(
+        h_theme,
+        hdc,
+        part_id,
+        state_id,
+        psz_text,
+        cch_text,
+        dw_text_flags,
+        dw_text_flags2,
+        p_rect,
+    )
+}
+
+unsafe fn clip_and_clamp_text_rect(hdc: HDC, mut tr: RECT, max_w: i32, max_h: i32) -> RECT {
+    let mut clip = RECT::default();
+    let reg = GetClipBox(hdc, &mut clip);
+    if reg.0 > 1 && clip.right > clip.left && clip.bottom > clip.top {
+        tr.left = tr.left.max(clip.left);
+        tr.top = tr.top.max(clip.top);
+        tr.right = tr.right.min(clip.right);
+        tr.bottom = tr.bottom.min(clip.bottom);
+    }
+    if tr.right - tr.left > max_w {
+        tr.right = tr.left + max_w;
+    }
+    if tr.bottom - tr.top > max_h {
+        tr.bottom = tr.top + max_h;
+    }
+    tr
+}
+
+unsafe fn render_draw_text_composited(
+    hdc: HDC,
+    lprc: *mut RECT,
+    format: u32,
+    want_dark_text: bool,
+    draw_fn: impl Fn(HDC, *mut RECT, u32) -> i32,
+) -> Option<i32> {
+    let get_tc = apis().get_text_color?;
+    let rgb = adapt_explorer_text_rgb(get_tc(hdc), want_dark_text);
+    render_draw_text_composited_rgb(hdc, lprc, format, rgb, draw_fn)
+}
+
+unsafe fn render_draw_text_composited_rgb(
+    hdc: HDC,
+    lprc: *mut RECT,
+    format: u32,
+    rgb: (u32, u32, u32),
+    draw_fn: impl Fn(HDC, *mut RECT, u32) -> i32,
+) -> Option<i32> {
+    if lprc.is_null() || (format & 0x0400) != 0 {
+        return None;
+    }
+    let already_in = TLS_PAINT.with(|cell| {
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return true;
+        };
+        if st.in_text_hook {
+            true
+        } else {
+            st.in_text_hook = true;
+            false
+        }
+    });
+    if already_in {
+        return None;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TLS_PAINT.with(|cell| {
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.in_text_hook = false;
+                }
+            });
+        }
+    }
+    let _g = Guard;
+    let a = apis();
+    let (Some(begin_bp), Some(end_bp), Some(get_bits), Some(set_tc), Some(set_bm)) = (
+        a.begin_buf_paint,
+        a.end_buf_paint,
+        a.get_buf_bits,
+        a.set_text_color,
+        a.set_bk_mode,
+    ) else {
+        return None;
+    };
+    let mut tr = *lprc;
+    let empty_tr = tr.right <= tr.left || tr.bottom <= tr.top;
+    let no_clip = (format & 0x0100) != 0; // DT_NOCLIP
+    if empty_tr || no_clip {
+        let mut calc = *lprc;
+        let _ = draw_fn(hdc, &mut calc, format | 0x0400);
+        if calc.right > calc.left && calc.bottom > calc.top {
+            let inf = RECT {
+                left: calc.left - 2,
+                top: calc.top - 2,
+                right: calc.right + 2,
+                bottom: calc.bottom + 2,
+            };
+            if empty_tr {
+                tr = inf;
+            } else {
+                tr = RECT {
+                    left: tr.left.min(inf.left),
+                    top: tr.top.min(inf.top),
+                    right: tr.right.max(inf.right),
+                    bottom: tr.bottom.max(inf.bottom),
+                };
+            }
+        }
+    }
+    tr = clip_and_clamp_text_rect(hdc, tr, 2048, 512);
+    let w_px = tr.right - tr.left;
+    let h_px = tr.bottom - tr.top;
+    if w_px <= 0 || h_px <= 0 {
+        return None;
+    }
+    let blend = BLENDFUNCTION {
+        BlendOp: 0,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: 1,
+    };
+    let bp = BpPaintParams {
+        cb_size: std::mem::size_of::<BpPaintParams>() as u32,
+        dw_flags: 0x0001 | 0x0004, // BPPF_ERASE | BPPF_NOCLIP
+        prc_exclude: std::ptr::null(),
+        p_blend: &blend,
+    };
+    let mut mem_dc = HDC::default();
+    let hpb = begin_bp(hdc, &tr, 2 /* BPBF_TOPDOWNDIB */, &bp, &mut mem_dc);
+    if hpb == 0 || mem_dc.0.is_null() {
+        return None;
+    }
+    let prev_f = SelectObject(mem_dc, GetCurrentObject(hdc, OBJ_FONT));
+    set_bm(mem_dc, 1 /* TRANSPARENT */);
+    set_tc(mem_dc, 0x00FF_FFFF);
+    let mut draw_rc = *lprc;
+    let res = draw_fn(mem_dc, &mut draw_rc, format);
+    SelectObject(mem_dc, prev_f);
+
+    let mut px_ptr: *mut RGBQUAD = std::ptr::null_mut();
+    let mut stride = 0i32;
+    if get_bits(hpb, &mut px_ptr, &mut stride).is_ok() && !px_ptr.is_null() {
+        let (tr_c, tg_c, tb_c) = rgb;
+        for row in 0..h_px {
+            let row_p = px_ptr.add((row * stride) as usize);
+            for col in 0..w_px {
+                let p = &mut *row_p.add(col as usize);
+                let luma = ((u32::from(p.rgbRed)
+                    + (u32::from(p.rgbGreen) << 1)
+                    + u32::from(p.rgbBlue))
+                    >> 2)
+                    .min(255);
+                if luma == 0 {
+                    continue;
+                }
+                let alpha = u32::from(gamma_lut()[luma as usize]);
+                p.rgbRed = ((tr_c * alpha + 127) / 255) as u8;
+                p.rgbGreen = ((tg_c * alpha + 127) / 255) as u8;
+                p.rgbBlue = ((tb_c * alpha + 127) / 255) as u8;
+                p.rgbReserved = alpha as u8;
+            }
+        }
+        let _ = end_bp(hpb, 1);
+        Some(res)
+    } else {
+        let _ = end_bp(hpb, 0);
+        None
+    }
+}
+
+unsafe extern "system" fn hook_draw_text_w(
+    hdc: HDC,
+    lpch_text: *const u16,
+    cch_text: i32,
+    lprc: *mut RECT,
+    format: u32,
+) -> i32 {
+    let orig = ORIG_DRAW_TEXT_W.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    let orig_fn: DrawTextWFn = std::mem::transmute(orig);
+    if !EXPLORER_HOOKS_ACTIVE.load(Ordering::Relaxed)
+        || is_in_text_hook()
+        || lpch_text.is_null()
+        || cch_text == 0
+        || (format & 0x0400) != 0
+    {
+        return orig_fn(hdc, lpch_text, cch_text, lprc, format);
+    }
+    let Some(hwnd) = get_explorer_dc_wnd(hdc) else {
+        return orig_fn(hdc, lpch_text, cch_text, lprc, format);
+    };
+    if is_edit_control(hwnd) {
+        return orig_fn(hdc, lpch_text, cch_text, lprc, format);
+    }
+    let cfg = current_cfg();
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    if let Some(res) = render_draw_text_composited(hdc, lprc, format, want_dark_text, |dc, rc, fmt| {
+        orig_fn(dc, lpch_text, cch_text, rc, fmt)
+    }) {
+        return res;
+    }
+    let a = apis();
+    if let (Some(get_tc), Some(set_tc)) = (a.get_text_color, a.set_text_color) {
+        let prev = get_tc(hdc);
+        let adapted = adapt_explorer_colorref(prev, want_dark_text);
+        if adapted != prev {
+            set_tc(hdc, adapted);
+            let res = orig_fn(hdc, lpch_text, cch_text, lprc, format);
+            set_tc(hdc, prev);
+            return res;
+        }
+    }
+    orig_fn(hdc, lpch_text, cch_text, lprc, format)
+}
+
+unsafe extern "system" fn hook_draw_text_ex_w(
+    hdc: HDC,
+    lpch_text: *mut u16,
+    cch_text: i32,
+    lprc: *mut RECT,
+    format: u32,
+    lpdtp: *const c_void,
+) -> i32 {
+    let orig = ORIG_DRAW_TEXT_EX_W.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    let orig_fn: DrawTextExWFn = std::mem::transmute(orig);
+    if !EXPLORER_HOOKS_ACTIVE.load(Ordering::Relaxed)
+        || is_in_text_hook()
+        || lpch_text.is_null()
+        || cch_text == 0
+        || (format & 0x0400) != 0
+    {
+        return orig_fn(hdc, lpch_text, cch_text, lprc, format, lpdtp);
+    }
+    let Some(hwnd) = get_explorer_dc_wnd(hdc) else {
+        return orig_fn(hdc, lpch_text, cch_text, lprc, format, lpdtp);
+    };
+    if is_edit_control(hwnd) {
+        return orig_fn(hdc, lpch_text, cch_text, lprc, format, lpdtp);
+    }
+    let cfg = current_cfg();
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    if let Some(res) = render_draw_text_composited(hdc, lprc, format, want_dark_text, |dc, rc, fmt| {
+        orig_fn(dc, lpch_text, cch_text, rc, fmt, lpdtp)
+    }) {
+        return res;
+    }
+    let a = apis();
+    if let (Some(get_tc), Some(set_tc)) = (a.get_text_color, a.set_text_color) {
+        let prev = get_tc(hdc);
+        let adapted = adapt_explorer_colorref(prev, want_dark_text);
+        if adapted != prev {
+            set_tc(hdc, adapted);
+            let res = orig_fn(hdc, lpch_text, cch_text, lprc, format, lpdtp);
+            set_tc(hdc, prev);
+            return res;
+        }
+    }
+    orig_fn(hdc, lpch_text, cch_text, lprc, format, lpdtp)
 }
 
 unsafe extern "system" fn hook_begin_buf_paint(
@@ -2017,6 +2744,8 @@ unsafe fn handle_draw_theme_bg(
     let cls = String::from_utf16_lossy(&cls_buf[..nul]);
     let base_cls = normalize_theme_class(&cls);
     let cfg = current_cfg();
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    let card_rgb: u32 = if want_dark_text { 0x14_1820 } else { 0xFF_FFFF };
     let r = &*rc;
     let w = (r.right - r.left).max(0);
     let h = (r.bottom - r.top).max(0);
@@ -2075,7 +2804,7 @@ unsafe fn handle_draw_theme_bg(
             let is_selected = matches!(state_id, 3 | 5 | 6);
             let fill_a = if is_selected { 0.14 } else { 0.08 };
             let border_a = if is_selected { 0.24 } else { 0.14 };
-            let px = render_rounded_card_rgba(w, h, radius, 0xFFFFFF, fill_a, 0xFFFFFF, border_a);
+            let px = render_rounded_card_rgba(w, h, radius, card_rgb, fill_a, card_rgb, border_a);
             blit_rgba_premul(hdc, r, w, h, &px);
         }
         return true;
@@ -2107,9 +2836,9 @@ unsafe fn handle_draw_theme_bg(
                     tw,
                     th,
                     (tw.min(th) as f32) * 0.5,
-                    0xFFFFFF,
+                    card_rgb,
                     fill_a,
-                    0xFFFFFF,
+                    card_rgb,
                     if is_hot { 0.25 } else { 0.0 },
                 );
                 blit_rgba_premul(hdc, &tr, tw, th, &px);
@@ -2127,7 +2856,7 @@ unsafe fn handle_draw_theme_bg(
     if base_cls.eq_ignore_ascii_case("Header") {
         paint_explorer_bg_tint(hdc, r, &cfg);
         if part_id == 1 && (state_id % 3 == 2 || state_id % 3 == 0) {
-            let px = render_rounded_card_rgba(w, h, 6.0, 0xFFFFFF, 0.12, 0xFFFFFF, 0.18);
+            let px = render_rounded_card_rgba(w, h, 6.0, card_rgb, 0.12, card_rgb, 0.18);
             blit_rgba_premul(hdc, r, w, h, &px);
         }
         return true;
@@ -2137,16 +2866,28 @@ unsafe fn handle_draw_theme_bg(
         || base_cls.eq_ignore_ascii_case("ExplorerStatusBar")
         || base_cls.eq_ignore_ascii_case("Rebar")
         || base_cls.eq_ignore_ascii_case("Toolbar"))
-        && part_id == 0
+        && matches!(part_id, 0..=2)
     {
         paint_explorer_bg_tint(hdc, r, &cfg);
         return true;
     }
-    if base_cls.eq_ignore_ascii_case("ReadingPane") && matches!(part_id, 0 | 1) {
+    if (base_cls.eq_ignore_ascii_case("ReadingPane") || base_cls.eq_ignore_ascii_case("PreviewPane"))
+        && matches!(part_id, 0..=4)
+    {
         paint_explorer_bg_tint(hdc, r, &cfg);
         return true;
     }
-    if base_cls.eq_ignore_ascii_case("PaneSeparator") && matches!(part_id, 3 | 4) {
+    if base_cls.eq_ignore_ascii_case("CommonItemsDialog") && matches!(part_id, 0..=2) {
+        paint_explorer_bg_tint(hdc, r, &cfg);
+        return true;
+    }
+    if base_cls.eq_ignore_ascii_case("Status") && part_id == 0 {
+        paint_explorer_bg_tint(hdc, r, &cfg);
+        return true;
+    }
+    if base_cls.eq_ignore_ascii_case("PaneSeparator")
+        || base_cls.eq_ignore_ascii_case("ShellStatusBarSeparator")
+    {
         paint_explorer_bg_tint(hdc, r, &cfg);
         return true;
     }
@@ -2226,6 +2967,8 @@ unsafe extern "system" fn hook_draw_icon_ex(
         diag_explorer_log(&format!("DrawIconEx cls='{cls}' size={cx}x{cy}"));
     }
     let cfg = current_cfg();
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    let card_rgb: u32 = if want_dark_text { 0x14_1820 } else { 0xFF_FFFF };
     if cfg.icon_style == ICON_PILL {
         let rad = (cx.min(cy) as f32) * 0.5;
         let pad = 2;
@@ -2242,11 +2985,11 @@ unsafe extern "system" fn hook_draw_icon_ex(
                 let Ok(mut st) = cell.try_borrow_mut() else {
                     return false;
                 };
-                if st.icon_pills.len() > 24 && !st.icon_pills.contains_key(&(bw, bh)) {
+                if st.icon_pills.len() > 48 && !st.icon_pills.contains_key(&(bw, bh, want_dark_text)) {
                     return false;
                 }
-                let entry = st.icon_pills.entry((bw, bh)).or_insert_with(|| {
-                    let px = render_rounded_card_rgba(bw, bh, rad, 0xFFFFFF, 0.08, 0xFFFFFF, 0.26);
+                let entry = st.icon_pills.entry((bw, bh, want_dark_text)).or_insert_with(|| {
+                    let px = render_rounded_card_rgba(bw, bh, rad, card_rgb, 0.08, card_rgb, 0.26);
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -2303,7 +3046,7 @@ unsafe extern "system" fn hook_draw_icon_ex(
             false
         };
         if !blitted {
-            let px = render_rounded_card_rgba(bw, bh, rad, 0xFFFFFF, 0.08, 0xFFFFFF, 0.26);
+            let px = render_rounded_card_rgba(bw, bh, rad, card_rgb, 0.08, card_rgb, 0.26);
             blit_rgba_premul(hdc, &br, bw, bh, &px);
         }
     }
@@ -2362,7 +3105,11 @@ unsafe fn read_cstr_bounded(ptr: *const u8, max_len: usize) -> Option<String> {
     std::str::from_utf8(slice).ok().map(ToString::to_string)
 }
 
-unsafe fn patch_module_base_iat(base: *const u8, targets: &[(&str, &str, usize)]) -> usize {
+unsafe fn patch_module_base_iat(
+    base: *const u8,
+    targets: &[(&str, &str, usize)],
+    ordinal_targets: &[(usize, usize)],
+) -> usize {
     if base.is_null() {
         return 0;
     }
@@ -2398,7 +3145,7 @@ unsafe fn patch_module_base_iat(base: *const u8, targets: &[(&str, &str, usize)]
     };
     if in_bounds(imp_rva, 20) {
         let mut desc = base.add(imp_rva);
-        for _ in 0..256 {
+        for _ in 0..512 {
             let oft = *(desc as *const u32) as usize;
             let name_rva = *(desc.add(12) as *const u32) as usize;
             let ft = *(desc.add(16) as *const u32) as usize;
@@ -2418,6 +3165,22 @@ unsafe fn patch_module_base_iat(base: *const u8, targets: &[(&str, &str, usize)]
                                 break;
                             }
                             if (thunk & (1u64 << 63)) != 0 {
+                                if dll.eq_ignore_ascii_case("uxtheme.dll") {
+                                    let ord = (thunk & 0xFFFF) as usize;
+                                    if ord != 0 {
+                                        let resolved = load_ord(windows::core::w!("uxtheme.dll"), ord);
+                                        if resolved != 0 {
+                                            for &(orig_addr, detour) in ordinal_targets {
+                                                if orig_addr != 0 && resolved == orig_addr && detour != 0 {
+                                                    let slot = base.add(ft + k * 8) as *mut usize;
+                                                    if patch_slot(slot, 0, detour) {
+                                                        count += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             let ibn_rva = thunk as usize;
@@ -2453,7 +3216,7 @@ unsafe fn patch_module_base_iat(base: *const u8, targets: &[(&str, &str, usize)]
     };
     if in_bounds(dimp_rva, 32) {
         let mut ddesc = base.add(dimp_rva);
-        for _ in 0..128 {
+        for _ in 0..512 {
             let attrs = *(ddesc as *const u32);
             let name_rva = *(ddesc.add(4) as *const u32) as usize;
             let iat_rva = *(ddesc.add(12) as *const u32) as usize;
@@ -2473,6 +3236,22 @@ unsafe fn patch_module_base_iat(base: *const u8, targets: &[(&str, &str, usize)]
                             break;
                         }
                         if (thunk & (1u64 << 63)) != 0 {
+                            if dll.eq_ignore_ascii_case("uxtheme.dll") {
+                                let ord = (thunk & 0xFFFF) as usize;
+                                if ord != 0 {
+                                    let resolved = load_ord(windows::core::w!("uxtheme.dll"), ord);
+                                    if resolved != 0 {
+                                        for &(orig_addr, detour) in ordinal_targets {
+                                            if orig_addr != 0 && resolved == orig_addr && detour != 0 {
+                                                let slot = base.add(iat_rva + k * 8) as *mut usize;
+                                                if patch_slot(slot, 0, detour) {
+                                                    count += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
                         let ibn_rva = thunk as usize;
@@ -2504,7 +3283,7 @@ unsafe fn patch_module_base_iat(base: *const u8, targets: &[(&str, &str, usize)]
 fn install_explorer_hooks() -> usize {
     EXPLORER_HOOK_INSTALLED.store(true, Ordering::Release);
     let _ = apis();
-    let targets: [(&str, &str, usize); 14] = [
+    let targets: [(&str, &str, usize); 18] = [
         ("dwmapi.dll", "DwmExtendFrameIntoClientArea", hook_dwm_extend as *const () as usize),
         ("dwmapi.dll", "DwmSetWindowAttribute", hook_dwm_set_attr as *const () as usize),
         ("user32.dll", "BeginPaint", hook_begin_paint as *const () as usize),
@@ -2518,7 +3297,17 @@ fn install_explorer_hooks() -> usize {
         ("uxtheme.dll", "EndBufferedPaint", hook_end_buf_paint as *const () as usize),
         ("uxtheme.dll", "DrawThemeBackground", hook_draw_theme_bg as *const () as usize),
         ("uxtheme.dll", "DrawThemeBackgroundEx", hook_draw_theme_bg_ex as *const () as usize),
+        ("uxtheme.dll", "DrawThemeTextEx", hook_draw_theme_text_ex as *const () as usize),
+        ("uxtheme.dll", "DrawThemeText", hook_draw_theme_text as *const () as usize),
+        ("user32.dll", "DrawTextW", hook_draw_text_w as *const () as usize),
+        ("user32.dll", "DrawTextExW", hook_draw_text_ex_w as *const () as usize),
         ("user32.dll", "DrawIconEx", hook_draw_icon_ex as *const () as usize),
+    ];
+    let ordinal_targets: [(usize, usize); 4] = [
+        (ORIG_DRAW_THEME_BG.load(Ordering::Acquire), hook_draw_theme_bg as *const () as usize),
+        (ORIG_DRAW_THEME_BG_EX.load(Ordering::Acquire), hook_draw_theme_bg_ex as *const () as usize),
+        (ORIG_DRAW_THEME_TEXT.load(Ordering::Acquire), hook_draw_theme_text as *const () as usize),
+        (ORIG_DRAW_THEME_TEXT_EX.load(Ordering::Acquire), hook_draw_theme_text_ex as *const () as usize),
     ];
     let modules = [
         "DUI70.dll",
@@ -2526,6 +3315,7 @@ fn install_explorer_hooks() -> usize {
         "explorer.exe",
         "explorerframe.dll",
         "SHELL32.dll",
+        "SHLWAPI.dll",
         "comctl32.dll",
         "Windows.UI.FileExplorer.dll",
         "Windows.FileExplorer.Common.dll",
@@ -2554,7 +3344,7 @@ fn install_explorer_hooks() -> usize {
                             .unwrap_or(me.szModule.len());
                         let name = String::from_utf16_lossy(&me.szModule[..nul]);
                         if modules.iter().any(|m| name.eq_ignore_ascii_case(m)) {
-                            let n = patch_module_base_iat(me.modBaseAddr, &targets);
+                            let n = patch_module_base_iat(me.modBaseAddr, &targets, &ordinal_targets);
                             patched_modules()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -2633,6 +3423,39 @@ const IID_MUX_CONTROL_STATICS: GUID = GUID::from_u128(0xC3AE388D_AA36_5E10_ACAC_
 const IID_MUX_UIELEMENT_STATICS: GUID = GUID::from_u128(0xD2921D87_3584_5E22_8A3A_C2C78DAB4F6E);
 const IID_MUX_XAML_READER_STATICS: GUID = GUID::from_u128(0x82A4CD9E_435E_5AEB_8C4F_300CECE45CAE);
 const IID_MUX_SOLID_BRUSH_FACTORY: GUID = GUID::from_u128(0x7B559384_4DAA_54F4_91EF_33A23FD816CA);
+// Verified against installed Microsoft.UI.Xaml.winmd: slot 57 = get_RequestedTheme, slot 58 = put_RequestedTheme.
+const IID_MUX_FRAMEWORK_ELEMENT: GUID = GUID::from_u128(0xFE08F13D_DC6A_5495_AD44_C2D8D21863B0);
+
+unsafe fn mux_fe_get_theme(do_ptr: *mut c_void) -> Option<i32> {
+    if do_ptr.is_null() {
+        return None;
+    }
+    let fe = com_qi(do_ptr, &IID_MUX_FRAMEWORK_ELEMENT);
+    if fe.is_null() {
+        return None;
+    }
+    type GetThemeFn = unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT;
+    let f: GetThemeFn = crate::vtable_slot(fe, 57);
+    let mut theme = 0i32;
+    let hr = f(fe, &mut theme);
+    com_release(fe);
+    hr.is_ok().then_some(theme)
+}
+
+unsafe fn mux_fe_put_theme(do_ptr: *mut c_void, theme: i32) -> bool {
+    if do_ptr.is_null() {
+        return false;
+    }
+    let fe = com_qi(do_ptr, &IID_MUX_FRAMEWORK_ELEMENT);
+    if fe.is_null() {
+        return false;
+    }
+    type PutThemeFn = unsafe extern "system" fn(*mut c_void, i32) -> HRESULT;
+    let f: PutThemeFn = crate::vtable_slot(fe, 58);
+    let ok = f(fe, theme).is_ok();
+    com_release(fe);
+    ok
+}
 
 #[repr(C)]
 struct MuxIDependencyObjectVtbl {
@@ -2971,6 +3794,8 @@ struct SavedMuxTarget {
     orig_bb: *mut c_void,
     orig_cr: *mut c_void,
     orig_op: *mut c_void,
+    orig_theme: Option<i32>,
+    theme_modified: bool,
     styled: bool,
     last_sig: u64,
 }
@@ -2986,6 +3811,8 @@ impl SavedMuxTarget {
             orig_bb: std::ptr::null_mut(),
             orig_cr: std::ptr::null_mut(),
             orig_op: std::ptr::null_mut(),
+            orig_theme: None,
+            theme_modified: false,
             styled: false,
             last_sig: 0,
         }
@@ -3243,6 +4070,10 @@ unsafe fn mux_restore_target(t: &mut SavedMuxTarget, p: &MuxDpPtrs) {
             restore(p.ctrl_corner, t.orig_cr);
         }
     }
+    if t.theme_modified {
+        let _ = mux_fe_put_theme(t.do_ptr, t.orig_theme.unwrap_or(0));
+        t.theme_modified = false;
+    }
     t.styled = false;
     t.last_sig = 0;
 }
@@ -3261,6 +4092,23 @@ unsafe fn mux_apply_target(t: &mut SavedMuxTarget, p: &MuxDpPtrs, cfg: &Explorer
         return false;
     }
     mux_capture_orig(t, p);
+    let want_dark_text = explorer_wants_dark_text(cfg.wallpaper_is_light, cfg.opacity);
+    let target_theme = if want_dark_text { 1 } else { 2 };
+    if matches!(
+        t.kind,
+        ExplorerXamlKind::ChromePanelBand
+            | ExplorerXamlKind::ChromeBorderBand
+            | ExplorerXamlKind::CommandBar
+            | ExplorerXamlKind::ChromeCommandBand
+            | ExplorerXamlKind::RootTransparent
+    ) {
+        if t.orig_theme.is_none() {
+            t.orig_theme = mux_fe_get_theme(t.do_ptr);
+        }
+        if mux_fe_put_theme(t.do_ptr, target_theme) {
+            t.theme_modified = true;
+        }
+    }
     let do_vtbl = &**(t.do_ptr as *const *const MuxIDependencyObjectVtbl);
     let mut applied = false;
     match t.kind {
@@ -3328,7 +4176,11 @@ unsafe fn mux_apply_target(t: &mut SavedMuxTarget, p: &MuxDpPtrs, cfg: &Explorer
             }
         }
         ExplorerXamlKind::AddressSearchPill => {
-            let (tint, rim) = (0x240C_0E15u32, 0x28FF_FFFFu32);
+            let (tint, rim) = if want_dark_text {
+                (0x38FF_FFFFu32, 0x3800_0000u32)
+            } else {
+                (0x240C_0E15u32, 0x28FF_FFFFu32)
+            };
             if !p.border_bg.is_null() {
                 let b = mux_solid_brush(tint);
                 if !b.is_null() {
@@ -4123,6 +4975,7 @@ pub(crate) fn run_explorer_tap_worker(
                 }
                 let styled_n = apply_all_open_explorer_windows(&init_snap, true);
                 shared.styled_windows.store(styled_n, Ordering::Release);
+                post_mux_reapply(&ctx, true);
             }
             shared.applied_seq.store(init_snap.seq, Ordering::Release);
 
@@ -4163,9 +5016,11 @@ pub(crate) fn run_explorer_tap_worker(
                     let sig_changed = sig != last_sig;
                     if sig_changed {
                         last_sig = sig;
+                    }
+                    if snap.enabled && !snap.shutdown {
                         post_mux_reapply(&ctx, true);
                     }
-                    let styled_n = apply_all_open_explorer_windows(&snap, sig_changed);
+                    let styled_n = apply_all_open_explorer_windows(&snap, snap.enabled && !snap.shutdown || sig_changed);
                     shared.styled_windows.store(styled_n, Ordering::Release);
                     shared.applied_seq.store(snap.seq, Ordering::Release);
                 }
@@ -4232,30 +5087,43 @@ pub(crate) fn run_explorer_tap_worker(
                 break;
             }
 
-            EXPLORER_HOOKS_ACTIVE.store(false, Ordering::Release);
-            if let Ok(mut cabs) = styled_cabinets().lock() {
-                cabs.clear();
+            let is_handoff = EXPLORER_GENERATION.load(Ordering::Acquire) != my_gen
+                && !GLOBAL_SHUTDOWN.load(Ordering::Acquire)
+                && shared.shutdown.load(Ordering::Acquire) == 0;
+            if !is_handoff {
+                EXPLORER_HOOKS_ACTIVE.store(false, Ordering::Release);
+                if let Ok(mut cabs) = styled_cabinets().lock() {
+                    cabs.clear();
+                }
+                let off = ExplorerCfg::default();
+                *active_cfg_lock().lock().unwrap() = off;
+                let _ = apply_all_open_explorer_windows(&off, true);
             }
-            let off = ExplorerCfg::default();
-            *active_cfg_lock().lock().unwrap() = off;
-            let _ = apply_all_open_explorer_windows(&off, true);
             ctx.shutdown.store(true, Ordering::Release);
             if winui_ok {
                 let _ = (vtbl.unadvise_visual_tree_change)(vts, callback as *mut c_void);
             }
             send_mux_cleanup(&ctx);
-            remove_explorer_hooks();
+            if !is_handoff {
+                remove_explorer_hooks();
+            }
             ctx.shared_addr.store(0, Ordering::Release);
-            EXPLORER_SHARED_ADDR.store(0, Ordering::Release);
-            EXPLORER_WAKE_EVENT.store(0, Ordering::Release);
+            if !is_handoff {
+                EXPLORER_SHARED_ADDR.store(0, Ordering::Release);
+                EXPLORER_WAKE_EVENT.store(0, Ordering::Release);
+            }
             etc_release(callback as *mut c_void);
             com_release(diag);
             com_release(vts);
-            shared.styled_windows.store(0, Ordering::Release);
-            shared.styled_surfaces.store(0, Ordering::Release);
-            shared.winui_attached.store(0, Ordering::Release);
-            shared.tap_attached.store(0, Ordering::Release);
-            diag_explorer_log("ExplorerWorker exited cleanly");
+            if !is_handoff {
+                shared.styled_windows.store(0, Ordering::Release);
+                shared.styled_surfaces.store(0, Ordering::Release);
+                shared.winui_attached.store(0, Ordering::Release);
+                shared.tap_attached.store(0, Ordering::Release);
+                diag_explorer_log("ExplorerWorker exited cleanly");
+            } else {
+                diag_explorer_log("ExplorerWorker handing off cleanly to newer endpoint");
+            }
         })();
     }
 }
@@ -4276,7 +5144,7 @@ mod tests {
             104
         );
         assert_eq!(EXPLORER_TAP_SHARED_MAGIC, 0x4C57_4558);
-        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 8);
+        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 9);
     }
 
     #[test]
@@ -4300,6 +5168,51 @@ mod tests {
         cfg.opacity = 100;
         let hi = explorer_veil_argb(&cfg);
         assert_eq!((hi >> 24) & 0xFF, 196);
+    }
+
+    #[test]
+    fn explorer_text_contrast_adapts_for_light_and_dark_surfaces() {
+        assert!(explorer_wants_dark_text(true, 14));
+        assert!(explorer_wants_dark_text(true, 69));
+        assert!(!explorer_wants_dark_text(true, 70));
+        assert!(!explorer_wants_dark_text(false, 14));
+
+        // White neutral text on light surface becomes crisp dark ink.
+        let (r, g, b) = adapt_explorer_text_rgb(0x00FF_FFFF, true);
+        assert_eq!((r, g, b), (16, 16, 16));
+        // Dark neutral text on dark surface becomes crisp white ink.
+        let (r2, g2, b2) = adapt_explorer_text_rgb(0x0018_1818, false);
+        assert_eq!((r2, g2, b2), (231, 231, 231));
+        // Already-contrasting text stays untouched.
+        assert_eq!(adapt_explorer_text_rgb(0x0010_1010, true), (16, 16, 16));
+        assert_eq!(adapt_explorer_text_rgb(0x00F0_F0F0, false), (240, 240, 240));
+        // Saturated accent color (COLORREF BGR: blue hyperlink) stays preserved.
+        assert_eq!(adapt_explorer_text_rgb(0x00FF_6600, true), (0, 102, 255));
+        assert_eq!(adapt_explorer_text_rgb(0x00FF_6600, false), (0, 102, 255));
+
+        assert_eq!(std::mem::size_of::<DttOpts>(), 72);
+        assert_eq!(adapt_explorer_colorref(0x00DE_DEDE, true), 0x0021_2121);
+        assert_eq!(adapt_explorer_colorref(0x00FF_FFFF, true), 0x0010_1010);
+        assert_eq!(adapt_explorer_colorref(0x00FF_6600, true), 0x00FF_6600);
+        assert_eq!(explorer_dwm_dark_mode_value(true, 14), 0);
+        assert_eq!(explorer_dwm_dark_mode_value(true, 70), 1);
+        assert_eq!(explorer_dwm_dark_mode_value(false, 14), 1);
+    }
+
+    #[test]
+    fn dtt_flag_helpers_fix_calcrect_and_build_white_mask_flags() {
+        assert!(dtt_is_calcrect(0x0400, 0));
+        assert!(dtt_is_calcrect(0, DTT_CALCRECT));
+        assert!(!dtt_is_calcrect(0x0800, 0x0400));
+        let in_flags = DTT_BORDERCOLOR
+            | DTT_SHADOWCOLOR
+            | DTT_SHADOWTYPE
+            | DTT_COLORPROP
+            | DTT_STATEID
+            | DTT_GLOWSIZE
+            | DTT_COMPOSITED;
+        let out_flags = dtt_white_mask_flags(in_flags);
+        assert_eq!(out_flags, DTT_STATEID | DTT_TEXTCOLOR);
     }
 
     #[test]

@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.1.4" date="2026-12-30">
+      <description>
+        <p>Community fixes and glass polish release: fixed Quick Settings Wi-Fi and Bluetooth split-pill inner seams across pill, rounded, and square shapes (#98, Panels TAP v9); removed Taskbar circular hover/active orbs on icons and the Start button (#98), added light/dark wallpaper icon font contrast switching (#96), and fixed Windows 10 taskbar border and acrylic handling (#97, Taskbar TAP v48); fixed Start Menu overlay flapping after Explorer restarts (#96, Start TAP v32); and fixed File Explorer WinUI attach latency, opaque column header bar, vertical pane separator, caption button contrast, and alpha-preserving nav tree/header/file list text across dark and light wallpapers (#96, Explorer TAP v9).</p>
+      </description>
+    </release>
     <release version="4.1.3" date="2026-12-30">
       <description>
         <p>Community compatibility and visual polish release: fixed hangs with third-party Explorers such as WinRust (rust-explorer.exe) by guarding out-of-process IDesktopWallpaper DCOM calls with a non-blocking Explorer shell check and SPI-only fallback, adding DisplayConfig and GDI monitor mapping fallback, supporting WinRust single and overlay desktop topologies, bounding IPC and Studio polling loops with strict wall-clock deadlines, verifying Shell_TrayWnd ownership, slowing absent-shell polling, and backing off host recovery (#93); delivered true transparent Liquid Glass hidden-icons overflow and InputSwitcher / Win+Space language switcher flyouts with safe tray-thread guards (Taskbar TAP v47); and redesigned all five expanded Dynamic Island Hub pages (Media, Shelf, Focus, Controls, System) with crisp monochrome vector UI.</p>

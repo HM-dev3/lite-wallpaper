@@ -6,7 +6,7 @@ use crate::explorer_blur::ExplorerBlurController;
 use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
-    invoke_initialize_xaml_diagnostics_winui_wait, is_live_other_runtime, is_policy_block_hr,
+    invoke_initialize_xaml_diagnostics_winui_wait_from, is_live_other_runtime, is_policy_block_hr,
     next_tap_seq, resolve_tap_dll_path, TapStatus, MAX_TAP_RETRIES,
 };
 use litewall_core::explorer::{
@@ -15,11 +15,11 @@ use litewall_core::explorer::{
 use litewall_core::Json;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{HRESULT, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
 };
@@ -38,10 +38,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    PostMessageW,
 };
 
 const EXPLORER_TAP_SHARED_MAGIC: u32 = 0x4C57_4558; // 'LWEX'
-const EXPLORER_TAP_SHARED_VERSION: u32 = 8;
+const EXPLORER_TAP_SHARED_VERSION: u32 = 9;
 
 #[repr(C)]
 struct ExplorerTapSharedState {
@@ -261,11 +262,28 @@ fn aggregate_bridge_statuses(
     (st, total_wnds.max(fallback_windows), total_surfs, any_winui, first_hr)
 }
 
+pub(crate) fn explorer_attach_retry_delay_ms(retry_count: u32) -> u64 {
+    if retry_count <= 3 {
+        150
+    } else {
+        500
+    }
+}
+
+pub(crate) fn explorer_external_dwm_dark_mode(wallpaper_is_light: bool, opacity: u8) -> i32 {
+    i32::from(!(wallpaper_is_light && opacity < 70))
+}
+
+pub(crate) fn next_winui_endpoint(current: u32, max_endpoints: u32) -> u32 {
+    (current % max_endpoints.max(1)) + 1
+}
+
 fn apply_external_dwm_fallback_for_list(
     wnds: &[HWND],
     s: &ExplorerSettings,
     restore: bool,
     win10_blur_fallback: bool,
+    wallpaper_is_light: bool,
 ) -> u32 {
     #[repr(C)]
     struct AccentPolicy {
@@ -351,6 +369,13 @@ fn apply_external_dwm_fallback_for_list(
                     (&def_border as *const u32).cast(),
                     4,
                 );
+                let sys_dark: i32 = i32::from(!crate::taskbar::read_system_uses_light_theme());
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(20),
+                    (&sys_dark as *const i32).cast(),
+                    4,
+                );
             } else {
                 let full = MARGINS {
                     cxLeftWidth: -1,
@@ -366,7 +391,18 @@ fn apply_external_dwm_fallback_for_list(
                     (&cp as *const i32).cast(),
                     4,
                 );
-                let border_abgr: u32 = 0x004A_4642;
+                let dark_mode: i32 = explorer_external_dwm_dark_mode(wallpaper_is_light, s.opacity);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(20),
+                    (&dark_mode as *const i32).cast(),
+                    4,
+                );
+                let border_abgr: u32 = if dark_mode == 0 {
+                    0x00C4_C0BC
+                } else {
+                    0x004A_4642
+                };
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWINDOWATTRIBUTE(34),
@@ -422,9 +458,20 @@ fn apply_external_dwm_fallback_for_list(
     count
 }
 
-fn apply_external_dwm_fallback(s: &ExplorerSettings, restore: bool, win10_blur_fallback: bool) -> u32 {
+fn apply_external_dwm_fallback(
+    s: &ExplorerSettings,
+    restore: bool,
+    win10_blur_fallback: bool,
+    wallpaper_is_light: bool,
+) -> u32 {
     let wnds = find_open_cabinet_windows();
-    apply_external_dwm_fallback_for_list(&wnds, s, restore, win10_blur_fallback)
+    apply_external_dwm_fallback_for_list(
+        &wnds,
+        s,
+        restore,
+        win10_blur_fallback,
+        wallpaper_is_light,
+    )
 }
 
 struct ExplorerPidBridge {
@@ -442,6 +489,11 @@ struct ExplorerPidBridge {
     next_retry_at: Option<Instant>,
     last_retry_at: Option<Instant>,
     empty_since: Option<Instant>,
+    attached_at: Option<Instant>,
+    reprobe_count: u32,
+    start_endpoint: u32,
+    has_open_cabinet: bool,
+    last_zero_surf_endpoint: u32,
     seq: u32,
     last_pushed: Option<ExplorerCfgParams>,
 }
@@ -463,6 +515,11 @@ impl ExplorerPidBridge {
             next_retry_at: None,
             last_retry_at: None,
             empty_since: None,
+            attached_at: None,
+            reprobe_count: 0,
+            start_endpoint: 1,
+            has_open_cabinet: false,
+            last_zero_surf_endpoint: 0,
             seq: 1,
             last_pushed: None,
         }
@@ -472,6 +529,10 @@ impl ExplorerPidBridge {
         self.retry_count = 0;
         self.next_retry_at = None;
         self.last_retry_at = None;
+        self.attached_at = None;
+        self.reprobe_count = 0;
+        self.start_endpoint = 1;
+        self.last_zero_surf_endpoint = 0;
         if !self.init_active.load(Ordering::Acquire) {
             self.init_in_flight = false;
             *self.init_result.lock().unwrap() = None;
@@ -664,7 +725,7 @@ impl ExplorerPidBridge {
         }
     }
 
-    fn apply_cfg(&mut self, cfg: &ExplorerCfgParams, force_write: bool) {
+    fn apply_cfg(&mut self, cfg: &ExplorerCfgParams, force_write: bool, notify: (isize, u32)) {
         let Some((map_name, event_name, rt_pid)) = self.ensure_mapping() else {
             return;
         };
@@ -673,16 +734,83 @@ impl ExplorerPidBridge {
             .shared()
             .is_some_and(|st| st.tap_attached.load(Ordering::Acquire) != 0);
         if attached {
-            self.init_in_flight = false;
-            self.retry_count = 0;
-            self.next_retry_at = None;
+            let surfs = self
+                .shared()
+                .map_or(0, |st| st.styled_surfaces.load(Ordering::Acquire));
+            if surfs > 0 {
+                self.last_zero_surf_endpoint = 0;
+                self.attached_at = None;
+                self.reprobe_count = 0;
+                self.init_in_flight = false;
+                self.retry_count = 0;
+                self.next_retry_at = None;
+                return;
+            }
+            if !self.has_open_cabinet {
+                return;
+            }
+            if force_write {
+                self.reprobe_count = 0;
+                self.attached_at = None;
+            }
+            if self.reprobe_count >= 6 || self.init_active.load(Ordering::Acquire) {
+                return;
+            }
+            let first_att = *self.attached_at.get_or_insert_with(Instant::now);
+            if first_att.elapsed() < Duration::from_millis(350) {
+                return;
+            }
+            let Some(dll_path) = resolve_tap_dll_path() else {
+                self.dll_missing = true;
+                return;
+            };
+            self.dll_missing = false;
+            self.last_zero_surf_endpoint = self.start_endpoint;
+            self.start_endpoint = next_winui_endpoint(self.start_endpoint, 8);
+            self.reprobe_count += 1;
+            self.attached_at = None;
+            self.init_active.store(true, Ordering::Release);
+            *self.init_result.lock().unwrap() = None;
+            let res_slot = Arc::clone(&self.init_result);
+            let active_flag = Arc::clone(&self.init_active);
+            let host_pid = self.host_pid;
+            let start_ep = self.start_endpoint;
+            let skip_ep = self.last_zero_surf_endpoint;
+            let init_data = format!("explorer|{map_name}|{event_name}");
+            let _ = std::thread::Builder::new()
+                .name("litewall-explorer-tap-reprobe".into())
+                .spawn(move || {
+                    let hr = invoke_initialize_xaml_diagnostics_winui_wait_from(
+                        host_pid,
+                        &dll_path,
+                        &init_data,
+                        start_ep,
+                        8,
+                        800,
+                        skip_ep,
+                    );
+                    *res_slot.lock().unwrap() = Some((hr, Instant::now()));
+                    active_flag.store(false, Ordering::Release);
+                    if notify.0 != 0 && notify.1 != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(notify.0 as *mut c_void)),
+                                notify.1,
+                                WPARAM(1),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
             return;
         }
+        self.attached_at = None;
         if self.init_in_flight {
             if let Some((hr, done_at)) = *self.init_result.lock().unwrap() {
                 self.init_in_flight = false;
                 if !is_policy_block_hr(hr) && hr.is_err() && self.retry_count < MAX_TAP_RETRIES {
-                    self.next_retry_at = Some(done_at + Duration::from_millis(500));
+                    self.next_retry_at =
+                        Some(done_at + Duration::from_millis(explorer_attach_retry_delay_ms(self.retry_count)));
                 } else {
                     self.next_retry_at = None;
                 }
@@ -721,18 +849,31 @@ impl ExplorerPidBridge {
         let active_flag = Arc::clone(&self.init_active);
         let host_pid = self.host_pid;
         let init_data = format!("explorer|{map_name}|{event_name}");
+        let start_ep = self.start_endpoint;
         let _ = std::thread::Builder::new()
             .name("litewall-explorer-tap".into())
             .spawn(move || {
-                let hr = invoke_initialize_xaml_diagnostics_winui_wait(
+                let hr = invoke_initialize_xaml_diagnostics_winui_wait_from(
                     host_pid,
                     &dll_path,
                     &init_data,
+                    start_ep,
                     8,
+                    1_500,
                     0,
                 );
                 *res_slot.lock().unwrap() = Some((hr, Instant::now()));
                 active_flag.store(false, Ordering::Release);
+                if notify.0 != 0 && notify.1 != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(notify.0 as *mut c_void)),
+                            notify.1,
+                            WPARAM(1),
+                            LPARAM(0),
+                        );
+                    }
+                }
             });
     }
 
@@ -845,6 +986,8 @@ pub struct ExplorerController {
     styled_cabinets: HashSet<isize>,
     last_reassert_at: Option<Instant>,
     blur: ExplorerBlurController,
+    notify_hwnd: AtomicIsize,
+    notify_msg: AtomicU32,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
     enabled: bool,
@@ -867,6 +1010,8 @@ impl ExplorerController {
             styled_cabinets: HashSet::new(),
             last_reassert_at: None,
             blur: ExplorerBlurController::new(),
+            notify_hwnd: AtomicIsize::new(0),
+            notify_msg: AtomicU32::new(0),
             adaptive_tint_rgb: 0,
             wallpaper_is_light: false,
             enabled: false,
@@ -878,7 +1023,22 @@ impl ExplorerController {
     }
 
     pub fn set_cabinet_notify(&self, hwnd: HWND, msg: u32) {
+        self.notify_hwnd.store(hwnd.0 as isize, Ordering::Release);
+        self.notify_msg.store(msg, Ordering::Release);
         self.blur.set_cabinet_notify(hwnd, msg);
+    }
+
+    pub fn has_pending_attach(&self) -> bool {
+        self.enabled
+            && self.bridges.values().any(|b| {
+                !b.dll_missing
+                    && ((b.status().0 != TapStatus::Attached
+                        && (b.init_in_flight || b.next_retry_at.is_some()))
+                        || (b.status().0 == TapStatus::Attached
+                            && b.status().2 == 0
+                            && b.has_open_cabinet
+                            && b.reprobe_count < 6))
+            })
     }
 
     pub fn has_unattached_or_new_cabinets(&self) -> bool {
@@ -990,8 +1150,13 @@ impl ExplorerController {
             }
         }
         if windows_build() < 22000 || !s.win11_xaml_tap {
-            self.fallback_windows =
-                apply_external_dwm_fallback_for_list(&open_wnds, s, false, win10_blur_fallback);
+            self.fallback_windows = apply_external_dwm_fallback_for_list(
+                &open_wnds,
+                s,
+                false,
+                win10_blur_fallback,
+                self.wallpaper_is_light,
+            );
             for h in open_wnds {
                 self.styled_cabinets.insert(h.0 as isize);
             }
@@ -1010,6 +1175,7 @@ impl ExplorerController {
             s,
             false,
             win10_blur_fallback,
+            self.wallpaper_is_light,
         );
         self.fallback_windows = open_wnds.len() as u32;
         let open_pids = find_open_cabinet_pids();
@@ -1034,14 +1200,19 @@ impl ExplorerController {
                 old.cleanup_ipc();
             }
         }
-        for pid in open_pids {
+        for pid in &open_pids {
             self.bridges
-                .entry(pid)
-                .or_insert_with(|| ExplorerPidBridge::new(pid));
+                .entry(*pid)
+                .or_insert_with(|| ExplorerPidBridge::new(*pid));
         }
+        let notify = (
+            self.notify_hwnd.load(Ordering::Acquire),
+            self.notify_msg.load(Ordering::Acquire),
+        );
         for (&pid, bridge) in self.bridges.iter_mut() {
+            bridge.has_open_cabinet = open_pids.contains(&pid);
             let force_write = pids_with_new_wnd.contains(&pid);
-            bridge.apply_cfg(&cfg, force_write);
+            bridge.apply_cfg(&cfg, force_write, notify);
         }
         for h in open_wnds {
             self.styled_cabinets.insert(h.0 as isize);
@@ -1055,7 +1226,12 @@ impl ExplorerController {
         for bridge in self.bridges.values_mut() {
             bridge.restore();
         }
-        let _ = apply_external_dwm_fallback(&ExplorerSettings::default(), true, false);
+        let _ = apply_external_dwm_fallback(
+            &ExplorerSettings::default(),
+            true,
+            false,
+            self.wallpaper_is_light,
+        );
         self.fallback_windows = 0;
     }
 
@@ -1139,7 +1315,7 @@ mod tests {
             std::mem::offset_of!(ExplorerTapSharedState, reassert_seq),
             104
         );
-        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 8);
+        assert_eq!(EXPLORER_TAP_SHARED_VERSION, 9);
         let s = ExplorerSettings::default();
         let p = ExplorerCfgParams::from_settings(&s, 0x223344, false);
         assert_eq!(p.style, 0);
@@ -1180,5 +1356,18 @@ mod tests {
 
         let empty = aggregate_bridge_statuses(&[], 0);
         assert_eq!(empty.0, TapStatus::Disabled);
+    }
+
+    #[test]
+    fn explorer_retry_delay_and_dwm_dark_mode_helpers() {
+        assert_eq!(explorer_attach_retry_delay_ms(1), 150);
+        assert_eq!(explorer_attach_retry_delay_ms(3), 150);
+        assert_eq!(explorer_attach_retry_delay_ms(4), 500);
+        assert_eq!(explorer_external_dwm_dark_mode(true, 14), 0);
+        assert_eq!(explorer_external_dwm_dark_mode(true, 70), 1);
+        assert_eq!(explorer_external_dwm_dark_mode(false, 14), 1);
+        assert_eq!(next_winui_endpoint(1, 8), 2);
+        assert_eq!(next_winui_endpoint(7, 8), 8);
+        assert_eq!(next_winui_endpoint(8, 8), 1);
     }
 }

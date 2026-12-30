@@ -6450,9 +6450,9 @@ impl Controller {
         self.adaptive_tint_poster = poster_path.to_string();
         let (rgb, is_light) = if !poster_path.is_empty() {
             imaging::sample_wallpaper_ambient_tint(std::path::Path::new(poster_path))
-                .unwrap_or((0, false))
+                .unwrap_or_else(|| (0, litewall_win::taskbar::read_system_uses_light_theme()))
         } else {
-            (0, false)
+            (0, litewall_win::taskbar::read_system_uses_light_theme())
         };
         self.taskbar.set_adaptive_tint(rgb, is_light);
         self.start_menu.set_adaptive_tint(rgb, is_light);
@@ -7529,6 +7529,8 @@ impl Controller {
                 if !terminal {
                     let wait_ms = if self.boot_boost_until.is_some() {
                         80
+                    } else if self.explorer.has_pending_attach() {
+                        150
                     } else if ex_sig.1 == TapStatus::Disabled {
                         30_000
                     } else {
@@ -7541,6 +7543,7 @@ impl Controller {
                     if Instant::now() >= poll {
                         if ex_sig.1 != TapStatus::Attached
                             || self.explorer.has_unattached_or_new_cabinets()
+                            || self.explorer.has_pending_attach()
                         {
                             self.explorer_dirty = true;
                         } else {
@@ -8160,6 +8163,8 @@ impl Controller {
                 }
             }
             QueuedMsg::ThemeChanged => {
+                self.adaptive_tint_poster.clear();
+                self.sync_adaptive_wallpaper_tint();
                 if self.taskbar_settings.enabled {
                     self.taskbar.reset_tap_retries();
                     self.taskbar.mark_force_reapply();

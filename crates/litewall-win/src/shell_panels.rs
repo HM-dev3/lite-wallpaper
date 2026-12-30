@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-const PANELS_TAP_SHARED_VERSION: u32 = 8;
+const PANELS_TAP_SHARED_VERSION: u32 = 9;
 
 #[repr(C)]
 struct ShellPanelsTapSharedState {
@@ -1332,7 +1332,7 @@ mod tests {
     fn host_shared_state_matches_tap_dll() {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 8);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 9);
         let s = ShellPanelsSettings::default();
         let n = PanelCfgParams::for_host(&s, PanelHost::NotificationCenter, 0x112233, false);
         let c = PanelCfgParams::for_host(&s, PanelHost::ControlCenter, 0x112233, false);
