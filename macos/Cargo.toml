@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/litewall-macos",
+    "crates/litewall-macos-runtime",
+    "crates/litewall-macos-ui",
+]
+
+[workspace.package]
+version = "4.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Hasib (@HM-dev3)"]
+
+[workspace.dependencies]
+litewall-core = { path = "../crates/litewall-core" }
+litewall-macos = { path = "crates/litewall-macos" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[profile.release.package."*"]
+opt-level = 3
+
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"

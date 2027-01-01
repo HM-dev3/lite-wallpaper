@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["linux"]
+exclude = ["linux", "macos"]
 members = [
     "crates/litewall-core",
     "crates/litewall-win",
