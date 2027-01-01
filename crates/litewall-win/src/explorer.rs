@@ -985,6 +985,7 @@ pub struct ExplorerController {
     bridges: BTreeMap<u32, ExplorerPidBridge>,
     styled_cabinets: HashSet<isize>,
     last_reassert_at: Option<Instant>,
+    last_blur_nudge_at: Option<Instant>,
     blur: ExplorerBlurController,
     notify_hwnd: AtomicIsize,
     notify_msg: AtomicU32,
@@ -1009,6 +1010,7 @@ impl ExplorerController {
             bridges: BTreeMap::new(),
             styled_cabinets: HashSet::new(),
             last_reassert_at: None,
+            last_blur_nudge_at: None,
             blur: ExplorerBlurController::new(),
             notify_hwnd: AtomicIsize::new(0),
             notify_msg: AtomicU32::new(0),
@@ -1132,6 +1134,16 @@ impl ExplorerController {
             }
         }
         let open_wnds = find_open_cabinet_windows();
+        let need_blur_nudge = s.blur_amount > 0
+            && !open_wnds.is_empty()
+            && self.blur.active_backdrops() < open_wnds.len() as u32
+            && self
+                .last_blur_nudge_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+        if need_blur_nudge {
+            self.last_blur_nudge_at = Some(Instant::now());
+            self.blur.nudge_sync();
+        }
         self.styled_cabinets
             .retain(|&raw| raw != 0 && unsafe { IsWindow(Some(HWND(raw as *mut c_void))).as_bool() });
         let new_wnds: Vec<HWND> = open_wnds
@@ -1239,13 +1251,16 @@ impl ExplorerController {
         if windows_build() < 22000 {
             return (TapStatus::NotNeeded, self.fallback_windows, 0, false, 0);
         }
+        let open_count = find_open_cabinet_windows().len() as u32;
         let statuses: Vec<_> = self
             .bridges
             .iter()
             .filter(|(&pid, _)| crate::shell_panels::is_pid_alive(pid))
             .map(|(_, b)| b.status())
             .collect();
-        aggregate_bridge_statuses(&statuses, self.fallback_windows)
+        let (st, wnds, surfs, winui, hr) =
+            aggregate_bridge_statuses(&statuses, open_count);
+        (st, wnds.min(open_count), surfs, winui, hr)
     }
 
     pub fn status_signature(&self) -> (bool, TapStatus, u32, u32) {

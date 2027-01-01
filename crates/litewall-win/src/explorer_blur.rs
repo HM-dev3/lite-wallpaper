@@ -53,6 +53,8 @@ const BACKDROP_CLASS: &str = "LiteWallExplorerBlurBackdrop";
 const WM_BLUR_SYNC: u32 = WM_APP + 0x41;
 const WM_BLUR_EVENT: u32 = WM_APP + 0x42;
 const TIMER_RECONCILE_MS: u32 = 1500;
+const TIMER_RETRY_MS: u32 = 180;
+const MAX_PENDING_CAB_RETRIES: u8 = 8;
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
@@ -270,6 +272,22 @@ fn is_immediately_below(target: HWND, backdrop: HWND) -> bool {
 }
 
 #[inline]
+fn apply_transient_dwm_fallback(cab: HWND, enable: bool) {
+    let bt: i32 = if enable { 3 } else { 1 }; // DWMSBT_TRANSIENTWINDOW vs DWMSBT_NONE
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            cab,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(38),
+            (&bt as *const i32).cast(),
+            4,
+        );
+    }
+}
+
+fn should_keep_blur_timer(active_backdrops: usize, unready_cabs: usize, pending_retries: u8) -> bool {
+    active_backdrops > 0 || (unready_cabs > 0 && pending_retries < MAX_PENDING_CAB_RETRIES)
+}
+
 fn is_valid_screen_rect(rect: RECT) -> bool {
     rect.left > -16000 && rect.top > -16000 && rect.right - rect.left >= 16 && rect.bottom - rect.top >= 16
 }
@@ -337,6 +355,8 @@ struct WorkerState {
     current_sigma: u8,
     backdrops: HashMap<isize, BackdropEntry>,
     reconcile_timer_id: usize,
+    retry_timer_active: bool,
+    pending_unready_retries: u8,
     empty_since: Option<Instant>,
     hook_loc: HWINEVENTHOOK,
 }
@@ -351,6 +371,8 @@ impl WorkerState {
             current_sigma: 16,
             backdrops: HashMap::new(),
             reconcile_timer_id: 0,
+            retry_timer_active: false,
+            pending_unready_retries: 0,
             empty_since: Some(Instant::now()),
             hook_loc: HWINEVENTHOOK::default(),
         };
@@ -620,6 +642,8 @@ impl WorkerState {
             }
             self.reconcile_timer_id = 0;
         }
+        self.retry_timer_active = false;
+        self.pending_unready_retries = 0;
         if !self.hook_loc.0.is_null() {
             unsafe {
                 let _ = UnhookWinEvent(self.hook_loc);
@@ -639,12 +663,16 @@ impl WorkerState {
         self.backdrops.retain(|k, _| keep.contains(k));
 
         let mut visible_now = 0u32;
+        let mut unready_cabs = 0usize;
+        let low_end = crate::comp_glass::is_low_end_graphics();
         for cab in cabs {
             let key = cab.0 as isize;
             let Some(rect) = get_extended_frame_rect(cab) else {
+                unready_cabs += 1;
                 continue;
             };
             if !is_valid_screen_rect(rect) {
+                unready_cabs += 1;
                 if let Some(entry) = self.backdrops.get_mut(&key) {
                     if entry.visible {
                         unsafe {
@@ -663,10 +691,18 @@ impl WorkerState {
             let corner_px =
                 compute_explorer_backdrop_corner_px(maximized, cfg.corner_radius, scale);
 
+            if low_end && cfg.blur_amount > 0 {
+                apply_transient_dwm_fallback(cab, true);
+                continue;
+            }
             if !self.backdrops.contains_key(&key) {
                 if let Some(entry) = self.create_backdrop(cab) {
                     self.backdrops.insert(key, entry);
                 } else {
+                    if cfg.blur_amount > 0 {
+                        apply_transient_dwm_fallback(cab, true);
+                    }
+                    unready_cabs += 1;
                     continue;
                 }
             }
@@ -697,6 +733,9 @@ impl WorkerState {
                         );
                         let _ = ShowWindow(entry_hwnd, SW_HIDE);
                         entry.visible = false;
+                        if cfg.blur_amount > 0 {
+                            apply_transient_dwm_fallback(cab, true);
+                        }
                         self.backdrops.insert(key, entry);
                         continue;
                     }
@@ -708,14 +747,32 @@ impl WorkerState {
         }
         active_count.store(visible_now, Ordering::Release);
 
-        let want_timer = !self.backdrops.is_empty();
+        let need_fast_retry = unready_cabs > 0 && self.pending_unready_retries < MAX_PENDING_CAB_RETRIES;
+        let want_timer = should_keep_blur_timer(
+            self.backdrops.len(),
+            unready_cabs,
+            self.pending_unready_retries,
+        );
         if want_timer {
             self.empty_since = None;
-            if self.reconcile_timer_id == 0 {
-                let id = unsafe { SetTimer(None, 0, TIMER_RECONCILE_MS, None) };
+            let desired_ms = if need_fast_retry {
+                self.pending_unready_retries = self.pending_unready_retries.saturating_add(1);
+                TIMER_RETRY_MS
+            } else {
+                self.pending_unready_retries = 0;
+                TIMER_RECONCILE_MS
+            };
+            if self.reconcile_timer_id == 0 || self.retry_timer_active != need_fast_retry {
+                if self.reconcile_timer_id != 0 {
+                    unsafe {
+                        let _ = KillTimer(None, self.reconcile_timer_id);
+                    }
+                }
+                let id = unsafe { SetTimer(None, 0, desired_ms, None) };
                 self.reconcile_timer_id = id;
+                self.retry_timer_active = need_fast_retry;
             }
-            if self.hook_loc.0.is_null() {
+            if !self.backdrops.is_empty() && self.hook_loc.0.is_null() {
                 self.hook_loc = unsafe {
                     SetWinEventHook(
                         EVENT_OBJECT_LOCATIONCHANGE,
@@ -729,12 +786,16 @@ impl WorkerState {
                 };
             }
         } else {
+            if unready_cabs == 0 {
+                self.pending_unready_retries = 0;
+            }
             if self.reconcile_timer_id != 0 {
                 unsafe {
                     let _ = KillTimer(None, self.reconcile_timer_id);
                 }
                 self.reconcile_timer_id = 0;
             }
+            self.retry_timer_active = false;
             if !self.hook_loc.0.is_null() {
                 unsafe {
                     let _ = UnhookWinEvent(self.hook_loc);
@@ -1072,6 +1133,19 @@ impl ExplorerBlurController {
         self.active_count.load(Ordering::Acquire)
     }
 
+    pub fn nudge_sync(&self) {
+        if self.worker_tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    self.worker_tid,
+                    WM_BLUR_SYNC,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     pub fn sync(
         &mut self,
         enabled: bool,
@@ -1230,5 +1304,14 @@ mod tests {
                 MA_NOACTIVATE as isize
             );
         }
+    }
+
+    #[test]
+    fn blur_timer_retries_unready_cabinets_and_stops_when_idle() {
+        assert!(!should_keep_blur_timer(0, 0, 0));
+        assert!(should_keep_blur_timer(0, 1, 0));
+        assert!(should_keep_blur_timer(0, 1, MAX_PENDING_CAB_RETRIES - 1));
+        assert!(!should_keep_blur_timer(0, 1, MAX_PENDING_CAB_RETRIES));
+        assert!(should_keep_blur_timer(1, 0, MAX_PENDING_CAB_RETRIES));
     }
 }

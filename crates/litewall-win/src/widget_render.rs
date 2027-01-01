@@ -1194,9 +1194,9 @@ fn resolve_palette(inst: &WidgetInstance, data: &WidgetRenderData<'_>) -> Palett
         },
     };
     let (ink, sub_ink, well_rgb) = if light_ink {
-        (0xF5F5F7, 0xA1A1AA, 0xFFFFFF)
+        (0xF5F5F7, 0xD4D4D8, 0xFFFFFF)
     } else {
-        (0x0B0B0D, 0x52525B, 0x09090B)
+        (0x0B0B0D, 0x3F3F46, 0x09090B)
     };
     Palette {
         ink,
@@ -1840,19 +1840,19 @@ fn render_mond_clock(
         0.96,
         pal.halo,
     );
-    let date_s = format!("{}  {}  {}", data.day, month_upper(data.month), data.year);
+    let date_s = format!("{} {}, {}.", data.day, month_upper(data.month), data.year);
     c.draw_text(
         &date_s,
         8.0,
         54.0,
         w - 16.0,
-        18.0,
+        19.0,
         FontFamilyKind::Ui,
-        10.5,
+        11.8,
         2,
         AlignKind::Center,
-        pal.sub_ink,
-        0.82,
+        pal.ink,
+        0.95,
         pal.halo,
     );
     let (_, _, hm, ap) = format_hm(data.hour24, data.minute, &inst.param);
@@ -2122,13 +2122,13 @@ fn draw_anurati_word(
     if chars.is_empty() {
         return;
     }
-    let track_ratio = 0.54f32;
+    let track_ratio = 0.42f32;
     let total_units: f32 = chars.iter().map(|&ch| anurati_glyph_width(ch)).sum::<f32>()
         + track_ratio * chars.len().saturating_sub(1) as f32;
     let eff_gh = gh.min(max_w / total_units.max(1.0));
     let total_w = total_units * eff_gh;
     let start_x = center_x - total_w * 0.5;
-    let sw = (eff_gh * 0.088).clamp(2.2, 3.8);
+    let sw = (eff_gh * 0.145).clamp(3.6, 6.2);
 
     if halo {
         let lum = ((rgb >> 16) & 0xFF) * 3 + ((rgb >> 8) & 0xFF) * 6 + (rgb & 0xFF);
@@ -2162,46 +2162,46 @@ fn render_mond_rainmeter_clock(
         c,
         word,
         w * 0.5,
-        14.0,
-        (w - 32.0).max(120.0),
-        42.0,
+        12.0,
+        (w - 28.0).max(120.0),
+        46.0,
         pal.ink,
         0.98,
         pal.halo,
     );
-    let date_s = format!("{}   {},   {}.", data.day, month_upper(data.month), data.year);
+    let date_s = format!("{}  {},  {}.", data.day, month_upper(data.month), data.year);
     c.draw_text(
         &date_s,
         10.0,
         68.0,
         w - 20.0,
-        20.0,
+        22.0,
         FontFamilyKind::Ui,
-        11.2,
-        1,
+        12.8,
+        2,
         AlignKind::Center,
-        pal.sub_ink,
-        0.88,
+        pal.ink,
+        0.95,
         pal.halo,
     );
     let (_, _, hm, ap) = format_hm(data.hour24, data.minute, &inst.param);
     let time_line = if ap.is_empty() {
-        format!("-   {hm}   -")
+        format!("-  {hm}  -")
     } else {
-        format!("-   {hm} {ap}   -")
+        format!("-  {hm} {ap}  -")
     };
     c.draw_text(
         &time_line,
         10.0,
-        94.0,
+        96.0,
         w - 20.0,
         24.0,
         FontFamilyKind::Ui,
-        13.5,
+        13.8,
         2,
         AlignKind::Center,
         signal_col(pal),
-        0.96,
+        0.98,
         pal.halo,
     );
 }

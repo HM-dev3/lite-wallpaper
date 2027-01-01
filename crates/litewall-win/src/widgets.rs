@@ -634,7 +634,10 @@ impl DesktopWidgetsController {
     }
 
     pub fn set_wallpaper_is_light(&mut self, is_light: bool) {
-        self.wallpaper_is_light = is_light;
+        if self.wallpaper_is_light != is_light {
+            self.wallpaper_is_light = is_light;
+            self.last_sync_at = None;
+        }
     }
 
     pub fn status_json(&self) -> Json {

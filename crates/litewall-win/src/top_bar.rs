@@ -86,8 +86,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
-    ScreenToClient, SetWindowRgn, BLENDFUNCTION, HDC, HMONITOR, MONITORINFO,
+    BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateRoundRectRgn,
+    DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, GetPixel, ReleaseDC,
+    ScreenToClient, SelectObject, SetWindowRgn, BLENDFUNCTION, HDC, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -1110,6 +1111,7 @@ enum HitZone {
     None,
     ExpandToggle,
     Collapse,
+    LockToggle,
     PinToggle,
     CycleGlow,
     PageSelect(NotchPage),
@@ -1517,6 +1519,25 @@ fn resolve_glow_rgb(
     glow_theme_rgb(&settings.glow_theme)
 }
 
+fn island_ui_accent_rgb(glow_theme: &str, glow_rgb: u32, ink_rgb: u32) -> u32 {
+    if glow_theme == "mono" {
+        ink_rgb
+    } else {
+        glow_rgb
+    }
+}
+
+fn should_preserve_drag_on_capture_lost(drag: DragTarget, lmb_down: bool) -> bool {
+    lmb_down
+        && matches!(
+            drag,
+            DragTarget::Reposition { .. }
+                | DragTarget::Brightness(_, _)
+                | DragTarget::Volume(_, _)
+                | DragTarget::Seek(_, _)
+        )
+}
+
 fn island_target_geom_for_mode_clock(
     mode: &str,
     state: IslandState,
@@ -1527,16 +1548,29 @@ fn island_target_geom_for_mode_clock(
     let is_notch = mode == "notch";
     let h_base = full_h_dip.clamp(28.0, 44.0);
     let top_y = if is_notch { 0.0 } else { 8.0 };
-    let extra_12h = if clock_24h { 0.0 } else { 20.0 };
+    let extra_12h = if clock_24h { 0.0 } else { 32.0 };
     match state {
-        IslandState::Hidden => (164.0, 8.0, 4.0, if is_notch { -10.0 } else { -14.0 }),
+        IslandState::Hidden => (
+            164.0,
+            8.0,
+            4.0,
+            if is_notch { -44.0 } else { -48.0 },
+        ),
         IslandState::Idle => {
             if mode == "orb" {
                 let d = if minimal_idle { 38.0 } else { 34.0 };
-                let w = if minimal_idle { d } else { 78.0 + extra_12h };
+                let w = if minimal_idle {
+                    d
+                } else {
+                    78.0 + if clock_24h { 0.0 } else { 36.0 }
+                };
                 (w, d, d * 0.5, top_y)
             } else if mode == "split" {
-                let w = if minimal_idle { 164.0 } else { 228.0 + extra_12h };
+                let w = if minimal_idle {
+                    164.0
+                } else {
+                    228.0 + if clock_24h { 0.0 } else { 36.0 }
+                };
                 let h = h_base.max(32.0);
                 (w, h, h * 0.5, top_y)
             } else if minimal_idle {
@@ -1592,7 +1626,7 @@ fn island_target_geom_for_pos_clock(
         (h * 0.5).min(r.max(h * 0.5))
     };
     let y = if state == IslandState::Hidden {
-        CANVAS_H_DIP + 6.0
+        CANVAS_H_DIP + 48.0
     } else {
         CANVAS_H_DIP - 8.0 - h
     };
@@ -1888,6 +1922,8 @@ pub struct TopBarController {
     wallpaper_playing: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    backdrop_is_light: bool,
+    last_backdrop_sample: Option<Instant>,
     hovered_monitor: Option<isize>,
     hover_zone: HitZone,
     pointer_inside: bool,
@@ -1962,6 +1998,7 @@ pub struct TopBarController {
     brightness_initialized: bool,
     last_brightness_seq: u64,
     last_local_brightness_set: Option<Instant>,
+    last_brightness_hw_set: Option<Instant>,
     media_worker: MediaSessionWorker,
     media_info: MediaSessionInfo,
     last_media_gen: u64,
@@ -2029,6 +2066,8 @@ impl TopBarController {
             wallpaper_playing: false,
             adaptive_tint_rgb: 0,
             wallpaper_is_light: false,
+            backdrop_is_light: false,
+            last_backdrop_sample: None,
             hovered_monitor: None,
             hover_zone: HitZone::None,
             pointer_inside: false,
@@ -2103,6 +2142,7 @@ impl TopBarController {
             brightness_initialized: false,
             last_brightness_seq: 0,
             last_local_brightness_set: None,
+            last_brightness_hw_set: None,
             media_worker,
             media_info: MediaSessionInfo::default(),
             last_media_gen: 0,
@@ -2271,6 +2311,82 @@ impl TopBarController {
             if self.settings.enabled {
                 self.dirty = true;
             }
+        }
+    }
+
+    fn maybe_sample_backdrop_luminance(&mut self, now: Instant) {
+        if !matches!(self.settings.surface.as_str(), "adaptive" | "clear" | "glass")
+            || self.effectively_hidden()
+            || self.is_busy_animating()
+            || self.dragging.is_some()
+        {
+            return;
+        }
+        if self
+            .last_backdrop_sample
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.last_backdrop_sample = Some(now);
+        let Some(bar) = self.bars.first() else {
+            return;
+        };
+        let scale = bar.dpi as f32 / 96.0;
+        let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
+        let pill_w = (self.spring_w.val * sc * scale).round() as i32;
+        let pill_h = (self.spring_h.val * sc * scale).round() as i32;
+        let cx = bar.win_left + ((bar.canvas_w_dip * scale).round() as i32) / 2;
+        let top_y = bar.win_top + (self.spring_y.val * sc * scale).round() as i32;
+        let mid_y = (top_y + pill_h / 2).clamp(bar.mon_top, bar.mon_bottom - 1);
+        let outside_y = if self.bottom_anchored {
+            (top_y - 10).clamp(bar.mon_top, bar.mon_bottom - 1)
+        } else {
+            (top_y + pill_h + 10).clamp(bar.mon_top, bar.mon_bottom - 1)
+        };
+        let pts = [
+            ((cx - pill_w / 2 - 12).clamp(bar.mon_left, bar.mon_right - 1), mid_y),
+            ((cx + pill_w / 2 + 12).clamp(bar.mon_left, bar.mon_right - 1), mid_y),
+            (cx.clamp(bar.mon_left, bar.mon_right - 1), outside_y),
+        ];
+        let mut bright = 0u32;
+        let mut valid = 0u32;
+        unsafe {
+            let screen_dc = GetDC(None);
+            if !screen_dc.0.is_null() {
+                let mem_dc = CreateCompatibleDC(Some(screen_dc));
+                if !mem_dc.0.is_null() {
+                    let bmp = CreateCompatibleBitmap(screen_dc, 1, 1);
+                    if !bmp.0.is_null() {
+                        let old = SelectObject(mem_dc, bmp.into());
+                        for (sx, sy) in pts {
+                            if BitBlt(mem_dc, 0, 0, 1, 1, Some(screen_dc), sx, sy, SRCCOPY).is_ok()
+                            {
+                                let cr = GetPixel(mem_dc, 0, 0);
+                                if cr.0 != 0xFFFF_FFFF {
+                                    let r = (cr.0 & 0xFF) as f32;
+                                    let g = ((cr.0 >> 8) & 0xFF) as f32;
+                                    let b = ((cr.0 >> 16) & 0xFF) as f32;
+                                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                                    valid += 1;
+                                    if lum >= 165.0 {
+                                        bright += 1;
+                                    }
+                                }
+                            }
+                        }
+                        SelectObject(mem_dc, old);
+                        let _ = DeleteObject(bmp.into());
+                    }
+                    let _ = DeleteDC(mem_dc);
+                }
+                let _ = ReleaseDC(None, screen_dc);
+            }
+        }
+        let next = valid > 0 && bright * 2 >= valid;
+        if next != self.backdrop_is_light {
+            self.backdrop_is_light = next;
+            self.dirty = true;
         }
     }
 
@@ -3627,6 +3743,8 @@ impl TopBarController {
         self.process_events();
         if self.dragging.is_some() {
             self.service_active_drag(Instant::now());
+        } else {
+            self.maybe_sample_backdrop_luminance(Instant::now());
         }
 
         let now = Instant::now();
@@ -4345,11 +4463,17 @@ impl TopBarController {
                                         self.brightness_initialized = true;
                                         self.brightness_fill_p.snap(f32::from(pct));
                                         self.last_local_brightness_set = Some(now);
-                                        self.brightness.set_pct_for_monitor(
-                                            Some(dmon),
-                                            self.settings.all_monitors,
-                                            pct,
-                                        );
+                                        if self.last_brightness_hw_set.is_none_or(|t| {
+                                            now.saturating_duration_since(t)
+                                                >= Duration::from_millis(35)
+                                        }) {
+                                            self.last_brightness_hw_set = Some(now);
+                                            self.brightness.set_pct_for_monitor(
+                                                Some(dmon),
+                                                self.settings.all_monitors,
+                                                pct,
+                                            );
+                                        }
                                         self.dirty = true;
                                     }
                                 }
@@ -4470,6 +4594,18 @@ impl TopBarController {
                             }
                             self.dirty = true;
                         }
+                        let in_dots = px >= rx + 12.0
+                            && px <= rx + EXP_W - 12.0
+                            && py >= ry + EXP_H - 42.0
+                            && py <= ry + EXP_H + 2.0;
+                        if self.dots_expanded != in_dots {
+                            self.dots_expanded = in_dots;
+                            self.dots_p.set_target(if in_dots { 1.0 } else { 0.0 });
+                            if self.last_anim_step.is_none() {
+                                self.last_anim_step = Some(now);
+                            }
+                            self.dirty = true;
+                        }
                     }
                         let anim_fresh = self.is_animating()
                             && self
@@ -4530,6 +4666,10 @@ impl TopBarController {
                     self.hover_expand_at = None;
                     let alt_held = ev_alt || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
                     if alt_held {
+                        if self.settings.position_locked {
+                            self.push_notification("Island Locked", "Unlock position to drag");
+                            continue;
+                        }
                         // Alt+drag repositions the pill even after hover-expand or pin (issue #65).
                         if self.expanded || self.pinned || self.hotkey_open {
                             self.expanded = false;
@@ -4566,8 +4706,28 @@ impl TopBarController {
                     match zone {
                         HitZone::ExpandToggle => {
                             if !self.expanded {
-                                self.collapsed_by_click = false;
-                                self.open_expanded(now);
+                                if self.settings.position_locked {
+                                    self.collapsed_by_click = false;
+                                    self.open_expanded(now);
+                                } else {
+                                    let mut pt = POINT::default();
+                                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                        if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
+                                            self.dragging = Some((
+                                                mon,
+                                                DragTarget::Reposition {
+                                                    start_cursor: (pt.x, pt.y),
+                                                    start_win_left: bar.win_left,
+                                                    start_win_top: bar.win_top,
+                                                    moved: false,
+                                                },
+                                            ));
+                                            unsafe {
+                                                SetCapture(bar.bar_hwnd);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         HitZone::Collapse => {
@@ -4581,6 +4741,26 @@ impl TopBarController {
                             self.user_picked_page = false;
                             self.hover_expand_at = None;
                             self.sync_island_targets(false);
+                            self.dirty = true;
+                        }
+                        HitZone::LockToggle => {
+                            self.settings.position_locked = !self.settings.position_locked;
+                            self.save_settings_file();
+                            self.actions.push_back(TopBarAction::SettingsChanged(
+                                Box::new(self.settings.clone()),
+                            ));
+                            self.push_notification(
+                                if self.settings.position_locked {
+                                    "Island Locked"
+                                } else {
+                                    "Island Unlocked"
+                                },
+                                if self.settings.position_locked {
+                                    "Drag disabled until unlocked"
+                                } else {
+                                    "Drag anywhere on the pill to move"
+                                },
+                            );
                             self.dirty = true;
                         }
                         HitZone::PinToggle => {
@@ -4733,7 +4913,27 @@ impl TopBarController {
                         }
                         HitZone::None => {
                             if !self.expanded {
-                                self.open_expanded(now);
+                                if self.settings.position_locked {
+                                    self.open_expanded(now);
+                                } else {
+                                    let mut pt = POINT::default();
+                                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                        if let Some(bar) = self.bars.iter().find(|b| b.monitor == mon) {
+                                            self.dragging = Some((
+                                                mon,
+                                                DragTarget::Reposition {
+                                                    start_cursor: (pt.x, pt.y),
+                                                    start_win_left: bar.win_left,
+                                                    start_win_top: bar.win_top,
+                                                    moved: false,
+                                                },
+                                            ));
+                                            unsafe {
+                                                SetCapture(bar.bar_hwnd);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4790,12 +4990,12 @@ impl TopBarController {
                 }
                 BarEvent::CaptureLost => {
                     // `WS_EX_NOACTIVATE` windows drop Win32 capture immediately once the pointer
-                    // leaves their tiny pill hit region; keep reposition drags alive while LMB is down.
-                    let keep_reposition = matches!(
-                        self.dragging,
-                        Some((_, DragTarget::Reposition { .. }))
-                    ) && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 };
-                    if !keep_reposition && self.dragging.take().is_some() {
+                    // leaves their pill/track hit region; keep active drags alive while LMB is down.
+                    let lmb_down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 };
+                    let keep_drag = self
+                        .dragging
+                        .is_some_and(|(_, d)| should_preserve_drag_on_capture_lost(d, lmb_down));
+                    if !keep_drag && self.dragging.take().is_some() {
                         self.dirty = true;
                     }
                 }
@@ -4819,6 +5019,22 @@ impl TopBarController {
                         .set_seek_ratio(ratio, self.media_info.playing.then_some(now));
                     self.media_seek_hold_until = Some(now + Duration::from_millis(900));
                     self.media_worker.send_action(MediaAction::Seek(ratio));
+                }
+            }
+            DragTarget::Brightness(_, _) => {
+                // Flush final brightness value in case rapid drag events were DDC/CI-throttled.
+                self.last_local_brightness_set = Some(now);
+                self.last_brightness_hw_set = Some(now);
+                self.brightness.set_pct_for_monitor(
+                    Some(dmon),
+                    self.settings.all_monitors,
+                    self.brightness_pct,
+                );
+            }
+            DragTarget::Reposition { moved: false, .. } => {
+                if !self.expanded {
+                    self.collapsed_by_click = false;
+                    self.open_expanded(now);
                 }
             }
             DragTarget::Reposition { moved: true, .. } => {
@@ -4889,8 +5105,13 @@ impl TopBarController {
                     self.brightness_initialized = true;
                     self.brightness_fill_p.snap(f32::from(pct));
                     self.last_local_brightness_set = Some(now);
-                    self.brightness
-                        .set_pct_for_monitor(Some(dmon), self.settings.all_monitors, pct);
+                    if self.last_brightness_hw_set.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= Duration::from_millis(35)
+                    }) {
+                        self.last_brightness_hw_set = Some(now);
+                        self.brightness
+                            .set_pct_for_monitor(Some(dmon), self.settings.all_monitors, pct);
+                    }
                     self.dirty = true;
                 }
             }
@@ -5233,8 +5454,8 @@ impl TopBarController {
         };
         let live_media = self.media_info.with_live_timeline(Instant::now());
         let glow_rgb = resolve_glow_rgb(&self.settings, &live_media, self.adaptive_tint_rgb);
-        let light_mode = matches!(self.settings.surface.as_str(), "adaptive" | "clear")
-            && self.wallpaper_is_light;
+        let light_mode = matches!(self.settings.surface.as_str(), "adaptive" | "clear" | "glass")
+            && (self.wallpaper_is_light || self.backdrop_is_light);
         let blinking = self.blink_until.is_some();
         let sc = f32::from(normalize_top_bar_scale(self.settings.scale_pct)) / 100.0;
         let is_cat_form = !is_notch
@@ -5244,12 +5465,12 @@ impl TopBarController {
             && !matches!(self.last_island_state, IslandState::Osd | IslandState::Toast | IslandState::Expanded);
         let rect_x = (CANVAS_W_DIP - self.spring_w.val) * 0.5;
         let base_y = if is_cat_form && !self.bottom_anchored {
-            self.spring_y.val.max(11.0)
+            self.spring_y.val.max(8.5)
         } else {
             self.spring_y.val
         };
         let island_rect = Frect::new(rect_x, base_y, self.spring_w.val, self.spring_h.val);
-        let cat_ear_top_dip = if is_cat_form { 10.5 } else { 0.0 };
+        let cat_ear_top_dip = if is_cat_form { 8.0 } else { 0.0 };
         let ear = if is_notch { CONCAVE_EAR_DIP } else { 0.0 };
         if let Some((ref factory, _, _, _)) = sw_bundle {
             if is_notch || (is_split && split_gap > 0.8) {
@@ -6198,8 +6419,9 @@ unsafe fn build_cat_island_fill_path(
     let y0 = rect.y;
     let y1 = rect.y + rect.h;
     let br = br.clamp(4.0, rect.h * 0.5).min(rect.w * 0.45);
-    let ear_h = (8.5 - ear_perk * 1.1).clamp(5.5, 11.0);
-    let ear_w = 12.5_f32.min(rect.w * 0.28);
+    let compact_s = (rect.w / 78.0).clamp(0.62, 1.0);
+    let ear_h = ((6.8 - ear_perk * 0.9) * compact_s).clamp(4.0, 8.2);
+    let ear_w = (10.5 * compact_s).min(rect.w * 0.26);
     let l_base = x0 + (br * 0.55).clamp(4.0, rect.w * 0.18);
     let r_base = x1 - (br * 0.55).clamp(4.0, rect.w * 0.18);
     let l_tip_x = l_base + 1.5 + ear_tilt * 0.7;
@@ -7120,59 +7342,68 @@ unsafe fn draw_bar_waveform(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_precision_scrub_bar(
+unsafe fn draw_squiggle_progress(
+    factory: &ID2D1Factory,
     rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     x0: f32,
     x1: f32,
     cy: f32,
     progress: f32,
+    amp: f32,
+    t_sec: f64,
     hovered: bool,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+    accent_rgb: u32,
     ink_rgb: u32,
     alpha: f32,
 ) {
     let w = (x1 - x0).max(20.0);
     let p = progress.clamp(0.0, 1.0);
     let px = x0 + w * p;
-    let half_h = if hovered { 2.5 } else { 1.75 };
-    let r = half_h;
-    brush.SetColor(&rgb_c(ink_rgb, 0.14 * alpha));
+    let wave_shift = (t_sec * 8.4).rem_euclid(std::f64::consts::TAU) as f32;
+    let track_h = if hovered { 2.4 } else { 1.9 };
+    brush.SetColor(&rgb_c(ink_rgb, 0.22 * alpha));
+    rt.DrawLine(Vector2::new(px, cy), Vector2::new(x1, cy), brush, track_h, round_stroke);
+    if p > 0.002 {
+        if amp.abs() < 0.05 {
+            brush.SetColor(&rgb_c(blend_rgb(accent_rgb, 0xFFFFFF, 0.26), 0.96 * alpha));
+            rt.DrawLine(Vector2::new(x0, cy), Vector2::new(px, cy), brush, 2.2, round_stroke);
+        } else if let Ok(geom) = factory.CreatePathGeometry() {
+            if let Ok(sink) = geom.Open() {
+                let seg_len = (px - x0).max(0.0);
+                let steps = ((seg_len / 2.2).ceil() as usize).clamp(2, 180);
+                for i in 0..=steps {
+                    let t = i as f32 / steps as f32;
+                    let xx = x0 + seg_len * t;
+                    let env = (t * 8.0).min(1.0).min(((1.0 - t) * 8.0).min(1.0));
+                    let yy = cy + (xx * 0.34 - wave_shift).sin() * amp * env;
+                    if i == 0 {
+                        sink.BeginFigure(Vector2::new(xx, yy), D2D1_FIGURE_BEGIN_HOLLOW);
+                    } else {
+                        sink.AddLine(Vector2::new(xx, yy));
+                    }
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&rgb_c(blend_rgb(accent_rgb, 0xFFFFFF, 0.30), 0.96 * alpha));
+                    rt.DrawGeometry(&geom, brush, 2.2, round_stroke);
+                }
+            }
+        }
+    }
+    let thumb_h = if hovered { 6.2 } else { 5.2 };
+    brush.SetColor(&rgb_c(ink_rgb, 0.98 * alpha));
     rt.FillRoundedRectangle(
         &D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: x0,
-                top: cy - half_h,
-                right: x1,
-                bottom: cy + half_h,
+                left: px - 2.0,
+                top: cy - thumb_h,
+                right: px + 2.0,
+                bottom: cy + thumb_h,
             },
-            radiusX: r,
-            radiusY: r,
-        },
-        brush,
-    );
-    if p > 0.002 {
-        brush.SetColor(&rgb_c(ink_rgb, 0.92 * alpha));
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x0,
-                    top: cy - half_h,
-                    right: px.max(x0 + r * 2.0).min(x1),
-                    bottom: cy + half_h,
-                },
-                radiusX: r,
-                radiusY: r,
-            },
-            brush,
-        );
-    }
-    let knob_r = if hovered { 4.8 } else { 3.6 };
-    brush.SetColor(&rgb_c(ink_rgb, 0.98 * alpha));
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: Vector2::new(px.clamp(x0 + knob_r, x1 - knob_r), cy),
-            radiusX: knob_r,
-            radiusY: knob_r,
+            radiusX: 2.0,
+            radiusY: 2.0,
         },
         brush,
     );
@@ -7588,31 +7819,6 @@ unsafe fn draw_icon_doc(
     }
 }
 
-unsafe fn draw_icon_battery(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, pct: u8) {
-    let bw = 13.5;
-    let bh = 7.4;
-    let top = cy - bh * 0.5;
-    rt.DrawRoundedRectangle(
-        &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top, right: x + bw, bottom: top + bh }, radiusX: 1.5, radiusY: 1.5 },
-        brush,
-        0.95,
-        None,
-    );
-    rt.FillRoundedRectangle(
-        &D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: x + bw + 0.8, top: cy - 1.5, right: x + bw + 2.1, bottom: cy + 1.5 },
-            radiusX: 0.5,
-            radiusY: 0.5,
-        },
-        brush,
-    );
-    let fw = ((bw - 3.2) * (f32::from(pct.min(100)) / 100.0)).max(1.4);
-    rt.FillRoundedRectangle(
-        &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 1.6, top: top + 1.6, right: x + 1.6 + fw, bottom: top + bh - 1.6 }, radiusX: 0.6, radiusY: 0.6 },
-        brush,
-    );
-}
-
 unsafe fn draw_page_icon(
     factory: &ID2D1Factory,
     rt: &ID2D1RenderTarget,
@@ -7699,6 +7905,65 @@ unsafe fn draw_palette_icon(
                 rt.FillGeometry(&g, brush, None);
             }
         }
+    }
+}
+
+unsafe fn draw_lock_icon_state(
+    factory: &ID2D1Factory,
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    locked: bool,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+) {
+    rt.DrawRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 3.6,
+                top: cy - 0.5,
+                right: cx + 3.6,
+                bottom: cy + 4.3,
+            },
+            radiusX: 1.2,
+            radiusY: 1.2,
+        },
+        brush,
+        1.1,
+        round_stroke,
+    );
+    if let Ok(g) = factory.CreatePathGeometry() {
+        if let Ok(s) = g.Open() {
+            let x_shift = if locked { 0.0 } else { -1.2 };
+            s.BeginFigure(
+                Vector2::new(cx - 2.2, cy - 0.5),
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            s.AddLine(Vector2::new(cx - 2.2, cy - 2.3));
+            s.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2::new(cx + 2.2, cy - 2.3),
+                size: D2D_SIZE_F { width: 2.2, height: 2.2 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            if locked {
+                s.AddLine(Vector2::new(cx + 2.2, cy - 0.5));
+            } else {
+                s.AddLine(Vector2::new(cx + 2.2, cy - 1.5));
+            }
+            let _ = x_shift;
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+            if s.Close().is_ok() {
+                rt.DrawGeometry(&g, brush, 1.1, round_stroke);
+            }
+        }
+    }
+    if locked {
+        rt.FillEllipse(
+            &D2D1_ELLIPSE { point: Vector2::new(cx, cy + 1.9), radiusX: 0.8, radiusY: 0.8 },
+            brush,
+        );
     }
 }
 
@@ -7893,10 +8158,15 @@ fn draw_compact_content(
                     }
                 }
                 if ctx.settings.show_clock {
+                    let clk_right_pad = if ctx.settings.show_battery && ctx.battery_pct.is_some() {
+                        30.0
+                    } else {
+                        14.0
+                    };
                     text(
                         ctx.clock_text,
-                        Frect::new(r_x + 10.0, cr.y, half_w - if ctx.settings.show_battery && ctx.battery_pct.is_some() { 34.0 } else { 20.0 }, cr.h),
-                        11.0,
+                        Frect::new(r_x + 6.0, cr.y, (half_w - clk_right_pad - 6.0).max(40.0), cr.h),
+                        if ctx.clock_text.len() > 5 { 10.4 } else { 11.0 },
                         true,
                         1,
                         ink_rgb,
@@ -7939,7 +8209,15 @@ fn draw_compact_content(
                             integrated,
                         );
                     }
-                    text(ctx.clock_text, Frect::new(cr.x + 36.0, cr.y, cr.w - 44.0, cr.h), 10.2, true, 1, ink_rgb, 0.92);
+                    text(
+                        ctx.clock_text,
+                        Frect::new(cr.x + 34.0, cr.y, (cr.w - 40.0).max(36.0), cr.h),
+                        if ctx.clock_text.len() > 5 { 9.8 } else { 10.2 },
+                        true,
+                        1,
+                        ink_rgb,
+                        0.92,
+                    );
                 }
             } else if ctx.settings.minimal_notch {
                 if ctx.settings.mascot == "off" {
@@ -7975,16 +8253,16 @@ fn draw_compact_content(
                     cr.x + 16.0
                 };
                 if ctx.settings.show_clock {
-                    let cw_clk = if ctx.clock_text.len() > 5 { 84.0 } else { 70.0 };
+                    let cw_clk = if ctx.clock_text.len() > 5 { 98.0 } else { 70.0 };
                     text(ctx.clock_text, Frect::new(left_end, cr.y, cw_clk, cr.h), 11.4, true, 0, ink_rgb, 0.96);
                 }
                 if ctx.settings.show_battery {
                     if let Some(pct) = ctx.battery_pct {
+                        let dot_col = if pct <= 15 { 0xFF4757 } else { island_ui_accent_rgb(&ctx.settings.glow_theme, glow_rgb, ink_rgb) };
                         unsafe {
-                            brush.SetColor(&rgb_c(ink_rgb, 0.88 * alpha));
-                            draw_icon_battery(rt, brush, cr.x + cr.w - 62.0, ccy, pct);
+                            draw_ring(factory, rt, brush, cr.x + cr.w - 50.0, ccy, 5.8, 1.8, f32::from(pct) / 100.0, dot_col, ink_rgb, alpha);
                         }
-                        text(&format!("{pct}%"), Frect::new(cr.x + cr.w - 42.0, cr.y, 32.0, cr.h), 9.6, false, 2, sub_rgb, 0.88);
+                        text(&format!("{pct}%"), Frect::new(cr.x + cr.w - 40.0, cr.y, 30.0, cr.h), 9.6, false, 2, sub_rgb, 0.88);
                     }
                 }
             }
@@ -8111,12 +8389,26 @@ fn paint_living_notch_rt(
     let sub_rgb = if ctx.light_mode { 0x5E5E5E } else { 0x9A9A9A };
     let chip_bg = if ctx.light_mode { 0x000000 } else { 0xFFFFFF };
     let exp_blend = smoothstep(0.18, 0.72, ctx.expand_p.clamp(0.0, 1.0));
-    let eff_glow_rgb = if exp_blend > 0.01 {
+    let ui_accent = island_ui_accent_rgb(&ctx.settings.glow_theme, glow_rgb, ink_rgb);
+    let is_mono_theme = ctx.settings.glow_theme == "mono";
+    let eff_glow_rgb = if exp_blend > 0.01 && is_mono_theme {
         let neut = if ctx.light_mode { 0x808080 } else { 0x2A2A2A };
         blend_rgb(glow_rgb, neut, exp_blend)
     } else {
         glow_rgb
     };
+    if a <= 0.005 {
+        unsafe {
+            rt.SetTransform(&clip_xform);
+            if clip_px.is_some() {
+                rt.PopAxisAlignedClip();
+            }
+            if manage_begin_end {
+                let _ = rt.EndDraw(None, None);
+            }
+        }
+        return hits;
+    }
 
     // 1. Ambient bottom underglow + surface veil + open-top specular rim (ZERO white top line at y=0!)
     let rr = D2D1_ROUNDED_RECT { rect: geom_rect.d2d(), radiusX: r, radiusY: r };
@@ -8197,6 +8489,7 @@ fn paint_living_notch_rt(
             match ctx.settings.surface.as_str() {
                 "adaptive" if ctx.light_mode => (0xF2F2F2u32, 0xE5E5E5u32, (0.62 + 0.18 * op).min(0.84), 0.60, 0.34, 0.9),
                 "adaptive" => (blend_rgb(0x161616, eff_glow_rgb, 0.14 * (1.0 - exp_blend)), 0x0B0B0Bu32, 0.22 + 0.24 * op, 0.34, 0.16, 0.9),
+                "glass" if ctx.light_mode => (0xF4F4F6u32, 0xE8E8ECu32, (0.60 + 0.18 * op).min(0.84), 0.56, 0.30, 0.9),
                 "clear" if ctx.light_mode => (0xF2F2F2u32, 0xE5E5E5u32, (0.56 + 0.20 * op).min(0.80), 0.50, 0.24, 0.85),
                 "clear" => (0x121212u32, 0x0A0A0Au32, 0.10 + 0.14 * op, 0.24, 0.12, 0.85),
                 _ => (blend_rgb(0x161616, eff_glow_rgb, 0.18 * (1.0 - exp_blend)), 0x0C0C0Cu32, 0.14 + 0.24 * op, 0.36, 0.18, 0.9),
@@ -8205,6 +8498,7 @@ fn paint_living_notch_rt(
             match ctx.settings.surface.as_str() {
                 "adaptive" if ctx.light_mode => (0xF2F2F2u32, 0xE6E6E6u32, (0.94 + 0.04 * op).min(0.98), 0.68, 0.36, 0.9),
                 "adaptive" => (blend_rgb(0x121212, eff_glow_rgb, 0.16 * (1.0 - exp_blend)), 0x090909u32, (0.92 + 0.05 * op).min(0.97), 0.22, 0.12, 0.85),
+                "glass" if ctx.light_mode => (0xF4F4F6u32, 0xE8E8ECu32, (0.86 + 0.08 * op).min(0.95), 0.62, 0.32, 0.9),
                 "obsidian" => (0x000000u32, 0x050505u32, 0.992, 0.0, 0.14, 0.8),
                 "frame" => (0x0E0E0Eu32, 0x080808u32, (0.80 + 0.14 * op).min(0.95), 0.68, 0.44, 1.05),
                 "clear" if ctx.light_mode => (0xF2F2F2u32, 0xE6E6E6u32, (0.60 + 0.18 * op).min(0.80), 0.48, 0.24, 0.85),
@@ -8507,17 +8801,31 @@ fn paint_living_notch_rt(
                     &D2D1_ELLIPSE { point: Vector2::new(gx + est_dt_w + 5.5, top_y + hdr_h * 0.5), radiusX: 1.1, radiusY: 1.1 },
                     brush,
                 );
-                brush.SetColor(&rgb_c(sub_rgb, 0.80 * exp_a));
-                draw_icon_battery(rt, brush, gx + est_dt_w + 11.5, top_y + hdr_h * 0.5, pct);
+                let bat_col = if pct <= 15 { 0xFF4757 } else { ui_accent };
+                draw_ring(
+                    factory,
+                    rt,
+                    brush,
+                    gx + est_dt_w + 17.5,
+                    top_y + hdr_h * 0.5,
+                    5.4,
+                    1.65,
+                    f32::from(pct) / 100.0,
+                    bat_col,
+                    ink_rgb,
+                    exp_a,
+                );
             }
-            text(&pct_s, Frect::new(gx + est_dt_w + 29.5, top_y, 32.0, hdr_h), 8.8, false, 0, sub_rgb, 0.78);
+            text(&pct_s, Frect::new(gx + est_dt_w + 27.5, top_y, 34.0, hdr_h), 8.8, false, 0, sub_rgb, 0.78);
         } else {
             text(&hdr_text, hdr_rect, 9.6, true, 1, ink_rgb, 0.90);
         }
 
         // Right ghost circular icon controls (22x22, close × shown ONLY when pinned).
         let ctrl_a = if ctx.hover_lift > 0.5 || ctx.pinned { 0.78 } else { 0.44 };
-        let pal_r = Frect::new(rect.x + rect.w - if ctx.pinned { 84.0 } else { 62.0 }, top_y, 22.0, 22.0);
+        let locked = ctx.settings.position_locked;
+        let pal_r = Frect::new(rect.x + rect.w - if ctx.pinned { 109.0 } else { 87.0 }, top_y, 22.0, 22.0);
+        let lock_r = Frect::new(rect.x + rect.w - if ctx.pinned { 84.0 } else { 62.0 }, top_y, 22.0, 22.0);
         let pin_r = Frect::new(rect.x + rect.w - if ctx.pinned { 59.0 } else { 37.0 }, top_y, 22.0, 22.0);
         unsafe {
             if ctx.hover_zone == HitZone::CycleGlow {
@@ -8525,6 +8833,12 @@ fn paint_living_notch_rt(
                 rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(pal_r.x + 11.0, pal_r.y + 11.0), radiusX: 10.0, radiusY: 10.0 }, brush);
             }
             draw_palette_icon(factory, rt, brush, pal_r.x + 11.0, pal_r.y + 11.0, ink_rgb, ctrl_a * exp_a);
+            if locked || ctx.hover_zone == HitZone::LockToggle {
+                brush.SetColor(&rgb_c(chip_bg, (if locked { 0.16 } else { 0.11 }) * exp_a));
+                rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(lock_r.x + 11.0, lock_r.y + 11.0), radiusX: 10.0, radiusY: 10.0 }, brush);
+            }
+            brush.SetColor(&rgb_c(if locked { ui_accent } else { ink_rgb }, (if locked { 0.94 } else { ctrl_a }) * exp_a));
+            draw_lock_icon_state(factory, rt, brush, lock_r.x + 11.0, lock_r.y + 11.0, locked, round_stroke);
             if ctx.pinned || ctx.hover_zone == HitZone::PinToggle {
                 brush.SetColor(&rgb_c(chip_bg, (if ctx.pinned { 0.16 } else { 0.11 }) * exp_a));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2::new(pin_r.x + 11.0, pin_r.y + 11.0), radiusX: 10.0, radiusY: 10.0 }, brush);
@@ -8534,6 +8848,7 @@ fn paint_living_notch_rt(
         }
         if push_expanded_hits {
             hits.push((pal_r, HitZone::CycleGlow));
+            hits.push((lock_r, HitZone::LockToggle));
             hits.push((pin_r, HitZone::PinToggle));
         }
         if ctx.pinned {
@@ -8605,10 +8920,21 @@ fn paint_living_notch_rt(
                 let sx1 = bx_hit + bw - bar_pad_r;
                 let seek_hov = matches!(ctx.hover_zone, HitZone::MediaSeek(_, _));
                 unsafe {
-                    draw_precision_scrub_bar(
-                        rt, brush,
-                        bx + bar_pad_l, bx + bw - bar_pad_r, sy,
-                        ctx.media.progress, seek_hov, ink_rgb, exp_a,
+                    draw_squiggle_progress(
+                        factory,
+                        rt,
+                        brush,
+                        bx + bar_pad_l,
+                        bx + bw - bar_pad_r,
+                        sy,
+                        ctx.media.progress,
+                        if ctx.media.playing { ctx.squiggle_amp.max(2.1) } else { 0.0 },
+                        ctx.eq_time_sec,
+                        seek_hov,
+                        round_stroke,
+                        ui_accent,
+                        ink_rgb,
+                        exp_a,
                     );
                 }
                 text(&rem, Frect::new(bx + bw - rem_w, sy - 8.0, rem_w, 16.0), 8.6, false, 2, sub_rgb, 0.68);
@@ -8822,7 +9148,7 @@ fn paint_living_notch_rt(
                     draw_ring(
                         factory, rt, brush, ring_cx, ring_cy, 37.0, 3.0,
                         if ctx.timer_rem.is_some() { ratio } else { 0.0 },
-                        ink_rgb, ink_rgb, exp_a,
+                        ui_accent, ink_rgb, exp_a,
                     );
                 }
                 let t_label = ctx.timer_rem.map_or_else(|| "25:00".into(), format_timer_mmss);
@@ -8913,8 +9239,19 @@ fn paint_living_notch_rt(
                         rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gr.d2d(), radiusX: 7.0, radiusY: 7.0 }, brush, 0.75, None);
                         let circ = D2D1_ELLIPSE { point: Vector2::new(gr.x + 12.0, gr.y + 13.0), radiusX: 5.5, radiusY: 5.5 };
                         if done {
-                            let ck_bg = if ctx.light_mode { 0x141414 } else { 0xF0F0F0 };
-                            let ck_fg = if ctx.light_mode { 0xF5F5F5 } else { 0x0A0A0A };
+                            let ck_bg = if is_mono_theme {
+                                if ctx.light_mode { 0x141414 } else { 0xF0F0F0 }
+                            } else {
+                                ui_accent
+                            };
+                            let ck_fg = if is_mono_theme {
+                                if ctx.light_mode { 0xF5F5F5 } else { 0x0A0A0A }
+                            } else {
+                                let r_c = ((ck_bg >> 16) & 0xFF) as f32;
+                                let g_c = ((ck_bg >> 8) & 0xFF) as f32;
+                                let b_c = (ck_bg & 0xFF) as f32;
+                                if 0.2126 * r_c + 0.7152 * g_c + 0.0722 * b_c > 155.0 { 0x0A0A0A } else { 0xFFFFFF }
+                            };
                             brush.SetColor(&rgb_c(ck_bg, 0.94 * exp_a));
                             rt.FillEllipse(&circ, brush);
                             brush.SetColor(&rgb_c(ck_fg, 0.98 * exp_a));
@@ -8941,10 +9278,20 @@ fn paint_living_notch_rt(
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cap_r.d2d(), radiusX: 10.0, radiusY: 10.0 }, brush);
                         let fill_col = if muted {
                             0x4A4A4A
+                        } else if !is_mono_theme {
+                            ui_accent
                         } else if ctx.light_mode {
                             0x1A1A1A
                         } else {
                             0xEDEDED
+                        };
+                        let fg_on_fill = if muted {
+                            0xEAEAEA
+                        } else {
+                            let r_c = ((fill_col >> 16) & 0xFF) as f32;
+                            let g_c = ((fill_col >> 8) & 0xFF) as f32;
+                            let b_c = (fill_col & 0xFF) as f32;
+                            if 0.2126 * r_c + 0.7152 * g_c + 0.0722 * b_c > 155.0 { 0x111111 } else { 0xF5F5F5 }
                         };
                         brush.SetColor(&rgb_c(fill_col, (if muted { 0.55 } else { 0.90 }) * exp_a));
                         rt.FillRoundedRectangle(
@@ -8957,7 +9304,7 @@ fn paint_living_notch_rt(
                         );
                         brush.SetColor(&rgb_c(ink_rgb, card_rim_a * exp_a));
                         rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cap_r.d2d(), radiusX: 10.0, radiusY: 10.0 }, brush, 0.75, None);
-                        let ic_col = if muted { 0xEAEAEA } else if ctx.light_mode { 0xF5F5F5 } else { 0x111111 };
+                        let ic_col = fg_on_fill;
                         if fill_w > 36.0 && !muted {
                             brush.SetColor(&rgb_c(ic_col, 0.24 * exp_a));
                             rt.FillRoundedRectangle(
@@ -8977,7 +9324,17 @@ fn paint_living_notch_rt(
                         }
                     }
                     let txt_col = if pct >= 88 && !muted {
-                        if ctx.light_mode { 0xF5F5F5 } else { 0x111111 }
+                        let fill_col = if !is_mono_theme {
+                            ui_accent
+                        } else if ctx.light_mode {
+                            0x1A1A1A
+                        } else {
+                            0xEDEDED
+                        };
+                        let r_c = ((fill_col >> 16) & 0xFF) as f32;
+                        let g_c = ((fill_col >> 8) & 0xFF) as f32;
+                        let b_c = (fill_col & 0xFF) as f32;
+                        if 0.2126 * r_c + 0.7152 * g_c + 0.0722 * b_c > 155.0 { 0x111111 } else { 0xF5F5F5 }
                     } else {
                         ink_rgb
                     };
@@ -9076,7 +9433,7 @@ fn paint_living_notch_rt(
                         brush.SetColor(&rgb_c(ink_rgb, 0.12 * exp_a));
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: card_r.x + 10.0, top: card_r.y + 42.5, right: card_r.x + card_r.w - 10.0, bottom: card_r.y + 45.0 }, radiusX: 1.25, radiusY: 1.25 }, brush);
                         let bar_w = card_r.w - 20.0;
-                        brush.SetColor(&rgb_c(ink_rgb, 0.86 * exp_a));
+                        brush.SetColor(&rgb_c(ui_accent, 0.86 * exp_a));
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: card_r.x + 10.0, top: card_r.y + 42.5, right: card_r.x + 10.0 + (bar_w * ratio.clamp(0.05, 1.0)), bottom: card_r.y + 45.0 }, radiusX: 1.25, radiusY: 1.25 }, brush);
                     }
                     text(lbl, Frect::new(card_r.x + 10.0, card_r.y + 7.0, card_r.w - 20.0, 12.0), 7.8, true, 0, sub_rgb, 0.72);
@@ -9144,20 +9501,20 @@ fn paint_living_notch_rt(
                                 if ars.Close().is_ok() {
                                     if let Some(gb) = vgrad_brush(
                                         rt, sp_top, sp_bot,
-                                        &[(0.0, rgb_c(ink_rgb, 0.13 * exp_a)), (1.0, rgb_c(ink_rgb, 0.0))],
+                                        &[(0.0, rgb_c(ui_accent, 0.16 * exp_a)), (1.0, rgb_c(ui_accent, 0.0))],
                                     ) {
                                         let b: ID2D1Brush = gb.into();
                                         rt.FillGeometry(&area_g, &b, None);
                                     }
                                 }
                                 if ls.Close().is_ok() {
-                                    brush.SetColor(&rgb_c(ink_rgb, 0.88 * exp_a));
+                                    brush.SetColor(&rgb_c(ui_accent, 0.90 * exp_a));
                                     rt.DrawGeometry(&line_g, brush, 1.55, round_stroke);
                                 }
                                 let last = pts[n - 1];
-                                brush.SetColor(&rgb_c(ink_rgb, 0.18 * exp_a));
+                                brush.SetColor(&rgb_c(ui_accent, 0.22 * exp_a));
                                 rt.FillEllipse(&D2D1_ELLIPSE { point: last, radiusX: 4.8, radiusY: 4.8 }, brush);
-                                brush.SetColor(&rgb_c(ink_rgb, 0.98 * exp_a));
+                                brush.SetColor(&rgb_c(ui_accent, 0.98 * exp_a));
                                 rt.FillEllipse(&D2D1_ELLIPSE { point: last, radiusX: 2.3, radiusY: 2.3 }, brush);
                             }
                         }
@@ -9169,95 +9526,149 @@ fn paint_living_notch_rt(
             hits.extend(content_hits);
         }
 
-        // Permanent monochrome segmented navigation bar
+        // Morphing dot indicator pill -> full icon+label bar on hover (`dots_p`).
         let pages = visible_hub_pages(ctx.settings);
-        let bar_x = rect.x + 18.0;
-        let bar_w = rect.w - 36.0;
+        let dp = ctx.dots_p.clamp(0.0, 1.0);
+        let tab_count = pages.len().max(1);
         let bar_h = 28.0;
         let bar_y = rect.y + rect.h - 37.0;
-        let bar_r = Frect::new(bar_x, bar_y, bar_w, bar_h);
+        let compact_gap = 6.0;
+        let active_dot_w = 16.0;
+        let inactive_dot_w = 5.5;
+        let compact_inner_w = active_dot_w + (tab_count.saturating_sub(1)) as f32 * (inactive_dot_w + compact_gap);
+        let compact_w = compact_inner_w + 18.0;
+        let full_w = rect.w - 36.0;
+        let morph_w = compact_w + (full_w - compact_w) * dp;
+        let bar_x = rect.x + (rect.w - morph_w) * 0.5;
+        let morph_h = 18.0 + (bar_h - 18.0) * dp;
+        let morph_y = bar_y + (bar_h - morph_h) * 0.5;
+        let bar_r = Frect::new(bar_x, morph_y, morph_w, morph_h);
         unsafe {
-            brush.SetColor(&rgb_c(chip_bg, 0.055 * exp_a));
+            brush.SetColor(&rgb_c(chip_bg, (0.04 + 0.02 * dp) * exp_a));
             rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: bar_r.d2d(), radiusX: 14.0, radiusY: 14.0 },
+                &D2D1_ROUNDED_RECT { rect: bar_r.d2d(), radiusX: morph_h * 0.5, radiusY: morph_h * 0.5 },
                 brush,
             );
-            brush.SetColor(&rgb_c(ink_rgb, card_rim_a * exp_a));
+            brush.SetColor(&rgb_c(ink_rgb, (card_rim_a * (0.65 + 0.35 * dp)) * exp_a));
             rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: bar_r.d2d(), radiusX: 14.0, radiusY: 14.0 },
+                &D2D1_ROUNDED_RECT { rect: bar_r.d2d(), radiusX: morph_h * 0.5, radiusY: morph_h * 0.5 },
                 brush,
                 0.75,
                 None,
             );
         }
-        let tab_count = pages.len().max(1);
-        let inset = 2.5;
-        let gap = 3.0;
-        let tab_h = bar_h - inset * 2.0;
-        let tab_w = (bar_w - inset * 2.0 - gap * (tab_count.saturating_sub(1)) as f32) / tab_count as f32;
-        for (i, pg) in pages.into_iter().enumerate() {
-            let tx = bar_x + inset + i as f32 * (tab_w + gap);
-            let ty = bar_y + inset;
-            let tr = Frect::new(tx, ty, tab_w, tab_h);
-            let active = ctx.page == pg;
-            let hov = ctx.hover_zone == HitZone::PageSelect(pg);
-            let label = pg.tab_label();
-            let est_lbl_w = match pg {
-                NotchPage::Media => 27.0f32,
-                NotchPage::Shelf => 22.0,
-                NotchPage::Focus => 25.0,
-                NotchPage::Controls => 36.0,
-                NotchPage::System => 31.0,
-            }
-            .min((tab_w - 22.0).max(16.0));
-            let pair_w = 10.0 + 5.0 + est_lbl_w;
-            let start_x = tr.x + ((tr.w - pair_w) * 0.5).max(5.0);
-            let icon_cx = start_x + 5.0;
-            let icon_cy = tr.y + tr.h * 0.5;
-            unsafe {
-                if active {
-                    if ctx.light_mode {
-                        brush.SetColor(&rgb_c(0xFFFFFF, 0.88 * exp_a));
-                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush);
-                        brush.SetColor(&rgb_c(0x000000, 0.10 * exp_a));
-                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush, 0.75, None);
-                    } else {
-                        brush.SetColor(&rgb_c(0xFFFFFF, 0.14 * exp_a));
-                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush);
-                        brush.SetColor(&rgb_c(0xFFFFFF, 0.18 * exp_a));
-                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush, 0.75, None);
-                    }
-                } else if hov {
-                    brush.SetColor(&rgb_c(chip_bg, 0.08 * exp_a));
-                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush);
+        if dp <= 0.25 {
+            let dot_a = (1.0 - dp / 0.25).clamp(0.0, 1.0) * exp_a;
+            let mut dx = bar_x + 9.0;
+            let dy = morph_y + morph_h * 0.5;
+            for pg in pages {
+                let active = ctx.page == pg;
+                let dw = if active { active_dot_w } else { inactive_dot_w };
+                let dh = 5.5;
+                let dr = Frect::new(dx, dy - dh * 0.5, dw, dh);
+                unsafe {
+                    brush.SetColor(&rgb_c(
+                        if active { ui_accent } else { ink_rgb },
+                        (if active { 0.94 } else { 0.34 }) * dot_a,
+                    ));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: dr.d2d(), radiusX: dh * 0.5, radiusY: dh * 0.5 },
+                        brush,
+                    );
                 }
-                let fg_rgb = if active {
+                if push_expanded_hits {
+                    hits.push((Frect::new(dx - 3.0, morph_y - 3.0, dw + 6.0, morph_h + 6.0), HitZone::PageSelect(pg)));
+                }
+                dx += dw + compact_gap;
+            }
+        } else {
+            let pill_a = ((dp - 0.15) / 0.85).clamp(0.0, 1.0) * exp_a;
+            let inset = 2.5;
+            let gap = 3.0;
+            let tab_h = morph_h - inset * 2.0;
+            let tab_w = (morph_w - inset * 2.0 - gap * (tab_count.saturating_sub(1)) as f32) / tab_count as f32;
+            for (i, pg) in pages.into_iter().enumerate() {
+                let tx = bar_x + inset + i as f32 * (tab_w + gap);
+                let ty = morph_y + inset;
+                let tr = Frect::new(tx, ty, tab_w, tab_h);
+                let active = ctx.page == pg;
+                let hov = ctx.hover_zone == HitZone::PageSelect(pg);
+                let label = pg.tab_label();
+                let est_lbl_w = match pg {
+                    NotchPage::Media => 27.0f32,
+                    NotchPage::Shelf => 22.0,
+                    NotchPage::Focus => 25.0,
+                    NotchPage::Controls => 36.0,
+                    NotchPage::System => 31.0,
+                }
+                .min((tab_w - 22.0).max(16.0));
+                let pair_w = 10.0 + 5.0 + est_lbl_w;
+                let start_x = tr.x + ((tr.w - pair_w) * 0.5).max(5.0);
+                let icon_cx = start_x + 5.0;
+                let icon_cy = tr.y + tr.h * 0.5;
+                unsafe {
+                    if active {
+                        let fill_c = if is_mono_theme {
+                            0xFFFFFF
+                        } else {
+                            ui_accent
+                        };
+                        let fill_a = if is_mono_theme {
+                            if ctx.light_mode { 0.88 } else { 0.14 }
+                        } else {
+                            0.20
+                        };
+                        brush.SetColor(&rgb_c(fill_c, fill_a * pill_a));
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush);
+                        brush.SetColor(&rgb_c(
+                            if is_mono_theme {
+                                if ctx.light_mode { 0x000000 } else { 0xFFFFFF }
+                            } else {
+                                ui_accent
+                            },
+                            (if is_mono_theme { if ctx.light_mode { 0.10 } else { 0.18 } } else { 0.55 }) * pill_a,
+                        ));
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush, 0.75, None);
+                    } else if hov {
+                        brush.SetColor(&rgb_c(chip_bg, 0.08 * pill_a));
+                        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tr.d2d(), radiusX: 11.5, radiusY: 11.5 }, brush);
+                    }
+                    let fg_rgb = if active {
+                        if !is_mono_theme {
+                            ui_accent
+                        } else if ctx.light_mode {
+                            0x111111
+                        } else {
+                            0xFFFFFF
+                        }
+                    } else {
+                        ink_rgb
+                    };
+                    let fg_a = if active { 0.98 } else if hov { 0.88 } else { 0.58 };
+                    brush.SetColor(&rgb_c(fg_rgb, fg_a * pill_a));
+                    draw_page_icon(factory, rt, brush, pg, icon_cx, icon_cy, round_stroke);
+                }
+                let lbl_rgb = if active {
                     if ctx.light_mode { 0x111111 } else { 0xFFFFFF }
                 } else {
                     ink_rgb
                 };
-                let fg_a = if active { 0.98 } else if hov { 0.88 } else { 0.58 };
-                brush.SetColor(&rgb_c(fg_rgb, fg_a * exp_a));
-                draw_page_icon(factory, rt, brush, pg, icon_cx, icon_cy, round_stroke);
-            }
-            let lbl_rgb = if active {
-                if ctx.light_mode { 0x111111 } else { 0xFFFFFF }
-            } else {
-                ink_rgb
-            };
-            let lbl_a = if active { 0.98 } else if hov { 0.88 } else { 0.62 };
-            let lbl_x = start_x + 15.0;
-            text(
-                label,
-                Frect::new(lbl_x, tr.y, (tr.x + tr.w - lbl_x - 3.0).max(16.0), tr.h),
-                8.9,
-                active,
-                0,
-                lbl_rgb,
-                lbl_a,
-            );
-            if push_expanded_hits {
-                hits.push((tr, HitZone::PageSelect(pg)));
+                let lbl_a = (if active { 0.98 } else if hov { 0.88 } else { 0.62 }) * (pill_a / exp_a.max(0.01));
+                let lbl_x = start_x + 15.0;
+                if pill_a > 0.15 {
+                    text(
+                        label,
+                        Frect::new(lbl_x, tr.y, (tr.x + tr.w - lbl_x - 3.0).max(16.0), tr.h),
+                        8.9,
+                        active,
+                        0,
+                        lbl_rgb,
+                        lbl_a,
+                    );
+                }
+                if push_expanded_hits {
+                    hits.push((tr, HitZone::PageSelect(pg)));
+                }
             }
         }
     }
@@ -10172,7 +10583,7 @@ mod tests {
                 osd_p: 0.0,
                 osd_fill_p: 62.0,
                 vol_fill_p: 62.0,
-                dots_p: 0.0,
+                dots_p: 1.0,
                 hover_lift: 1.0,
                 page_slide: 0.0,
                 state: IslandState::Expanded,
@@ -10795,7 +11206,7 @@ mod tests {
                     osd_p: 0.0,
                     osd_fill_p: 50.0,
                     vol_fill_p: 50.0,
-                    dots_p: 0.0,
+                    dots_p: 1.0,
                     hover_lift: 1.0,
                     page_slide: 0.0,
                     state: IslandState::Expanded,
@@ -11007,5 +11418,140 @@ mod tests {
         );
         assert!(media_hits.iter().any(|(_, z)| *z == HitZone::MediaPlayPause));
         assert!(media_hits.iter().any(|(_, z)| *z == HitZone::MediaNext));
+    }
+
+    #[test]
+    fn v415_island_accent_drag_capture_hidden_and_12h_clock_invariants() {
+        // #101.1: mono theme stays strictly monochrome; colored themes propagate.
+        assert_eq!(island_ui_accent_rgb("mono", 0xA86BFF, 0xF5F5F5), 0xF5F5F5);
+        assert_eq!(island_ui_accent_rgb("violet", 0xA86BFF, 0xF5F5F5), 0xA86BFF);
+        assert_eq!(island_ui_accent_rgb("cyan", 0x38D9FF, 0x111111), 0x38D9FF);
+
+        // #114.2: Brightness, Volume, Seek, and Reposition drags survive CaptureLost while LMB is down.
+        let repo = DragTarget::Reposition {
+            start_cursor: (10, 10),
+            start_win_left: 0,
+            start_win_top: 0,
+            moved: false,
+        };
+        assert!(should_preserve_drag_on_capture_lost(repo, true));
+        assert!(!should_preserve_drag_on_capture_lost(repo, false));
+        assert!(should_preserve_drag_on_capture_lost(DragTarget::Brightness(0.0, 100.0), true));
+        assert!(should_preserve_drag_on_capture_lost(DragTarget::Volume(0.0, 100.0), true));
+        assert!(should_preserve_drag_on_capture_lost(DragTarget::Seek(0.0, 100.0), true));
+        assert!(!should_preserve_drag_on_capture_lost(DragTarget::Volume(0.0, 100.0), false));
+
+        // #104: Hidden island sits fully off-canvas on both top and bottom anchors.
+        let (_, _, _, top_hid_y) =
+            island_target_geom_for_pos_clock("island", IslandState::Hidden, 32.0, false, false, true);
+        let (_, _, _, bot_hid_y) =
+            island_target_geom_for_pos_clock("island", IslandState::Hidden, 32.0, false, true, true);
+        assert!(top_hid_y <= -40.0, "top hidden y={top_hid_y}");
+        assert!(bot_hid_y >= CANVAS_H_DIP + 40.0, "bottom hidden y={bot_hid_y}");
+
+        // #101.5: 12-hour clocks widen split, orb, and island pills to avoid clipping AM/PM.
+        for mode in ["split", "orb", "island", "notch"] {
+            let (w24, _, _, _) =
+                island_target_geom_for_pos_clock(mode, IslandState::Idle, 32.0, false, false, true);
+            let (w12, _, _, _) =
+                island_target_geom_for_pos_clock(mode, IslandState::Idle, 32.0, false, false, false);
+            assert!(w12 >= w24 + 32.0, "mode={mode} w12={w12} w24={w24}");
+        }
+    }
+
+    #[test]
+    fn v415_collapsed_dot_nav_and_lock_button_emit_valid_hit_zones() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        let (factory, dwrite, rt_dc, brush, _) = d2d_shared::acquire().expect("d2d");
+        let rt_base: ID2D1RenderTarget = rt_dc.cast().expect("rt");
+        let Some(dib) = WidgetDib::new(CANVAS_W_DIP as i32, CANVAS_H_DIP as i32) else {
+            return;
+        };
+        assert!(d2d_shared::prepare_dc_target(
+            &rt_dc,
+            dib.dc,
+            &dib.bounds_rect(),
+            1.0
+        ));
+        let mut cache = HashMap::new();
+        let mut art_cache = None;
+        let mut shelf_bmps = HashMap::new();
+        let sample = TelemetrySample::default();
+        let cpu_hist = VecDeque::new();
+        let media = MediaSessionInfo::default();
+        let settings = TopBarSettings::default();
+        let ctx = NotchDrawCtx {
+            rect: Frect::new((CANVAS_W_DIP - EXP_W) * 0.5, 0.0, EXP_W, EXP_H),
+            radius: 26.0,
+            scale_factor: 1.0,
+            alpha_scale: 1.0,
+            expand_p: 1.0,
+            vol_slider_p: 0.0,
+            osd_p: 0.0,
+            osd_fill_p: 50.0,
+            vol_fill_p: 50.0,
+            dots_p: 0.0,
+            hover_lift: 1.0,
+            page_slide: 0.0,
+            state: IslandState::Expanded,
+            compact_state: IslandState::Idle,
+            is_notch: true,
+            bottom_anchored: false,
+            has_live_backdrop: false,
+            light_mode: false,
+            glow_rgb: 0xA86BFF,
+            settings: &settings,
+            media: &media,
+            toast: None,
+            osd: None,
+            page: NotchPage::Media,
+            timer_rem: None,
+            timer_total_secs: 1500,
+            timer_running: false,
+            pinned: false,
+            date_label: "Sat 26 Dec",
+            clock_text: "05:00 PM",
+            battery_pct: Some(72),
+            brightness_pct: 60,
+            brightness_fill_p: 60.0,
+            volume_pct: 50,
+            volume_muted: false,
+            wallpaper_playing: true,
+            eq_time_sec: 1.0,
+            eq_bars: [0.3, 0.5, 0.7, 0.4, 0.2],
+            beat_energy: 0.4,
+            squiggle_beat_scale: 1.0,
+            squiggle_amp: 2.5,
+            gaze_x: 0.0,
+            gaze_y: 0.0,
+            ear_perk: 0.0,
+            eye_open: 1.0,
+            blinking: false,
+            happy_smile: false,
+            mood: MascotMood::Calm,
+            split_gap: 0.0,
+            sessions_done: 0,
+            goals_done: [false; 3],
+            shelf_items: &[],
+            telemetry: &sample,
+            cpu_history: &cpu_hist,
+            hover_zone: HitZone::None,
+        };
+        let hits = paint_living_notch_rt(
+            &factory, &dwrite, &rt_base, &brush, &mut cache, &mut art_cache, &mut shelf_bmps,
+            1, 1.0, (0.0, 0.0), &ctx, None, None, None, None, true,
+        );
+        assert!(hits.iter().any(|(_, z)| *z == HitZone::LockToggle));
+        let dot_hits: Vec<Frect> = hits
+            .iter()
+            .filter_map(|(r, z)| matches!(z, HitZone::PageSelect(_)).then_some(*r))
+            .collect();
+        assert_eq!(dot_hits.len(), 5);
+        assert!(dot_hits.iter().all(|r| r.w < 30.0));
     }
 }

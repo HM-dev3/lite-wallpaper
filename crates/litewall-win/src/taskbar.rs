@@ -1641,8 +1641,10 @@ impl TapBridge {
                             }
                         }
                         let _clear_active = ClearOnDrop(active_flag);
-                        if need_legacy_clean {
-                            shutdown_legacy_taps(shell_pid);
+                        if need_legacy_clean && !shutdown_legacy_taps(shell_pid) {
+                            *slot.lock().unwrap() =
+                                Some((HRESULT(-2147023728), Instant::now()));
+                            return;
                         }
                         let dll_opt = if use_canonical_fallback {
                             TapBridge::resolve_canonical_tap_dll().or_else(TapBridge::resolve_tap_dll)
@@ -1879,8 +1881,9 @@ impl Drop for TapBridge {
     }
 }
 
-fn shutdown_legacy_taps(shell_pid: u32) {
+fn shutdown_legacy_taps(shell_pid: u32) -> bool {
     let mut shut_any = false;
+    let mut still_attached = false;
     for legacy_ver in 3u32..TAP_SHARED_VERSION {
         let map_w = to_wide(&format!("Local\\LiteWallTap-v{legacy_ver}-{shell_pid}"));
         let evt_w = to_wide(&format!("Local\\LiteWallTapEvt-v{legacy_ver}-{shell_pid}"));
@@ -1909,9 +1912,12 @@ fn shutdown_legacy_taps(shell_pid: u32) {
                     let _ = SetEvent(ev);
                     let _ = CloseHandle(ev);
                 }
-                let deadline = Instant::now() + Duration::from_millis(1500);
+                let deadline = Instant::now() + Duration::from_millis(2500);
                 while st.tap_attached.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(12));
+                }
+                if st.tap_attached.load(Ordering::Acquire) != 0 {
+                    still_attached = true;
                 }
             }
             let _ = UnmapViewOfFile(view);
@@ -1921,6 +1927,7 @@ fn shutdown_legacy_taps(shell_pid: u32) {
     if shut_any {
         std::thread::sleep(Duration::from_millis(400));
     }
+    !still_attached
 }
 
 pub fn invoke_initialize_xaml_diagnostics_inproc(

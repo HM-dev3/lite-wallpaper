@@ -28,12 +28,13 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, GetProcessTimes, OpenEventW, OpenProcess, SetEvent,
-    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
+    TerminateProcess, EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 32;
+const START_TAP_SHARED_VERSION: u32 = 33;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapHostTarget {
@@ -819,8 +820,9 @@ impl StartMenuTapBridge {
                         }
                     }
                     let _clear_active = ClearOnDrop(active_flag);
-                    if need_legacy_clean {
-                        shutdown_legacy_taps_for(target, host_pid);
+                    if need_legacy_clean && !shutdown_legacy_taps_for(target, host_pid) {
+                        *slot.lock().unwrap() = Some((HRESULT(-2147023728), Instant::now()));
+                        return;
                     }
                     let Some(dll_path) = resolve_tap_dll_path() else {
                         *slot.lock().unwrap() = Some((HRESULT(-2147024894), Instant::now()));
@@ -1055,10 +1057,12 @@ impl Drop for StartMenuTapBridge {
     }
 }
 
-fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
+fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) -> bool {
     let prefix = target.ipc_prefix();
     let ac_path = StartMenuTapBridge::current_app_container_info(host_pid).map(|(_, p)| p);
     let mut shut_any = false;
+    let mut still_attached = false;
+    let mut owned_by_other = false;
     for legacy_ver in 1u32..START_TAP_SHARED_VERSION {
         let base_map = format!("{prefix}-v{legacy_ver}-{host_pid}");
         let base_evt = format!("{prefix}Evt-v{legacy_ver}-{host_pid}");
@@ -1083,30 +1087,55 @@ fn shutdown_legacy_taps_for(target: TapHostTarget, host_pid: u32) {
             if st.magic == START_TAP_SHARED_MAGIC
                 && st.version.load(Ordering::Acquire) == legacy_ver
             {
-                shut_any = true;
-                st.enabled.store(0, Ordering::Release);
-                st.shutdown.store(1, Ordering::Release);
-                st.seq.fetch_add(1, Ordering::AcqRel);
-                if let Ok(ev) = OpenEventW(
-                    EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
-                    false,
-                    PCWSTR(evt_w.as_ptr()),
-                ) {
-                    let _ = SetEvent(ev);
-                    let _ = CloseHandle(ev);
-                }
-                let deadline = Instant::now() + Duration::from_millis(1500);
-                while st.tap_attached.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(12));
+                let owner_pid = st.runtime_pid.load(Ordering::Acquire);
+                if is_live_other_runtime(owner_pid) {
+                    owned_by_other = true;
+                    still_attached = true;
+                } else {
+                    shut_any = true;
+                    st.enabled.store(0, Ordering::Release);
+                    st.shutdown.store(1, Ordering::Release);
+                    st.seq.fetch_add(1, Ordering::AcqRel);
+                    if let Ok(ev) = OpenEventW(
+                        EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+                        false,
+                        PCWSTR(evt_w.as_ptr()),
+                    ) {
+                        let _ = SetEvent(ev);
+                        let _ = CloseHandle(ev);
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    while st.tap_attached.load(Ordering::Acquire) != 0 && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                    if st.tap_attached.load(Ordering::Acquire) != 0 {
+                        still_attached = true;
+                    }
                 }
             }
             let _ = UnmapViewOfFile(view);
             let _ = CloseHandle(map);
         }
     }
+    if still_attached && !owned_by_other && host_pid != 0 {
+        // StartMenuExperienceHost.exe and SearchHost.exe are stateless XAML hosts that Windows
+        // respawns cleanly; recycling a stuck legacy host avoids dual-DLL TAP contention.
+        unsafe {
+            if host_pid != GetCurrentProcessId() {
+                if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, host_pid) {
+                    let _ = TerminateProcess(proc_h, 0);
+                    let _ = CloseHandle(proc_h);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        return false;
+    }
     if shut_any {
         std::thread::sleep(Duration::from_millis(100));
     }
+    !still_attached
 }
 
 pub struct StartMenuController {
@@ -1337,7 +1366,7 @@ mod tests {
 
     #[test]
     fn start_shared_state_matches_tap_dll_contract() {
-        assert_eq!(START_TAP_SHARED_VERSION, 32);
+        assert_eq!(START_TAP_SHARED_VERSION, 33);
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, shutdown), 48);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, tap_attached), 52);

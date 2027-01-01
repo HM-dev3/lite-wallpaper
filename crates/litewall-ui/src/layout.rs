@@ -129,6 +129,8 @@ pub const EDT_TOPBAR_MOVE_APPS: i32 = 800;
 pub const BTN_TOPBAR_MOVEPOS_BASE: i32 = 801;
 pub const LBL_TOPBAR_APPS_TIP: i32 = 807;
 pub const CHK_TOPBAR_REACTIVE_EYES: i32 = 820;
+pub const CHK_TOPBAR_POS_LOCK: i32 = 821;
+pub const BTN_TOPBAR_POS_RESET: i32 = 822;
 pub const BTN_DESKTOP_TAB_PANELS: i32 = 830;
 pub const CHK_PNL_ENABLED: i32 = 831;
 pub const BTN_PNL_RESTORE: i32 = 832;
@@ -776,15 +778,26 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     24.0,
                 );
             }
-            put(LBL_TOPBAR_POS_HINT, Pane::Right, pad, 242.0, riw, 16.0);
-            put(EDT_TOPBAR_HIDE_APPS, Pane::Right, pad, 284.0, riw, 26.0);
-            put(EDT_TOPBAR_MOVE_APPS, Pane::Right, pad, 332.0, riw, 26.0);
+            put(LBL_TOPBAR_POS_HINT, Pane::Right, pad, 238.0, riw, 14.0);
+            let lock_w = (riw - 8.0) * 0.56;
+            let reset_w = riw - lock_w - 8.0;
+            put(CHK_TOPBAR_POS_LOCK, Pane::Right, pad, 255.0, lock_w, 22.0);
+            put(
+                BTN_TOPBAR_POS_RESET,
+                Pane::Right,
+                pad + lock_w + 8.0,
+                255.0,
+                reset_w,
+                22.0,
+            );
+            put(EDT_TOPBAR_HIDE_APPS, Pane::Right, pad, 304.0, riw, 24.0);
+            put(EDT_TOPBAR_MOVE_APPS, Pane::Right, pad, 348.0, riw, 24.0);
             for idx in 0..3 {
                 put(
                     BTN_TOPBAR_MOVEPOS_BASE + idx,
                     Pane::Right,
                     pad + idx as f32 * (pos_w + 6.0),
-                    378.0,
+                    392.0,
                     pos_w,
                     22.0,
                 );
@@ -792,13 +805,13 @@ pub fn layout(width: f32, height: f32, page: i32, inspector_tab: i32) -> Scene {
                     BTN_TOPBAR_MOVEPOS_BASE + 3 + idx,
                     Pane::Right,
                     pad + idx as f32 * (pos_w + 6.0),
-                    404.0,
+                    418.0,
                     pos_w,
                     22.0,
                 );
             }
-            put(LBL_TOPBAR_APPS_TIP, Pane::Right, pad, 432.0, riw, 16.0);
-            scene.right_height = 458.0;
+            put(LBL_TOPBAR_APPS_TIP, Pane::Right, pad, 444.0, riw, 16.0);
+            scene.right_height = 466.0;
         } else if inspector_tab == DESKTOP_TAB_SHELL_PANELS {
             put(LBL_PNL_BLUR, Pane::Right, pad, 28.0, rhalf, 14.0);
             put(SLD_PNL_BLUR, Pane::Right, pad, 44.0, rhalf, 20.0);

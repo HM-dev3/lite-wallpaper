@@ -2990,10 +2990,10 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 eyebrow(c, "GLOBAL HOTKEY", Rect::new(pad, 118.0, riw, 11.0));
                 whisper_divider(c, pad, 166.0, pad + riw);
                 eyebrow(c, "DEFAULT POSITION", Rect::new(pad, 172.0, riw, 11.0));
-                whisper_divider(c, pad, 264.0, pad + riw);
-                eyebrow(c, "HIDE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 270.0, riw, 11.0));
-                eyebrow(c, "MOVE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 318.0, riw, 11.0));
-                eyebrow(c, "MOVE TARGET POSITION", Rect::new(pad, 365.0, riw, 11.0));
+                whisper_divider(c, pad, 284.0, pad + riw);
+                eyebrow(c, "HIDE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 290.0, riw, 11.0));
+                eyebrow(c, "MOVE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 334.0, riw, 11.0));
+                eyebrow(c, "MOVE TARGET POSITION", Rect::new(pad, 378.0, riw, 11.0));
             }
             DESKTOP_TAB_START_MENU => {
                 eyebrow(c, "START MENU FINISH (WINDOWS 11)", Rect::new(pad, 14.0, riw, 12.0));

@@ -8,12 +8,12 @@ use crate::layout::{
     BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_CURSOR_BROWSE,
     BTN_CURSOR_PACK_CUSTOM, BTN_CURSOR_PACK_NATIVE, BTN_REMOVE_DUPLICATES,
     BTN_STUDIO_THEME_DARK, BTN_STUDIO_THEME_LIGHT, BTN_TOPBAR_HOTKEY,
-    BTN_TOPBAR_HOTKEY_CLEAR, BTN_TOPBAR_MOVEPOS_BASE, BTN_TOPBAR_POS_BASE,
+    BTN_TOPBAR_HOTKEY_CLEAR, BTN_TOPBAR_MOVEPOS_BASE, BTN_TOPBAR_POS_BASE, BTN_TOPBAR_POS_RESET,
     BTN_TOPBAR_PREVIEW_MODE, BTN_TOPBAR_SUBTAB_BEHAVIOR, BTN_TOPBAR_SUBTAB_STYLE,
     BTN_TOPBAR_TRIGGER_BASE, CHK_EXP_COMPACT_TABS, CHK_EXP_DIVIDERS, CHK_EXP_ENABLED,
     CHK_EXP_SCROLL, CHK_PNL_CC, CHK_PNL_ENABLED, CHK_PNL_HIDE_FOCUS, CHK_PNL_HIDE_PIPS,
     CHK_PNL_HIDE_SCROLL, CHK_PNL_NOTIFS, CHK_PNL_TOASTS, CHK_REPLACE_UNCOMPRESSED,
-    CHK_TOPBAR_FOCUS, CHK_TOPBAR_REACTIVE_EYES, CHK_WGT_AUTO_SNAP,
+    CHK_TOPBAR_FOCUS, CHK_TOPBAR_POS_LOCK, CHK_TOPBAR_REACTIVE_EYES, CHK_WGT_AUTO_SNAP,
     DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_SHELL_PANELS,
     DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR, DESKTOP_TAB_TOP_BAR,
     DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, EDT_TOPBAR_HIDE_APPS, EDT_TOPBAR_MOVE_APPS,
@@ -1322,6 +1322,9 @@ impl App {
             _com: com,
         });
         app.read_selection()?;
+        if !app.capture_mode {
+            app.load_ui_state();
+        }
         OBSERVED.store(&mut *app as *mut App, Ordering::SeqCst);
         let app_pointer = &mut *app as *mut App;
         app.accessibility_state
@@ -1819,7 +1822,9 @@ fn control_specs() -> Vec<(Kind, &'static str, i32)> {
         (Kind::Button, "Bot L", BTN_TOPBAR_POS_BASE + 3),
         (Kind::Button, "Bot C", BTN_TOPBAR_POS_BASE + 4),
         (Kind::Button, "Bot R", BTN_TOPBAR_POS_BASE + 5),
-        (Kind::Label, "Tip: Hold Alt and drag the pill to place anywhere", LBL_TOPBAR_POS_HINT),
+        (Kind::Label, "Tip: Drag the pill directly to place anywhere", LBL_TOPBAR_POS_HINT),
+        (Kind::Button, "[ ] Lock position", CHK_TOPBAR_POS_LOCK),
+        (Kind::Button, "Reset pos", BTN_TOPBAR_POS_RESET),
         (Kind::Edit, "", EDT_TOPBAR_HIDE_APPS),
         (Kind::Edit, "", EDT_TOPBAR_MOVE_APPS),
         (Kind::Button, "Top L", BTN_TOPBAR_MOVEPOS_BASE),
@@ -2463,6 +2468,8 @@ impl App {
             (BTN_DESKTOP_TAB_WHEEL, "Radial app and shortcut launcher wheel"),
             (CHK_TOPBAR_REACTIVE_EYES, "Eyes & Cat follow your cursor everywhere and react to typing, coding, mic/cam, clipboard, shake & idle"),
             (CHK_TOPBAR_FOCUS, "Show or hide the Focus timer & goals tab in the Dynamic Island Hub"),
+            (CHK_TOPBAR_POS_LOCK, "Lock the Dynamic Island position so dragging cannot accidentally move it"),
+            (BTN_TOPBAR_POS_RESET, "Reset Dynamic Island back to Top Center and unlock dragging"),
             (CHK_PNL_ENABLED, "Enable glass styling for Notification Center, Toasts & Quick Settings"),
             (BTN_PNL_RESTORE, "Restore default Windows Notification & Control Center"),
             (CHK_EXP_ENABLED, "Enable deep glass, drive bar, font & icon customization for File Explorer"),
@@ -3603,6 +3610,71 @@ impl App {
         let _ = fileio::write_json(&self.directory.join("selection.json"), &value);
     }
 
+    fn save_ui_state(&self) {
+        if self.capture_mode {
+            return;
+        }
+        let mut center = Json::array();
+        for v in self.center_scroll {
+            center.push(Json::from(f64::from(v.max(0))));
+        }
+        let mut right = Json::array();
+        for v in self.right_scroll {
+            right.push(Json::from(f64::from(v.max(0))));
+        }
+        let mut value = Json::object();
+        value
+            .set("schema", 1)
+            .set("page", f64::from(self.page.clamp(0, 4)))
+            .set("inspector_tab", f64::from(self.inspector_tab.clamp(0, 3)))
+            .set("desktop_tab", f64::from(self.desktop_tab.clamp(0, 12)))
+            .set("prefs_tab", f64::from(self.prefs_tab.clamp(0, 2)))
+            .set("guide_modal_tab", f64::from(self.guide_modal_tab.clamp(0, 4)))
+            .set("center_scroll", center)
+            .set("right_scroll", right);
+        let _ = fileio::write_json(&self.directory.join("ui-state.json"), &value);
+    }
+
+    fn load_ui_state(&mut self) {
+        let Ok(val) = fileio::read_json(&self.directory.join("ui-state.json"), fileio::MESSAGE_LIMIT)
+        else {
+            return;
+        };
+        if let Some(p) = val.get("page").and_then(Json::as_f64) {
+            self.page = (p as i32).clamp(0, 4);
+        }
+        if let Some(t) = val.get("inspector_tab").and_then(Json::as_f64) {
+            self.inspector_tab = (t as i32).clamp(0, 3);
+        }
+        if let Some(t) = val.get("desktop_tab").and_then(Json::as_f64) {
+            self.desktop_tab = (t as i32).clamp(0, 12);
+        }
+        if let Some(t) = val.get("prefs_tab").and_then(Json::as_f64) {
+            self.prefs_tab = (t as i32).clamp(0, 2);
+        }
+        if let Some(t) = val.get("guide_modal_tab").and_then(Json::as_f64) {
+            self.guide_modal_tab = (t as i32).clamp(0, 4);
+        }
+        if let Some(arr) = val.get("center_scroll").and_then(Json::as_array) {
+            for (slot, item) in self.center_scroll.iter_mut().zip(arr.iter()) {
+                if let Some(n) = item.as_f64() {
+                    if n.is_finite() {
+                        *slot = (n as i32).clamp(0, 100_000);
+                    }
+                }
+            }
+        }
+        if let Some(arr) = val.get("right_scroll").and_then(Json::as_array) {
+            for (slot, item) in self.right_scroll.iter_mut().zip(arr.iter()) {
+                if let Some(n) = item.as_f64() {
+                    if n.is_finite() {
+                        *slot = (n as i32).clamp(0, 100_000);
+                    }
+                }
+            }
+        }
+    }
+
     fn read_selection(&mut self) -> Result<()> {
         let selection_path = self.directory.join("selection.json");
         let config_path = self.directory.join("config.json");
@@ -4333,6 +4405,8 @@ impl App {
                 BTN_TOPBAR_POS_BASE + 3,
                 BTN_TOPBAR_POS_BASE + 4,
                 BTN_TOPBAR_POS_BASE + 5,
+                CHK_TOPBAR_POS_LOCK,
+                BTN_TOPBAR_POS_RESET,
                 EDT_TOPBAR_HIDE_APPS,
                 EDT_TOPBAR_MOVE_APPS,
                 BTN_TOPBAR_MOVEPOS_BASE,
@@ -5182,15 +5256,27 @@ impl App {
                 bar.hotkey.clone()
             };
         }
-        let pos_hint = if bar.position == "custom" {
+        let pos_hint = if bar.position_locked {
+            if bar.position == "custom" {
+                format!(
+                    "Locked at ({}%, {}%) · Unlock to drag",
+                    bar.custom_x_pct, bar.custom_y_pct
+                )
+            } else {
+                "Position locked · Unlock to drag anywhere".into()
+            }
+        } else if bar.position == "custom" {
             format!(
-                "Custom ({}%, {}%) · Hold Alt+drag pill to adjust",
+                "Custom ({}%, {}%) · Drag pill directly to move",
                 bar.custom_x_pct, bar.custom_y_pct
             )
         } else {
-            "Tip: Hold Alt and drag the pill to place anywhere".into()
+            "Tip: Drag the pill directly to place anywhere".into()
         };
         self.set(LBL_TOPBAR_POS_HINT, &pos_hint);
+        if let Some(widget) = self.control_mut(CHK_TOPBAR_POS_LOCK) {
+            widget.text = check_text(bar.position_locked, "Lock position");
+        }
         if self.focused != EDT_TOPBAR_HIDE_APPS {
             if let Some(widget) = self.control_mut(EDT_TOPBAR_HIDE_APPS) {
                 widget.text = format_top_bar_apps(&bar.hide_apps);
@@ -7512,6 +7598,7 @@ impl App {
                         || self.widgets_pending)
                 {
                     self.flush_desktop_debounce();
+                self.save_ui_state();
                 }
                 LRESULT(0)
             }
@@ -7560,6 +7647,7 @@ impl App {
                     || self.widgets_pending
                 {
                     self.flush_desktop_debounce();
+                self.save_ui_state();
                 }
                 self.repaint();
                 LRESULT(0)
@@ -7667,6 +7755,7 @@ impl App {
                     }
                 } else if w.0 == TIMER_DESKTOP_DEBOUNCE {
                     self.flush_desktop_debounce();
+                self.save_ui_state();
                 } else if w.0 == TIMER_WELCOME_COUNTDOWN {
                     if !self.welcome_modal_open {
                         unsafe {
@@ -7894,6 +7983,7 @@ impl App {
                     self.job("live", false);
                 }
                 self.flush_desktop_debounce();
+                self.save_ui_state();
                 if self.recording_radial_trigger {
                     self.stop_radial_recording(true);
                 }
@@ -10396,6 +10486,17 @@ impl App {
             self.job("top-bar-config", false);
             return true;
         }
+        if id == BTN_TOPBAR_POS_RESET {
+            self.top_bar.position = "top-center".into();
+            self.top_bar.custom_x_pct = 50;
+            self.top_bar.custom_y_pct = 0;
+            self.top_bar.position_locked = false;
+            self.save_top_bar();
+            self.set_controls();
+            self.enabled();
+            self.job("top-bar-config", false);
+            return true;
+        }
         if (BTN_TOPBAR_POS_BASE..BTN_TOPBAR_POS_BASE + TOP_BAR_POSITIONS.len() as i32)
             .contains(&id)
         {
@@ -10513,6 +10614,7 @@ impl App {
                 | CHK_TOPBAR_CLOCK
                 | CHK_TOPBAR_CLOCK_24H
                 | CHK_TOPBAR_REACTIVE_EYES
+                | CHK_TOPBAR_POS_LOCK
                 | CHK_TOPBAR_FOCUS
                 | CHK_TOPBAR_BATTERY
                 | CHK_TOPBAR_NOTIFS
@@ -10535,6 +10637,9 @@ impl App {
                 CHK_TOPBAR_CLOCK_24H => self.top_bar.clock_24h = !self.top_bar.clock_24h,
                 CHK_TOPBAR_REACTIVE_EYES => {
                     self.top_bar.reactive_eyes = !self.top_bar.reactive_eyes;
+                }
+                CHK_TOPBAR_POS_LOCK => {
+                    self.top_bar.position_locked = !self.top_bar.position_locked;
                 }
                 CHK_TOPBAR_FOCUS => {
                     self.top_bar.show_focus = !self.top_bar.show_focus;
@@ -15402,6 +15507,8 @@ mod wiring_tests {
             BTN_TOPBAR_POS_BASE + 3,
             BTN_TOPBAR_POS_BASE + 4,
             BTN_TOPBAR_POS_BASE + 5,
+            CHK_TOPBAR_POS_LOCK,
+            BTN_TOPBAR_POS_RESET,
             BTN_TOPBAR_MOVEPOS_BASE,
             BTN_TOPBAR_MOVEPOS_BASE + 1,
             BTN_TOPBAR_MOVEPOS_BASE + 2,

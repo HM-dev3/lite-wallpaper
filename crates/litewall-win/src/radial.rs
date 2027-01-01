@@ -745,19 +745,40 @@ fn draw_wheel_scene(
                 }
             }
 
-            // Clean micro-label underneath each squircle tile
+            // Clean micro-label underneath each squircle tile (with subtle frosted backing pill for light wallpapers)
             if pop > 0.72 {
-                let lbl_alpha = if is_hov { 0.98 * global_a } else { 0.82 * global_a };
+                let lbl_alpha = if is_hov { 0.98 * global_a } else { 0.88 * global_a };
                 let lbl_y = y + tile_sz + 5.0;
-                if lbl_y + 14.0 < sim.size_dip - 4.0 {
+                if lbl_y + 15.0 < sim.size_dip - 4.0 {
+                    let est_w = (item.label.chars().count() as f32 * 5.6 + 14.0).clamp(36.0, 96.0);
+                    let pill_x = nx - est_w * 0.5;
+                    canvas.fill_rounded_rect(
+                        pill_x,
+                        lbl_y,
+                        est_w,
+                        15.0,
+                        7.5,
+                        if is_hov { 0x161616 } else { 0x0A0A0A },
+                        (if is_hov { 0.84 } else { 0.66 }) * global_a,
+                    );
+                    canvas.stroke_rounded_rect(
+                        pill_x,
+                        lbl_y,
+                        est_w,
+                        15.0,
+                        7.5,
+                        0xFFFFFF,
+                        (if is_hov { 0.30 } else { 0.14 }) * global_a,
+                        0.75,
+                    );
                     canvas.label(
                         &item.label,
                         nx - 48.0,
                         lbl_y,
                         96.0,
-                        14.0,
-                        9.5,
-                        if is_hov { 0xFFFFFF } else { 0xD2D2D2 },
+                        15.0,
+                        9.2,
+                        if is_hov { 0xFFFFFF } else { 0xEAEAEA },
                         lbl_alpha,
                         is_hov,
                     );

@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.1.5" date="2027-01-01">
+      <description>
+        <p>Community fixes and Draggable &amp; Lockable Dynamic Island release: drag the compact Island directly to place it freely and lock/unlock via the header padlock or Studio; fixed Start Menu freeze/reapply storm and legacy TAP upgrade contention (#115, #111, #96, Start TAP v33); fixed File Explorer instant blur and DWM fallback (#111); fixed Lock Screen startup color corruption (#108); restored Island accent propagation, squiggle media progress bar, morphing dot navigation, circular battery rings, unclipped 12h AM/PM clocks, smooth slider dragging (#114), hidden zero-peek (#104), glass/backdrop contrast (#99, #100), and balanced Cat orb proportions; upgraded Mond Rainmeter clock stencils (#95), widget contrast (#100), Radial Wheel label pills, version-only Welcome trigger, and Studio UI tab/scroll persistence (#110).</p>
+      </description>
+    </release>
     <release version="4.1.4" date="2026-12-30">
       <description>
         <p>Community fixes and glass polish release: fixed Quick Settings Wi-Fi and Bluetooth split-pill inner seams across pill, rounded, and square shapes (#98, Panels TAP v9); removed Taskbar circular hover/active orbs on icons and the Start button (#98), added light/dark wallpaper icon font contrast switching (#96), and fixed Windows 10 taskbar border and acrylic handling (#97, Taskbar TAP v48); fixed Start Menu overlay flapping after Explorer restarts (#96, Start TAP v32); and fixed File Explorer WinUI attach latency, opaque column header bar, vertical pane separator, caption button contrast, and alpha-preserving nav tree/header/file list text across dark and light wallpapers (#96, Explorer TAP v9).</p>

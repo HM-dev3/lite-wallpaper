@@ -33,7 +33,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
     IMFSourceReader, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
@@ -927,6 +929,35 @@ struct GpuState {
     st_fmt: DXGI_FORMAT,
 }
 
+fn is_supported_gpu_bgra_format(fmt: DXGI_FORMAT) -> bool {
+    fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM
+}
+
+fn is_supported_mf_rgb_subtype(subtype: &GUID) -> bool {
+    *subtype == MFVideoFormat_ARGB32 || *subtype == MFVideoFormat_RGB32
+}
+
+fn validate_mapped_gpu_frame(
+    fmt: DXGI_FORMAT,
+    tex_w: u32,
+    tex_h: u32,
+    row_pitch: u32,
+    src_w: u32,
+    src_h: u32,
+    vis_h: u32,
+) -> Option<(usize, usize)> {
+    if !is_supported_gpu_bgra_format(fmt) || tex_w < 2 || tex_h < 2 || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let eff_w = src_w.min(tex_w);
+    let min_pitch = eff_w.checked_mul(4)?;
+    if row_pitch < min_pitch {
+        return None;
+    }
+    let eff_h = vis_h.max(1).min(src_h).min(tex_h);
+    Some((eff_w as usize, eff_h as usize))
+}
+
 impl GpuState {
     fn init() -> Option<Self> {
         unsafe {
@@ -967,7 +998,7 @@ impl GpuState {
         }
     }
 
-    fn map_sample(&mut self, sample: &IMFSample) -> Option<(D3D11_MAPPED_SUBRESOURCE, u32, u32)> {
+    fn map_sample(&mut self, sample: &IMFSample) -> Option<(D3D11_MAPPED_SUBRESOURCE, u32, u32, DXGI_FORMAT)> {
         unsafe {
             let buf: IMFMediaBuffer = sample.GetBufferByIndex(0).ok()?;
             let dxgi_buf: IMFDXGIBuffer = buf.cast().ok()?;
@@ -982,6 +1013,13 @@ impl GpuState {
             let sub = dxgi_buf.GetSubresourceIndex().ok()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
+            if !is_supported_gpu_bgra_format(desc.Format) || desc.Width < 2 || desc.Height < 2 {
+                log_line(&format!(
+                    "GPU texture format unsupported (fmt={}, {}x{}); rejecting frame",
+                    desc.Format.0, desc.Width, desc.Height
+                ));
+                return None;
+            }
             let need_new = self.staging.is_none()
                 || self.st_w != desc.Width
                 || self.st_h != desc.Height
@@ -1010,11 +1048,13 @@ impl GpuState {
             let staging = self.staging.as_ref()?;
             self.ctx
                 .CopySubresourceRegion(staging, 0, 0, 0, 0, &tex, sub, None);
+            // Flush before CPU readback so hybrid AMD/NVIDIA cold-boot drivers finish VideoProcessor blits.
+            self.ctx.Flush();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .ok()?;
-            Some((mapped, desc.Width, desc.Height))
+            Some((mapped, desc.Width, desc.Height, desc.Format))
         }
     }
 
@@ -1052,6 +1092,15 @@ fn mf_read_format(
         let Ok(cur) = reader.GetCurrentMediaType(stream_idx) else {
             return (0, 0, 0, 0);
         };
+        if let Ok(sub) = cur.GetGUID(&MF_MT_SUBTYPE) {
+            if !is_supported_mf_rgb_subtype(&sub) {
+                log_line(&format!(
+                    "Unexpected MF subtype {:?}; refusing non-RGB/BGRA frame",
+                    sub
+                ));
+                return (0, 0, 0, 0);
+            }
+        }
         let (sw, sh) = mf_get_size(&cur);
         let stride_u32 = cur
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
@@ -1306,20 +1355,29 @@ fn decode_run(video_path: &str, use_gpu: bool) -> bool {
             let mut have = false;
             if active_gpu {
                 if let Some(gs) = gpu_state.as_mut() {
-                    if let Some((mapped, _tw, th)) = gs.map_sample(&s) {
-                        if !mapped.pData.is_null() && mapped.RowPitch >= sw.saturating_mul(4) && th > 0 {
-                            let vh = vis_h.max(1).min(sh).min(th) as usize;
-                            have = render_frame_cover(
-                                mapped.pData as *const u8,
-                                mapped.RowPitch as usize,
-                                false,
-                                sw as usize,
-                                vh,
-                                &mut tmp,
-                                cw,
-                                ch,
-                                &mut xmap,
-                            );
+                    if let Some((mapped, tw, th, fmt)) = gs.map_sample(&s) {
+                        if !mapped.pData.is_null() {
+                            if let Some((eff_w, vh)) = validate_mapped_gpu_frame(
+                                fmt,
+                                tw,
+                                th,
+                                mapped.RowPitch,
+                                sw,
+                                sh,
+                                vis_h,
+                            ) {
+                                have = render_frame_cover(
+                                    mapped.pData as *const u8,
+                                    mapped.RowPitch as usize,
+                                    false,
+                                    eff_w,
+                                    vh,
+                                    &mut tmp,
+                                    cw,
+                                    ch,
+                                    &mut xmap,
+                                );
+                            }
                         }
                         gs.unmap();
                     }
@@ -1358,8 +1416,8 @@ fn decode_run(video_path: &str, use_gpu: bool) -> bool {
             if !have {
                 if active_gpu && !published_live {
                     gpu_miss += 1;
-                    if gpu_miss >= 10 {
-                        log_line("GPU decode produced no readable frame after 10 samples");
+                    if gpu_miss >= 5 {
+                        log_line("GPU decode produced no valid BGRA frame after 5 samples; falling back to software");
                         break;
                     }
                 }
@@ -2254,5 +2312,35 @@ mod tests {
         assert!(!is_safe_video_path_syntax(r"C:\Users\alice\evil.exe"));
         assert!(!is_safe_video_path_syntax(r"C:\Users\alice\evil.dll"));
         assert!(!is_safe_video_path_syntax(""));
+    }
+
+    #[test]
+    fn gpu_frame_validation_rejects_non_bgra_and_short_pitch() {
+        assert!(is_supported_gpu_bgra_format(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(is_supported_gpu_bgra_format(DXGI_FORMAT_B8G8R8X8_UNORM));
+        assert!(!is_supported_gpu_bgra_format(DXGI_FORMAT(28))); // R8G8B8A8_UNORM
+        assert!(!is_supported_gpu_bgra_format(DXGI_FORMAT(24))); // R10G10B10A2_UNORM
+        assert!(!is_supported_gpu_bgra_format(DXGI_FORMAT(103))); // NV12
+
+        assert!(is_supported_mf_rgb_subtype(&MFVideoFormat_ARGB32));
+        assert!(is_supported_mf_rgb_subtype(&MFVideoFormat_RGB32));
+        assert!(!is_supported_mf_rgb_subtype(&MFMediaType_Video));
+
+        assert_eq!(
+            validate_mapped_gpu_frame(DXGI_FORMAT_B8G8R8A8_UNORM, 1920, 1088, 1920 * 4, 1920, 1088, 1080),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            validate_mapped_gpu_frame(DXGI_FORMAT_B8G8R8A8_UNORM, 1280, 720, 1920 * 4, 1920, 1080, 1080),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            validate_mapped_gpu_frame(DXGI_FORMAT(28), 1920, 1080, 1920 * 4, 1920, 1080, 1080),
+            None
+        );
+        assert_eq!(
+            validate_mapped_gpu_frame(DXGI_FORMAT_B8G8R8A8_UNORM, 1920, 1080, 1000, 1920, 1080, 1080),
+            None
+        );
     }
 }

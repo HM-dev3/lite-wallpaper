@@ -15,7 +15,7 @@ fn valid_sha256_lower(val: &str) -> Option<String> {
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.ancestors().nth(2).unwrap().to_path_buf();
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "4.1.4".into());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "4.1.5".into());
     let mut parts = version
         .split('.')
         .map(|part| {

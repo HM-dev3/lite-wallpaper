@@ -626,25 +626,15 @@ pub fn should_show_welcome_screen(last_seen_version: &str, current_version: &str
 }
 
 /// Returns `true` when the welcome / creator screen should be displayed for the
-/// running `(current_version, current_commit)` build: on fresh install, on any
-/// version change, or when the installed build commit changed (e.g. replaced build).
+/// running `(current_version, current_commit)` build: on fresh install or on any
+/// version change (never re-shown for same-version rebuilds/commit changes).
 pub fn should_show_welcome_screen_for_build(
     last_seen_version: &str,
-    last_seen_commit: &str,
+    _last_seen_commit: &str,
     current_version: &str,
-    current_commit: &str,
+    _current_commit: &str,
 ) -> bool {
-    if should_show_welcome_screen(last_seen_version, current_version) {
-        return true;
-    }
-    if normalize_version(current_version).is_none() {
-        return false;
-    }
-    let cur_commit = current_commit.trim();
-    if cur_commit.is_empty() {
-        return false;
-    }
-    !last_seen_commit.trim().eq_ignore_ascii_case(cur_commit)
+    should_show_welcome_screen(last_seen_version, current_version)
 }
 
 impl UpdateState {
@@ -1014,15 +1004,15 @@ mod tests {
     }
 
     #[test]
-    fn welcome_screen_for_build_detects_replaced_same_version_commits() {
+    fn welcome_screen_for_build_only_triggers_on_version_change() {
         assert!(should_show_welcome_screen_for_build("", "", "3.0.4", "cd1d1f3"));
         assert!(should_show_welcome_screen_for_build(
             "3.0.3", "aaa1111", "3.0.4", "bbb2222"
         ));
-        assert!(should_show_welcome_screen_for_build(
+        assert!(!should_show_welcome_screen_for_build(
             "3.0.4", "", "3.0.4", "cd1d1f3"
         ));
-        assert!(should_show_welcome_screen_for_build(
+        assert!(!should_show_welcome_screen_for_build(
             "3.0.4", "dce747d", "3.0.4", "cd1d1f3"
         ));
         assert!(!should_show_welcome_screen_for_build(
@@ -1436,6 +1426,37 @@ mod tests {
         }
         if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
             assert_eq!(info.installer_name, "LiteWallpaper-4.1.4-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
+    fn parse_v415_release_manifest_and_highlights_for_all_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.1.5","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1000008","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.5","body":"## Draggable & Lockable Island, Start Menu Freeze Fix, Instant Explorer Blur & Lock Color Fix!\n\n### Highlights in 4.1.5\n- **Draggable & Lockable Island:** Direct pill drag, header padlock toggle, Studio lock & reset.\n- **Start Menu Freeze Fix (#115, #111, #96):** Targeted burst coalescing, Normal priority & Start TAP v33.\n- **File Explorer Instant Blur (#111):** Cold-open blur retries, DWM fallback & accurate window counts.\n- **Lock Screen Color Fix (#108):** Strict BGRA format checks, D3D11 Flush & faster SW fallback.\n- **Dynamic Island Fixes (#101, #114, #104, #99):** Accents, squiggle bar, dot nav, ring battery, AM/PM & sliders.\n- **Mond Clock, Widgets & Studio (#95, #100, #110):** Bold stencils, crisp ink, Welcome & UI persistence.","assets":[{{"name":"LiteWallpaper-4.1.5-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.5/LiteWallpaper-4.1.5-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.5/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.1.5 manifest");
+        assert_eq!(info.version, "4.1.5");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.5"
+        );
+        for old in [
+            "4.1.4", "4.1.3", "4.1.2", "4.1.1", "4.1.0", "4.0.6", "4.0.5", "4.0.4", "4.0.3",
+            "4.0.2", "4.0.1", "4.0.0", "3.0.4", "3.0.0", "2.1.0", "2.0.0",
+        ] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert!(info.notes.chars().count() <= 117);
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.1.5-Setup.exe");
             assert_eq!(info.installer_sha256, digest);
             assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
         }

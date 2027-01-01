@@ -54,7 +54,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 32;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 33;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -708,19 +708,50 @@ struct StartTapContext {
     registry: Arc<Mutex<StartTreeRegistry>>,
     tree_dump_budget: AtomicU32,
     header_dump_budget: AtomicU32,
-    burst_reapply_pending: AtomicBool,
+    burst_counts: Mutex<HashMap<usize, (std::time::Instant, u32)>>,
+    dirty_burst_keys: Mutex<HashSet<usize>>,
     burst_wake_event: AtomicIsize,
 }
 
 impl StartTapContext {
-    fn schedule_burst_reapply(&self) {
-        self.burst_reapply_pending.store(true, Ordering::Release);
+    fn schedule_burst_reapply(&self, key: usize) {
+        let now = std::time::Instant::now();
+        let allowed = {
+            let mut counts = self.burst_counts.lock().unwrap();
+            let entry = counts.entry(key).or_insert((now, 0));
+            if now.saturating_duration_since(entry.0) >= std::time::Duration::from_secs(10) {
+                *entry = (now, 1);
+                true
+            } else if entry.1 < 2 {
+                entry.1 += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if !allowed {
+            return;
+        }
+        self.dirty_burst_keys.lock().unwrap().insert(key);
         let ev = self.burst_wake_event.load(Ordering::Acquire);
         if ev != 0 {
             unsafe {
                 let _ = SetEvent(HANDLE(ev as *mut c_void));
             }
         }
+    }
+
+    fn take_dirty_burst_keys(&self) -> Vec<usize> {
+        let mut guard = self.dirty_burst_keys.lock().unwrap();
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        guard.drain().collect()
+    }
+
+    fn reset_burst_state(&self) {
+        self.dirty_burst_keys.lock().unwrap().clear();
+        self.burst_counts.lock().unwrap().clear();
     }
     fn snapshot(&self) -> StartConfigSnapshot {
         *self.config.lock().unwrap()
@@ -1415,13 +1446,13 @@ unsafe extern "system" fn spcb_invoke(
                 true
             } else {
                 target.reapply_pending = false;
-                ctx.schedule_burst_reapply();
+                ctx.schedule_burst_reapply(key);
                 false
             }
         });
         if allowed {
             let ctx_c = Arc::clone(&ctx);
-            if !ctx.enqueue_on_tid(tid, true, move || {
+            if !ctx.enqueue_on_tid(tid, false, move || {
                 START_UI_STATE.with(|cell| {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if let Some(t) = state.targets.get_mut(&key) {
@@ -2043,7 +2074,7 @@ unsafe fn invalidate_sizing_targets_on_ui_thread(ctx: &Arc<StartTapContext>, tid
     if !to_reapply.is_empty() {
         let ctx_c = Arc::clone(ctx);
         let keys_c = to_reapply.clone();
-        if !ctx.enqueue_on_tid(tid, true, move || {
+        if !ctx.enqueue_on_tid(tid, false, move || {
             START_UI_STATE.with(|cell| {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     for &k in &keys_c {
@@ -4637,7 +4668,7 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                         // Never mutate XAML properties synchronously inside OnVisualTreeChange
                         // when CoreDispatcher isn't ready yet — leave applied_sig=None so the
                         // worker's next dispatch_apply_sync applies safely without deadlocking Start.
-                        let _ = cb.ctx.enqueue_on_tid(tid, true, move || {
+                        let _ = cb.ctx.enqueue_on_tid(tid, false, move || {
                             if !ctx_c.shutdown.load(Ordering::Acquire) {
                                 let cfg = ctx_c.snapshot();
                                 apply_target_on_ui_thread(&ctx_c, key, &cfg);
@@ -4663,7 +4694,7 @@ unsafe extern "system" fn stc_on_visual_tree_change(
                     let sub_addr = sub_insp as usize;
                     let tid = GetCurrentThreadId();
                     let ctx_c = Arc::clone(&cb.ctx);
-                    if !cb.ctx.enqueue_on_tid(tid, true, move || {
+                    if !cb.ctx.enqueue_on_tid(tid, false, move || {
                         let p = sub_addr as *mut c_void;
                         if !ctx_c.shutdown.load(Ordering::Acquire) {
                             walk_subtree_for_start_targets(&ctx_c, p, 600, 16);
@@ -4708,10 +4739,45 @@ unsafe fn dispatch_apply_sync(
         if let Some(done_ev) = crate::SyncEvent::new() {
             let done_cb = Arc::clone(&done_ev);
             let ctx_c = Arc::clone(ctx);
-            if ctx.enqueue_on_tid(tid, true, move || {
+            if ctx.enqueue_on_tid(tid, false, move || {
                 if !ctx_c.shutdown.load(Ordering::Acquire) {
                     let cfg = ctx_c.snapshot();
                     apply_all_on_ui_thread(&ctx_c, &cfg, force);
+                }
+                done_cb.signal();
+            }) {
+                wait_events.push(done_ev);
+            }
+        }
+    }
+    let enqueued = wait_events.len();
+    for ev in wait_events {
+        ev.wait(wait_ms);
+    }
+    (tid_count, enqueued)
+}
+
+unsafe fn dispatch_apply_keys_sync(
+    ctx: &Arc<StartTapContext>,
+    keys: &[usize],
+    wait_ms: u32,
+) -> (usize, usize) {
+    let tids = ctx.ui_thread_ids();
+    let tid_count = tids.len();
+    let mut wait_events = Vec::new();
+    for tid in tids {
+        if let Some(done_ev) = crate::SyncEvent::new() {
+            let done_cb = Arc::clone(&done_ev);
+            let ctx_c = Arc::clone(ctx);
+            let keys_c = keys.to_vec();
+            if ctx.enqueue_on_tid(tid, false, move || {
+                if !ctx_c.shutdown.load(Ordering::Acquire) {
+                    let cfg = ctx_c.snapshot();
+                    if cfg.enabled && !cfg.shutdown {
+                        for &key in &keys_c {
+                            apply_target_on_ui_thread(&ctx_c, key, &cfg);
+                        }
+                    }
                 }
                 done_cb.signal();
             }) {
@@ -4902,7 +4968,8 @@ pub(crate) fn run_start_tap_worker(
                 registry: Arc::new(Mutex::new(StartTreeRegistry::new(is_search_host))),
                 tree_dump_budget: AtomicU32::new(if is_search_host { 160 } else { 80 }),
                 header_dump_budget: AtomicU32::new(32),
-                burst_reapply_pending: AtomicBool::new(false),
+                burst_counts: Mutex::new(HashMap::new()),
+                dirty_burst_keys: Mutex::new(HashSet::new()),
                 burst_wake_event: AtomicIsize::new(config_event.0 as isize),
             });
 
@@ -4981,8 +5048,8 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                 if snap.shutdown {
                     break;
                 }
-                if ctx.burst_reapply_pending.swap(false, Ordering::AcqRel) {
-                    burst_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(550));
+                if !ctx.dirty_burst_keys.lock().unwrap().is_empty() && burst_due.is_none() {
+                    burst_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(750));
                 }
                 let mut dead_dispatchers = false;
                 if snap.seq != last_seq {
@@ -4993,6 +5060,7 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                     }
                     last_seq = snap.seq;
                     burst_due = None;
+                    ctx.reset_burst_state();
                     ctx.set_config(snap);
                     let (tids, enq) = dispatch_apply_sync(&ctx, 250, true);
                     if tids > 0 && enq == 0 {
@@ -5002,8 +5070,9 @@ fn start_advise_delivered_tree(advise_hr: HRESULT, vtc_calls: u32, styled_surfac
                 } else if let Some(due) = burst_due {
                     if std::time::Instant::now() >= due {
                         burst_due = None;
-                        if snap.enabled {
-                            let (tids, enq) = dispatch_apply_sync(&ctx, 250, true);
+                        let dirty_keys = ctx.take_dirty_burst_keys();
+                        if snap.enabled && !dirty_keys.is_empty() {
+                            let (tids, enq) = dispatch_apply_keys_sync(&ctx, &dirty_keys, 250);
                             if tids > 0 && enq == 0 {
                                 dead_dispatchers = true;
                             }
@@ -5098,7 +5167,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 32);
+        assert_eq!(START_TAP_SHARED_VERSION, 33);
     }
 
     #[test]
@@ -5621,12 +5690,25 @@ mod tests {
             registry: Arc::new(Mutex::new(StartTreeRegistry::new(false))),
             tree_dump_budget: AtomicU32::new(0),
             header_dump_budget: AtomicU32::new(0),
-            burst_reapply_pending: AtomicBool::new(false),
+            burst_counts: Mutex::new(HashMap::new()),
+            dirty_burst_keys: Mutex::new(HashSet::new()),
             burst_wake_event: AtomicIsize::new(0),
         };
-        assert!(!ctx.burst_reapply_pending.load(Ordering::Acquire));
-        ctx.schedule_burst_reapply();
-        assert!(ctx.burst_reapply_pending.swap(false, Ordering::AcqRel));
-        assert!(!ctx.burst_reapply_pending.load(Ordering::Acquire));
+        assert!(ctx.take_dirty_burst_keys().is_empty());
+        ctx.schedule_burst_reapply(42);
+        ctx.schedule_burst_reapply(42);
+        // 3rd burst within 10s for the same target key must be suppressed to avoid reapply storms.
+        ctx.schedule_burst_reapply(42);
+        let keys = ctx.take_dirty_burst_keys();
+        assert_eq!(keys, vec![42]);
+        assert!(ctx.take_dirty_burst_keys().is_empty());
+        ctx.schedule_burst_reapply(42);
+        assert!(ctx.take_dirty_burst_keys().is_empty());
+        // Distinct target key is unaffected.
+        ctx.schedule_burst_reapply(99);
+        assert_eq!(ctx.take_dirty_burst_keys(), vec![99]);
+        ctx.reset_burst_state();
+        ctx.schedule_burst_reapply(42);
+        assert_eq!(ctx.take_dirty_burst_keys(), vec![42]);
     }
 }

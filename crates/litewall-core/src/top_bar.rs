@@ -314,6 +314,7 @@ pub struct TopBarSettings {
     pub position: String,
     pub custom_x_pct: u8,
     pub custom_y_pct: u8,
+    pub position_locked: bool,
     pub hide_apps: Vec<String>,
     pub reposition_apps: Vec<String>,
     pub reposition_position: String,
@@ -351,6 +352,7 @@ impl Default for TopBarSettings {
             position: "top-center".into(),
             custom_x_pct: 50,
             custom_y_pct: 0,
+            position_locked: false,
             hide_apps: Vec::new(),
             reposition_apps: Vec::new(),
             reposition_position: "bottom-right".into(),
@@ -413,6 +415,7 @@ impl TopBarSettings {
             .set("position", self.position.clone())
             .set("custom_x_pct", f64::from(self.custom_x_pct.min(100)))
             .set("custom_y_pct", f64::from(self.custom_y_pct.min(100)))
+            .set("position_locked", self.position_locked)
             .set(
                 "hide_apps",
                 Json::Array(self.hide_apps.iter().cloned().map(Json::from).collect()),
@@ -465,6 +468,7 @@ impl TopBarSettings {
                 "position",
                 "custom_x_pct",
                 "custom_y_pct",
+                "position_locked",
                 "hide_apps",
                 "reposition_apps",
                 "reposition_position",
@@ -556,6 +560,7 @@ impl TopBarSettings {
             parse_u32_range(value, "custom_x_pct", 0, 100, u32::from(out.custom_x_pct))? as u8;
         out.custom_y_pct =
             parse_u32_range(value, "custom_y_pct", 0, 100, u32::from(out.custom_y_pct))? as u8;
+        parse_bool(value, "position_locked", &mut out.position_locked)?;
         out.hide_apps = parse_app_list_json(value, "hide_apps");
         out.reposition_apps = parse_app_list_json(value, "reposition_apps");
         out.reposition_position = field(value, "reposition_position", &out.reposition_position)?;
@@ -980,5 +985,24 @@ mod tests {
             seq.push(idx);
         }
         assert_eq!(seq, vec![1, 2, 0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn top_bar_position_locked_roundtrips_and_defaults_false_for_legacy_json() {
+        let mut s = TopBarSettings::default();
+        assert!(!s.position_locked);
+        s.position_locked = true;
+        s.position = "custom".into();
+        s.custom_x_pct = 32;
+        s.custom_y_pct = 18;
+        let parsed = TopBarSettings::parse(&s.json()).expect("parse locked settings");
+        assert!(parsed.position_locked);
+        assert_eq!(parsed.position, "custom");
+        assert_eq!(parsed.custom_x_pct, 32);
+        assert_eq!(parsed.custom_y_pct, 18);
+
+        let legacy = Json::parse(r#"{"schema":1,"enabled":true,"mode":"island"}"#).expect("legacy");
+        let parsed_legacy = TopBarSettings::parse(&legacy).expect("parse legacy");
+        assert!(!parsed_legacy.position_locked);
     }
 }
