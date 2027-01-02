@@ -1738,6 +1738,20 @@ fn point_hits_island_shape(x_dip: f32, y_dip: f32, shape: HitShape) -> bool {
     false
 }
 
+/// Returns `(center_x, radius)` for the Island volume-slider knob.
+///
+/// The knob shrinks to half the track width while the track is narrower than
+/// the full 9-unit knob (for example during the open animation, where the track
+/// starts at 8 units). This keeps the clamp bounds from ever inverting —
+/// `f32::clamp` panics when `min > max` (issue #117).
+pub(crate) fn volume_knob_geometry(vx0: f32, vx1: f32, fx: f32) -> (f32, f32) {
+    let span = (vx1 - vx0).max(0.0);
+    let radius = (span * 0.5).min(4.5);
+    let lo = vx0 + radius;
+    let hi = (vx1 - radius).max(lo);
+    (fx.clamp(lo, hi), radius)
+}
+
 pub(crate) fn slider_pct_from_x(px: f32, x0: f32, x1: f32, min_pct: u8) -> u8 {
     let span = (x1 - x0).max(1.0);
     let t = ((px - x0) / span).clamp(0.0, 1.0);
@@ -9018,6 +9032,7 @@ fn paint_living_notch_rt(
                     let frac = (ctx.vol_fill_p / 100.0).clamp(0.0, 1.0);
                     let fx = vx0 + vw * frac;
                     let va = exp_a * ctx.vol_slider_p.clamp(0.0, 1.0);
+                    let (knob_cx, knob_r) = volume_knob_geometry(vx0, vx1, fx);
                     unsafe {
                         brush.SetColor(&rgb_c(ink_rgb, 0.15 * va));
                         rt.FillRoundedRectangle(
@@ -9033,7 +9048,7 @@ fn paint_living_notch_rt(
                         }
                         brush.SetColor(&rgb_c(ink_rgb, 0.98 * va));
                         rt.FillEllipse(
-                            &D2D1_ELLIPSE { point: Vector2::new(fx.clamp(vx0 + 4.5, vx1 - 4.5), ty), radiusX: 4.5, radiusY: 4.5 },
+                            &D2D1_ELLIPSE { point: Vector2::new(knob_cx, ty), radiusX: knob_r, radiusY: knob_r },
                             brush,
                         );
                     }
@@ -9829,6 +9844,26 @@ unsafe extern "system" fn top_bar_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_knob_never_panics_on_narrow_tracks() {
+        // Regression (#117): the Island media volume slider animates in from an
+        // 8-unit track while the knob is 9 units across. The old
+        // `fx.clamp(vx0 + 4.5, vx1 - 4.5)` inverted its bounds and panicked on hover.
+        for step in [0.0f32, 0.02, 0.05, 0.1, 0.115, 0.3, 1.0] {
+            let vw = (78.0 * step).max(8.0);
+            let vx1 = 500.0f32;
+            let vx0 = vx1 - vw;
+            for frac in [0.0f32, 0.5, 1.0] {
+                let (cx, r) = volume_knob_geometry(vx0, vx1, vx0 + vw * frac);
+                assert!((0.0..=4.5).contains(&r));
+                assert!(cx >= vx0 + r - 0.001 && cx <= vx1 - r + 0.001);
+            }
+        }
+        // Degenerate zero-width track must not panic either.
+        let (cx, r) = volume_knob_geometry(10.0, 10.0, 10.0);
+        assert!(r == 0.0 && cx == 10.0);
+    }
 
     #[test]
     fn island_states_and_top_edge_hittest_work() {
