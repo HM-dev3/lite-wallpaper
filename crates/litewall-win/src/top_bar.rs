@@ -9856,7 +9856,7 @@ mod tests {
             let vx0 = vx1 - vw;
             for frac in [0.0f32, 0.5, 1.0] {
                 let (cx, r) = volume_knob_geometry(vx0, vx1, vx0 + vw * frac);
-                assert!(r >= 0.0 && r <= 4.5);
+                assert!((0.0..=4.5).contains(&r));
                 assert!(cx >= vx0 + r - 0.001 && cx <= vx1 - r + 0.001);
             }
         }
