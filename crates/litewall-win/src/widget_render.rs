@@ -1215,6 +1215,30 @@ fn draw_surface(
     radius: f32,
     data: &WidgetRenderData<'_>,
 ) {
+    draw_surface_impl(c, inst, w, h, radius, data, true);
+}
+
+/// Draws the widget surface without its decorative border strokes (#46).
+fn draw_surface_no_outline(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    radius: f32,
+    data: &WidgetRenderData<'_>,
+) {
+    draw_surface_impl(c, inst, w, h, radius, data, false);
+}
+
+fn draw_surface_impl(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    radius: f32,
+    data: &WidgetRenderData<'_>,
+    outline: bool,
+) {
     let surf = inst.effective_surface();
     let op = f32::from(inst.opacity_pct.min(100)) / 100.0;
     let rad = radius.min(h * 0.5);
@@ -1233,17 +1257,19 @@ fn draw_surface(
                 (0x111114, a),
                 (0x0A0A0D, a),
             );
-            c.stroke_rr_sunlit(
-                0.5,
-                0.5,
-                w - 1.0,
-                h - 1.0,
-                rad,
-                1.0,
-                (0xFFFFFF, 0.16),
-                (0xFFFFFF, 0.07),
-                (0xFFFFFF, 0.03),
-            );
+            if outline {
+                c.stroke_rr_sunlit(
+                    0.5,
+                    0.5,
+                    w - 1.0,
+                    h - 1.0,
+                    rad,
+                    1.0,
+                    (0xFFFFFF, 0.16),
+                    (0xFFFFFF, 0.07),
+                    (0xFFFFFF, 0.03),
+                );
+            }
         }
         "obsidian" => {
             let a = (0.34 + op * 0.60).clamp(0.22, 0.94);
@@ -1258,17 +1284,19 @@ fn draw_surface(
                 (0x0C0C0E, a),
                 (0x060608, a),
             );
-            c.stroke_rr_sunlit(
-                0.5,
-                0.5,
-                w - 1.0,
-                h - 1.0,
-                rad,
-                1.0,
-                (0xFFFFFF, 0.20),
-                (0xFFFFFF, 0.07),
-                (0xFFFFFF, 0.025),
-            );
+            if outline {
+                c.stroke_rr_sunlit(
+                    0.5,
+                    0.5,
+                    w - 1.0,
+                    h - 1.0,
+                    rad,
+                    1.0,
+                    (0xFFFFFF, 0.20),
+                    (0xFFFFFF, 0.07),
+                    (0xFFFFFF, 0.025),
+                );
+            }
             c.top_highlight(0.5, 0.5, w - 1.0, rad, 0.16);
         }
         "glass" => {
@@ -1285,17 +1313,19 @@ fn draw_surface(
                     (0xFAFAFB, a),
                     (0xEAEAEF, a),
                 );
-                c.stroke_rr_sunlit(
-                    0.5,
-                    0.5,
-                    w - 1.0,
-                    h - 1.0,
-                    rad,
-                    1.0,
-                    (0xFFFFFF, 0.85),
-                    (0x000000, 0.12),
-                    (0x000000, 0.18),
-                );
+                if outline {
+                    c.stroke_rr_sunlit(
+                        0.5,
+                        0.5,
+                        w - 1.0,
+                        h - 1.0,
+                        rad,
+                        1.0,
+                        (0xFFFFFF, 0.85),
+                        (0x000000, 0.12),
+                        (0x000000, 0.18),
+                    );
+                }
                 c.top_highlight(0.5, 0.5, w - 1.0, rad, 0.70);
             } else {
                 let a = (op * 0.78).clamp(0.12, 0.84);
@@ -1310,27 +1340,29 @@ fn draw_surface(
                     (0x17171A, a),
                     (0x0A0A0C, a),
                 );
-                c.stroke_rr(
-                    1.5,
-                    1.5,
-                    w - 3.0,
-                    h - 3.0,
-                    (rad - 0.5).max(1.0),
-                    0x000000,
-                    0.32,
-                    1.0,
-                );
-                c.stroke_rr_sunlit(
-                    0.5,
-                    0.5,
-                    w - 1.0,
-                    h - 1.0,
-                    rad,
-                    1.0,
-                    (0xFFFFFF, 0.28),
-                    (0xFFFFFF, 0.10),
-                    (0xFFFFFF, 0.035),
-                );
+                if outline {
+                    c.stroke_rr(
+                        1.5,
+                        1.5,
+                        w - 3.0,
+                        h - 3.0,
+                        (rad - 0.5).max(1.0),
+                        0x000000,
+                        0.32,
+                        1.0,
+                    );
+                    c.stroke_rr_sunlit(
+                        0.5,
+                        0.5,
+                        w - 1.0,
+                        h - 1.0,
+                        rad,
+                        1.0,
+                        (0xFFFFFF, 0.28),
+                        (0xFFFFFF, 0.10),
+                        (0xFFFFFF, 0.035),
+                    );
+                }
                 c.top_highlight(0.5, 0.5, w - 1.0, rad, 0.24);
             }
         }
@@ -1354,17 +1386,19 @@ fn draw_surface(
                     (top_rgb, wa),
                     (bot_rgb, wa),
                 );
-                c.stroke_rr_sunlit(
-                    0.5,
-                    0.5,
-                    w - 1.0,
-                    h - 1.0,
-                    rad,
-                    1.0,
-                    (0xFFFFFF, 0.20 * op),
-                    (0xFFFFFF, 0.08 * op),
-                    (0xFFFFFF, 0.03 * op),
-                );
+                if outline {
+                    c.stroke_rr_sunlit(
+                        0.5,
+                        0.5,
+                        w - 1.0,
+                        h - 1.0,
+                        rad,
+                        1.0,
+                        (0xFFFFFF, 0.20 * op),
+                        (0xFFFFFF, 0.08 * op),
+                        (0xFFFFFF, 0.03 * op),
+                    );
+                }
             } else if !data.effective_locked {
                 // Keep a minimal alpha backing while unlocked so UpdateLayeredWindow
                 // delivers drag/hover events across the widget bounds instead of passing
@@ -3865,11 +3899,7 @@ fn render_vis_bubble(
     let base_r = (w.min(h) * 0.28).max(42.0);
     let max_spoke = (w.min(h) * 0.18).max(20.0);
 
-    let is_boxed_circle = surf == "nothing" || surf == "obsidian";
-    // Subtle outer horizon reference ring + inner lens border only on boxed surfaces (#46 item 8)
-    if is_boxed_circle {
-        c.stroke_circle(cx, cy, base_r + max_spoke * 0.55, pal.ink, 0.06, 0.9);
-    }
+    // Tight smoked central lens; no outer ring or lens outline (#46).
     let lens_rgb = if data.wallpaper_is_light && (surf == "glass" || is_clear) {
         0xF5F5F7
     } else {
@@ -3883,9 +3913,6 @@ fn render_vis_bubble(
         0.52
     };
     c.fill_circle(cx, cy, base_r, lens_rgb, lens_a);
-    if is_boxed_circle {
-        c.stroke_circle(cx, cy, base_r, pal.ink, 0.18, 1.1);
-    }
 
     for (i, &mag) in data.spectrum.iter().enumerate() {
         let ang = (i as f32 / SPECTRUM_BANDS as f32) * 2.0 * PI - PI * 0.5;
@@ -5278,7 +5305,7 @@ fn render_lyrics_card(
             }
         }
     } else {
-        draw_surface(c, inst, w, h, 14.0, data);
+        draw_surface_no_outline(c, inst, w, h, 14.0, data);
     }
     let dur_s = if data.media.duration_exact_sec > 0.0 {
         data.media.duration_exact_sec as f32
