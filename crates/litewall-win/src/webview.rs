@@ -362,22 +362,29 @@ unsafe extern "system" fn cb_invoke(
         let prev_ctrl = me.state.controller.replace(obj);
         com_release(prev_ctrl);
 
-        // Set black default background via ICoreWebView2Controller2 (zero white load flash).
+        // Set transparent (custom widgets) or black (wallpaper) default background via ICoreWebView2Controller2.
         let ctrl2 = com_qi(obj, &IID_ICOREWEBVIEW2_CTRL2);
         if !ctrl2.is_null() {
             type PutBgColorFn =
                 unsafe extern "system" fn(*mut c_void, CoreWebView2Color) -> HRESULT;
             // IUnknown(3) + ICoreWebView2Controller(23) + get_DefaultBackgroundColor(1) = slot 27.
             let put_bg: PutBgColorFn = vtable_fn(ctrl2, 27);
-            let _ = put_bg(
-                ctrl2,
+            let bg = if me.state.transparent_bg.get() {
+                CoreWebView2Color {
+                    a: 0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                }
+            } else {
                 CoreWebView2Color {
                     a: 255,
                     r: 0,
                     g: 0,
                     b: 0,
-                },
-            );
+                }
+            };
+            let _ = put_bg(ctrl2, bg);
             com_release(ctrl2);
         }
 
@@ -437,6 +444,7 @@ struct SharedWebViewState {
     webview3: Cell<*mut c_void>,
     webview8: Cell<*mut c_void>,
     ready: Cell<bool>,
+    transparent_bg: Cell<bool>,
     init_hr: Cell<Option<i32>>,
     last_error: RefCell<Option<String>>,
 }
@@ -529,6 +537,7 @@ impl WebViewHost {
             webview3: Cell::new(std::ptr::null_mut()),
             webview8: Cell::new(std::ptr::null_mut()),
             ready: Cell::new(false),
+            transparent_bg: Cell::new(false),
             init_hr: Cell::new(None),
             last_error: RefCell::new(None),
         });
@@ -919,6 +928,210 @@ impl WebViewHost {
 }
 
 impl Drop for WebViewHost {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Transparent, lazy WebView2 host for custom local HTML/CSS/JS desktop widgets (#107).
+/// Reuses the dynamic `EmbeddedBrowserWebView.dll` loader with zero static imports and
+/// stays completely unloaded unless a `custom_web` widget is active.
+pub struct WebWidgetHost {
+    _module: HMODULE,
+    state: Rc<SharedWebViewState>,
+    host_name: String,
+    folder: PathBuf,
+    entry_rel: String,
+    pending_bounds: RECT,
+    navigated: bool,
+}
+
+impl WebWidgetHost {
+    pub fn create(
+        parent_hwnd: HWND,
+        bounds: RECT,
+        uid: &str,
+        folder: &Path,
+        entry_rel: &str,
+    ) -> Result<Self> {
+        let Some(dll_path) = detect_webview2_runtime_dll() else {
+            return Err(Error::new(format!(
+                "Microsoft Edge WebView2 Runtime is required for custom HTML widgets. Install from {WEBVIEW2_DOWNLOAD_URL}"
+            )));
+        };
+        let dll_w = to_wide(&dll_path.to_string_lossy());
+        let module = unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }.map_err(|e| {
+            Error::new(format!("Load Edge WebView2 Runtime failed ({e})"))
+        })?;
+        let proc = unsafe {
+            GetProcAddress(
+                module,
+                PCSTR(c"CreateWebViewEnvironmentWithOptionsInternal".as_ptr().cast()),
+            )
+        };
+        let Some(proc_ptr) = proc else {
+            return Err(Error::new(
+                "Edge WebView2 Runtime missing expected entry point",
+            ));
+        };
+        let create_env: CreateEnvInternalFn =
+            unsafe { std::mem::transmute::<usize, CreateEnvInternalFn>(proc_ptr as usize) };
+        let udf = paths::data_directory()
+            .unwrap_or_else(|_| std::env::temp_dir().join("LiteWallpaper"))
+            .join("WebView2WidgetsData");
+        let _ = std::fs::create_dir_all(&udf);
+        let udf_w = to_wide(&udf.to_string_lossy());
+        let state = Rc::new(SharedWebViewState {
+            parent_hwnd: Cell::new(parent_hwnd),
+            env: Cell::new(std::ptr::null_mut()),
+            controller: Cell::new(std::ptr::null_mut()),
+            webview: Cell::new(std::ptr::null_mut()),
+            webview3: Cell::new(std::ptr::null_mut()),
+            webview8: Cell::new(std::ptr::null_mut()),
+            ready: Cell::new(false),
+            transparent_bg: Cell::new(true),
+            init_hr: Cell::new(None),
+            last_error: RefCell::new(None),
+        });
+        let env_cb = alloc_callback(state.clone(), IID_ENV_COMPLETED, true);
+        let hr = unsafe {
+            create_env(1, 0, PCWSTR(udf_w.as_ptr()), std::ptr::null_mut(), env_cb)
+        };
+        unsafe {
+            com_release(env_cb);
+        }
+        if hr.is_err() {
+            return Err(Error::new(format!(
+                "WebView2 widget env init failed (HRESULT=0x{:08X})",
+                hr.0 as u32
+            )));
+        }
+        let safe_id: String = uid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(32)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let safe_id = if safe_id.is_empty() {
+            "w".into()
+        } else {
+            safe_id
+        };
+        Ok(Self {
+            _module: module,
+            state,
+            host_name: format!("litewall-widget-{safe_id}.local"),
+            folder: folder.to_path_buf(),
+            entry_rel: entry_rel.trim_start_matches('/').to_string(),
+            pending_bounds: bounds,
+            navigated: false,
+        })
+    }
+
+    pub fn poll_init(&mut self) {
+        if !self.state.ready.get() || self.navigated {
+            return;
+        }
+        self.resize(self.pending_bounds);
+        let wv3 = self.state.webview3.get();
+        let wv = self.state.webview.get();
+        if wv3.is_null() || wv.is_null() {
+            return;
+        }
+        let host_w = to_wide(&self.host_name);
+        let dir_w = to_wide(&self.folder.to_string_lossy());
+        let url_w = to_wide(&format!("https://{}/{}", self.host_name, self.entry_rel));
+        unsafe {
+            type MapHostFn =
+                unsafe extern "system" fn(*mut c_void, PCWSTR, PCWSTR, i32) -> HRESULT;
+            let map_host: MapHostFn = vtable_fn(wv3, 71);
+            let _ = map_host(
+                wv3,
+                PCWSTR(host_w.as_ptr()),
+                PCWSTR(dir_w.as_ptr()),
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+            );
+            type PutVisFn = unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT;
+            let ctrl = self.state.controller.get();
+            if !ctrl.is_null() {
+                let put_vis: PutVisFn = vtable_fn(ctrl, 4);
+                let _ = put_vis(ctrl, BOOL(1));
+            }
+            type NavFn = unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT;
+            let nav: NavFn = vtable_fn(wv, 5);
+            let _ = nav(wv, PCWSTR(url_w.as_ptr()));
+        }
+        self.navigated = true;
+    }
+
+    pub fn resize(&mut self, bounds: RECT) {
+        self.pending_bounds = bounds;
+        let ctrl = self.state.controller.get();
+        if ctrl.is_null() {
+            return;
+        }
+        unsafe {
+            type PutBoundsFn = unsafe extern "system" fn(*mut c_void, RECT) -> HRESULT;
+            let put_bounds: PutBoundsFn = vtable_fn(ctrl, 6);
+            let _ = put_bounds(ctrl, bounds);
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let ctrl = self.state.controller.get();
+        if ctrl.is_null() {
+            return;
+        }
+        unsafe {
+            type PutVisFn = unsafe extern "system" fn(*mut c_void, BOOL) -> HRESULT;
+            let put_vis: PutVisFn = vtable_fn(ctrl, 4);
+            let _ = put_vis(ctrl, BOOL(i32::from(visible)));
+        }
+    }
+
+    pub fn push_bridge_json(&self, json_obj: &str) {
+        if !self.state.ready.get() || !self.navigated {
+            return;
+        }
+        let wv = self.state.webview.get();
+        if wv.is_null() {
+            return;
+        }
+        let js = format!(
+            "window.liteWallpaper={json_obj};window.dispatchEvent(new CustomEvent('litewallpaper:update',{{detail:window.liteWallpaper}}));"
+        );
+        let js_w = to_wide(&js);
+        unsafe {
+            type ExecFn = unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void) -> HRESULT;
+            let exec: ExecFn = vtable_fn(wv, 29);
+            let _ = exec(wv, PCWSTR(js_w.as_ptr()), std::ptr::null_mut());
+        }
+    }
+
+    pub fn close(&mut self) {
+        unsafe {
+            let wv8 = self.state.webview8.replace(std::ptr::null_mut());
+            com_release(wv8);
+            let wv3 = self.state.webview3.replace(std::ptr::null_mut());
+            com_release(wv3);
+            let wv = self.state.webview.replace(std::ptr::null_mut());
+            com_release(wv);
+            let ctrl = self.state.controller.replace(std::ptr::null_mut());
+            if !ctrl.is_null() {
+                type CloseFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+                let close: CloseFn = vtable_fn(ctrl, 24);
+                let _ = close(ctrl);
+                com_release(ctrl);
+            }
+            let env = self.state.env.replace(std::ptr::null_mut());
+            com_release(env);
+            self.state.ready.set(false);
+        }
+        self.navigated = false;
+    }
+}
+
+impl Drop for WebWidgetHost {
     fn drop(&mut self) {
         self.close();
     }

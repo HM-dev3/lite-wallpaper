@@ -3224,13 +3224,14 @@ impl MediaOwner {
                     } else if let Some(payload) = latest_payload {
                         let ok = match payload {
                             SamplePayload::Media(ref sample) => native
-                                .render_sample(
+                                .render_sample_with_coded_height(
                                     sample,
                                     presents,
                                     old_fmt.is_bgra,
                                     old_fmt.is_sw_nv12,
                                     old_fmt.width,
                                     old_fmt.height,
+                                    old_fmt.coded_height,
                                 )
                                 .is_ok(),
                             SamplePayload::Bgra {
@@ -3527,7 +3528,7 @@ impl MediaOwner {
             };
 
             let presents = self.presenters[p_idx].presents as u32;
-            let (is_image, is_bgra, is_sw_nv12, fmt_w, fmt_h) = {
+            let (is_image, is_bgra, is_sw_nv12, fmt_w, fmt_h, fmt_coded_h) = {
                 let dom = &self.domains[domain_idx];
                 (
                     matches!(dom.producer.media, DomainMedia::Image { .. }),
@@ -3535,6 +3536,7 @@ impl MediaOwner {
                     dom.producer.format.is_sw_nv12,
                     dom.producer.format.width,
                     dom.producer.format.height,
+                    dom.producer.format.coded_height,
                 )
             };
             let mut sample_opt = self.presenters[p_idx].transition_last_sample.clone();
@@ -3554,9 +3556,15 @@ impl MediaOwner {
                     native.reblit_staging(presents)
                 } else if let Some(ref payload) = sample_opt {
                     match payload {
-                        SamplePayload::Media(sample) => {
-                            native.render_sample(sample, presents, is_bgra, is_sw_nv12, fmt_w, fmt_h)
-                        }
+                        SamplePayload::Media(sample) => native.render_sample_with_coded_height(
+                            sample,
+                            presents,
+                            is_bgra,
+                            is_sw_nv12,
+                            fmt_w,
+                            fmt_h,
+                            fmt_coded_h,
+                        ),
                         SamplePayload::Bgra {
                             pixels,
                             width,
@@ -4149,7 +4157,7 @@ impl MediaOwner {
             }
             self.shared.counters.demand.fetch_add(1, Ordering::Relaxed);
             let presents = self.presenters[index].presents as u32;
-            let (is_image, is_bgra, is_sw_nv12, fmt_w, fmt_h) = {
+            let (is_image, is_bgra, is_sw_nv12, fmt_w, fmt_h, fmt_coded_h) = {
                 let domain = &self.domains[domain_index];
                 (
                     matches!(domain.producer.media, DomainMedia::Image { .. }),
@@ -4157,6 +4165,7 @@ impl MediaOwner {
                     domain.producer.format.is_sw_nv12,
                     domain.producer.format.width,
                     domain.producer.format.height,
+                    domain.producer.format.coded_height,
                 )
             };
             let mut finished_on_frame = false;
@@ -4189,9 +4198,15 @@ impl MediaOwner {
                     return Ok(());
                 };
                 let result = match &future.payload {
-                    SamplePayload::Media(sample) => {
-                        native.render_sample(sample, presents, is_bgra, is_sw_nv12, fmt_w, fmt_h)
-                    }
+                    SamplePayload::Media(sample) => native.render_sample_with_coded_height(
+                        sample,
+                        presents,
+                        is_bgra,
+                        is_sw_nv12,
+                        fmt_w,
+                        fmt_h,
+                        fmt_coded_h,
+                    ),
                     SamplePayload::Bgra {
                         pixels,
                         width,
@@ -5481,6 +5496,39 @@ fn process_sample(
         }
         domain.producer.resolved_width = width;
         domain.producer.resolved_height = height;
+        domain.producer.format.coded_width = width;
+        domain.producer.format.coded_height = height;
+        let mut area_bytes = [0u8; std::mem::size_of::<windows::Win32::Media::MediaFoundation::MFVideoArea>()];
+        if unsafe {
+            actual.GetBlob(
+                &windows::Win32::Media::MediaFoundation::MF_MT_MINIMUM_DISPLAY_APERTURE,
+                &mut area_bytes,
+                None,
+            )
+        }
+        .is_ok()
+        {
+            let area: windows::Win32::Media::MediaFoundation::MFVideoArea =
+                unsafe { std::ptr::read_unaligned(area_bytes.as_ptr() as *const _) };
+            if area.OffsetX.fract == 0
+                && area.OffsetY.fract == 0
+                && area.Area.cx > 0
+                && area.Area.cy > 0
+            {
+                let left = i32::from(area.OffsetX.value);
+                let top = i32::from(area.OffsetY.value);
+                let right = left + area.Area.cx;
+                let bottom = top + area.Area.cy;
+                if left >= 0 && top >= 0 && right <= width as i32 && bottom <= height as i32 {
+                    domain.producer.format.source = windows::Win32::Foundation::RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                }
+            }
+        }
         if !domain.producer.trimmed {
             domain.producer.trimmed = true;
             if let Some(native) = &domain.native {

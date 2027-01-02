@@ -26,6 +26,11 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="4.1.6" date="2027-01-02">
+      <description>
+        <p>Performance, reliability, and community update: maximized-window hibernation drops GPU VRAM to 0 MB with ~0.6% idle CPU and clean Win+D / MinimizeAll wake (#105); fixed Island volume slider panic and dynamic clamp guards (#117); fixed non-mod-16 software NV12 video green edge bars and covered status text (#118); PID-scoped toast suppression with locale-agnostic fallback (#102), accent-colored sliders (#101), adaptive glass contrast (#99), taskbar dock hover wake, auto-hide safety, DPI-scaled Start power pill, and unattached watchdog recovery (#109, #116, #88); preserved Studio Tweaks tab (#110) and added unlocked web widget drag strips (#107); redesigned YouTube verification modal with optional Discord community support (discord.gg/mwfHqfJZp).</p>
+      </description>
+    </release>
     <release version="4.1.5" date="2027-01-01">
       <description>
         <p>Community fixes and Draggable &amp; Lockable Dynamic Island release: drag the compact Island directly to place it freely and lock/unlock via the header padlock or Studio; fixed Start Menu freeze/reapply storm and legacy TAP upgrade contention (#115, #111, #96, Start TAP v33); fixed File Explorer instant blur and DWM fallback (#111); fixed Lock Screen startup color corruption (#108); restored Island accent propagation, squiggle media progress bar, morphing dot navigation, circular battery rings, unclipped 12h AM/PM clocks, smooth slider dragging (#114), hidden zero-peek (#104), glass/backdrop contrast (#99, #100), and balanced Cat orb proportions; upgraded Mond Rainmeter clock stencils (#95), widget contrast (#100), Radial Wheel label pills, version-only Welcome trigger, and Studio UI tab/scroll persistence (#110).</p>

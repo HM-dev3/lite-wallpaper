@@ -17,6 +17,75 @@ pub const EXPLORER_DRIVE_SHAPES: &[(&str, &str)] = &[
 
 pub const EXPLORER_ICON_STYLES: &[(&str, &str)] = &[("native", "Default"), ("pill", "Pill")];
 
+pub const GLASS_APP_BACKDROPS: &[(&str, &str)] = &[
+    ("acrylic", "Acrylic"),
+    ("mica", "Mica"),
+    ("tabbed", "Tabbed"),
+];
+
+pub const MAX_CUSTOM_GLASS_APPS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomGlassAppRule {
+    pub exe: String,
+    pub backdrop: String,
+    pub opacity_pct: u8,
+}
+
+impl CustomGlassAppRule {
+    pub fn normalize(exe: &str, backdrop: &str, opacity_pct: u8) -> Result<Self> {
+        let trimmed = exe.trim().to_ascii_lowercase();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains(':')
+        {
+            return Err(Error::new("Enter an executable filename like notepad.exe"));
+        }
+        let normalized_exe = if trimmed.ends_with(".exe") {
+            trimmed
+        } else {
+            format!("{trimmed}.exe")
+        };
+        let bd = backdrop.trim().to_ascii_lowercase();
+        if !GLASS_APP_BACKDROPS.iter().any(|&(id, _)| id == bd) {
+            return Err(Error::new("Invalid glass backdrop mode"));
+        }
+        Ok(Self {
+            exe: normalized_exe,
+            backdrop: bd,
+            opacity_pct: opacity_pct.clamp(55, 100),
+        })
+    }
+
+    pub fn json(&self) -> Json {
+        let mut obj = Json::object();
+        obj.set("exe", self.exe.clone())
+            .set("backdrop", self.backdrop.clone())
+            .set("opacity_pct", f64::from(self.opacity_pct.clamp(55, 100)));
+        obj
+    }
+
+    pub fn parse(value: &Json) -> Result<Self> {
+        let exe = value
+            .get("exe")
+            .and_then(Json::as_str)
+            .ok_or_else(|| Error::new("invalid custom_glass_apps exe"))?;
+        let bd = value
+            .get("backdrop")
+            .and_then(Json::as_str)
+            .unwrap_or("acrylic");
+        let op = value
+            .get("opacity_pct")
+            .and_then(Json::as_f64)
+            .filter(|n| n.is_finite())
+            .map(|n| n.round().clamp(55.0, 100.0) as u8)
+            .unwrap_or(92);
+        Self::normalize(exe, bd, op)
+    }
+}
+
 const LEGACY_EXPLORER_STYLES: &[&str] = &["clear", "glass", "mica", "bento", "obsidian", "frame"];
 const LEGACY_ICON_STYLES: &[&str] = &["native", "pill", "framed", "monochrome", "sharp"];
 
@@ -33,6 +102,7 @@ pub struct ExplorerSettings {
     pub hide_command_dividers: bool,
     pub compact_tabs: bool,
     pub win11_xaml_tap: bool,
+    pub custom_glass_apps: Vec<CustomGlassAppRule>,
 }
 
 impl Default for ExplorerSettings {
@@ -49,6 +119,7 @@ impl Default for ExplorerSettings {
             hide_command_dividers: true,
             compact_tabs: true,
             win11_xaml_tap: true,
+            custom_glass_apps: Vec::new(),
         }
     }
 }
@@ -114,6 +185,15 @@ impl ExplorerSettings {
             .set("hide_command_dividers", self.hide_command_dividers)
             .set("compact_tabs", self.compact_tabs)
             .set("win11_xaml_tap", self.win11_xaml_tap);
+        if !self.custom_glass_apps.is_empty() {
+            let arr = self
+                .custom_glass_apps
+                .iter()
+                .take(MAX_CUSTOM_GLASS_APPS)
+                .map(CustomGlassAppRule::json)
+                .collect::<Vec<_>>();
+            value.set("custom_glass_apps", Json::Array(arr));
+        }
         value
     }
 
@@ -134,6 +214,7 @@ impl ExplorerSettings {
                 "hide_command_dividers",
                 "compact_tabs",
                 "win11_xaml_tap",
+                "custom_glass_apps",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -177,6 +258,18 @@ impl ExplorerSettings {
         )?;
         parse_bool(value, "compact_tabs", &mut out.compact_tabs)?;
         parse_bool(value, "win11_xaml_tap", &mut out.win11_xaml_tap)?;
+        if let Some(apps_val) = value.get("custom_glass_apps") {
+            let items = apps_val
+                .as_array()
+                .ok_or_else(|| Error::new("invalid explorer custom_glass_apps"))?;
+            for item in items.iter().take(MAX_CUSTOM_GLASS_APPS) {
+                if let Ok(rule) = CustomGlassAppRule::parse(item) {
+                    if !out.custom_glass_apps.iter().any(|r| r.exe == rule.exe) {
+                        out.custom_glass_apps.push(rule);
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 }
@@ -263,5 +356,18 @@ mod tests {
         let mut bad_r = s.json();
         bad_r.set("corner_radius", 25);
         assert!(ExplorerSettings::parse(&bad_r).is_err());
+
+        // Custom per-app glass rules normalize, clamp, roundtrip, and stay backward compatible.
+        let r1 = CustomGlassAppRule::normalize("Notepad", "acrylic", 40).unwrap();
+        assert_eq!(r1.exe, "notepad.exe");
+        assert_eq!(r1.backdrop, "acrylic");
+        assert_eq!(r1.opacity_pct, 55);
+        assert!(CustomGlassAppRule::normalize("../bad.exe", "mica", 80).is_err());
+        assert!(CustomGlassAppRule::normalize("foo.exe", "neon", 80).is_err());
+        let mut with_apps = ExplorerSettings::default();
+        assert!(with_apps.json().get("custom_glass_apps").is_none());
+        with_apps.custom_glass_apps.push(r1.clone());
+        let parsed = ExplorerSettings::parse(&with_apps.json()).unwrap();
+        assert_eq!(parsed.custom_glass_apps, vec![r1]);
     }
 }

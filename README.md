@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/HM-dev3/lite-wallpaper/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v4.1.5-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.5" />
+    <img src="https://img.shields.io/badge/Release-v4.1.6-ffffff?style=for-the-badge&labelColor=0b0b0b&color=ffffff" alt="Release v4.1.6" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Linux-KDE%20Plasma%206%20%2F%205-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Linux KDE Plasma 6 / 5" />
@@ -21,6 +21,9 @@
   </a>
   <a href="https://github.com/HM-dev3/lite-wallpaper/actions/workflows/linux.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/HM-dev3/lite-wallpaper/linux.yml?branch=main&style=for-the-badge&label=Linux%20CI&labelColor=0b0b0b&color=262626" alt="Linux CI" />
+  </a>
+  <a href="https://discord.gg/mwfHqfJZp">
+    <img src="https://img.shields.io/badge/Community-Discord-181818?style=for-the-badge&labelColor=0b0b0b&color=262626" alt="Discord Community" />
   </a>
 </p>
 

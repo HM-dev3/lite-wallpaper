@@ -612,4 +612,310 @@ mod tests {
             assert!(parse_web_source(bad).is_err(), "should reject: {bad}");
         }
     }
+
+    #[test]
+    fn parses_wallpaper_engine_video_web_and_pkg_scene_projects() {
+        let base = std::env::temp_dir().join(format!("lw-we-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Video project
+        let vid_dir = base.join("vid");
+        std::fs::create_dir_all(&vid_dir).unwrap();
+        let vid_file = vid_dir.join("loop.mp4");
+        std::fs::write(&vid_file, b"mp4").unwrap();
+        let pv = parse_wallpaper_engine_project(
+            &vid_dir,
+            r#"{"title":"Rain Loop","type":"video","file":"loop.mp4","preview":"preview.jpg"}"#,
+        )
+        .unwrap();
+        assert_eq!(pv.title, "Rain Loop");
+        assert_eq!(pv.kind, WallpaperEngineImportKind::Video(vid_file));
+
+        // Web project
+        let web_dir = base.join("web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        let web_file = web_dir.join("index.html");
+        std::fs::write(&web_file, b"<html></html>").unwrap();
+        let pw = parse_wallpaper_engine_project(
+            &web_dir,
+            r#"{"title":"Shader Clock","type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+        assert_eq!(pw.kind, WallpaperEngineImportKind::Web(web_file));
+
+        // Scene project with uncompressed PKGV0001 .pkg media extraction
+        let sc_dir = base.join("scene");
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        let payload = b"FAKE_MP4_PAYLOAD_0123456789";
+        let mut pkg = Vec::new();
+        let magic = b"PKGV0001";
+        pkg.extend_from_slice(&(magic.len() as u32).to_le_bytes());
+        pkg.extend_from_slice(magic);
+        pkg.extend_from_slice(&1u32.to_le_bytes());
+        let name = b"materials/bg.mp4";
+        pkg.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        pkg.extend_from_slice(name);
+        pkg.extend_from_slice(&0u32.to_le_bytes());
+        pkg.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        pkg.extend_from_slice(payload);
+        std::fs::write(sc_dir.join("scene.pkg"), &pkg).unwrap();
+        let ps = parse_wallpaper_engine_project(
+            &sc_dir,
+            r#"{"title":"Pkg Scene","type":"scene","file":"scene.pkg"}"#,
+        )
+        .unwrap();
+        match ps.kind {
+            WallpaperEngineImportKind::SceneExtracted {
+                media_path,
+                from_pkg,
+            } => {
+                assert!(from_pkg);
+                assert_eq!(std::fs::read(&media_path).unwrap(), payload);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+
+        // Shader-only scene falls back to preview.*
+        let fb_dir = base.join("scene_fb");
+        std::fs::create_dir_all(&fb_dir).unwrap();
+        let prev = fb_dir.join("preview.gif");
+        std::fs::write(&prev, b"GIF89a").unwrap();
+        let pf = parse_wallpaper_engine_project(
+            &fb_dir,
+            r#"{"title":"Shader Only","type":"scene","file":"scene.pkg","preview":"preview.gif"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pf.kind,
+            WallpaperEngineImportKind::SceneExtracted {
+                media_path: prev,
+                from_pkg: false
+            }
+        );
+
+        // Path traversal rejected
+        assert!(parse_wallpaper_engine_project(
+            &vid_dir,
+            r#"{"title":"Bad","type":"video","file":"../secret.mp4"}"#
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WallpaperEngineImportKind {
+    Video(std::path::PathBuf),
+    Web(std::path::PathBuf),
+    SceneExtracted {
+        media_path: std::path::PathBuf,
+        from_pkg: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperEngineProject {
+    pub title: String,
+    pub kind: WallpaperEngineImportKind,
+    pub preview: Option<std::path::PathBuf>,
+}
+
+fn validate_safe_rel_path(rel: &str) -> Result<std::path::PathBuf> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err(Error::new("Wallpaper Engine project path is empty"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(Error::new("Wallpaper Engine project path must be relative"));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Err(Error::new("Wallpaper Engine project path must not include drive"));
+    }
+    let mut clean = std::path::PathBuf::new();
+    for part in trimmed.replace('\\', "/").split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(Error::new("Wallpaper Engine project path must not contain '..'"));
+        }
+        clean.push(part);
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(Error::new("Wallpaper Engine project path is empty"));
+    }
+    Ok(clean)
+}
+
+fn is_pkg_extractable_media(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mp4")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+}
+
+fn extract_pkg_first_media(pkg_path: &std::path::Path, out_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    const MAX_PKG_BYTES: u64 = 256 * 1024 * 1024;
+    let meta = std::fs::metadata(pkg_path).ok()?;
+    if meta.len() > MAX_PKG_BYTES || meta.len() < 16 {
+        return None;
+    }
+    let data = std::fs::read(pkg_path).ok()?;
+    let read_u32 = |pos: usize| -> Option<u32> {
+        let bytes = data.get(pos..pos.checked_add(4)?)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let mut pos = 0usize;
+    let magic_len = read_u32(pos)? as usize;
+    pos = pos.checked_add(4)?;
+    let magic = data.get(pos..pos.checked_add(magic_len)?)?;
+    if !magic.starts_with(b"PKGV000") {
+        return None;
+    }
+    pos = pos.checked_add(magic_len)?;
+    let count = read_u32(pos)? as usize;
+    pos = pos.checked_add(4)?;
+    if count == 0 || count > 10_000 {
+        return None;
+    }
+    let mut entries: Vec<(String, usize, usize)> = Vec::new();
+    for _ in 0..count {
+        let name_len = read_u32(pos)? as usize;
+        pos = pos.checked_add(4)?;
+        if name_len > 1024 {
+            return None;
+        }
+        let name_bytes = data.get(pos..pos.checked_add(name_len)?)?;
+        pos = pos.checked_add(name_len)?;
+        let name = std::str::from_utf8(name_bytes).ok()?.to_string();
+        let offset = read_u32(pos)? as usize;
+        pos = pos.checked_add(4)?;
+        let size = read_u32(pos)? as usize;
+        pos = pos.checked_add(4)?;
+        entries.push((name, offset, size));
+    }
+    let data_base = pos;
+    let best = entries
+        .into_iter()
+        .filter(|(name, _, size)| {
+            *size > 0 && (*size as u64) <= MAX_PKG_BYTES && is_pkg_extractable_media(name)
+        })
+        .max_by_key(|(_, _, size)| *size)?;
+    let (name, offset, size) = best;
+    let start = data_base.checked_add(offset)?;
+    let end = start.checked_add(size)?;
+    let slice = data.get(start..end)?;
+    let file_name = std::path::Path::new(&name.replace('\\', "/"))
+        .file_name()?
+        .to_string_lossy()
+        .to_string();
+    std::fs::create_dir_all(out_dir).ok()?;
+    let target = out_dir.join(file_name);
+    std::fs::write(&target, slice).ok()?;
+    Some(target)
+}
+
+/// Parses a Wallpaper Engine `project.json` directory (`video`, `web`, or `scene`).
+/// For `scene` wallpapers, attempts uncompressed `PKGV0001` `.pkg` media extraction and falls back to `preview.*`.
+pub fn parse_wallpaper_engine_project(
+    dir: &std::path::Path,
+    json_text: &str,
+) -> Result<WallpaperEngineProject> {
+    let val = crate::json::Json::parse(json_text)?;
+    let title = val
+        .get("title")
+        .and_then(crate::json::Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            dir.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Wallpaper Engine Project".into())
+        });
+    let proj_type = val
+        .get("type")
+        .and_then(crate::json::Json::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let file_rel = val
+        .get("file")
+        .and_then(crate::json::Json::as_str)
+        .unwrap_or("")
+        .trim();
+    let preview = val
+        .get("preview")
+        .and_then(crate::json::Json::as_str)
+        .and_then(|p| validate_safe_rel_path(p).ok())
+        .map(|rel| dir.join(rel))
+        .filter(|p| p.is_file());
+
+    match proj_type.as_str() {
+        "video" => {
+            let path = dir.join(validate_safe_rel_path(file_rel)?);
+            if !path.is_file() {
+                return Err(Error::new("Wallpaper Engine video file not found"));
+            }
+            Ok(WallpaperEngineProject {
+                title,
+                kind: WallpaperEngineImportKind::Video(path),
+                preview,
+            })
+        }
+        "web" => {
+            let path = dir.join(validate_safe_rel_path(file_rel)?);
+            if !path.is_file() {
+                return Err(Error::new("Wallpaper Engine web HTML file not found"));
+            }
+            Ok(WallpaperEngineProject {
+                title,
+                kind: WallpaperEngineImportKind::Web(path),
+                preview,
+            })
+        }
+        "scene" => {
+            let pkg_candidate = if !file_rel.is_empty() && file_rel.to_ascii_lowercase().ends_with(".pkg") {
+                validate_safe_rel_path(file_rel).ok().map(|r| dir.join(r))
+            } else {
+                Some(dir.join("scene.pkg"))
+            };
+            if let Some(pkg) = pkg_candidate.filter(|p| p.is_file()) {
+                if let Some(extracted) =
+                    extract_pkg_first_media(&pkg, &dir.join(".litewall-extracted"))
+                {
+                    return Ok(WallpaperEngineProject {
+                        title,
+                        kind: WallpaperEngineImportKind::SceneExtracted {
+                            media_path: extracted,
+                            from_pkg: true,
+                        },
+                        preview,
+                    });
+                }
+            }
+            if let Some(prev) = preview.clone() {
+                return Ok(WallpaperEngineProject {
+                    title,
+                    kind: WallpaperEngineImportKind::SceneExtracted {
+                        media_path: prev,
+                        from_pkg: false,
+                    },
+                    preview,
+                });
+            }
+            Err(Error::new(
+                "Wallpaper Engine scene has no extractable media or preview image",
+            ))
+        }
+        _ => Err(Error::new(format!(
+            "Unsupported Wallpaper Engine project type: {proj_type}"
+        ))),
+    }
 }

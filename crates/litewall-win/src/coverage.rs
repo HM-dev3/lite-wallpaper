@@ -196,6 +196,23 @@ impl CoverageClassifier {
         backdrop_is_uncertain(code, backdrop)
     }
 
+    fn noredirection_bitmap_allowed(hwnd: HWND, style: isize, extended: isize) -> bool {
+        if extended
+            & (WS_EX_LAYERED.0 as isize
+                | WS_EX_TRANSPARENT.0 as isize
+                | WS_EX_TOOLWINDOW.0 as isize)
+            != 0
+        {
+            return false;
+        }
+        if extended & WS_EX_NOREDIRECTIONBITMAP.0 as isize == 0 {
+            return true;
+        }
+        (style & WS_CAPTION.0 as isize != 0)
+            && unsafe { IsZoomed(hwnd) }.as_bool()
+            && !Self::backdrop_uncertain(hwnd)
+    }
+
     fn anchor(&self, topology: &Topology, host: HWND) -> bool {
         if host.0.is_null() {
             return false;
@@ -231,12 +248,7 @@ impl CoverageClassifier {
         };
         if style != item.style
             || extended != item.extended
-            || extended
-                & (WS_EX_LAYERED.0 as isize
-                    | WS_EX_TRANSPARENT.0 as isize
-                    | WS_EX_TOOLWINDOW.0 as isize
-                    | WS_EX_NOREDIRECTIONBITMAP.0 as isize)
-                != 0
+            || !Self::noredirection_bitmap_allowed(item.hwnd, style, extended)
         {
             return false;
         }
@@ -579,12 +591,7 @@ impl CoverageClassifier {
                 current = next;
                 continue;
             }
-            candidate.uncertain_opacity = extended
-                & (WS_EX_LAYERED.0 as isize
-                    | WS_EX_TRANSPARENT.0 as isize
-                    | WS_EX_TOOLWINDOW.0 as isize
-                    | WS_EX_NOREDIRECTIONBITMAP.0 as isize)
-                != 0;
+            candidate.uncertain_opacity = !Self::noredirection_bitmap_allowed(hwnd, style, extended);
             if !candidate.uncertain_opacity {
                 // No region (ERROR) is the normal rectangular case.
                 candidate.uncertain_shape = unsafe { GetWindowRgn(hwnd, self.region) }.0 != 0;

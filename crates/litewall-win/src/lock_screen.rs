@@ -1109,26 +1109,27 @@ impl LockScreenController {
     pub fn tick(&mut self, suppress_idle: bool) -> LockTickOutcome {
         let now = Instant::now();
         if !self.active {
-            if !suppress_idle
-                && self.settings.live_standby_enabled
+            if self.settings.live_standby_enabled
                 && self.settings.idle_minutes > 0
                 && self
                     .last_idle_check
                     .is_none_or(|t| t.elapsed() >= IDLE_CHECK_INTERVAL)
             {
                 self.last_idle_check = Some(now);
-                let idle_ms = current_system_idle_ms();
-                if should_trigger_idle_lock(
-                    self.settings.live_standby_enabled,
-                    self.settings.idle_minutes,
-                    idle_ms,
-                    false,
-                ) {
-                    return LockTickOutcome {
-                        activate_idle: true,
-                        dismiss: false,
-                        invoke_os_lock: false,
-                    };
+                if !suppress_idle {
+                    let idle_ms = current_system_idle_ms();
+                    if should_trigger_idle_lock(
+                        self.settings.live_standby_enabled,
+                        self.settings.idle_minutes,
+                        idle_ms,
+                        false,
+                    ) {
+                        return LockTickOutcome {
+                            activate_idle: true,
+                            dismiss: false,
+                            invoke_os_lock: false,
+                        };
+                    }
                 }
             }
             return LockTickOutcome::default();
@@ -1981,5 +1982,18 @@ mod tests {
         assert!(!should_arm_grace(Duration::from_millis(1000), true));
         assert!(!should_arm_grace(Duration::from_millis(3999), true));
         assert!(should_arm_grace(Duration::from_millis(4000), true));
+    }
+
+    #[test]
+    fn suppress_idle_tick_advances_next_deadline() {
+        let mut ctrl = LockScreenController::new();
+        ctrl.settings.live_standby_enabled = true;
+        ctrl.settings.idle_minutes = 5;
+        assert_eq!(ctrl.tick(true), LockTickOutcome::default());
+        let due = ctrl.next_deadline().expect("expected idle deadline");
+        assert!(
+            due > Instant::now() + Duration::from_millis(100),
+            "suppress_idle tick must advance last_idle_check to avoid 1ms spin loop"
+        );
     }
 }

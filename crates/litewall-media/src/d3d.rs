@@ -195,6 +195,8 @@ pub fn feature_level_name(level: D3D_FEATURE_LEVEL) -> &'static str {
 pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
     pub rate: u32,
     pub denominator: u32,
     pub profile: u32,
@@ -219,6 +221,8 @@ impl Default for VideoFormat {
         Self {
             width: 0,
             height: 0,
+            coded_width: 0,
+            coded_height: 0,
             rate: 0,
             denominator: 0,
             profile: 0,
@@ -1162,19 +1166,70 @@ pub fn validate_nv12_planes(
     height: u32,
     stride: usize,
 ) -> Option<(u32, u32, usize, usize)> {
+    validate_nv12_planes_with_coded_height(buf_len, width, height, 0, stride)
+}
+
+pub fn validate_nv12_planes_with_coded_height(
+    buf_len: usize,
+    width: u32,
+    height: u32,
+    coded_height: u32,
+    stride: usize,
+) -> Option<(u32, u32, usize, usize)> {
     let even_w = width & !1;
     let even_h = height & !1;
     if even_w < 2 || even_h < 2 || stride < even_w as usize {
         return None;
     }
-    let y_bytes = stride.checked_mul(even_h as usize)?;
     let uv_rows = (even_h / 2) as usize;
     let uv_bytes = stride.checked_mul(uv_rows)?;
+    let max_coded_h = (even_h + 63) & !63;
+    let resolved_coded_h = if coded_height >= even_h && (coded_height & 1) == 0 {
+        coded_height
+    } else if coded_height == 0 {
+        let inferred = buf_len
+            .checked_mul(2)
+            .and_then(|n| n.checked_div(stride.checked_mul(3)?))
+            .unwrap_or(0) as u32;
+        let exact = stride
+            .checked_mul(inferred as usize)
+            .and_then(|y| y.checked_mul(3))
+            .is_some_and(|t| t / 2 == buf_len);
+        if exact && inferred >= even_h && inferred <= max_coded_h && (inferred & 1) == 0 {
+            inferred
+        } else {
+            even_h
+        }
+    } else {
+        even_h
+    };
+    let y_bytes = stride.checked_mul(resolved_coded_h as usize)?;
     let needed = y_bytes.checked_add(uv_bytes)?;
     if buf_len < needed {
         return None;
     }
     Some((even_w, even_h, y_bytes, y_bytes))
+}
+
+pub fn compute_shader_src_rect(src: RECT, tex_w: u32, tex_h: u32, is_nv12: bool) -> [f32; 4] {
+    let tw = f32::from(tex_w.max(1) as u16).max(tex_w as f32);
+    let th = f32::from(tex_h.max(1) as u16).max(tex_h as f32);
+    let inset = if is_nv12 { 1.0 } else { 0.5 };
+    let left = src.left as f32 / tw;
+    let top = src.top as f32 / th;
+    let right_px = if src.right < tex_w as i32 {
+        (src.right as f32 - inset).max(src.left as f32 + 1.0)
+    } else {
+        src.right as f32
+    };
+    let bottom_px = if src.bottom < tex_h as i32 {
+        (src.bottom as f32 - inset).max(src.top as f32 + 1.0)
+    } else {
+        src.bottom as f32
+    };
+    let w = (right_px / tw - left).max(1.0 / tw);
+    let h = (bottom_px / th - top).max(1.0 / th);
+    [left, top, w, h]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1970,8 +2025,14 @@ impl VideoPresenter {
                 } else {
                     0.0
                 };
+                let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { backbuffer.GetDesc(&mut bb_desc) };
+                let bb_w = bb_desc.Width.max(1) as f32;
+                let bb_h = bb_desc.Height.max(1) as f32;
+                let snap_src_w = (self.swap_width as f32 / bb_w).clamp(0.0, 1.0);
+                let snap_src_h = (self.swap_height as f32 / bb_h).clamp(0.0, 1.0);
                 let params = ShaderParams {
-                    src_rect: [0.0, 0.0, 1.0, 1.0],
+                    src_rect: [0.0, 0.0, snap_src_w, snap_src_h],
                     dst_rect: [0.0, 0.0, 1.0, 1.0],
                     color_params: [0.0; 4],
                     extra: [
@@ -3111,11 +3172,18 @@ impl VideoPresenter {
         data: &[u8],
         width: u32,
         height: u32,
+        coded_height: u32,
         src_stride: usize,
     ) -> Result<(u32, u32)> {
         let (even_w, even_h, uv_offset, _) =
-            validate_nv12_planes(data.len(), width, height, src_stride)
-                .ok_or_else(|| Error::new("invalid SW NV12 frame buffer"))?;
+            validate_nv12_planes_with_coded_height(
+                data.len(),
+                width,
+                height,
+                coded_height,
+                src_stride,
+            )
+            .ok_or_else(|| Error::new("invalid SW NV12 frame buffer"))?;
         if self.sw_nv12_y_tex.is_none()
             || self.sw_nv12_uv_tex.is_none()
             || self.sw_nv12_size != (even_w, even_h)
@@ -3221,7 +3289,19 @@ impl VideoPresenter {
         height: u32,
         src_stride: usize,
     ) -> Result<ID3D11Query> {
-        let (even_w, even_h) = self.upload_sw_nv12(nv12, width, height, src_stride)?;
+        self.render_sw_nv12_coded(nv12, width, height, 0, src_stride)
+    }
+
+    pub fn render_sw_nv12_coded(
+        &mut self,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        coded_height: u32,
+        src_stride: usize,
+    ) -> Result<ID3D11Query> {
+        let (even_w, even_h) =
+            self.upload_sw_nv12(nv12, width, height, coded_height, src_stride)?;
         let srv_y = self
             .sw_nv12_y_srv
             .clone()
@@ -3233,7 +3313,7 @@ impl VideoPresenter {
         self.draw_shader(true, even_w, even_h, &srv_y, Some(&srv_uv))
     }
 
-    fn build_shader_params(&self, tex_w: u32, tex_h: u32) -> ShaderParams {
+    fn build_shader_params(&self, is_nv12: bool, tex_w: u32, tex_h: u32) -> ShaderParams {
         let tw = f32::from(tex_w.max(1) as u16).max(tex_w as f32);
         let th = f32::from(tex_h.max(1) as u16).max(tex_h as f32);
         let sw = self.swap_width.max(1) as f32;
@@ -3274,12 +3354,7 @@ impl VideoPresenter {
         };
         let v = self.last_visual.values;
         ShaderParams {
-            src_rect: [
-                src.left as f32 / tw,
-                src.top as f32 / th,
-                (src.right - src.left).max(1) as f32 / tw,
-                (src.bottom - src.top).max(1) as f32 / th,
-            ],
+            src_rect: compute_shader_src_rect(src, tex_w, tex_h, is_nv12),
             dst_rect: [
                 dst.left as f32 / sw,
                 dst.top as f32 / sh,
@@ -3314,7 +3389,7 @@ impl VideoPresenter {
         srv0: &ID3D11ShaderResourceView,
         srv1: Option<&ID3D11ShaderResourceView>,
     ) -> Result<ID3D11Query> {
-        let params = self.build_shader_params(tex_w, tex_h);
+        let params = self.build_shader_params(is_nv12, tex_w, tex_h);
         let rtv = self
             .rtv
             .clone()
@@ -3649,13 +3724,14 @@ impl VideoPresenter {
         frame: u32,
         format: &VideoFormat,
     ) -> Result<ID3D11Query> {
-        self.render_sample(
+        self.render_sample_with_coded_height(
             sample,
             frame,
             format.is_bgra,
             format.is_sw_nv12,
             format.width,
             format.height,
+            format.coded_height,
         )
     }
 
@@ -3667,6 +3743,20 @@ impl VideoPresenter {
         is_sw_nv12: bool,
         width: u32,
         height: u32,
+    ) -> Result<ID3D11Query> {
+        self.render_sample_with_coded_height(sample, frame, is_bgra, is_sw_nv12, width, height, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sample_with_coded_height(
+        &mut self,
+        sample: &IMFSample,
+        frame: u32,
+        is_bgra: bool,
+        is_sw_nv12: bool,
+        width: u32,
+        height: u32,
+        coded_height: u32,
     ) -> Result<ID3D11Query> {
         let count = hr(unsafe { sample.GetBufferCount() }, "sample buffers")?;
         require(count >= 1, "one sample buffer")?;
@@ -3708,7 +3798,13 @@ impl VideoPresenter {
                             if scan_addr >= start_addr && scan_addr <= end_addr {
                                 let avail = end_addr - scan_addr;
                                 let slice = unsafe { std::slice::from_raw_parts(scanline0, avail) };
-                                return self.render_sw_nv12(slice, width, height, pitch as usize);
+                                return self.render_sw_nv12_coded(
+                                    slice,
+                                    width,
+                                    height,
+                                    coded_height,
+                                    pitch as usize,
+                                );
                             }
                         }
                     }
@@ -3739,7 +3835,7 @@ impl VideoPresenter {
             require(!ptr.is_null(), "SW NV12 buffer pointer")?;
             let stride = (width & !1).max(2) as usize;
             let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-            return self.render_sw_nv12(slice, width, height, stride);
+            return self.render_sw_nv12_coded(slice, width, height, coded_height, stride);
         }
         if is_bgra {
             if count == 1 {
@@ -4634,6 +4730,60 @@ mod tests {
         // Rejects stride < even_w and degenerate dimensions
         assert_eq!(super::validate_nv12_planes(100, 8, 4, 6), None);
         assert_eq!(super::validate_nv12_planes(100, 1, 4, 4), None);
+        // Non-mod-16 coded height (1600x900 coded 912 -> UV offset = 1_459_200)
+        let len_900_coded_912 = 1600usize * 912 * 3 / 2;
+        assert_eq!(
+            super::validate_nv12_planes_with_coded_height(
+                len_900_coded_912,
+                1600,
+                900,
+                912,
+                1600
+            ),
+            Some((1600, 900, 1_459_200, 1_459_200))
+        );
+        assert_eq!(
+            super::validate_nv12_planes(len_900_coded_912, 1600, 900, 1600),
+            Some((1600, 900, 1_459_200, 1_459_200))
+        );
+        // 1920x1080 coded 1088 -> UV offset = 2_088_960
+        let len_1080_coded_1088 = 1920usize * 1088 * 3 / 2;
+        assert_eq!(
+            super::validate_nv12_planes_with_coded_height(
+                len_1080_coded_1088,
+                1920,
+                1080,
+                1088,
+                1920
+            ),
+            Some((1920, 1080, 2_088_960, 2_088_960))
+        );
+        assert_eq!(
+            super::validate_nv12_planes(len_1080_coded_1088, 1920, 1080, 1920),
+            Some((1920, 1080, 2_088_960, 2_088_960))
+        );
+    }
+
+    #[test]
+    fn compute_shader_src_rect_insets_padded_edges_only() {
+        let cropped = RECT {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 900,
+        };
+        let r_nv12 = super::compute_shader_src_rect(cropped, 1600, 912, true);
+        assert!((r_nv12[0] - 0.0).abs() < 1e-6);
+        assert!((r_nv12[1] - 0.0).abs() < 1e-6);
+        assert!((r_nv12[2] - 1.0).abs() < 1e-6);
+        assert!((r_nv12[3] - (899.0 / 912.0)).abs() < 1e-6);
+
+        let r_rgb = super::compute_shader_src_rect(cropped, 1600, 912, false);
+        assert!((r_rgb[3] - (899.5 / 912.0)).abs() < 1e-6);
+
+        let full = super::compute_shader_src_rect(cropped, 1600, 900, true);
+        assert!((full[2] - 1.0).abs() < 1e-6);
+        assert!((full[3] - 1.0).abs() < 1e-6);
     }
 
     #[test]

@@ -49,14 +49,57 @@ pub const TOP_BAR_TRIGGERS: &[(&str, &str)] = &[
     ("click", "Click Only"),
 ];
 
+pub const TOP_BAR_NOTIF_MODES: &[(&str, &str)] = &[
+    ("island", "Island Only"),
+    ("both", "Both"),
+    ("windows", "Windows Only"),
+];
+
 pub const TOP_BAR_POSITIONS: &[(&str, &str)] = &[
     ("top-left", "Top L"),
     ("top-center", "Top C"),
     ("top-right", "Top R"),
+    ("left", "Left"),
     ("bottom-left", "Bot L"),
     ("bottom-center", "Bot C"),
     ("bottom-right", "Bot R"),
+    ("right", "Right"),
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IslandDockEdge {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl IslandDockEdge {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+pub fn island_dock_edge(pos: &str, custom_x_pct: u8, custom_y_pct: u8) -> IslandDockEdge {
+    match pos {
+        "left" => IslandDockEdge::Left,
+        "right" => IslandDockEdge::Right,
+        "bottom-left" | "bottom-center" | "bottom-right" => IslandDockEdge::Bottom,
+        "custom" => {
+            if custom_x_pct <= 6 && (8..=92).contains(&custom_y_pct) {
+                IslandDockEdge::Left
+            } else if custom_x_pct >= 94 && (8..=92).contains(&custom_y_pct) {
+                IslandDockEdge::Right
+            } else if custom_y_pct >= 50 {
+                IslandDockEdge::Bottom
+            } else {
+                IslandDockEdge::Top
+            }
+        }
+        _ => IslandDockEdge::Top,
+    }
+}
 
 pub fn normalize_top_bar_app(raw: &str) -> Option<String> {
     crate::settings::normalize_pause_app(raw)
@@ -178,6 +221,8 @@ pub fn is_bottom_position(pos: &str, custom_y_pct: u8) -> bool {
 
 /// Computes `(win_left, win_top, bottom_anchored)` in physical screen pixels for
 /// a Dynamic Island / Notch overlay canvas across single/multi-monitor setups and DPIs.
+/// Respects ALL 4 work-area edges so the Island automatically clears the taskbar on
+/// top/bottom/left/right AND hugs the free opposite edge cleanly with zero gap.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_anchor_window_rect(
     mon: (i32, i32, i32, i32),
@@ -193,23 +238,58 @@ pub fn compute_anchor_window_rect(
     exp_h_dip: f32,
 ) -> (i32, i32, bool) {
     let (mon_l, mon_t, mon_r, mon_b) = mon;
-    let (_work_l, _work_t, _work_r, work_b) = work;
+    let (work_l, work_t, work_r, work_b) = work;
     let s = scale.max(0.5);
     let sc_eff = sc.clamp(0.5, 2.0);
     let px_w = (canvas_w_dip * s).round().max(1.0) as i32;
     let px_h = (canvas_h_dip * s).round().max(1.0) as i32;
-    let mon_w = (mon_r - mon_l).max(1);
-    let eff_work_b = if work_b > mon_t && work_b <= mon_b {
+    let eff_work_l = if work_l >= mon_l && work_l < mon_r {
+        work_l
+    } else {
+        mon_l
+    };
+    let eff_work_r = if work_r > eff_work_l && work_r <= mon_r {
+        work_r
+    } else {
+        mon_r
+    };
+    let eff_work_t = if work_t >= mon_t && work_t < mon_b {
+        work_t
+    } else {
+        mon_t
+    };
+    let eff_work_b = if work_b > eff_work_t && work_b <= mon_b {
         work_b
     } else {
         mon_b
     };
 
+    let edge = island_dock_edge(pos, custom_x_pct, custom_y_pct);
+    if matches!(edge, IslandDockEdge::Left | IslandDockEdge::Right) {
+        let max_top = (eff_work_b - px_h).max(eff_work_t);
+        let win_top = if pos == "custom" {
+            let t = f32::from(custom_y_pct.min(100)) / 100.0;
+            (eff_work_t as f32 + (max_top - eff_work_t) as f32 * t)
+                .round()
+                .clamp(eff_work_t as f32, max_top as f32) as i32
+        } else {
+            let mid_y = (eff_work_t + eff_work_b) / 2;
+            (mid_y - px_h / 2).clamp(eff_work_t, max_top)
+        };
+        let win_left = if edge == IslandDockEdge::Left {
+            eff_work_l
+        } else {
+            eff_work_r - px_w
+        };
+        return (win_left, win_top, false);
+    }
+
+    let work_w = (eff_work_r - eff_work_l).max(1);
     let half_exp_px = (exp_w_dip * 0.5 * sc_eff * s).round() as i32;
     let margin_px = (12.0 * s).round() as i32;
-    let mid_cx = mon_l + mon_w / 2;
-    let min_cx = (mon_l + half_exp_px + margin_px).min(mid_cx);
-    let max_cx = (mon_r - half_exp_px - margin_px).max(mid_cx);
+    let mid_cx = eff_work_l + work_w / 2;
+    let min_cx = (eff_work_l + half_exp_px + margin_px).min(mid_cx);
+    let max_cx = (eff_work_r - half_exp_px - margin_px).max(mid_cx);
 
     let anchor_cx = match pos {
         "top-left" | "bottom-left" => min_cx,
@@ -226,25 +306,25 @@ pub fn compute_anchor_window_rect(
         "bottom-left" | "bottom-center" | "bottom-right" => (win_left, eff_work_b - px_h, true),
         "custom" => {
             let bottom_anchored = custom_y_pct >= 50;
-            let pill_min_y = mon_t + (8.0 * s).round() as i32;
+            let pill_min_y = eff_work_t + (8.0 * s).round() as i32;
             let pill_max_y = (eff_work_b - (42.0 * s).round() as i32).max(pill_min_y);
             let t = f32::from(custom_y_pct.min(100)) / 100.0;
             let pill_y = (pill_min_y as f32 + (pill_max_y - pill_min_y) as f32 * t).round() as i32;
             let exp_h_px = (exp_h_dip * sc_eff * s).round() as i32;
             let win_top = if bottom_anchored {
                 let raw = pill_y + (34.0 * sc_eff * s).round() as i32 + (8.0 * s).round() as i32 - px_h;
-                let min_top = mon_t + exp_h_px - px_h;
+                let min_top = eff_work_t + exp_h_px - px_h;
                 let max_top = eff_work_b - px_h;
                 raw.clamp(min_top.min(max_top), max_top)
             } else {
                 let raw = pill_y - (8.0 * s).round() as i32;
-                let min_top = mon_t;
+                let min_top = eff_work_t;
                 let max_top = (eff_work_b - exp_h_px).max(min_top);
                 raw.clamp(min_top, max_top)
             };
             (win_left, win_top, bottom_anchored)
         }
-        _ => (win_left, mon_t, false),
+        _ => (win_left, eff_work_t, false),
     }
 }
 
@@ -314,7 +394,9 @@ pub struct TopBarSettings {
     pub position: String,
     pub custom_x_pct: u8,
     pub custom_y_pct: u8,
-    pub position_locked: bool,
+    pub intercept_windows_toasts: bool,
+    pub show_downloads: bool,
+    pub show_live_calls: bool,
     pub hide_apps: Vec<String>,
     pub reposition_apps: Vec<String>,
     pub reposition_position: String,
@@ -352,7 +434,9 @@ impl Default for TopBarSettings {
             position: "top-center".into(),
             custom_x_pct: 50,
             custom_y_pct: 0,
-            position_locked: false,
+            intercept_windows_toasts: true,
+            show_downloads: true,
+            show_live_calls: true,
             hide_apps: Vec::new(),
             reposition_apps: Vec::new(),
             reposition_position: "bottom-right".into(),
@@ -383,6 +467,33 @@ fn parse_u32_range(value: &Json, key: &str, min: u32, max: u32, current: u32) ->
 }
 
 impl TopBarSettings {
+    pub fn notification_mode(&self) -> &'static str {
+        if !self.show_notifications {
+            "windows"
+        } else if self.intercept_windows_toasts {
+            "island"
+        } else {
+            "both"
+        }
+    }
+
+    pub fn set_notification_mode(&mut self, mode: &str) {
+        match mode {
+            "both" => {
+                self.show_notifications = true;
+                self.intercept_windows_toasts = false;
+            }
+            "windows" => {
+                self.show_notifications = false;
+                self.intercept_windows_toasts = false;
+            }
+            _ => {
+                self.show_notifications = true;
+                self.intercept_windows_toasts = true;
+            }
+        }
+    }
+
     pub fn json(&self) -> Json {
         let mut v = Json::object();
         v.set("schema", 1)
@@ -415,7 +526,9 @@ impl TopBarSettings {
             .set("position", self.position.clone())
             .set("custom_x_pct", f64::from(self.custom_x_pct.min(100)))
             .set("custom_y_pct", f64::from(self.custom_y_pct.min(100)))
-            .set("position_locked", self.position_locked)
+            .set("intercept_windows_toasts", self.intercept_windows_toasts)
+            .set("show_downloads", self.show_downloads)
+            .set("show_live_calls", self.show_live_calls)
             .set(
                 "hide_apps",
                 Json::Array(self.hide_apps.iter().cloned().map(Json::from).collect()),
@@ -468,7 +581,10 @@ impl TopBarSettings {
                 "position",
                 "custom_x_pct",
                 "custom_y_pct",
-                "position_locked",
+                "position_locked", // Silently ignored for legacy config compatibility (Island is always draggable).
+                "intercept_windows_toasts",
+                "show_downloads",
+                "show_live_calls",
                 "hide_apps",
                 "reposition_apps",
                 "reposition_position",
@@ -560,7 +676,13 @@ impl TopBarSettings {
             parse_u32_range(value, "custom_x_pct", 0, 100, u32::from(out.custom_x_pct))? as u8;
         out.custom_y_pct =
             parse_u32_range(value, "custom_y_pct", 0, 100, u32::from(out.custom_y_pct))? as u8;
-        parse_bool(value, "position_locked", &mut out.position_locked)?;
+        parse_bool(
+            value,
+            "intercept_windows_toasts",
+            &mut out.intercept_windows_toasts,
+        )?;
+        parse_bool(value, "show_downloads", &mut out.show_downloads)?;
+        parse_bool(value, "show_live_calls", &mut out.show_live_calls)?;
         out.hide_apps = parse_app_list_json(value, "hide_apps");
         out.reposition_apps = parse_app_list_json(value, "reposition_apps");
         out.reposition_position = field(value, "reposition_position", &out.reposition_position)?;
@@ -988,21 +1110,152 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_position_locked_roundtrips_and_defaults_false_for_legacy_json() {
+    fn top_bar_always_draggable_ignores_legacy_position_locked_and_defaults_toast_intercept() {
         let mut s = TopBarSettings::default();
-        assert!(!s.position_locked);
-        s.position_locked = true;
+        assert!(s.intercept_windows_toasts);
+        assert!(s.show_downloads);
+        assert!(s.show_live_calls);
         s.position = "custom".into();
         s.custom_x_pct = 32;
         s.custom_y_pct = 18;
-        let parsed = TopBarSettings::parse(&s.json()).expect("parse locked settings");
-        assert!(parsed.position_locked);
+        s.intercept_windows_toasts = false;
+        s.show_downloads = false;
+        s.show_live_calls = false;
+        let json = s.json();
+        assert!(json.get("position_locked").is_none());
+        let parsed = TopBarSettings::parse(&json).expect("parse settings");
         assert_eq!(parsed.position, "custom");
         assert_eq!(parsed.custom_x_pct, 32);
         assert_eq!(parsed.custom_y_pct, 18);
+        assert!(!parsed.intercept_windows_toasts);
+        assert!(!parsed.show_downloads);
+        assert!(!parsed.show_live_calls);
 
-        let legacy = Json::parse(r#"{"schema":1,"enabled":true,"mode":"island"}"#).expect("legacy");
+        // Legacy JSON with `position_locked: true` parses cleanly without error.
+        let legacy = Json::parse(r#"{"schema":1,"enabled":true,"mode":"island","position_locked":true}"#).expect("legacy");
         let parsed_legacy = TopBarSettings::parse(&legacy).expect("parse legacy");
-        assert!(!parsed_legacy.position_locked);
+        assert!(parsed_legacy.intercept_windows_toasts);
+        assert!(parsed_legacy.show_downloads);
+        assert!(parsed_legacy.show_live_calls);
+        assert_eq!(parsed_legacy.notification_mode(), "island");
+
+        // All 3 notification display modes map cleanly and survive JSON round-trip.
+        for (mode, want_island, want_intercept) in [
+            ("island", true, true),
+            ("both", true, false),
+            ("windows", false, false),
+        ] {
+            let mut m = TopBarSettings::default();
+            m.set_notification_mode(mode);
+            assert_eq!(m.show_notifications, want_island);
+            assert_eq!(m.intercept_windows_toasts, want_intercept);
+            assert_eq!(m.notification_mode(), mode);
+            let round = TopBarSettings::parse(&m.json()).expect("round-trip notif mode");
+            assert_eq!(round.notification_mode(), mode);
+        }
+
+        // Top taskbar work_t > mon_t shifts top-anchored Island cleanly below the bar.
+        let (_, top_y, _) = compute_anchor_window_rect(
+            (0, 0, 1920, 1080),
+            (0, 48, 1920, 1080),
+            "top-center",
+            50,
+            0,
+            1.0,
+            1.0,
+            760.0,
+            340.0,
+            504.0,
+            242.0,
+        );
+        assert_eq!(top_y, 48);
+    }
+
+    #[test]
+    fn four_edge_taskbar_and_island_clearance_matrix() {
+        let mon = (0, 0, 1920, 1080);
+        let cw = 760.0;
+        let ch = 340.0;
+        let ew = 504.0;
+        let eh = 242.0;
+
+        // Top taskbar (48px) + bottom-center Island sits flush at monitor bottom.
+        let (_, by, bot_flag) = compute_anchor_window_rect(
+            mon, (0, 48, 1920, 1080), "bottom-center", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert!(bot_flag);
+        assert_eq!(by, 1080 - ch as i32);
+
+        // Top taskbar (48px) + top-center Island clears below top taskbar.
+        let (_, ty, top_flag) = compute_anchor_window_rect(
+            mon, (0, 48, 1920, 1080), "top-center", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert!(!top_flag);
+        assert_eq!(ty, 48);
+
+        // Bottom taskbar (48px) + bottom-center Island clears above bottom taskbar.
+        let (_, bby, bbot_flag) = compute_anchor_window_rect(
+            mon, (0, 0, 1920, 1032), "bottom-center", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert!(bbot_flag);
+        assert_eq!(bby, 1032 - ch as i32);
+
+        // Left taskbar (64px) + left Island clears right of left taskbar and centers vertically.
+        let (llx, lly, lbot) = compute_anchor_window_rect(
+            mon, (64, 0, 1920, 1080), "left", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert!(!lbot);
+        assert_eq!(llx, 64);
+        assert_eq!(lly, (1080 - ch as i32) / 2);
+
+        // Right taskbar (64px) + right Island clears left of right taskbar and centers vertically.
+        let (rrx, rry, rbot) = compute_anchor_window_rect(
+            mon, (0, 0, 1856, 1080), "right", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert!(!rbot);
+        assert_eq!(rrx, 1856 - cw as i32);
+        assert_eq!(rry, (1080 - ch as i32) / 2);
+
+        // Bottom taskbar (48px) + left/right Island centers within work area vertically.
+        let (blx, bly, _) = compute_anchor_window_rect(
+            mon, (0, 0, 1920, 1032), "left", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert_eq!(blx, 0);
+        assert_eq!(bly, (1032 - ch as i32) / 2);
+
+        let (brx, bry, _) = compute_anchor_window_rect(
+            mon, (0, 0, 1920, 1032), "right", 50, 0, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert_eq!(brx, 1920 - cw as i32);
+        assert_eq!(bry, (1032 - ch as i32) / 2);
+
+        // Custom drag along Left/Right edge respects custom_y_pct cleanly.
+        let (clx, cly_top, clb) = compute_anchor_window_rect(
+            mon, (0, 0, 1920, 1032), "custom", 0, 20, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        let (_, cly_bot, _) = compute_anchor_window_rect(
+            mon, (0, 0, 1920, 1032), "custom", 0, 80, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert!(!clb);
+        assert_eq!(clx, 0);
+        assert!(cly_bot > cly_top);
+        assert!(cly_bot + ch as i32 <= 1032);
+
+        let (crx, cry, _) = compute_anchor_window_rect(
+            mon, (0, 0, 1920, 1032), "custom", 100, 60, 1.0, 1.0, cw, ch, ew, eh,
+        );
+        assert_eq!(crx, 1920 - cw as i32);
+        assert!(cry > 0 && cry + ch as i32 <= 1032);
+
+        assert_eq!(island_dock_edge("left", 50, 0), IslandDockEdge::Left);
+        assert_eq!(island_dock_edge("right", 50, 0), IslandDockEdge::Right);
+        assert_eq!(island_dock_edge("top-center", 50, 0), IslandDockEdge::Top);
+        assert_eq!(island_dock_edge("bottom-center", 50, 0), IslandDockEdge::Bottom);
+        assert_eq!(island_dock_edge("custom", 0, 10), IslandDockEdge::Left);
+        assert_eq!(island_dock_edge("custom", 100, 10), IslandDockEdge::Right);
+        assert_eq!(island_dock_edge("custom", 0, 90), IslandDockEdge::Left);
+        assert_eq!(island_dock_edge("custom", 100, 90), IslandDockEdge::Right);
+        assert_eq!(island_dock_edge("custom", 0, 0), IslandDockEdge::Top);
+        assert_eq!(island_dock_edge("custom", 100, 100), IslandDockEdge::Bottom);
     }
 }

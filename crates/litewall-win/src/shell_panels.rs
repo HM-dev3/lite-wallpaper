@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-const PANELS_TAP_SHARED_VERSION: u32 = 9;
+const PANELS_TAP_SHARED_VERSION: u32 = 11;
 
 #[repr(C)]
 struct ShellPanelsTapSharedState {
@@ -81,7 +81,9 @@ struct ShellPanelsTapSharedState {
     diag_advise_hr: AtomicI32,
     adaptive_tint_rgb: AtomicU32,
     wallpaper_is_light: AtomicU32,
-    _reserved: [u32; 6],
+    suppress_native_toasts: AtomicU32,
+    _reserved_slot: AtomicU32,
+    _reserved: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<ShellPanelsTapSharedState>() == 128);
 
@@ -128,6 +130,7 @@ struct PanelCfgParams {
     hide_pipspager: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    suppress_native_toasts: bool,
 }
 
 impl PanelCfgParams {
@@ -156,6 +159,7 @@ impl PanelCfgParams {
             hide_pipspager: s.hide_pipspager,
             adaptive_tint_rgb: adaptive_tint_rgb & 0x00FF_FFFF,
             wallpaper_is_light,
+            suppress_native_toasts: false,
         }
     }
 }
@@ -687,6 +691,9 @@ fn signal_legacy_panels_tap_shutdown(host: PanelHost, host_pid: u32, ac_path: Op
             .store(cfg.adaptive_tint_rgb, Ordering::Release);
         s.wallpaper_is_light
             .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
+        s.suppress_native_toasts
+            .store(u32::from(cfg.suppress_native_toasts), Ordering::Release);
+        s._reserved_slot.store(0, Ordering::Release);
         s.shutdown.store(0, Ordering::Release);
         s.seq.store(next_seq, Ordering::Release);
         self.seq = next_seq;
@@ -922,6 +929,7 @@ fn signal_legacy_panels_tap_shutdown(host: PanelHost, host_pid: u32, ac_path: Op
                 hide_pipspager: false,
                 adaptive_tint_rgb: 0,
                 wallpaper_is_light: false,
+                suppress_native_toasts: false,
             };
             self.write_cfg(&off, rt_pid, true);
         }
@@ -940,6 +948,7 @@ pub struct ShellPanelsController {
     control_bridge: PanelBridge,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    suppress_native_toasts: bool,
     enabled: bool,
     style: String,
     win10_applied: bool,
@@ -965,6 +974,7 @@ impl ShellPanelsController {
             control_bridge: PanelBridge::new(PanelHost::ControlCenter),
             adaptive_tint_rgb: 0,
             wallpaper_is_light: false,
+            suppress_native_toasts: false,
             enabled: false,
             style: "glass".into(),
             win10_applied: false,
@@ -975,6 +985,10 @@ impl ShellPanelsController {
     pub fn set_adaptive_tint(&mut self, rgb: u32, is_light: bool) {
         self.adaptive_tint_rgb = rgb & 0x00FF_FFFF;
         self.wallpaper_is_light = is_light;
+    }
+
+    pub fn set_island_integration(&mut self, suppress_native_toasts: bool) {
+        self.suppress_native_toasts = suppress_native_toasts;
     }
 
     pub fn has_dormant_host(&self) -> bool {
@@ -1000,12 +1014,13 @@ impl ShellPanelsController {
             return;
         }
         if s.enabled && s.win11_xaml_tap {
-            let ncfg = PanelCfgParams::for_host(
+            let mut ncfg = PanelCfgParams::for_host(
                 s,
                 PanelHost::NotificationCenter,
                 self.adaptive_tint_rgb,
                 self.wallpaper_is_light,
             );
+            ncfg.suppress_native_toasts = self.suppress_native_toasts;
             let ccfg = PanelCfgParams::for_host(
                 s,
                 PanelHost::ControlCenter,
@@ -1332,7 +1347,7 @@ mod tests {
     fn host_shared_state_matches_tap_dll() {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 9);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 11);
         let s = ShellPanelsSettings::default();
         let n = PanelCfgParams::for_host(&s, PanelHost::NotificationCenter, 0x112233, false);
         let c = PanelCfgParams::for_host(&s, PanelHost::ControlCenter, 0x112233, false);

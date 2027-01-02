@@ -152,6 +152,7 @@ enum QueuedMsg {
     Hotkey { id: i32 },
     RadialMouseTrigger,
     ThemeChanged,
+    WorkAreaChanged,
     Power(QueuedPower),
     WtsSessionChange,
     DisplayChange,
@@ -439,6 +440,46 @@ fn should_run_idle_trim(
         && !ui_animating
         && !idle_trimmed
         && last_trim_elapsed_secs.is_none_or(|s| s >= 120)
+}
+
+fn effective_coverage_bounds(
+    target_bounds: litewall_core::coverage::Rect,
+) -> litewall_core::coverage::Rect {
+    if litewall_win::taskbar::is_taskbar_auto_hide_enabled() {
+        return target_bounds;
+    }
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let rc = RECT {
+        left: target_bounds.left,
+        top: target_bounds.top,
+        right: target_bounds.right,
+        bottom: target_bounds.bottom,
+    };
+    let mon = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        return target_bounds;
+    }
+    let work = litewall_core::coverage::Rect::new(
+        mi.rcWork.left,
+        mi.rcWork.top,
+        mi.rcWork.right,
+        mi.rcWork.bottom,
+    );
+    let clipped = litewall_core::coverage::clip(target_bounds, work);
+    let target_area = litewall_core::coverage::area(target_bounds);
+    let clipped_area = litewall_core::coverage::area(clipped);
+    if target_area > 0 && clipped_area > 0 && clipped_area * 100 >= target_area * 85 {
+        clipped
+    } else {
+        target_bounds
+    }
 }
 
 impl Controller {
@@ -784,6 +825,9 @@ impl Controller {
         }
         if self.taskbar_settings.enabled || litewall_win::session::windows_build() >= 22000 {
             self.taskbar.apply(&self.taskbar_settings);
+            if self.top_bar_settings.enabled {
+                self.top_bar.refresh_work_areas_and_reposition();
+            }
             self.taskbar_last_eval = Some(Instant::now());
             self.taskbar_status_sig = self.taskbar.status_signature();
             self.taskbar_recheck_until = if self.taskbar_settings.enabled
@@ -841,10 +885,12 @@ impl Controller {
         }
         if self.shell_panels_settings.enabled {
             self.taskbar.set_flyout_glass(&self.shell_panels_settings);
+            self.sync_shell_panels_island_integration();
             self.shell_panels.apply(&self.shell_panels_settings);
             self.shell_panels_last_eval = Some(Instant::now());
         } else {
             self.taskbar.set_flyout_glass(&self.shell_panels_settings);
+            self.sync_shell_panels_island_integration();
         }
         let ex_path = self.directory.join("explorer.json");
         if ex_path.is_file() {
@@ -860,6 +906,13 @@ impl Controller {
             self.explorer.apply(&self.explorer_settings);
             self.explorer_last_eval = Some(Instant::now());
         }
+    }
+
+    fn sync_shell_panels_island_integration(&mut self) {
+        let suppress = self.top_bar_settings.enabled
+            && self.top_bar_settings.show_notifications
+            && self.top_bar_settings.intercept_windows_toasts;
+        self.shell_panels.set_island_integration(suppress);
     }
 
     fn load_remaining_desktop_tools(&mut self) {
@@ -1160,6 +1213,12 @@ impl Controller {
                 self.last_smooth_hud_widths = (sw_l, sw_r);
                 self.taskbar.set_smooth_hud_widths(sw_l, sw_r);
                 self.taskbar.apply(&self.taskbar_settings);
+                if self.top_bar_settings.enabled {
+                    self.top_bar.refresh_work_areas_and_reposition();
+                }
+                self.sync_shell_panels_island_integration();
+                self.shell_panels.apply(&self.shell_panels_settings);
+                self.start_menu.apply(&self.start_menu_settings);
             }
         }
     }
@@ -1266,6 +1325,9 @@ impl Controller {
         self.last_smooth_hud_widths = (sw_l, sw_r);
         self.taskbar.set_smooth_hud_widths(sw_l, sw_r);
         self.taskbar.apply(&self.taskbar_settings);
+        if self.top_bar_settings.enabled {
+            self.top_bar.refresh_work_areas_and_reposition();
+        }
         self.taskbar_last_eval = Some(Instant::now());
         let sig = self.taskbar.status_signature();
         if sig.2 > 0 || !self.taskbar_settings.enabled {
@@ -2386,6 +2448,13 @@ impl Controller {
         if exclusive_d3d_fullscreen_active() {
             return true;
         }
+        if foreground.0.is_null()
+            || unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(foreground) }.as_bool()
+            || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(foreground) }
+                .as_bool()
+        {
+            return false;
+        }
         if !self.foreground_app_focused(foreground) || self.topology.outputs.is_empty() {
             return false;
         }
@@ -2629,6 +2698,11 @@ impl Controller {
                 self.publish_policy(false);
                 return;
             }
+        }
+        if self.hibernated
+            && (self.all_outputs_inhibited || self.policy.has(FULLSCREEN) || self.paused_by_app_rule)
+        {
+            self.publish_policy(false);
         }
         let cond = self.hibernation_condition();
         if self.media.is_some() {
@@ -3535,7 +3609,8 @@ impl Controller {
                 let captured = self.targets[index].certificate;
                 if now < captured.expires_at {
                     let host = self.targets[index].host.window();
-                    let target_bounds = self.targets[index].mapping.bounds;
+                    let target_bounds =
+                        effective_coverage_bounds(self.targets[index].mapping.bounds);
                     let valid = self.targets[index]
                         .classifier
                         .validate_with_threshold(&self.topology, host, target_bounds, threshold_pct);
@@ -3587,7 +3662,7 @@ impl Controller {
                 continue;
             }
             let host = self.targets[index].host.window();
-            let target_bounds = self.targets[index].mapping.bounds;
+            let target_bounds = effective_coverage_bounds(self.targets[index].mapping.bounds);
             let snapshot: CoverageSnapshot = self.targets[index].classifier.snapshot_with_threshold(
                 &self.topology,
                 host,
@@ -5617,6 +5692,12 @@ impl Controller {
                     self.taskbar.reset_tap_retries();
                 }
                 self.taskbar.apply(&self.taskbar_settings);
+                if self.top_bar_settings.enabled {
+                    self.top_bar.refresh_work_areas_and_reposition();
+                }
+                self.sync_shell_panels_island_integration();
+                self.shell_panels.apply(&self.shell_panels_settings);
+                self.start_menu.apply(&self.start_menu_settings);
                 self.taskbar_last_eval = Some(Instant::now());
                 self.taskbar_dirty = false;
                 self.taskbar_dirty_at = None;
@@ -5669,6 +5750,8 @@ impl Controller {
                 self.top_bar_capturing = false;
                 let playing = self.config.active && !self.policy.has(PAUSED);
                 self.top_bar.apply(&self.top_bar_settings, playing);
+                self.sync_shell_panels_island_integration();
+                self.shell_panels.apply(&self.shell_panels_settings);
                 self.top_bar_fg_checked = None;
                 self.sync_hotkeys();
                 self.attach_tray();
@@ -5690,6 +5773,8 @@ impl Controller {
                     &self.top_bar_settings.json(),
                 );
                 self.top_bar.restore();
+                self.sync_shell_panels_island_integration();
+                self.shell_panels.apply(&self.shell_panels_settings);
                 self.sync_hotkeys();
                 self.persist_status();
                 Ok(self.snapshot(false))
@@ -5954,6 +6039,7 @@ impl Controller {
                     self.shell_panels.reset_retries();
                 }
                 self.taskbar.set_flyout_glass(&self.shell_panels_settings);
+                self.sync_shell_panels_island_integration();
                 self.shell_panels.apply(&self.shell_panels_settings);
                 self.shell_panels_last_eval = Some(Instant::now());
                 self.shell_panels_dirty = false;
@@ -7098,15 +7184,13 @@ impl Controller {
                     self.island_telemetry = self.taskbar_hud.last_sample();
                     self.island_telemetry_at = Some(Instant::now());
                     self.island_telemetry_primed = true;
-                } else {
+                } else if self.top_bar.needs_live_telemetry() || !self.island_telemetry_primed {
                     let interval = if !self.island_telemetry_primed
                         && self.island_telemetry_at.is_some()
                     {
                         Duration::from_millis(250)
-                    } else if self.top_bar.needs_live_telemetry() {
-                        Duration::from_millis(1000)
                     } else {
-                        Duration::from_millis(3000)
+                        Duration::from_millis(1000)
                     };
                     if self
                         .island_telemetry_at
@@ -7115,17 +7199,23 @@ impl Controller {
                         if self.island_telemetry_at.is_some() {
                             self.island_telemetry_primed = true;
                         }
+                        let want_gpu = self.top_bar.needs_live_telemetry();
                         self.island_telemetry =
-                            self.telemetry.sample_mask(true, false, true, true, false, true, false);
+                            self.telemetry.sample_mask(true, false, true, want_gpu, false, want_gpu, false);
                         self.island_telemetry_at = Some(Instant::now());
                     }
                 }
                 self.top_bar.set_telemetry(&self.island_telemetry);
                 if self.top_bar_settings.hide_in_fullscreen {
+                    let fs_iv = Duration::from_millis(if self.foreground_is_desktop() {
+                        2000
+                    } else {
+                        400
+                    });
                     let due_fs = self.visibility_dirty
                         || self
                             .top_bar_fs_checked
-                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
+                            .is_none_or(|t| t.elapsed() >= fs_iv);
                     if due_fs {
                         let own_pid =
                             unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
@@ -7161,7 +7251,7 @@ impl Controller {
                     let due_fg = self.visibility_dirty
                         || self
                             .top_bar_fg_checked
-                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(350));
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500));
                     if due_fg {
                         let fg = unsafe { GetForegroundWindow() };
                         let fg_raw = fg.0 as isize;
@@ -7481,8 +7571,21 @@ impl Controller {
                         deadline = Some(deadline.map_or(tap_poll, |value| value.min(tap_poll)));
                     }
                 }
+                if self.start_menu.tick_watchdog(self.visibility_dirty) {
+                    self.start_menu_dirty = true;
+                }
                 if self.start_menu_dirty {
                     deadline = Some(Instant::now());
+                } else if let Some(wd_due) = self.start_menu.next_deadline() {
+                    deadline = Some(deadline.map_or(wd_due, |value| value.min(wd_due)));
+                }
+            }
+            if !self.explorer_settings.custom_glass_apps.is_empty() {
+                if let Some(glass_due) = self.explorer.tick_custom_glass_throttled(
+                    &self.explorer_settings.custom_glass_apps,
+                    self.visibility_dirty,
+                ) {
+                    deadline = Some(deadline.map_or(glass_due, |value| value.min(glass_due)));
                 }
             }
             if self.shell_panels_settings.enabled {
@@ -7504,7 +7607,7 @@ impl Controller {
                     } else if sp_sig.1 == TapStatus::Pending || sp_sig.2 == TapStatus::Pending {
                         350
                     } else {
-                        3000
+                        8000
                     };
                     let poll = self
                         .shell_panels_last_eval
@@ -7570,21 +7673,27 @@ impl Controller {
                 }
             }
             let session_blocked = self.policy.has(SUSPENDING | LOCKED | policy::DISPLAY_OFF);
-            let need_idle_lock = self.lock_screen_settings.live_standby_enabled
-                && self.lock_screen_settings.idle_minutes > 0;
-            let suppress_idle = if need_idle_lock {
-                session_blocked
-                    || self.all_outputs_true_fullscreen
-                    || exclusive_d3d_fullscreen_active()
-                    || self.user_busy_for_idle_lock()
-            } else {
-                true
-            };
-            let outcome = self.lock_screen.tick(suppress_idle);
-            if outcome.activate_idle {
-                self.activate_lock_screen(false);
-            } else if outcome.dismiss {
-                self.dismiss_lock_screen_with_os(outcome.invoke_os_lock);
+            let lock_check_due = self.lock_screen.is_active()
+                || self
+                    .lock_screen
+                    .next_deadline()
+                    .is_some_and(|at| Instant::now() >= at);
+            if lock_check_due {
+                let need_idle_lock = self.lock_screen_settings.live_standby_enabled
+                    && self.lock_screen_settings.idle_minutes > 0;
+                let suppress_idle = if need_idle_lock {
+                    session_blocked
+                        || self.all_outputs_true_fullscreen
+                        || self.user_busy_for_idle_lock()
+                } else {
+                    true
+                };
+                let outcome = self.lock_screen.tick(suppress_idle);
+                if outcome.activate_idle {
+                    self.activate_lock_screen(false);
+                } else if outcome.dismiss {
+                    self.dismiss_lock_screen_with_os(outcome.invoke_os_lock);
+                }
             }
             let overlay_blocked = session_blocked || self.lock_screen.is_active();
             let effective_hud = self.effective_hud_settings();
@@ -7661,9 +7770,14 @@ impl Controller {
                     && self.top_bar_settings.hide_in_fullscreen
                     && (!self.top_bar_fs_mons.is_empty() || !self.foreground_is_desktop())
                 {
+                    let fs_iv = Duration::from_millis(if self.foreground_is_desktop() {
+                        2000
+                    } else {
+                        400
+                    });
                     let fs_due = self
                         .top_bar_fs_checked
-                        .map_or_else(Instant::now, |t| t + Duration::from_millis(400));
+                        .map_or_else(Instant::now, |t| t + fs_iv);
                     deadline = Some(deadline.map_or(fs_due, |value| value.min(fs_due)));
                 }
                 if let Some(cur_due) = self.cursor.next_deadline() {
@@ -7778,6 +7892,9 @@ impl Controller {
             ) {
                 self.idle_trimmed = true;
                 self.last_idle_trim = Some(Instant::now());
+                if let Some(media) = &self.media {
+                    media.trim_memory();
+                }
                 self.top_bar.trim_gpu();
                 if litewall_win::d2d_shared::is_target_idle_for(Duration::from_secs(10)) {
                     self.release_all_d2d_targets();
@@ -8160,6 +8277,11 @@ impl Controller {
                     let own_pid = unsafe { GetCurrentProcessId() };
                     self.radial
                         .toggle_at_cursor_checked(own_pid, exclusive_d3d_fullscreen_active());
+                }
+            }
+            QueuedMsg::WorkAreaChanged => {
+                if self.top_bar_settings.enabled {
+                    self.top_bar.refresh_work_areas_and_reposition();
                 }
             }
             QueuedMsg::ThemeChanged => {
@@ -8699,23 +8821,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         // WM_TIMECHANGE: re-evaluate schedule slot immediately on clock/timezone changes.
         Some(QueuedMsg::ThemeChanged)
     } else if message == WM_SETTINGCHANGE {
-        let is_theme = if l.0 == 0 {
-            true
-        } else if (l.0 as usize) > 0x10000 {
-            let mut len = 0usize;
-            let ptr = l.0 as *const u16;
-            unsafe {
-                while len < 64 && *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                text.eq_ignore_ascii_case("ImmersiveColorSet")
-                    || text.eq_ignore_ascii_case("WindowsThemeElement")
-            }
-        } else {
-            false
-        };
-        is_theme.then_some(QueuedMsg::ThemeChanged)
+        classify_setting_change_msg(w.0, l.0)
     } else if message == WM_POWERBROADCAST {
         let power = match w.0 as u32 {
             PBT_APMSUSPEND => Some(QueuedPower::Suspend),
@@ -8772,6 +8878,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         };
     }
     unsafe { DefWindowProcW(hwnd, message, w, l) }
+}
+
+fn classify_setting_change_msg(wparam: usize, lparam: isize) -> Option<QueuedMsg> {
+    const SPI_SETWORKAREA_ID: usize = 0x002F;
+    if wparam == SPI_SETWORKAREA_ID {
+        return Some(QueuedMsg::WorkAreaChanged);
+    }
+    if lparam == 0 {
+        return (wparam == 0).then_some(QueuedMsg::ThemeChanged);
+    }
+    if (lparam as usize) > 0x10000 {
+        let mut len = 0usize;
+        let ptr = lparam as *const u16;
+        let is_theme = unsafe {
+            while len < 64 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            text.eq_ignore_ascii_case("ImmersiveColorSet")
+                || text.eq_ignore_ascii_case("WindowsThemeElement")
+        };
+        return is_theme.then_some(QueuedMsg::ThemeChanged);
+    }
+    None
 }
 
 unsafe extern "system" fn event_proc(
@@ -8930,7 +9060,23 @@ impl Controller {
         {
             self.widgets_dirty = true;
         }
-        if event == litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND {
+        if matches!(
+            event,
+            litewall_win::event_hooks::EVENT_SYSTEM_FOREGROUND
+                | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZESTART
+                | litewall_win::event_hooks::EVENT_SYSTEM_MINIMIZEEND
+                | litewall_win::event_hooks::EVENT_SYSTEM_MOVESIZEEND
+        ) || (self.hibernated
+            && !own_ui_hwnd
+            && object == 0
+            && matches!(
+                event,
+                litewall_win::event_hooks::EVENT_OBJECT_DESTROY
+                    | litewall_win::event_hooks::EVENT_OBJECT_HIDE
+                    | litewall_win::event_hooks::EVENT_OBJECT_CLOAKED
+                    | litewall_win::event_hooks::EVENT_OBJECT_UNCLOAKED
+            ))
+        {
             self.visibility_dirty = true;
             self.visibility_dirty_at = None;
             self.top_bar_fs_checked = None;
@@ -9736,5 +9882,24 @@ mod tests {
         assert!(!Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", r"C:\Walls\a.mp4"));
         assert!(!Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", r"c:\walls\A.mp4"));
         assert!(Controller::should_apply_linked_widget_preset(r"C:\Walls\a.mp4", r"C:\Walls\b.mp4"));
+    }
+
+    #[test]
+    fn setting_change_classifier_isolates_work_area_from_theme_changed() {
+        use super::{classify_setting_change_msg, QueuedMsg};
+        assert!(matches!(
+            classify_setting_change_msg(0x002F, 0),
+            Some(QueuedMsg::WorkAreaChanged)
+        ));
+        assert!(matches!(
+            classify_setting_change_msg(0, 0),
+            Some(QueuedMsg::ThemeChanged)
+        ));
+        assert!(classify_setting_change_msg(0x0071, 0).is_none());
+        let theme_w: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        assert!(matches!(
+            classify_setting_change_msg(0, theme_w.as_ptr() as isize),
+            Some(QueuedMsg::ThemeChanged)
+        ));
     }
 }

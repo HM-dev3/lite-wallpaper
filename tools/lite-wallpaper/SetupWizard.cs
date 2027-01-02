@@ -1338,54 +1338,81 @@ internal sealed class SetupWizard : Form
         sub.SetBounds(pad + S(60), S(62), innerW - S(60), S(24));
 
         var summary = new RoundedCard(SetupTheme.Surface, SetupTheme.BorderSoft, _scale);
-        summary.SetBounds(pad, S(108), innerW, S(156));
+        summary.SetBounds(pad, S(104), innerW, S(138));
 
         var verLbl = MakeLabel();
         verLbl.Font = new Font("Segoe UI", 8.25f, FontStyle.Bold);
         verLbl.ForeColor = SetupTheme.Muted;
         verLbl.Text = "VERSION";
-        verLbl.SetBounds(S(18), S(16), innerW - S(36), S(16));
+        verLbl.SetBounds(S(18), S(12), innerW - S(36), S(16));
 
         var verVal = MakeLabel();
         verVal.Font = new Font("Segoe UI", 9.75f, FontStyle.Bold);
         verVal.ForeColor = SetupTheme.Text;
         string shortCommit = Commit.Length >= 10 ? Commit.Substring(0, 10) : Commit;
         verVal.Text = "Lite Wallpaper " + Version + "  (" + shortCommit + ")";
-        verVal.SetBounds(S(18), S(34), innerW - S(36), S(22));
+        verVal.SetBounds(S(18), S(28), innerW - S(36), S(22));
 
         var locLbl = MakeLabel();
         locLbl.Font = new Font("Segoe UI", 8.25f, FontStyle.Bold);
         locLbl.ForeColor = SetupTheme.Muted;
         locLbl.Text = "INSTALLED FOLDER";
-        locLbl.SetBounds(S(18), S(68), innerW - S(36), S(16));
+        locLbl.SetBounds(S(18), S(56), innerW - S(36), S(16));
 
         _donePathValue = MakeLabel();
         _donePathValue.AutoEllipsis = true;
         _donePathValue.Font = new Font("Segoe UI", 9.25f);
         _donePathValue.ForeColor = SetupTheme.TextSub;
-        _donePathValue.SetBounds(S(18), S(86), innerW - S(36), S(22));
+        _donePathValue.SetBounds(S(18), S(72), innerW - S(36), S(22));
 
         var dataLbl = MakeLabel();
         dataLbl.Font = new Font("Segoe UI", 8.5f);
         dataLbl.ForeColor = SetupTheme.Muted;
         dataLbl.Text = "Settings & Library: %LOCALAPPDATA%\\LiteWallpaper";
-        dataLbl.SetBounds(S(18), S(118), innerW - S(36), S(20));
+        dataLbl.SetBounds(S(18), S(102), innerW - S(36), S(20));
 
         summary.Controls.AddRange(new Control[] { verLbl, verVal, locLbl, _donePathValue, dataLbl });
 
         var launchCard = new RoundedCard(SetupTheme.Surface, SetupTheme.BorderSoft, _scale);
-        launchCard.SetBounds(pad, S(282), innerW, S(64));
+        launchCard.SetBounds(pad, S(252), innerW, S(58));
         _chkLaunch = new ModernCheckBox("Open Lite Wallpaper now", "Launch the control panel to pick or customize a wallpaper", _prefLaunch, _scale);
-        _chkLaunch.SetBounds(S(8), S(8), innerW - S(16), S(48));
+        _chkLaunch.SetBounds(S(8), S(6), innerW - S(16), S(46));
         launchCard.Controls.Add(_chkLaunch);
+
+        var discordCard = new RoundedCard(SetupTheme.Surface, SetupTheme.BorderSoft, _scale);
+        discordCard.SetBounds(pad, S(320), innerW, S(74));
+
+        var joinBtn = new ModernButton("Join Discord", ModernButtonRole.Secondary, _scale);
+        int joinW = S(116);
+        int joinH = S(32);
+        joinBtn.SetBounds(innerW - S(16) - joinW, (S(74) - joinH) / 2, joinW, joinH);
+        joinBtn.Click += delegate {
+            try {
+                Process.Start(new ProcessStartInfo("https://discord.gg/mwfHqfJZp") { UseShellExecute = true });
+            } catch { }
+        };
+
+        var dTitle = MakeLabel();
+        dTitle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        dTitle.ForeColor = SetupTheme.Text;
+        dTitle.Text = "Discord Community (Optional)";
+        dTitle.SetBounds(S(18), S(14), innerW - joinW - S(48), S(20));
+
+        var dSub = MakeLabel();
+        dSub.Font = new Font("Segoe UI", 8.5f);
+        dSub.ForeColor = SetupTheme.TextSub;
+        dSub.Text = "Need help with an issue or want to share suggestions? The community can help.";
+        dSub.SetBounds(S(18), S(35), innerW - joinW - S(48), S(32));
+
+        discordCard.Controls.AddRange(new Control[] { dTitle, dSub, joinBtn });
 
         _doneStartupWarnLabel = MakeLabel();
         _doneStartupWarnLabel.Font = new Font("Segoe UI", 8.5f);
         _doneStartupWarnLabel.ForeColor = SetupTheme.TextSub;
-        _doneStartupWarnLabel.SetBounds(pad, S(356), innerW, S(54));
+        _doneStartupWarnLabel.SetBounds(pad, S(402), innerW, S(42));
         _doneStartupWarnLabel.Visible = false;
 
-        p.Controls.AddRange(new Control[] { checkBadge, title, sub, summary, launchCard, _doneStartupWarnLabel });
+        p.Controls.AddRange(new Control[] { checkBadge, title, sub, summary, launchCard, discordCard, _doneStartupWarnLabel });
     }
 
     private bool ValidateDestination()

@@ -34,7 +34,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-const START_TAP_SHARED_VERSION: u32 = 33;
+const START_TAP_SHARED_VERSION: u32 = 35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapHostTarget {
@@ -101,7 +101,14 @@ struct StartTapSharedState {
     float_gap: AtomicU32,
     adaptive_tint_rgb: AtomicU32,
     wallpaper_is_light: AtomicU32,
-    _reserved: [u32; 8],
+    _reserved_slot: AtomicU32,
+    power_buttons: AtomicU32,
+    card_left_dip_x10: AtomicI32,
+    card_top_dip_x10: AtomicI32,
+    card_right_dip_x10: AtomicI32,
+    card_bottom_dip_x10: AtomicI32,
+    card_rect_valid: AtomicU32,
+    _reserved: [u32; 1],
 }
 const _: () = assert!(std::mem::size_of::<StartTapSharedState>() == 128);
 
@@ -119,10 +126,15 @@ struct StartTapConfigParams {
     float_gap: u32,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    power_buttons: bool,
 }
 
 impl StartTapConfigParams {
-    fn from_settings(s: &StartMenuSettings, adaptive_tint_rgb: u32, wallpaper_is_light: bool) -> Self {
+    fn from_settings(
+        s: &StartMenuSettings,
+        adaptive_tint_rgb: u32,
+        wallpaper_is_light: bool,
+    ) -> Self {
         Self {
             enabled: s.enabled,
             style: start_menu_style_code(&s.style),
@@ -136,6 +148,7 @@ impl StartTapConfigParams {
             float_gap: u32::from(s.float_gap.min(24)),
             adaptive_tint_rgb: adaptive_tint_rgb & 0x00FF_FFFF,
             wallpaper_is_light,
+            power_buttons: s.power_buttons,
         }
     }
 }
@@ -645,6 +658,9 @@ impl StartMenuTapBridge {
                     .store(cfg.adaptive_tint_rgb & 0x00FF_FFFF, Ordering::Release);
                 s.wallpaper_is_light
                     .store(u32::from(cfg.wallpaper_is_light), Ordering::Release);
+                s._reserved_slot.store(0, Ordering::Release);
+                s.power_buttons
+                    .store(u32::from(cfg.power_buttons), Ordering::Release);
                 s.seq.store(next_seq, Ordering::Release);
                 if !self.config_event.0.is_null() {
                     unsafe {
@@ -1150,11 +1166,463 @@ pub struct StartMenuController {
     checked_resident_restore: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    power_buttons_enabled: bool,
+    zero_surf_since: Option<Instant>,
+    last_watchdog_rewalk: Option<Instant>,
+    last_watchdog_tick: Option<Instant>,
+    last_visible: bool,
+    unattached_since: Option<Instant>,
+    last_retry_reset: Option<Instant>,
+    power_pill: StartPowerPill,
 }
 
 impl Default for StartMenuController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---------- #109.4 Start Menu Quick Power Buttons (Lock, Sleep, 2-tap Restart & Shut Down) ----------
+
+const POWER_PILL_CLASS: &str = "LiteWallpaper.StartPowerPill";
+const POWER_PILL_W: i32 = 252;
+const POWER_PILL_H: i32 = 34;
+
+#[derive(Default)]
+struct StartPowerPill {
+    hwnd: isize,
+    registered: bool,
+    confirm_action: u8, // 0=none, 1=restart, 2=shutdown
+    confirm_until: Option<Instant>,
+    shown: bool,
+    last_pos: (i32, i32),
+}
+
+fn invoke_sleep_dynamic() {
+    unsafe {
+        let dll = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("powrprof.dll"));
+        if let Ok(h) = dll {
+            if let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                h,
+                windows::core::PCSTR(c"SetSuspendState".as_ptr().cast()),
+            ) {
+                let f: unsafe extern "system" fn(i32, i32, i32) -> i32 = std::mem::transmute(p);
+                let _ = f(0, 0, 0);
+            }
+        }
+    }
+}
+
+fn invoke_lock_workstation_dynamic() {
+    unsafe {
+        let dll = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("user32.dll"));
+        if let Ok(h) = dll {
+            if let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                h,
+                windows::core::PCSTR(c"LockWorkStation".as_ptr().cast()),
+            ) {
+                let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(p);
+                let _ = f();
+            }
+        }
+    }
+}
+
+fn invoke_shutdown_cmd(reboot: bool) {
+    let args = if reboot { "/r /t 0" } else { "/s /t 0" };
+    let exe = to_wide("shutdown.exe");
+    let a = to_wide(args);
+    unsafe {
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(a.as_ptr()),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+        );
+    }
+}
+
+fn find_visible_start_window() -> Option<(windows::Win32::Foundation::HWND, windows::Win32::Foundation::RECT)> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+    let cls = to_wide("Windows.UI.Core.CoreWindow");
+    let title = to_wide("Start");
+    let hwnd = unsafe { FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr())) }.ok()?;
+    if hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
+    let mut cloaked: u32 = 0;
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            4,
+        )
+    };
+    if cloaked != 0 {
+        return None;
+    }
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    if rc.right - rc.left >= 200 && rc.bottom - rc.top >= 200 {
+        Some((hwnd, rc))
+    } else {
+        None
+    }
+}
+
+fn find_visible_start_window_rect() -> Option<windows::Win32::Foundation::RECT> {
+    find_visible_start_window().map(|(_, r)| r)
+}
+
+unsafe extern "system" fn power_pill_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetWindowLongPtrW, GetWindowRect, GWLP_USERDATA, WM_LBUTTONDOWN,
+    };
+    if msg == WM_LBUTTONDOWN {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const std::sync::atomic::AtomicU8;
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rc);
+        let pill_w = (rc.right - rc.left).max(POWER_PILL_W);
+        let pill_h = (rc.bottom - rc.top).max(POWER_PILL_H);
+        let x = (lp.0 as i32 as i16) as i32;
+        let btn = (x / (pill_w / 4).max(1)).clamp(0, 3) as u8;
+        let mut changed_armed = false;
+        match btn {
+            0 => invoke_lock_workstation_dynamic(),
+            1 => invoke_sleep_dynamic(),
+            2 => {
+                if !ptr.is_null() {
+                    let state = &*ptr;
+                    if state.load(Ordering::Acquire) == 1 {
+                        state.store(0, Ordering::Release);
+                        changed_armed = true;
+                        invoke_shutdown_cmd(true);
+                    } else {
+                        state.store(1, Ordering::Release);
+                        changed_armed = true;
+                    }
+                }
+            }
+            _ => {
+                if !ptr.is_null() {
+                    let state = &*ptr;
+                    if state.load(Ordering::Acquire) == 2 {
+                        state.store(0, Ordering::Release);
+                        changed_armed = true;
+                        invoke_shutdown_cmd(false);
+                    } else {
+                        state.store(2, Ordering::Release);
+                        changed_armed = true;
+                    }
+                }
+            }
+        }
+        if changed_armed {
+            let scale = (pill_h as f32 / POWER_PILL_H as f32).max(1.0);
+            paint_power_pill(hwnd, pill_w, pill_h, scale);
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn paint_power_pill(hwnd: windows::Win32::Foundation::HWND, w: i32, h: i32, scale: f32) {
+    use crate::widget_render::WidgetDib;
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+    use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+    };
+    use windows::Win32::Graphics::Gdi::BLENDFUNCTION;
+    use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+    let Some(dib) = WidgetDib::new(w, h) else {
+        return;
+    };
+    let Some((_fac, dwrite, rt, brush, _gen)) = crate::d2d_shared::acquire() else {
+        return;
+    };
+    if !crate::d2d_shared::prepare_dc_target(&rt, dib.dc, &dib.bounds_rect(), 1.0) {
+        return;
+    }
+    let armed = POWER_PILL_ARMED.load(Ordering::Acquire);
+    let labels = [
+        "Lock",
+        "Sleep",
+        if armed == 1 { "Confirm?" } else { "Restart" },
+        if armed == 2 { "Confirm?" } else { "Shut Down" },
+    ];
+    let rad = (h as f32 * 0.5).max(8.0);
+    unsafe {
+        rt.BeginDraw();
+        rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        brush.SetColor(&D2D1_COLOR_F { r: 0.08, g: 0.08, b: 0.10, a: 0.88 });
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w as f32 - 0.5, bottom: h as f32 - 0.5 },
+                radiusX: rad,
+                radiusY: rad,
+            },
+            &brush,
+        );
+        brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 });
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w as f32 - 0.5, bottom: h as f32 - 0.5 },
+                radiusX: rad,
+                radiusY: rad,
+            },
+            &brush,
+            1.0,
+            None,
+        );
+        if let Ok(fmt) = dwrite.CreateTextFormat(
+            windows::core::w!("Segoe UI Variable Text"),
+            None,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STYLE_NORMAL,
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_STRETCH_NORMAL,
+            10.5 * scale,
+            windows::core::w!(""),
+        ) {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let bw = w as f32 / 4.0;
+            for (i, lbl) in labels.iter().enumerate() {
+                let is_warn = (i == 2 && armed == 1) || (i == 3 && armed == 2);
+                brush.SetColor(&if is_warn {
+                    D2D1_COLOR_F { r: 1.0, g: 0.35, b: 0.38, a: 0.98 }
+                } else {
+                    D2D1_COLOR_F { r: 0.96, g: 0.96, b: 0.98, a: 0.94 }
+                });
+                let ws: Vec<u16> = lbl.encode_utf16().collect();
+                rt.DrawText(
+                    &ws,
+                    &fmt,
+                    &D2D_RECT_F { left: i as f32 * bw, top: 0.0, right: (i as f32 + 1.0) * bw, bottom: h as f32 },
+                    &brush,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        let _ = rt.EndDraw(None, None);
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: w, cy: h };
+        let bf = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+        let _ = UpdateLayeredWindow(hwnd, None, None, Some(&sz), Some(dib.dc), Some(&pt_src), COLORREF(0), Some(&bf), ULW_ALPHA);
+    }
+}
+
+static POWER_PILL_ARMED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl StartPowerPill {
+    fn ensure_window(&mut self) -> Option<windows::Win32::Foundation::HWND> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassExW, SetWindowLongPtrW, GWLP_USERDATA, WNDCLASSEXW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+        if self.hwnd != 0 {
+            return Some(windows::Win32::Foundation::HWND(self.hwnd as *mut std::ffi::c_void));
+        }
+        let hinst = unsafe { GetModuleHandleW(None) }.ok()?;
+        let cls = to_wide(POWER_PILL_CLASS);
+        if !self.registered {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(power_pill_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            unsafe { let _ = RegisterClassExW(&wc); }
+            self.registered = true;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                PCWSTR(cls.as_ptr()),
+                windows::core::w!("LiteWallpaper Power"),
+                WS_POPUP,
+                0,
+                0,
+                POWER_PILL_W,
+                POWER_PILL_H,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .ok()?;
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                (&POWER_PILL_ARMED as *const std::sync::atomic::AtomicU8) as isize,
+            );
+        }
+        self.hwnd = hwnd.0 as isize;
+        self.paint(hwnd, 1.0);
+        Some(hwnd)
+    }
+
+    fn paint(&self, hwnd: windows::Win32::Foundation::HWND, scale: f32) {
+        let w = (POWER_PILL_W as f32 * scale).round() as i32;
+        let h = (POWER_PILL_H as f32 * scale).round() as i32;
+        paint_power_pill(hwnd, w, h, scale);
+    }
+
+    fn sync(
+        &mut self,
+        enabled: bool,
+        size: &str,
+        card_rect_dip: Option<(f32, f32, f32, f32)>,
+    ) {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE};
+        let armed = POWER_PILL_ARMED.load(Ordering::Acquire);
+        let cur_scale = find_visible_start_window()
+            .map(|(sh, _)| crate::taskbar::dpi_for_window(sh).max(96) as f32 / 96.0)
+            .unwrap_or(1.0);
+        if armed != self.confirm_action {
+            self.confirm_action = armed;
+            self.confirm_until = (armed != 0).then(|| Instant::now() + Duration::from_secs(4));
+            if self.hwnd != 0 {
+                self.paint(
+                    windows::Win32::Foundation::HWND(self.hwnd as *mut std::ffi::c_void),
+                    cur_scale,
+                );
+            }
+        }
+        if self.confirm_until.is_some_and(|t| Instant::now() >= t) {
+            POWER_PILL_ARMED.store(0, Ordering::Release);
+            self.confirm_action = 0;
+            self.confirm_until = None;
+            if self.hwnd != 0 {
+                self.paint(
+                    windows::Win32::Foundation::HWND(self.hwnd as *mut std::ffi::c_void),
+                    cur_scale,
+                );
+            }
+        }
+        if !enabled {
+            self.hide();
+            return;
+        }
+        let Some((start_hwnd, rc)) = find_visible_start_window() else {
+            self.hide();
+            return;
+        };
+        let Some(hwnd) = self.ensure_window() else {
+            return;
+        };
+        let scale = crate::taskbar::dpi_for_window(start_hwnd).max(96) as f32 / 96.0;
+        let pill_w = (POWER_PILL_W as f32 * scale).round() as i32;
+        let pill_h = (POWER_PILL_H as f32 * scale).round() as i32;
+        let mut work = rc;
+        let mon = unsafe { MonitorFromWindow(start_hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            work = mi.rcWork;
+        }
+        let (nx, ny) = if let Some((cl, ct, cr, cb)) = card_rect_dip {
+            let card_l = rc.left + (cl * scale).round() as i32;
+            let card_t = rc.top + (ct * scale).round() as i32;
+            let card_r = rc.left + (cr * scale).round() as i32;
+            let card_b = rc.top + (cb * scale).round() as i32;
+            let x = card_l + ((card_r - card_l) - pill_w) / 2;
+            let below_y = card_b + (8.0 * scale).round() as i32;
+            let above_y = card_t - pill_h - (8.0 * scale).round() as i32;
+            let y = if below_y + pill_h <= work.bottom - 4 {
+                below_y
+            } else if above_y >= work.top + 4 {
+                above_y
+            } else {
+                (card_b - pill_h - 6).clamp(work.top + 4, (work.bottom - pill_h - 4).max(work.top + 4))
+            };
+            (x, y)
+        } else {
+            let _ = size;
+            (
+                rc.left + ((rc.right - rc.left) - pill_w) / 2,
+                (rc.bottom - pill_h - 6).min(work.bottom - pill_h - 6),
+            )
+        };
+        let nx = nx.clamp(work.left + 8, (work.right - pill_w - 8).max(work.left + 8));
+        let ny = ny.clamp(work.top + 8, (work.bottom - pill_h - 6).max(work.top + 8));
+        if (nx, ny) != self.last_pos || !self.shown {
+            self.last_pos = (nx, ny);
+            self.shown = true;
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, pill_w, pill_h, SWP_NOACTIVATE);
+                self.paint(hwnd, scale);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.hwnd != 0 && self.shown {
+            self.shown = false;
+            POWER_PILL_ARMED.store(0, Ordering::Release);
+            self.confirm_action = 0;
+            self.confirm_until = None;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    windows::Win32::Foundation::HWND(self.hwnd as *mut std::ffi::c_void),
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+        }
+    }
+
+    fn destroy(&mut self) {
+        if self.hwnd != 0 {
+            let h = windows::Win32::Foundation::HWND(self.hwnd as *mut std::ffi::c_void);
+            self.hwnd = 0;
+            self.shown = false;
+            POWER_PILL_ARMED.store(0, Ordering::Release);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
+            }
+        }
+    }
+}
+
+pub(crate) fn should_trigger_start_watchdog(
+    visible: bool,
+    tap_attached: bool,
+    styled_surfaces: u32,
+    zero_since: &mut Option<Instant>,
+    last_rewalk: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !visible || !tap_attached || styled_surfaces > 0 {
+        *zero_since = None;
+        return false;
+    }
+    let since = *zero_since.get_or_insert(now);
+    let cooled_down = last_rewalk.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+    if cooled_down && now.saturating_duration_since(since) >= Duration::from_millis(120) {
+        *zero_since = Some(now);
+        true
+    } else {
+        false
     }
 }
 
@@ -1172,7 +1640,117 @@ impl StartMenuController {
             checked_resident_restore: false,
             adaptive_tint_rgb: 0,
             wallpaper_is_light: false,
+            power_buttons_enabled: false,
+            zero_surf_since: None,
+            last_watchdog_rewalk: None,
+            last_watchdog_tick: None,
+            last_visible: false,
+            unattached_since: None,
+            last_retry_reset: None,
+            power_pill: StartPowerPill::default(),
         }
+    }
+
+    fn published_card_rect_dip(&self) -> Option<(f32, f32, f32, f32)> {
+        let s = self.tap.shared()?;
+        if s.card_rect_valid.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let l = s.card_left_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+        let t = s.card_top_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+        let r = s.card_right_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+        let b = s.card_bottom_dip_x10.load(Ordering::Relaxed) as f32 / 10.0;
+        if r - l >= 240.0 && b - t >= 180.0 {
+            Some((l, t, r, b))
+        } else {
+            None
+        }
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.active || windows_build() < 22000 {
+            return None;
+        }
+        let iv = if self.power_pill.shown || self.zero_surf_since.is_some() || self.last_visible || self.unattached_since.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(1500)
+        };
+        Some(self.last_watchdog_tick.map_or_else(Instant::now, |t| t + iv))
+    }
+
+    /// #116 Reliability Watchdog + #109.4 Quick Power Pill sync.
+    /// Returns `true` when the controller should schedule a Start Menu TAP re-sync.
+    pub fn tick_watchdog(&mut self, force: bool) -> bool {
+        let now = Instant::now();
+        let iv = if self.power_pill.shown || self.zero_surf_since.is_some() || self.last_visible || self.unattached_since.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(1500)
+        };
+        if !force
+            && self
+                .last_watchdog_tick
+                .is_some_and(|t| now.saturating_duration_since(t) < iv)
+        {
+            return false;
+        }
+        self.last_watchdog_tick = Some(now);
+        let card_rect = self.published_card_rect_dip();
+        self.power_pill
+            .sync(self.active && self.power_buttons_enabled, &self.last_size, card_rect);
+        if !self.active || windows_build() < 22000 {
+            self.zero_surf_since = None;
+            self.unattached_since = None;
+            self.last_visible = false;
+            return false;
+        }
+        let visible = find_visible_start_window_rect().is_some();
+        self.last_visible = visible;
+        let telem = self.tap.telemetry(self.tap_wanted);
+        let attached = telem.status == TapStatus::Attached;
+        let terminal = matches!(
+            telem.status,
+            TapStatus::PolicyBlocked | TapStatus::DllMissing | TapStatus::NotNeeded
+        );
+        if visible && !attached && !terminal {
+            let since = *self.unattached_since.get_or_insert(now);
+            let cooled = self
+                .last_retry_reset
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10));
+            if cooled && now.saturating_duration_since(since) >= Duration::from_millis(2500) {
+                self.last_retry_reset = Some(now);
+                self.unattached_since = Some(now);
+                self.tap.reset_retries();
+                self.force_reapply = true;
+                return true;
+            }
+        } else {
+            self.unattached_since = None;
+        }
+        if should_trigger_start_watchdog(
+            visible,
+            attached,
+            telem.styled_surfaces,
+            &mut self.zero_surf_since,
+            self.last_watchdog_rewalk,
+            now,
+        ) {
+            self.last_watchdog_rewalk = Some(now);
+            if let Some(cur_seq) = self.tap.shared().map(|s| s.seq.load(Ordering::Acquire)) {
+                let next_seq = next_tap_seq(cur_seq, self.tap.seq);
+                self.tap.seq = next_seq;
+                if let Some(s) = self.tap.shared() {
+                    s.seq.store(next_seq, Ordering::Release);
+                    if !self.tap.config_event.0.is_null() {
+                        unsafe {
+                            let _ = SetEvent(self.tap.config_event);
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn set_adaptive_tint(&mut self, rgb: u32, is_light: bool) {
@@ -1213,6 +1791,7 @@ impl StartMenuController {
         self.last_style = settings.style.clone();
         self.last_size = settings.size.clone();
         self.last_opacity = settings.opacity;
+        self.power_buttons_enabled = settings.power_buttons;
         let force = std::mem::take(&mut self.force_reapply);
         let params = StartTapConfigParams::from_settings(
             settings,
@@ -1221,6 +1800,9 @@ impl StartMenuController {
         );
         self.tap.sync(true, &params, force);
         self.search_tap.sync(true, &params, force);
+        let card_rect = self.published_card_rect_dip();
+        self.power_pill
+            .sync(self.power_buttons_enabled, &self.last_size, card_rect);
     }
 
     pub fn restore_live(&mut self) {
@@ -1232,6 +1814,9 @@ impl StartMenuController {
     }
 
     fn restore_with_wait(&mut self, wait_ms: u64) {
+        self.power_pill.destroy();
+        self.power_buttons_enabled = false;
+        self.zero_surf_since = None;
         self.tap.restore_only(wait_ms);
         self.search_tap.restore_only(wait_ms);
         self.active = false;
@@ -1366,7 +1951,7 @@ mod tests {
 
     #[test]
     fn start_shared_state_matches_tap_dll_contract() {
-        assert_eq!(START_TAP_SHARED_VERSION, 33);
+        assert_eq!(START_TAP_SHARED_VERSION, 35);
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, shutdown), 48);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, tap_attached), 52);
@@ -1374,6 +1959,50 @@ mod tests {
         assert_eq!(std::mem::offset_of!(StartTapSharedState, applied_seq), 60);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, runtime_pid), 68);
         assert_eq!(std::mem::offset_of!(StartTapSharedState, diag_advise_hr), 80);
+        assert_eq!(std::mem::offset_of!(StartTapSharedState, _reserved_slot), 96);
+        assert_eq!(std::mem::offset_of!(StartTapSharedState, power_buttons), 100);
+    }
+
+    #[test]
+    fn watchdog_triggers_reapply_after_120ms_zero_surfaces() {
+        let mut since = None;
+        let t0 = Instant::now();
+        assert!(!should_trigger_start_watchdog(true, true, 0, &mut since, None, t0));
+        assert!(!should_trigger_start_watchdog(
+            true,
+            true,
+            0,
+            &mut since,
+            None,
+            t0 + Duration::from_millis(80)
+        ));
+        assert!(should_trigger_start_watchdog(
+            true,
+            true,
+            0,
+            &mut since,
+            None,
+            t0 + Duration::from_millis(130)
+        ));
+        // Cooldown prevents storming re-walks.
+        assert!(!should_trigger_start_watchdog(
+            true,
+            true,
+            0,
+            &mut since,
+            Some(t0 + Duration::from_millis(130)),
+            t0 + Duration::from_millis(300)
+        ));
+        // Once surfaces appear or Start closes, watchdog resets.
+        assert!(!should_trigger_start_watchdog(
+            true,
+            true,
+            4,
+            &mut since,
+            None,
+            t0 + Duration::from_secs(3)
+        ));
+        assert!(since.is_none());
     }
 
     #[test]

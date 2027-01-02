@@ -88,8 +88,8 @@ extern "system" {
 }
 
 pub const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-pub const TAP_SHARED_VERSION: u32 = 48;
-pub const TAP_SHARED_SIZE: usize = 528;
+pub const TAP_SHARED_VERSION: u32 = 53;
+pub const TAP_SHARED_SIZE: usize = 544;
 pub const TAP_BAR_SLOTS: usize = 8;
 pub const CLSID_LITEWALL_TASKBAR_TAP: GUID =
     GUID::from_u128(0x8D4599C6_018A_460B_A125_747AE3AE65CB);
@@ -247,10 +247,51 @@ pub struct TapSharedState {
     pub smooth_hud_left_w_x10: AtomicU32,
     pub smooth_hud_right_w_x10: AtomicU32,
     pub flyout_glass_packed: AtomicU32,
-    pub _tail_pad: [u32; 1],
+    pub tweaks_packed: AtomicU32,
+    pub tweaks_extra: AtomicU32,
+    pub _tweaks_pad: [u32; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TapTweaks {
+    pub dock_animation: bool,
+    pub dock_max_scale_pct: u32,
+    pub height_px: u32,
+    pub icon_scale_pct: u32,
+    pub tray_hide_flags: u32,
+    pub tray_icon_spacing: u32,
+    pub overflow_grid_cols: u32,
+}
+
+pub(crate) fn unpack_tap_tweaks(packed: u32, extra: u32) -> TapTweaks {
+    let raw_ms = (packed >> 3) & 0xFF;
+    let raw_is = (packed >> 19) & 0xFF;
+    let raw_h = (packed >> 11) & 0xFF;
+    let raw_cols = (extra >> 8) & 0xFF;
+    TapTweaks {
+        dock_animation: ((packed >> 2) & 1) != 0,
+        dock_max_scale_pct: if raw_ms == 0 { 130 } else { raw_ms.clamp(110, 155) },
+        height_px: if raw_h == 0 { 0 } else { raw_h.clamp(36, 68) },
+        icon_scale_pct: if raw_is == 0 { 100 } else { raw_is.clamp(75, 140) },
+        tray_hide_flags: (packed >> 27) & 0x1F,
+        tray_icon_spacing: (extra & 0xFF).min(16),
+        overflow_grid_cols: if raw_cols == 0 { 0 } else { raw_cols.clamp(3, 8) },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pack_tap_tweaks(t: TapTweaks) -> (u32, u32) {
+    let packed = (u32::from(t.dock_animation) << 2)
+        | ((t.dock_max_scale_pct.clamp(110, 155) & 0xFF) << 3)
+        | ((if t.height_px == 0 { 0 } else { t.height_px.clamp(36, 68) } & 0xFF) << 11)
+        | ((t.icon_scale_pct.clamp(75, 140) & 0xFF) << 19)
+        | ((t.tray_hide_flags & 0x1F) << 27);
+    let extra = (t.tray_icon_spacing.min(16) & 0xFF)
+        | ((if t.overflow_grid_cols == 0 { 0 } else { t.overflow_grid_cols.clamp(3, 8) } & 0xFF) << 8);
+    (packed, extra)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlyoutGlassConfig {
@@ -349,11 +390,17 @@ struct TapConfigSnapshot {
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
     flyout_glass_packed: u32,
+    tweaks_packed: u32,
+    tweaks_extra: u32,
 }
 
 impl TapConfigSnapshot {
     fn flyout_enabled(&self) -> bool {
         (self.flyout_glass_packed & 1) != 0
+    }
+
+    fn tweaks(&self) -> TapTweaks {
+        unpack_tap_tweaks(self.tweaks_packed, self.tweaks_extra)
     }
 }
 
@@ -376,6 +423,8 @@ struct TargetApplySig {
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
     flyout_glass_packed: u32,
+    tweaks_packed: u32,
+    tweaks_extra: u32,
 }
 
 impl TargetApplySig {
@@ -398,6 +447,8 @@ impl TargetApplySig {
             smooth_hud_left_w_x10: cfg.smooth_hud_left_w_x10,
             smooth_hud_right_w_x10: cfg.smooth_hud_right_w_x10,
             flyout_glass_packed: cfg.flyout_glass_packed,
+            tweaks_packed: cfg.tweaks_packed,
+            tweaks_extra: cfg.tweaks_extra,
         }
     }
 }
@@ -425,6 +476,8 @@ impl TapConfigSnapshot {
             smooth_hud_left_w_x10: s.smooth_hud_left_w_x10.load(Ordering::Acquire),
             smooth_hud_right_w_x10: s.smooth_hud_right_w_x10.load(Ordering::Acquire),
             flyout_glass_packed: s.flyout_glass_packed.load(Ordering::Acquire),
+            tweaks_packed: s.tweaks_packed.load(Ordering::Acquire),
+            tweaks_extra: s.tweaks_extra.load(Ordering::Acquire),
         }
     }
 }
@@ -955,6 +1008,7 @@ enum TargetKind {
     TrayInnerBg,
     TaskButtonBg,
     SearchPillBg,
+    SearchInnerBg,
     RunningIndicator,
     OverflowFlyoutBorder,
 }
@@ -1102,11 +1156,22 @@ fn is_start_button_owner(elem_type: &str, elem_name: &str) -> bool {
         || elem_type.eq_ignore_ascii_case("Taskbar.StartButton")
 }
 
+fn is_search_root_panel(elem_type: &str, elem_name: &str) -> bool {
+    let t_low = elem_type.to_ascii_lowercase();
+    elem_name.eq_ignore_ascii_case("SearchBoxButtonRootPanel")
+        || t_low.contains("searchbuttonrootgrid")
+        || t_low.contains("searchpillbutton")
+}
+
 fn is_task_button_owner(elem_type: &str, elem_name: &str) -> bool {
     elem_type.eq_ignore_ascii_case("Taskbar.TaskListButton")
         || elem_type.eq_ignore_ascii_case("Taskbar.ExperienceToggleButton")
+        || elem_type.eq_ignore_ascii_case("Taskbar.StartButton")
+        || elem_type.eq_ignore_ascii_case("Taskbar.ToggleButton")
         || elem_name.eq_ignore_ascii_case("TaskListButton")
         || elem_name.eq_ignore_ascii_case("LaunchListButton")
+        || elem_name.eq_ignore_ascii_case("StartButton")
+        || elem_name.eq_ignore_ascii_case("TaskViewButton")
 }
 
 fn classify_target(elem_type: &str, elem_name: &str) -> Option<TargetKind> {
@@ -1151,6 +1216,7 @@ struct AncestorVerdict {
     saw_tray_frame: bool,
     saw_tray_tile_owner: bool,
     saw_task_button: bool,
+    saw_search_panel: bool,
     direct_is_taskbar_frame: bool,
     saw_overflow_root: bool,
 }
@@ -1210,6 +1276,21 @@ impl AncestorVerdict {
                     return false;
                 }
             }
+            TargetKind::SearchInnerBg => {
+                if is_non_search_rejected(p_type, p_name)
+                    || p_type.to_ascii_lowercase().contains("systemtray.")
+                {
+                    self.rejected = true;
+                    return false;
+                }
+                if depth <= 1 && is_search_root_panel(p_type, p_name) {
+                    self.saw_search_panel = true;
+                }
+                if is_taskbar_frame_node(p_type, p_name) {
+                    self.saw_taskbar_frame = true;
+                    return false;
+                }
+            }
             TargetKind::TaskButtonBg | TargetKind::RunningIndicator => {
                 if is_global_rejected(p_type, p_name)
                     || p_type.to_ascii_lowercase().contains("systemtray.")
@@ -1254,6 +1335,7 @@ impl AncestorVerdict {
             TargetKind::TaskButtonBg | TargetKind::RunningIndicator => {
                 self.saw_task_button && self.saw_taskbar_frame
             }
+            TargetKind::SearchInnerBg => self.saw_search_panel && self.saw_taskbar_frame,
             TargetKind::OverflowFlyoutBorder => self.saw_overflow_root,
         }
     }
@@ -1370,6 +1452,11 @@ impl TreeRegistry {
         if self.has_valid_ancestor(child, kind) {
             self.targets.insert(child, kind);
             Some(kind)
+        } else if kind == TargetKind::TaskButtonBg
+            && self.has_valid_ancestor(child, TargetKind::SearchInnerBg)
+        {
+            self.targets.insert(child, TargetKind::SearchInnerBg);
+            Some(TargetKind::SearchInnerBg)
         } else {
             None
         }
@@ -1732,7 +1819,7 @@ unsafe fn ui_get_render_size(obj: *mut c_void) -> Option<(f64, f64)> {
     }
 }
 
-unsafe fn ui_origin_in_visual(
+pub(crate) unsafe fn ui_origin_in_visual(
     child_obj: *mut c_void,
     ancestor_obj: *mut c_void,
 ) -> Option<(f64, f64)> {
@@ -1775,6 +1862,7 @@ unsafe fn ui_origin_in_visual(
 
 #[derive(Clone, Debug)]
 pub(crate) struct IslandChildSpan {
+    pub key: usize,
     pub x0: f64,
     pub x1: f64,
     pub y0: f64,
@@ -2061,14 +2149,62 @@ struct IslandBoundsResult {
     geom: Option<(u32, u32, f64, f64, f64, f64)>,
     has_fading_onscreen_btn: bool,
     bar_w: f64,
+    #[allow(dead_code)]
     bar_h: f64,
     content_left: f64,
     content_right: f64,
     left_widget_right: f64,
     tray_left: f64,
     tray_right: f64,
-    tile_items: Vec<(f64, f64)>,
+    tile_items: Vec<(usize, f64, f64, f64)>,
     summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TileSettleState {
+    active: bool,
+    ticks_done: u8,
+    stable_ticks: u8,
+    last_sig: u64,
+}
+
+impl TileSettleState {
+    const MAX_TICKS: u8 = 55; // 55 * 16ms = 880ms bounded settle window.
+    const STABLE_GOAL: u8 = 4;
+
+    const fn idle() -> Self {
+        Self {
+            active: false,
+            ticks_done: 0,
+            stable_ticks: 0,
+            last_sig: 0,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+        self.ticks_done = 0;
+        self.stable_ticks = 0;
+    }
+
+    /// Advances one settle tick. Returns `true` if another 16 ms tick should run.
+    fn record_tick(&mut self, sig: u64, has_fading: bool) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.ticks_done = self.ticks_done.saturating_add(1);
+        if sig == self.last_sig && !has_fading {
+            self.stable_ticks = self.stable_ticks.saturating_add(1);
+        } else {
+            self.stable_ticks = 0;
+            self.last_sig = sig;
+        }
+        if self.ticks_done >= Self::MAX_TICKS || (self.stable_ticks >= Self::STABLE_GOAL && !has_fading) {
+            self.active = false;
+            return false;
+        }
+        true
+    }
 }
 
 fn extract_tiles_item_rects(
@@ -2076,31 +2212,50 @@ fn extract_tiles_item_rects(
     primary: (f64, f64),
     parent_w: f64,
     parent_h: f64,
-) -> Vec<(f64, f64)> {
-    let mut raw: Vec<(f64, f64)> = spans
+) -> Vec<(usize, f64, f64, f64)> {
+    let mut raw: Vec<(usize, f64, f64, f64)> = spans
         .iter()
-        .filter(|s| {
+        .enumerate()
+        .filter(|(_, s)| {
             !s.is_system_tray
-                && s.opacity >= 0.85
+                && s.opacity.is_finite()
+                && s.opacity >= 0.08
                 && s.x0.is_finite()
                 && s.x1.is_finite()
+                && s.y0.is_finite()
+                && s.y1.is_finite()
                 && s.x0 >= -2.0
                 && s.x1 <= parent_w + 2.0
-                && s.y0 >= -4.0
-                && s.y1 <= parent_h + 8.0
-                && (s.x1 - s.x0) >= 16.0
+                && s.y0 >= -16.0
+                && s.y1 <= parent_h + 16.0
+                && (s.x1 - s.x0) >= 28.0
                 && s.x1 > primary.0 - 2.0
                 && s.x0 < primary.1 + 2.0
         })
-        .map(|s| (s.x0.max(0.0), s.x1.min(parent_w)))
+        .map(|(idx, s)| {
+            let k = if s.key != 0 { s.key } else { 0x1_0000_0000usize + idx };
+            (k, s.x0.max(0.0), s.x1.min(parent_w), s.opacity.clamp(0.0, 1.0))
+        })
         .collect();
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
-    for (x0, x1) in raw {
-        if out.last().is_some_and(|&(_, px1)| x0 < px1 - 6.0) {
+    raw.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.3.total_cmp(&a.3)));
+    let mut out: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(raw.len());
+    for (key, x0, x1, op) in raw {
+        let cur_w = (x1 - x0).max(1.0);
+        let dup_idx = out.iter().position(|&(_, px0, px1, _)| {
+            let overlap = x1.min(px1) - x0.max(px0);
+            if overlap <= 0.0 {
+                return false;
+            }
+            let min_w = cur_w.min((px1 - px0).max(1.0));
+            overlap > min_w * 0.60
+        });
+        if let Some(i) = dup_idx {
+            if op > out[i].3 {
+                out[i] = (key, x0, x1, op);
+            }
             continue;
         }
-        out.push((x0, x1));
+        out.push((key, x0, x1, op));
     }
     out
 }
@@ -2239,12 +2394,14 @@ unsafe fn compute_island_bounds_for_bg_fill(
                     || t.eq_ignore_ascii_case("Taskbar.StartButton");
                 let is_task_btn = t.eq_ignore_ascii_case("Taskbar.TaskListButton");
                 let is_system_tray = is_repeater_system_tray_child(vth_statics, child, &t, &n);
-                if is_task_btn
-                    && opacity <= 0.05
-                    && ox >= -4.0
+                let onscreen = ox >= -4.0
                     && ox + cw <= parent_w + 4.0
-                    && oy >= -4.0
-                    && cw >= 4.0
+                    && oy >= -16.0
+                    && oy <= parent_h + 16.0
+                    && cw >= 4.0;
+                if onscreen
+                    && !is_system_tray
+                    && ((opacity > 0.01 && opacity < 0.99) || (is_task_btn && opacity <= 0.05))
                 {
                     has_fading_onscreen_btn = true;
                 }
@@ -2263,7 +2420,9 @@ unsafe fn compute_island_bounds_for_bg_fill(
                     ));
                     summary_count += 1;
                 }
+                let child_key = canonical_iunknown_key(child);
                 spans.push(IslandChildSpan {
+                    key: child_key,
                     x0: ox,
                     x1: ox + cw,
                     y0: oy,
@@ -2516,6 +2675,7 @@ const PROP_OPACITY: u8 = 2;
 const PROP_VISIBILITY: u8 = 3;
 const PROP_PANEL_BG: u8 = 4;
 const PROP_BORDER_BG: u8 = 5;
+const PROP_BORDER_BRUSH: u8 = 6;
 
 #[repr(C)]
 struct PropChangedCb {
@@ -2624,6 +2784,7 @@ unsafe extern "system" fn pcb_invoke(
             PROP_VISIBILITY => props.ui_visibility,
             PROP_PANEL_BG => props.panel_bg,
             PROP_BORDER_BG => props.border_bg,
+            PROP_BORDER_BRUSH => props.border_brush,
             _ => std::ptr::null_mut(),
         };
         let target = state.targets.get(&key)?;
@@ -2662,6 +2823,9 @@ unsafe extern "system" fn pcb_invoke(
                         PROP_PANEL_BG | PROP_BORDER_BG => {
                             target.orig_bg.captured && target.orig_bg.local_unset
                         }
+                        PROP_BORDER_BRUSH => {
+                            target.orig_border_brush.captured && target.orig_border_brush.local_unset
+                        }
                         _ => false,
                     }
                     && !snap.local_unset;
@@ -2671,6 +2835,7 @@ unsafe extern "system" fn pcb_invoke(
                         PROP_OPACITY => Some(target.orig_opacity.replace(snap)),
                         PROP_VISIBILITY => Some(target.orig_visibility.replace(snap)),
                         PROP_PANEL_BG | PROP_BORDER_BG => Some(target.orig_bg.replace(snap)),
+                        PROP_BORDER_BRUSH => Some(target.orig_border_brush.replace(snap)),
                         _ => Some(snap),
                     };
                 } else {
@@ -2696,7 +2861,10 @@ unsafe extern "system" fn pcb_invoke(
     });
     drop(old_snap);
     drop(snap_opt);
-    if matches!(cb_kind, TargetKind::TaskButtonBg | TargetKind::SearchPillBg)
+    if matches!(
+        cb_kind,
+        TargetKind::TaskButtonBg | TargetKind::SearchPillBg | TargetKind::SearchInnerBg
+    )
         && cfg.enabled
         && !cfg.shutdown
         && !cfg.paused_for_fullscreen
@@ -2761,6 +2929,9 @@ struct ThreadProps {
     fe_margin: *mut c_void,
     fe_width: *mut c_void,
     fe_height: *mut c_void,
+    fe_max_width: *mut c_void,
+    #[allow(dead_code)]
+    fe_min_height: *mut c_void,
     fe_horiz_align: *mut c_void,
     ui_opacity: *mut c_void,
     ui_render_transform: *mut c_void,
@@ -2801,6 +2972,9 @@ struct PropsCopy {
     fe_margin: *mut c_void,
     fe_width: *mut c_void,
     fe_height: *mut c_void,
+    fe_max_width: *mut c_void,
+    #[allow(dead_code)]
+    fe_min_height: *mut c_void,
     fe_horiz_align: *mut c_void,
     ui_opacity: *mut c_void,
     ui_render_transform: *mut c_void,
@@ -2839,6 +3013,8 @@ impl ThreadProps {
             fe_margin: self.fe_margin,
             fe_width: self.fe_width,
             fe_height: self.fe_height,
+            fe_max_width: self.fe_max_width,
+            fe_min_height: self.fe_min_height,
             fe_horiz_align: self.fe_horiz_align,
             ui_opacity: self.ui_opacity,
             ui_render_transform: self.ui_render_transform,
@@ -2898,6 +3074,8 @@ impl ThreadProps {
         let rect_radius_y = static_get_dp(rect_st, 7);
         let fe_width = static_get_dp(fe_st, 10);
         let fe_height = static_get_dp(fe_st, 11);
+        let fe_max_width = static_get_dp(fe_st, 13);
+        let fe_min_height = static_get_dp(fe_st, 14);
         let fe_horiz_align = static_get_dp(fe_st, 16);
         let fe_margin = static_get_dp(fe_st, 18);
         let ui_opacity = static_get_dp(ui_st, 30);
@@ -2971,6 +3149,7 @@ impl ThreadProps {
                 shape_fill, ui_visibility
             ));
             for ptr in [
+                fe_min_height,
                 ui_render_transform,
                 panel_bg,
                 grid_border_brush,
@@ -3008,6 +3187,8 @@ impl ThreadProps {
             fe_margin,
             fe_width,
             fe_height,
+            fe_max_width,
+            fe_min_height,
             fe_horiz_align,
             ui_opacity,
             ui_render_transform,
@@ -3049,6 +3230,8 @@ impl Drop for ThreadProps {
                 self.fe_margin,
                 self.fe_width,
                 self.fe_height,
+                self.fe_max_width,
+                self.fe_min_height,
                 self.fe_horiz_align,
                 self.ui_opacity,
                 self.ui_render_transform,
@@ -3241,7 +3424,7 @@ struct IslandCompCapsule {
     root: ContainerVisual,
     primary: SmoothGlassSlot,
     tray: SmoothGlassSlot,
-    tiles: Vec<SmoothGlassSlot>,
+    tiles: HashMap<usize, SmoothGlassSlot>,
     attached: bool,
 }
 
@@ -3852,8 +4035,7 @@ impl SmoothGlassSlot {
         if let Some(ear) = notch_ear {
             let applied_notch = (|| -> Option<()> {
                 let f = d2d_factory()?;
-                let clip_d2d =
-                    build_bottom_notch_path(&f, left, top, width, top + height, radius, ear, true)?;
+                let clip_d2d = build_bottom_notch_path(&f, left, top, width, top + height, radius, ear, true)?;
                 let clip_src = create_d2d_geometry_source(clip_d2d.cast().ok()?);
                 let clip_path = CompositionPath::Create(&clip_src).ok()?;
                 let clip_comp_geo = compositor.CreatePathGeometryWithPath(&clip_path).ok()?;
@@ -4175,7 +4357,7 @@ impl IslandCompCapsule {
             root,
             primary,
             tray,
-            tiles: Vec::new(),
+            tiles: HashMap::new(),
             attached: false,
         })
     }
@@ -4196,9 +4378,18 @@ impl IslandCompCapsule {
     }
 
     unsafe fn hide_tiles(&mut self) {
-        for slot in &mut self.tiles {
-            slot.stop_anims();
-            slot.hide();
+        if let Ok(kids) = self.root.Children() {
+            for (_, mut slot) in self.tiles.drain() {
+                slot.stop_anims();
+                slot.hide();
+                let _ = kids.Remove(&slot.root);
+            }
+        } else {
+            for slot in self.tiles.values_mut() {
+                slot.stop_anims();
+                slot.hide();
+            }
+            self.tiles.clear();
         }
     }
 
@@ -4272,7 +4463,7 @@ struct TrackedTarget {
     cached_rep_anchor: Option<(usize, f64)>,
     cached_tray_right_margin: Option<(usize, f64)>,
     #[allow(clippy::type_complexity)]
-    last_tiles_sig: Option<(u64, u32, u32, Vec<(i32, i32)>)>,
+    last_tiles_sig: Option<(u64, u32, u32, Vec<(usize, i32, i32, u16)>)>,
     stable_tray_w: Option<f64>,
     pending_tray_w: Option<(f64, std::time::Instant)>,
     unified_active: bool,
@@ -4343,6 +4534,7 @@ struct ThreadUiState {
     root_nodes: Vec<*mut c_void>,
     subclassed_hwnds: HashSet<isize>,
     subclassed_legacy_hwnds: HashSet<isize>,
+    subclassed_bridge_hwnds: HashSet<isize>,
     effect_factories: HashMap<EffectFactoryKey, CompositionEffectFactory>,
 }
 
@@ -5957,7 +6149,8 @@ unsafe fn register_target_on_ui_thread(
                         }
                     }
                     let _g = LayoutGuard::enter();
-                    if refresh_island_geometry_on_ui_thread(&ctx_cb, true) {
+                    let (_sig, fading) = refresh_island_geometry_on_ui_thread(&ctx_cb, true);
+                    if fading {
                         ctx_cb.request_island_settle();
                     }
                 }
@@ -6216,6 +6409,7 @@ fn target_kind_is_styled(kind: TargetKind, cfg: &TapConfigSnapshot) -> bool {
             mode,
             TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_TILES | TAP_MODE_DOCK | TAP_MODE_NOTCH
         ),
+        TargetKind::SearchInnerBg => mode == TAP_MODE_TILES,
         TargetKind::TaskbarFrame | TargetKind::RootGrid => false,
         TargetKind::OverflowFlyoutBorder => cfg.flyout_enabled(),
     }
@@ -6813,6 +7007,7 @@ unsafe fn measure_visible_repeater_rel_span(
                 let is_task_btn = t.eq_ignore_ascii_case("Taskbar.TaskListButton");
                 let is_system_tray = is_repeater_system_tray_child(vth_statics, child, &t, &n);
                 spans.push(IslandChildSpan {
+                    key: canonical_iunknown_key(child),
                     x0: ox,
                     x1: ox + cw,
                     y0: oy,
@@ -7064,6 +7259,18 @@ fn should_style_system_tray_pill(active: bool, effective_mode: u32) -> bool {
     active && matches!(effective_mode, TAP_MODE_ISLANDS | TAP_MODE_SHELF)
 }
 
+fn island_bounds_sig(bounds: &IslandBoundsResult, sig_hash: &mut u64) {
+    for &(_, a, b, op) in bounds.tile_items.iter().take(32) {
+        *sig_hash = sig_hash.wrapping_mul(0x100_0000_01b3) ^ ((a * 10.0).round() as i64 as u64);
+        *sig_hash = sig_hash.wrapping_mul(0x100_0000_01b3) ^ ((b * 10.0).round() as i64 as u64);
+        *sig_hash = sig_hash.wrapping_mul(0x100_0000_01b3) ^ ((op * 100.0).round() as u64);
+    }
+    if let Some((l, w, _, _, _, _)) = bounds.geom {
+        *sig_hash = sig_hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(l);
+        *sig_hash = sig_hash.wrapping_mul(0x100_0000_01b3) ^ u64::from(w);
+    }
+}
+
 unsafe fn apply_island_or_shelf_geometry(
     ctx: &TapContext,
     target: &mut TrackedTarget,
@@ -7072,7 +7279,7 @@ unsafe fn apply_island_or_shelf_geometry(
     cfg: &TapConfigSnapshot,
     animate: bool,
     reset_xaml_chrome: bool,
-) -> bool {
+) -> (bool, u64, bool) {
     let eff_mode = resolve_effective_mode(cfg.mode);
     let is_tiles = eff_mode == TAP_MODE_TILES;
     let is_notch = eff_mode == TAP_MODE_NOTCH;
@@ -7154,6 +7361,9 @@ unsafe fn apply_island_or_shelf_geometry(
     };
 
     let mut bounds = compute_island_bounds_for_bg_fill(vth_statics, target.do_iface, pad_x);
+    let mut b_sig = 0xcbf2_9ce4_8422_2325u64;
+    island_bounds_sig(&bounds, &mut b_sig);
+    let b_fading = bounds.has_fading_onscreen_btn;
     if is_tiles {
         if target.unified_active {
             clear_unified_dock_transforms(target, props.ui_render_transform);
@@ -7163,39 +7373,57 @@ unsafe fn apply_island_or_shelf_geometry(
         } else {
             false
         };
-        if bounds.has_fading_onscreen_btn {
+        if b_fading {
             ctx.request_island_geom_refresh();
         }
         if bounds.tile_items.is_empty() {
             if !should_hide_for_empty_geom(&mut target.transient_empty_ticks) {
                 ctx.request_island_geom_refresh();
-                return metrics_changed;
+                return (metrics_changed, b_sig, b_fading);
             }
             if let Some(ref mut cap) = target.comp_capsule {
                 cap.primary.hide();
                 cap.tray.hide();
                 cap.hide_tiles();
             }
-            return metrics_changed;
+            target.last_tiles_sig = None;
+            return (metrics_changed, b_sig, false);
         }
         target.transient_empty_ticks = 0;
-        let tile_pal_sig = (cfg.adaptive_tint_rgb, u32::from(cfg.wallpaper_is_light), cfg.rim_intensity);
-        let tile_rects_q: Vec<(i32, i32)> = bounds
+        let tile_pal_sig = (
+            cfg.adaptive_tint_rgb,
+            u32::from(cfg.wallpaper_is_light),
+            cfg.rim_intensity,
+        );
+        let tile_rects_q: Vec<(usize, i32, i32, u16)> = bounds
             .tile_items
             .iter()
             .take(32)
-            .map(|&(a, b)| ((a * 10.0).round() as i32, (b * 10.0).round() as i32))
+            .map(|&(k, a, b, op)| {
+                (
+                    k,
+                    (a * 10.0).round() as i32,
+                    (b * 10.0).round() as i32,
+                    (op.clamp(0.0, 1.0) * 1000.0).round() as u16,
+                )
+            })
             .collect();
         let bar_h_q = (bounds.bar_h * 10.0).round() as u64;
-        let tiles_key = (bar_h_q, tile_pal_sig.0, tile_pal_sig.1 | (tile_pal_sig.2 << 8), tile_rects_q);
+        let tiles_meta_key = (bar_h_q << 32) ^ u64::from(cfg.tint_argb);
+        let tiles_key = (
+            tiles_meta_key,
+            tile_pal_sig.0,
+            tile_pal_sig.1 | (tile_pal_sig.2 << 8),
+            tile_rects_q,
+        );
         if target.comp_capsule.is_some()
             && !target.comp_capsule_failed
             && target.last_tiles_sig.as_ref() == Some(&tiles_key)
         {
-            return metrics_changed;
+            return (metrics_changed, b_sig, b_fading);
         }
         if target.comp_capsule_failed {
-            return metrics_changed;
+            return (metrics_changed, b_sig, b_fading);
         }
         if target.comp_capsule.is_none() {
             match IslandCompCapsule::create(target.insp) {
@@ -7204,12 +7432,12 @@ unsafe fn apply_island_or_shelf_geometry(
                 }
                 None => {
                     target.comp_capsule_failed = true;
-                    return metrics_changed;
+                    return (metrics_changed, b_sig, b_fading);
                 }
             }
         }
         let Some(ref mut cap) = target.comp_capsule else {
-            return metrics_changed;
+            return (metrics_changed, b_sig, b_fading);
         };
         let _guard = ModifyingGuard::enter();
         if set_solid_brush_dp(target.do_iface, props.shape_fill, 0x0000_0000).is_ok() {
@@ -7230,56 +7458,73 @@ unsafe fn apply_island_or_shelf_geometry(
             cap.primary.hide();
             cap.tray.hide();
             let pal = tiles_frost_palette(cfg);
+            let tile_tint_argb = (((pal.tray_alpha.clamp(0.0, 1.0) * 255.0).round() as u32) << 24)
+                | (pal.base_rgb & 0x00FF_FFFF);
             let tile_h = (bounds.bar_h as f32 - 10.0).max(24.0);
-            let mut used = 0usize;
-            for &(ix0, ix1) in bounds.tile_items.iter().take(32) {
-                if cap.tiles.len() <= used {
+            let mut active_keys: HashSet<usize> = HashSet::with_capacity(bounds.tile_items.len().min(32));
+            let kids_opt = cap.root.Children().ok();
+            for &(btn_key, ix0, ix1, op) in bounds.tile_items.iter().take(32) {
+                active_keys.insert(btn_key);
+                if let std::collections::hash_map::Entry::Vacant(e) = cap.tiles.entry(btn_key) {
                     if let Some(slot) = SmoothGlassSlot::create_with_shadow(&comp, false) {
-                        if let Ok(kids) = cap.root.Children() {
+                        let _ = slot.sheen.SetIsVisible(false);
+                        if let Some(ref kids) = kids_opt {
                             let _ = kids.InsertAtTop(&slot.root);
                         }
-                        cap.tiles.push(slot);
+                        e.insert(slot);
                     } else {
                         break;
                     }
                 }
-                let tl = (ix0 + 2.0) as f32;
-                let tw = (ix1 - ix0 - 4.0).max(20.0) as f32;
-                let slot = &mut cap.tiles[used];
-                let slot_anim = animate && slot.last_width >= 1.0;
-                let _ = slot.update(
-                    &comp,
-                    tl,
-                    5.0,
-                    tw,
-                    tile_h,
-                    9.0,
-                    pal.slot_tint_top_argb,
-                    pal.slot_tint_bot_argb,
-                    pal.rim_top_argb,
-                    pal.rim_mid_argb,
-                    pal.rim_bot_argb,
-                    1.0,
-                    1.0,
-                    pal.blur_sigma,
-                    pal.saturation,
-                    slot_anim,
-                    None,
-                );
-                used += 1;
+                if let Some(slot) = cap.tiles.get_mut(&btn_key) {
+                    let tl = (ix0 + 2.0) as f32;
+                    let tw = (ix1 - ix0 - 4.0).max(20.0) as f32;
+                    let slot_anim = animate && slot.last_width >= 1.0;
+                    let _ = slot.sheen.SetIsVisible(false);
+                    let _ = slot.root.SetOpacity(op.clamp(0.0, 1.0) as f32);
+                    let _ = slot.update(
+                        &comp,
+                        tl,
+                        5.0,
+                        tw,
+                        tile_h,
+                        9.0,
+                        tile_tint_argb,
+                        tile_tint_argb,
+                        pal.rim_top_argb,
+                        pal.rim_top_argb,
+                        pal.rim_top_argb,
+                        1.0,
+                        1.0,
+                        pal.blur_sigma,
+                        pal.saturation,
+                        slot_anim,
+                        None,
+                    );
+                }
             }
-            for slot in &mut cap.tiles[used..] {
-                slot.stop_anims();
-                slot.hide();
+            let stale_keys: Vec<usize> = cap
+                .tiles
+                .keys()
+                .copied()
+                .filter(|k| !active_keys.contains(k))
+                .collect();
+            for sk in stale_keys {
+                if let Some(mut slot) = cap.tiles.remove(&sk) {
+                    slot.stop_anims();
+                    slot.hide();
+                    if let Some(ref kids) = kids_opt {
+                        let _ = kids.Remove(&slot.root);
+                    }
+                }
             }
             target.last_tiles_sig = Some(tiles_key);
             ctx.brush_mode_used.store(1, Ordering::Release);
             if let Some(s) = ctx.shared() {
                 s.brush_mode_used.store(1, Ordering::Release);
             }
-            return metrics_changed;
         }
-        return metrics_changed;
+        return (metrics_changed, b_sig, b_fading);
     }
 
     let mut unified_override: Option<(f64, f64, f64, f64)> = None;
@@ -7687,7 +7932,7 @@ unsafe fn apply_island_or_shelf_geometry(
             } else {
                 ctx.request_island_geom_refresh();
             }
-            return false;
+            return (false, b_sig, b_fading);
         }
         if unified_override.is_none() && target.unified_active {
             clear_unified_dock_transforms(target, props.ui_render_transform);
@@ -7716,7 +7961,7 @@ unsafe fn apply_island_or_shelf_geometry(
     let Some((left_u, width_u, left_f, width_f, _parent_w, parent_h)) = eff_geom else {
         if !should_hide_for_empty_geom(&mut target.transient_empty_ticks) {
             ctx.request_island_geom_refresh();
-            return false;
+            return (false, b_sig, b_fading);
         }
         target.island_rect = None;
         target.island_rect_f = None;
@@ -7735,7 +7980,7 @@ unsafe fn apply_island_or_shelf_geometry(
             }
         }
         ctx.request_island_geom_refresh();
-        return false;
+        return (false, b_sig, b_fading);
     };
     target.transient_empty_ticks = 0;
 
@@ -7824,7 +8069,7 @@ unsafe fn apply_island_or_shelf_geometry(
                         && cap.primary.last_paint_sig == Some(paint_sig)
                 });
             if !reset_xaml_chrome && geom_unchanged {
-                return metrics_changed || unified_dx_updated;
+                return (metrics_changed || unified_dx_updated, b_sig, b_fading);
             }
             let _guard = ModifyingGuard::enter();
             if target.frame_modified {
@@ -7884,7 +8129,7 @@ unsafe fn apply_island_or_shelf_geometry(
                 }
             }
             if geom_unchanged {
-                return metrics_changed || unified_dx_updated;
+                return (metrics_changed || unified_dx_updated, b_sig, b_fading);
             }
             let should_animate = animate && cap.primary.last_width >= 1.0;
             let comp = cap.visual.Compositor().ok();
@@ -7980,7 +8225,7 @@ unsafe fn apply_island_or_shelf_geometry(
                         "SmoothGlass capsule BgFill key=0x{:X} mode={} left={:.1} top={:.1} width={:.1} height={:.1} r={:.0} tray={} anim={} children=[{}]",
                         target.key, cfg.mode, new_rect_f.0, new_rect_f.1, new_rect_f.2, new_rect_f.3, new_rect_f.4, smooth_tray_override.is_some(), should_animate, child_summary
                     ));
-                    return true;
+                    return (true, b_sig, b_fading);
                 }
             }
             ctx.smooth_tray_caps
@@ -7995,7 +8240,7 @@ unsafe fn apply_island_or_shelf_geometry(
 
     // Fallback: direct XAML sizing if GPU Composition capsule failed.
     if target.island_rect == Some((left_u, width_u)) && target.frame_modified {
-        return metrics_changed;
+        return (metrics_changed, b_sig, b_fading);
     }
     let _guard = ModifyingGuard::enter();
     let rad = boxed_double(f64::from(r_u));
@@ -8056,7 +8301,7 @@ unsafe fn apply_island_or_shelf_geometry(
         "Island geom BgFill key=0x{:X} mode={} left={} width={} children=[{}]",
         target.key, cfg.mode, left_u, width_u, child_summary
     ));
-    true
+    (true, b_sig, b_fading)
 }
 
 pub(crate) unsafe fn set_corner_radius_dp(
@@ -8300,6 +8545,9 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     .orig_margin
                     .ensure_captured(target.do_iface, fe_margin, unset_key);
                 target
+                    .orig_opacity
+                    .ensure_captured(target.do_iface, ui_opacity, unset_key);
+                target
                     .orig_width
                     .ensure_captured(target.do_iface, fe_width, unset_key);
                 target
@@ -8334,6 +8582,28 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                 target
                     .orig_corner_radius
                     .ensure_captured(target.do_iface, border_corner_radius, unset_key);
+                target
+                    .orig_margin
+                    .ensure_captured(target.do_iface, fe_margin, unset_key);
+                target
+                    .orig_opacity
+                    .ensure_captured(target.do_iface, ui_opacity, unset_key);
+            }
+            TargetKind::SearchInnerBg => {
+                target
+                    .orig_bg
+                    .ensure_captured(target.do_iface, border_bg, unset_key);
+                target
+                    .orig_border_brush
+                    .ensure_captured(target.do_iface, border_brush, unset_key);
+                target.orig_border_thickness.ensure_captured(
+                    target.do_iface,
+                    border_thickness,
+                    unset_key,
+                );
+                target
+                    .orig_opacity
+                    .ensure_captured(target.do_iface, ui_opacity, unset_key);
             }
             TargetKind::RunningIndicator => {
                 target
@@ -8400,9 +8670,13 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     watch(panel_bg, PROP_PANEL_BG);
                 }
                 TargetKind::TaskButtonBg
-                | TargetKind::TrayInnerBg
                 | TargetKind::SearchPillBg
-                | TargetKind::OverflowFlyoutBorder => {
+                | TargetKind::SearchInnerBg => {
+                    watch(border_bg, PROP_BORDER_BG);
+                    watch(border_brush, PROP_BORDER_BRUSH);
+                    watch(ui_opacity, PROP_OPACITY);
+                }
+                TargetKind::TrayInnerBg | TargetKind::OverflowFlyoutBorder => {
                     watch(border_bg, PROP_BORDER_BG);
                 }
                 TargetKind::RunningIndicator => {
@@ -8425,12 +8699,11 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                             | TAP_MODE_SHELF
                             | TAP_MODE_DOCK
                             | TAP_MODE_NOTCH
-                            | TAP_MODE_TILES
                     );
                     let has_rim =
                         cfg.floating && !cfg.hide_border && cfg.tint_argb != 0 && !is_tiles;
 
-                    if is_capsule_mode && !target.comp_capsule_failed {
+                    if (is_capsule_mode && !target.comp_capsule_failed) || is_tiles {
                         let hr = set_solid_brush_dp(target.do_iface, shape_fill, 0x0000_0000);
                         ctx.last_hr.store(hr.0, Ordering::Release);
                         if let Some(s) = ctx.shared() {
@@ -8476,6 +8749,40 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     if target.vis_modified {
                         target.orig_visibility.restore(target.do_iface, ui_visibility, false);
                         target.vis_modified = false;
+                    }
+
+                    // Apply/restore #109 tray visibility, spacing, overflow cols, icon scale tweaks (cached by sig).
+                    {
+                        let eff_active = cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen;
+                        let cur_sig = (cfg.tweaks_packed, cfg.tweaks_extra, eff_active);
+                        let prev_sig = TWEAKS_APPLIED_SIG.with(|c| c.borrow().get(&target.key).copied());
+                        if prev_sig != Some(cur_sig) {
+                            let (bg_p, rg) = find_root_grid_for_bg_fill(vth_statics, target.do_iface);
+                            if !rg.is_null() {
+                                let mut was_tw = prev_sig.is_some();
+                                let _guard = ModifyingGuard::enter();
+                                apply_tray_tweaks_on_ui_thread(
+                                    vth_statics,
+                                    rg,
+                                    &props,
+                                    cfg,
+                                    eff_active,
+                                    &mut was_tw,
+                                );
+                                TWEAKS_APPLIED_SIG.with(|c| {
+                                    let mut m = c.borrow_mut();
+                                    if was_tw {
+                                        m.insert(target.key, cur_sig);
+                                    } else {
+                                        m.remove(&target.key);
+                                    }
+                                });
+                                com_release(rg);
+                            }
+                            if !bg_p.is_null() {
+                                com_release(bg_p);
+                            }
+                        }
                     }
 
                     if is_capsule_mode {
@@ -8647,6 +8954,40 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                         target.orig_visibility.restore(target.do_iface, ui_visibility, false);
                         target.vis_modified = false;
                     }
+
+                    // Apply/restore #109 tray visibility, spacing, overflow cols, icon scale tweaks (cached by sig).
+                    {
+                        let eff_active = cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen;
+                        let cur_sig = (cfg.tweaks_packed, cfg.tweaks_extra, eff_active);
+                        let prev_sig = TWEAKS_APPLIED_SIG.with(|c| c.borrow().get(&target.key).copied());
+                        if prev_sig != Some(cur_sig) {
+                            let (bg_p, rg) = find_root_grid_for_bg_fill(vth_statics, target.do_iface);
+                            if !rg.is_null() {
+                                let mut was_tw = prev_sig.is_some();
+                                let _guard = ModifyingGuard::enter();
+                                apply_tray_tweaks_on_ui_thread(
+                                    vth_statics,
+                                    rg,
+                                    &props,
+                                    cfg,
+                                    eff_active,
+                                    &mut was_tw,
+                                );
+                                TWEAKS_APPLIED_SIG.with(|c| {
+                                    let mut m = c.borrow_mut();
+                                    if was_tw {
+                                        m.insert(target.key, cur_sig);
+                                    } else {
+                                        m.remove(&target.key);
+                                    }
+                                });
+                                com_release(rg);
+                            }
+                            if !bg_p.is_null() {
+                                com_release(bg_p);
+                            }
+                        }
+                    }
                     if target.fill_modified {
                         target.orig_fill.restore(target.do_iface, shape_fill, true);
                         target.fill_modified = false;
@@ -8715,6 +9056,40 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                     if target.vis_modified {
                         target.orig_visibility.restore(target.do_iface, ui_visibility, false);
                         target.vis_modified = false;
+                    }
+
+                    // Apply/restore #109 tray visibility, spacing, overflow cols, icon scale tweaks (cached by sig).
+                    {
+                        let eff_active = cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen;
+                        let cur_sig = (cfg.tweaks_packed, cfg.tweaks_extra, eff_active);
+                        let prev_sig = TWEAKS_APPLIED_SIG.with(|c| c.borrow().get(&target.key).copied());
+                        if prev_sig != Some(cur_sig) {
+                            let (bg_p, rg) = find_root_grid_for_bg_fill(vth_statics, target.do_iface);
+                            if !rg.is_null() {
+                                let mut was_tw = prev_sig.is_some();
+                                let _guard = ModifyingGuard::enter();
+                                apply_tray_tweaks_on_ui_thread(
+                                    vth_statics,
+                                    rg,
+                                    &props,
+                                    cfg,
+                                    eff_active,
+                                    &mut was_tw,
+                                );
+                                TWEAKS_APPLIED_SIG.with(|c| {
+                                    let mut m = c.borrow_mut();
+                                    if was_tw {
+                                        m.insert(target.key, cur_sig);
+                                    } else {
+                                        m.remove(&target.key);
+                                    }
+                                });
+                                com_release(rg);
+                            }
+                            if !bg_p.is_null() {
+                                com_release(bg_p);
+                            }
+                        }
                     }
                     if target.opacity_modified {
                         // Always clear local Opacity override on BgFill restore so a poisoned 0.0 never hides the taskbar.
@@ -9082,11 +9457,10 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                             | TAP_MODE_DOCK
                             | TAP_MODE_NOTCH
                     );
-                let want_app_tile = active && effective_mode == TAP_MODE_TILES;
                 if want_clear_bg {
                     // Transparentize native BackgroundElement across all active custom modes so
-                    // Windows 11's hover/active square never renders as a faint circular orb inside
-                    // glass capsules (issue #98).
+                    // Windows 11's hover/active square never double-stacks or squashes inside our
+                    // GPU glass capsules or per-button SmoothGlassSlot tiles.
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
                         border_bg,
@@ -9110,24 +9484,7 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                         0,
                         0,
                     );
-                    if want_app_tile {
-                        set_corner_radius_dp(
-                            target.do_iface,
-                            border_corner_radius,
-                            border_corner_radius,
-                            9,
-                        );
-                        set_boxed_thickness_dp(
-                            target.do_iface,
-                            fe_margin,
-                            border_thickness,
-                            2,
-                            5,
-                            2,
-                            5,
-                        );
-                        target.capsule_inset_modified = true;
-                    } else if target.capsule_inset_modified {
+                    if target.capsule_inset_modified {
                         target
                             .orig_corner_radius
                             .restore(target.do_iface, border_corner_radius, false);
@@ -9136,8 +9493,22 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                             .restore(target.do_iface, fe_margin, false);
                         target.capsule_inset_modified = false;
                     }
+                    if effective_mode == TAP_MODE_TILES {
+                        if !ui_opacity.is_null() {
+                            let op0 = boxed_double(0.0);
+                            if !op0.is_null() {
+                                if do_set_value(target.do_iface, ui_opacity, op0).is_ok() {
+                                    target.opacity_modified = true;
+                                }
+                                com_release(op0);
+                            }
+                        }
+                    } else if target.opacity_modified {
+                        target.orig_opacity.restore(target.do_iface, ui_opacity, false);
+                        target.opacity_modified = false;
+                    }
                     target.tile_modified = true;
-                } else if target.tile_modified || target.capsule_inset_modified {
+                } else if target.tile_modified || target.capsule_inset_modified || target.opacity_modified {
                     if target.tile_modified {
                         target.orig_bg.restore(target.do_iface, border_bg, false);
                         target
@@ -9149,14 +9520,20 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                             false,
                         );
                     }
-                    target
-                        .orig_corner_radius
-                        .restore(target.do_iface, border_corner_radius, false);
-                    target
-                        .orig_margin
-                        .restore(target.do_iface, fe_margin, false);
+                    if target.capsule_inset_modified {
+                        target
+                            .orig_corner_radius
+                            .restore(target.do_iface, border_corner_radius, false);
+                        target
+                            .orig_margin
+                            .restore(target.do_iface, fe_margin, false);
+                        target.capsule_inset_modified = false;
+                    }
+                    if target.opacity_modified {
+                        target.orig_opacity.restore(target.do_iface, ui_opacity, false);
+                        target.opacity_modified = false;
+                    }
                     target.tile_modified = false;
-                    target.capsule_inset_modified = false;
                 }
             }
             TargetKind::TrayInnerBg => {
@@ -9221,89 +9598,212 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
                             | TAP_MODE_NOTCH
                     );
                 if want_search_glass {
-                    static LOGGED_SEARCH_PILL_BRUSH: AtomicBool = AtomicBool::new(false);
-                    if !LOGGED_SEARCH_PILL_BRUSH.swap(true, Ordering::AcqRel) {
-                        let bg_cls = if target.orig_bg.val.is_null() {
-                            "<null>".to_string()
-                        } else {
-                            insp_get_class_name(target.orig_bg.val)
+                    if effective_mode == TAP_MODE_TILES {
+                        // Transparentize native Search pill chrome so the Search button inside
+                        // TaskbarFrameRepeater renders our uniform 38 DIP, 9px-corner glass tile.
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            border_bg,
+                            &target.orig_bg,
+                            0x0000_0000,
+                            true,
+                        );
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            border_brush,
+                            &target.orig_border_brush,
+                            0x0000_0000,
+                            true,
+                        );
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            border_thickness,
+                            border_thickness,
+                            0,
+                            0,
+                            0,
+                            0,
+                        );
+                        if target.capsule_inset_modified {
+                            target
+                                .orig_corner_radius
+                                .restore(target.do_iface, border_corner_radius, false);
+                            target
+                                .orig_margin
+                                .restore(target.do_iface, fe_margin, false);
+                            target.capsule_inset_modified = false;
+                        }
+                        if !ui_opacity.is_null() {
+                            let op0 = boxed_double(0.0);
+                            if !op0.is_null() {
+                                if do_set_value(target.do_iface, ui_opacity, op0).is_ok() {
+                                    target.opacity_modified = true;
+                                }
+                                com_release(op0);
+                            }
+                        }
+                        target.tile_modified = true;
+                    } else {
+                        static LOGGED_SEARCH_PILL_BRUSH: AtomicBool = AtomicBool::new(false);
+                        if !LOGGED_SEARCH_PILL_BRUSH.swap(true, Ordering::AcqRel) {
+                            let bg_cls = if target.orig_bg.val.is_null() {
+                                "<null>".to_string()
+                            } else {
+                                insp_get_class_name(target.orig_bg.val)
+                            };
+                            let rim_cls = if target.orig_border_brush.val.is_null() {
+                                "<null>".to_string()
+                            } else {
+                                insp_get_class_name(target.orig_border_brush.val)
+                            };
+                            diag_log(&format!(
+                                "SearchPillBg orig brushes: bg={bg_cls} border={rim_cls}"
+                            ));
+                        }
+                        let (bg_argb, rim_argb, radius) = match effective_mode {
+                            TAP_MODE_NOTCH => (
+                                0x18FF_FFFF,
+                                scale_rim_alpha(0x20FF_FFFF, cfg.rim_intensity),
+                                14,
+                            ),
+                            TAP_MODE_ISLANDS => (
+                                0x10FF_FFFF,
+                                scale_rim_alpha(0x1CFF_FFFF, cfg.rim_intensity),
+                                15,
+                            ),
+                            TAP_MODE_SHELF | TAP_MODE_DOCK => (
+                                0x16FF_FFFF,
+                                scale_rim_alpha(0x28FF_FFFF, cfg.rim_intensity),
+                                14,
+                            ),
+                            _ => (
+                                0x16FF_FFFF,
+                                scale_rim_alpha(0x28FF_FFFF, cfg.rim_intensity),
+                                14,
+                            ),
                         };
-                        let rim_cls = if target.orig_border_brush.val.is_null() {
-                            "<null>".to_string()
-                        } else {
-                            insp_get_class_name(target.orig_border_brush.val)
-                        };
-                        diag_log(&format!(
-                            "SearchPillBg orig brushes: bg={bg_cls} border={rim_cls}"
-                        ));
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            border_bg,
+                            &target.orig_bg,
+                            bg_argb,
+                            false,
+                        );
+                        let _ = set_type_matched_brush_dp(
+                            target.do_iface,
+                            border_brush,
+                            &target.orig_border_brush,
+                            rim_argb,
+                            false,
+                        );
+                        set_boxed_thickness_dp(
+                            target.do_iface,
+                            border_thickness,
+                            border_thickness,
+                            1,
+                            1,
+                            1,
+                            1,
+                        );
+                        set_corner_radius_dp(
+                            target.do_iface,
+                            border_corner_radius,
+                            border_corner_radius,
+                            radius,
+                        );
+                        if target.capsule_inset_modified {
+                            target
+                                .orig_margin
+                                .restore(target.do_iface, fe_margin, false);
+                            target.capsule_inset_modified = false;
+                        }
+                        if target.opacity_modified {
+                            target.orig_opacity.restore(target.do_iface, ui_opacity, false);
+                            target.opacity_modified = false;
+                        }
+                        target.tile_modified = true;
                     }
-                    let (bg_argb, rim_argb, radius) = match effective_mode {
-                        TAP_MODE_TILES => (0x0000_0000, 0x0000_0000, 9),
-                        TAP_MODE_NOTCH => (
-                            0x18FF_FFFF,
-                            scale_rim_alpha(0x20FF_FFFF, cfg.rim_intensity),
-                            14,
-                        ),
-                        TAP_MODE_ISLANDS => (
-                            0x10FF_FFFF,
-                            scale_rim_alpha(0x1CFF_FFFF, cfg.rim_intensity),
-                            15,
-                        ),
-                        TAP_MODE_SHELF | TAP_MODE_DOCK => (
-                            0x16FF_FFFF,
-                            scale_rim_alpha(0x28FF_FFFF, cfg.rim_intensity),
-                            14,
-                        ),
-                        _ => (
-                            0x16FF_FFFF,
-                            scale_rim_alpha(0x28FF_FFFF, cfg.rim_intensity),
-                            14,
-                        ),
-                    };
+                } else if target.tile_modified || target.capsule_inset_modified || target.opacity_modified {
+                    if target.tile_modified {
+                        target.orig_bg.restore(target.do_iface, border_bg, false);
+                        target
+                            .orig_border_brush
+                            .restore(target.do_iface, border_brush, false);
+                        target.orig_border_thickness.restore(
+                            target.do_iface,
+                            border_thickness,
+                            false,
+                        );
+                        target
+                            .orig_corner_radius
+                            .restore(target.do_iface, border_corner_radius, false);
+                    }
+                    if target.capsule_inset_modified {
+                        target
+                            .orig_margin
+                            .restore(target.do_iface, fe_margin, false);
+                        target.capsule_inset_modified = false;
+                    }
+                    if target.opacity_modified {
+                        target.orig_opacity.restore(target.do_iface, ui_opacity, false);
+                        target.opacity_modified = false;
+                    }
+                    target.tile_modified = false;
+                }
+            }
+            TargetKind::SearchInnerBg => {
+                let effective_mode = resolve_effective_mode(cfg.mode);
+                if active && effective_mode == TAP_MODE_TILES {
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
                         border_bg,
                         &target.orig_bg,
-                        bg_argb,
-                        false,
+                        0x0000_0000,
+                        true,
                     );
                     let _ = set_type_matched_brush_dp(
                         target.do_iface,
                         border_brush,
                         &target.orig_border_brush,
-                        rim_argb,
-                        false,
+                        0x0000_0000,
+                        true,
                     );
                     set_boxed_thickness_dp(
                         target.do_iface,
                         border_thickness,
                         border_thickness,
-                        1,
-                        1,
-                        1,
-                        1,
+                        0,
+                        0,
+                        0,
+                        0,
                     );
-                    set_corner_radius_dp(
-                        target.do_iface,
-                        border_corner_radius,
-                        border_corner_radius,
-                        radius,
-                    );
+                    if !ui_opacity.is_null() {
+                        let op0 = boxed_double(0.0);
+                        if !op0.is_null() {
+                            if do_set_value(target.do_iface, ui_opacity, op0).is_ok() {
+                                target.opacity_modified = true;
+                            }
+                            com_release(op0);
+                        }
+                    }
                     target.tile_modified = true;
-                } else if target.tile_modified {
-                    target.orig_bg.restore(target.do_iface, border_bg, false);
-                    target
-                        .orig_border_brush
-                        .restore(target.do_iface, border_brush, false);
-                    target.orig_border_thickness.restore(
-                        target.do_iface,
-                        border_thickness,
-                        false,
-                    );
-                    target
-                        .orig_corner_radius
-                        .restore(target.do_iface, border_corner_radius, false);
-                    target.tile_modified = false;
+                } else if target.tile_modified || target.opacity_modified {
+                    if target.tile_modified {
+                        target.orig_bg.restore(target.do_iface, border_bg, false);
+                        target
+                            .orig_border_brush
+                            .restore(target.do_iface, border_brush, false);
+                        target.orig_border_thickness.restore(
+                            target.do_iface,
+                            border_thickness,
+                            false,
+                        );
+                        target.tile_modified = false;
+                    }
+                    if target.opacity_modified {
+                        target.orig_opacity.restore(target.do_iface, ui_opacity, false);
+                        target.opacity_modified = false;
+                    }
                 }
             }
             TargetKind::RunningIndicator => {
@@ -9445,9 +9945,82 @@ unsafe fn apply_target_on_ui_thread(ctx: &TapContext, key: usize, cfg: &TapConfi
     }
 }
 
+thread_local! {
+    static LAST_FORCED_HEIGHT: Cell<u32> = const { Cell::new(0) };
+}
+
 unsafe fn apply_all_on_ui_thread(ctx: &TapContext, cfg: &TapConfigSnapshot) {
     if cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen {
         ensure_tray_subclasses_on_ui_thread();
+        let tw = cfg.tweaks();
+        let cur_h = tw.height_px;
+        let prev_h = LAST_FORCED_HEIGHT.with(|c| c.get());
+        if cur_h != 0 {
+            LAST_FORCED_HEIGHT.with(|c| c.set(cur_h));
+            let cur_tid = GetCurrentThreadId();
+            for hwnd in collect_taskbar_hwnds() {
+                if GetWindowThreadProcessId(hwnd, None) != cur_tid {
+                    continue;
+                }
+                if let Some((rx, ry, rw, rh)) = compute_forced_taskbar_rect(hwnd, tw) {
+                    let mut cur = RECT::default();
+                    let matches = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut cur).is_ok()
+                        && cur.left == rx
+                        && cur.top == ry
+                        && (cur.right - cur.left) == rw
+                        && (cur.bottom - cur.top) == rh;
+                    if !matches {
+                        let _ = SetWindowPos(hwnd, None, rx, ry, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    }
+                }
+            }
+        } else if prev_h != 0 {
+            LAST_FORCED_HEIGHT.with(|c| c.set(0));
+            let cur_tid = GetCurrentThreadId();
+            for hwnd in collect_taskbar_hwnds() {
+                if GetWindowThreadProcessId(hwnd, None) != cur_tid {
+                    continue;
+                }
+                let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                    hwnd,
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                );
+                let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                    cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let m = mi.rcMonitor;
+                    let mod_w = wide_z("user32.dll");
+                    let dpi = GetModuleHandleW(PCWSTR(mod_w.as_ptr()))
+                        .ok()
+                        .and_then(|md| GetProcAddress(md, PCSTR(c"GetDpiForWindow".as_ptr().cast())))
+                        .map(|p| {
+                            let f: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(p);
+                            f(hwnd)
+                        })
+                        .unwrap_or(96)
+                        .max(96);
+                    let mw = m.right - m.left;
+                    let bar_h = (48.0 * (dpi as f32 / 96.0)).round().max(32.0) as i32;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        m.left,
+                        m.bottom - bar_h,
+                        mw,
+                        bar_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                    let bridge_cls = wide_z("Windows.UI.Composition.DesktopWindowContentBridge");
+                    if let Ok(br) = FindWindowExW(Some(hwnd), None, PCWSTR(bridge_cls.as_ptr()), None) {
+                        if !br.0.is_null() {
+                            let _ = SetWindowPos(br, None, 0, 0, mw, bar_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
     }
     let keys: Vec<usize> = UI_STATE.with(|cell| {
         cell.try_borrow()
@@ -9462,18 +10035,22 @@ unsafe fn apply_all_on_ui_thread(ctx: &TapContext, cfg: &TapConfigSnapshot) {
     }
 }
 
-unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) -> bool {
+unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) -> (u64, bool) {
     if !ensure_ui_props() {
-        return false;
+        return (0, false);
     }
     let cfg = ctx.snapshot();
     let active = cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen;
     if !active {
-        return false;
+        return (0, false);
     }
     let use_capsule = matches!(
         resolve_effective_mode(cfg.mode),
-        TAP_MODE_ISLANDS | TAP_MODE_SHELF | TAP_MODE_DOCK | TAP_MODE_NOTCH | TAP_MODE_TILES
+        TAP_MODE_ISLANDS
+            | TAP_MODE_SHELF
+            | TAP_MODE_DOCK
+            | TAP_MODE_NOTCH
+            | TAP_MODE_TILES
     );
     let bg_keys: Vec<usize> = UI_STATE.with(|cell| {
         cell.try_borrow()
@@ -9486,7 +10063,8 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
             })
             .unwrap_or_default()
     });
-    let mut any_changed = false;
+    let mut sig_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut any_fading = false;
     for key in bg_keys {
         let extracted = UI_STATE.with(|cell| {
             let Ok(mut state) = cell.try_borrow_mut() else {
@@ -9502,8 +10080,8 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
         let Some((props, vth_statics, mut target_owned)) = extracted else {
             continue;
         };
-        let changed = if use_capsule {
-            apply_island_or_shelf_geometry(
+        if use_capsule {
+            let (_, b_sig, b_fading) = apply_island_or_shelf_geometry(
                 ctx,
                 &mut target_owned,
                 &props,
@@ -9511,17 +10089,16 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
                 &cfg,
                 animate,
                 false,
-            )
+            );
+            sig_hash = sig_hash.wrapping_mul(0x100_0000_01b3) ^ b_sig;
+            if b_fading {
+                any_fading = true;
+            }
         } else {
             let bounds = compute_island_bounds_for_bg_fill(vth_statics, target_owned.do_iface, 4.0);
             if bounds.geom.is_some() {
-                publish_bar_metrics(ctx, &mut target_owned, &bounds)
-            } else {
-                false
+                let _ = publish_bar_metrics(ctx, &mut target_owned, &bounds);
             }
-        };
-        if changed {
-            any_changed = true;
         }
         let orphan = UI_STATE.with(|cell| {
             if let Ok(mut state) = cell.try_borrow_mut() {
@@ -9541,16 +10118,15 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
     }
     if resolve_effective_mode(cfg.mode) == TAP_MODE_TILES {
         let tray_keys: Vec<usize> = UI_STATE.with(|cell| {
-            let Ok(mut state) = cell.try_borrow_mut() else {
+            let Ok(state) = cell.try_borrow() else {
                 return Vec::new();
             };
             let mut dirty = Vec::new();
-            for target in state.targets.values_mut() {
+            for target in state.targets.values() {
                 if target.kind == TargetKind::TrayTile && !target.insp.is_null() {
                     let (aw, ah) = fe_get_actual_size(target.insp);
                     let should_style = ui_is_visible(target.insp) && aw >= 14.0 && ah >= 14.0;
                     if should_style != target.panel_modified {
-                        target.applied_sig = None;
                         dirty.push(target.key);
                     }
                 }
@@ -9558,11 +10134,17 @@ unsafe fn refresh_island_geometry_on_ui_thread(ctx: &TapContext, animate: bool) 
             dirty
         });
         for tkey in tray_keys {
+            UI_STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(t) = state.targets.get_mut(&tkey) {
+                        t.applied_sig = None;
+                    }
+                }
+            });
             apply_target_on_ui_thread(ctx, tkey, &cfg);
-            any_changed = true;
         }
     }
-    any_changed
+    (sig_hash, any_fading)
 }
 
 unsafe fn restore_all_on_ui_thread(ctx: &TapContext) {
@@ -9778,8 +10360,24 @@ unsafe fn walk_subtree_for_targets(
             let insp = com_qi(node_do, &IID_IINSPECTABLE);
             if !insp.is_null() {
                 let handle = resolve_handle_for_inspectable(diag, insp);
-                if is_taskbar_target_live(vth_statics, insp, handle, kind, &ctx.registry) {
-                    if let Some(key) = register_target_on_ui_thread(ctx, handle, insp, kind) {
+                let resolved_kind =
+                    if is_taskbar_target_live(vth_statics, insp, handle, kind, &ctx.registry) {
+                        Some(kind)
+                    } else if kind == TargetKind::TaskButtonBg
+                        && is_taskbar_target_live(
+                            vth_statics,
+                            insp,
+                            handle,
+                            TargetKind::SearchInnerBg,
+                            &ctx.registry,
+                        )
+                    {
+                        Some(TargetKind::SearchInnerBg)
+                    } else {
+                        None
+                    };
+                if let Some(rk) = resolved_kind {
+                    if let Some(key) = register_target_on_ui_thread(ctx, handle, insp, rk) {
                         newly_registered.push(key);
                     }
                 } else {
@@ -10518,9 +11116,26 @@ unsafe extern "system" fn cb_on_visual_tree_change(
                             .map(|p| p.vth_statics)
                             .unwrap_or(std::ptr::null_mut())
                     });
-                    if is_taskbar_target_live(vth_statics, insp, elem.handle, kind, &cb.registry) {
+                    let resolved_kind =
+                        if is_taskbar_target_live(vth_statics, insp, elem.handle, kind, &cb.registry)
+                        {
+                            Some(kind)
+                        } else if kind == TargetKind::TaskButtonBg
+                            && is_taskbar_target_live(
+                                vth_statics,
+                                insp,
+                                elem.handle,
+                                TargetKind::SearchInnerBg,
+                                &cb.registry,
+                            )
+                        {
+                            Some(TargetKind::SearchInnerBg)
+                        } else {
+                            None
+                        };
+                    if let Some(rk) = resolved_kind {
                         if let Some(key) =
-                            register_target_on_ui_thread(&cb.ctx, elem.handle, insp, kind)
+                            register_target_on_ui_thread(&cb.ctx, elem.handle, insp, rk)
                         {
                             let ctx = Arc::clone(&cb.ctx);
                             let tid = GetCurrentThreadId();
@@ -10615,7 +11230,11 @@ unsafe extern "system" fn cb_on_visual_tree_change(
             remove_handle_on_ui_thread(&cb.ctx, elem.handle);
         }
         let snap_now = cb.ctx.snapshot();
-        if item_geom_trigger && snap_now.enabled && !snap_now.shutdown && !snap_now.paused_for_fullscreen {
+        if item_geom_trigger
+            && snap_now.enabled
+            && !snap_now.shutdown
+            && !snap_now.paused_for_fullscreen
+        {
             cb.ctx.request_island_geom_refresh();
         }
     }
@@ -10950,6 +11569,7 @@ unsafe fn set_taskbar_hwnd_swca(
 
 const SUBCLASS_ID: usize = 0x4C57_5442;
 const LEGACY_CHILD_SUBCLASS_ID: usize = 0x4C57_5443;
+const BRIDGE_SUBCLASS_ID: usize = 0x4C57_5444;
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
@@ -10957,7 +11577,366 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SHOWWINDOW: u32 = 0x0018;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_ACTIVATEAPP: u32 = 0x001C;
+const WM_WINDOWPOSCHANGING: u32 = 0x0046;
 const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+
+#[repr(C)]
+struct TapWindowPos {
+    hwnd: isize,
+    hwnd_insert_after: isize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
+unsafe fn compute_forced_taskbar_rect(hwnd: HWND, tweaks: TapTweaks) -> Option<(i32, i32, i32, i32)> {
+    if tweaks.height_px == 0 {
+        return None;
+    }
+    // Never fight Windows Auto-Hide (#68 / #109.3).
+    {
+        use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        if (SHAppBarMessage(ABM_GETSTATE, &mut abd) & (ABS_AUTOHIDE as usize)) != 0 {
+            return None;
+        }
+    }
+    let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+        hwnd,
+        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+    );
+    let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+        cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return None;
+    }
+    let m = mi.rcMonitor;
+    let dpi = {
+        let mut get_dpi: Option<unsafe extern "system" fn(HWND) -> u32> = None;
+        let mod_w = wide_z("user32.dll");
+        if let Ok(u32_mod) = GetModuleHandleW(PCWSTR(mod_w.as_ptr())) {
+            if let Some(p) = GetProcAddress(u32_mod, PCSTR(c"GetDpiForWindow".as_ptr().cast())) {
+                get_dpi = Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(HWND) -> u32,
+                >(p));
+            }
+        }
+        get_dpi.map_or(96u32, |f| f(hwnd)).max(96)
+    };
+    let scale = dpi as f32 / 96.0;
+    let bar_h = (tweaks.height_px as f32 * scale).round().max(32.0) as i32;
+    let mw = m.right - m.left;
+    Some((m.left, m.bottom - bar_h, mw, bar_h))
+}
+
+thread_local! {
+    static TWEAKS_APPLIED_SIG: RefCell<HashMap<usize, (u32, u32, bool)>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn cursor_dip_on_taskbar_hwnd(hwnd: HWND) -> Option<(f64, f64)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_err() {
+        return None;
+    }
+    let mut r = RECT::default();
+    if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut r).is_err() {
+        return None;
+    }
+    if pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom {
+        let mod_w = wide_z("user32.dll");
+        let dpi = GetModuleHandleW(PCWSTR(mod_w.as_ptr()))
+            .ok()
+            .and_then(|m| GetProcAddress(m, PCSTR(c"GetDpiForWindow".as_ptr().cast())))
+            .map(|p| {
+                let f: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(p);
+                f(hwnd)
+            })
+            .unwrap_or(96)
+            .max(96);
+        let scale = f64::from(dpi) / 96.0;
+        Some((f64::from(pt.x - r.left) / scale, f64::from(pt.y - r.top) / scale))
+    } else {
+        None
+    }
+}
+
+unsafe fn dispatch_dock_hover_mag_tick(ctx: &Arc<TapContext>, reset: bool) {
+    let cfg = ctx.snapshot();
+    let hwnds = collect_taskbar_hwnds();
+    let mut any_cursor = false;
+    type DockHoverTarget = (u32, isize, Option<(f64, f64)>);
+    let mut targets: Vec<DockHoverTarget> = Vec::new();
+    for h in hwnds {
+        let tid = GetWindowThreadProcessId(h, None);
+        if tid == 0 {
+            continue;
+        }
+        let c = if reset { None } else { cursor_dip_on_taskbar_hwnd(h) };
+        if c.is_some() {
+            any_cursor = true;
+        }
+        targets.push((tid, h.0 as isize, c));
+    }
+    if !any_cursor && !reset {
+        return;
+    }
+    for (tid, _h, cur) in targets {
+        let ctx_c = Arc::clone(ctx);
+        let _ = ctx.enqueue_on_tid(tid, false, move || {
+            if !ensure_ui_props() {
+                return;
+            }
+            let bg_items: Vec<(PropsCopy, *mut c_void, *mut c_void)> = UI_STATE.with(|cell| {
+                let Ok(state) = cell.try_borrow() else {
+                    return Vec::new();
+                };
+                let Some(ref props_ref) = state.props else {
+                    return Vec::new();
+                };
+                let props = props_ref.copy_ptrs();
+                let vth = props_ref.vth_statics;
+                state
+                    .targets
+                    .values()
+                    .filter(|t| t.kind == TargetKind::BgFill && !t.do_iface.is_null())
+                    .map(|t| {
+                        com_add_ref(t.do_iface);
+                        (props, vth, t.do_iface)
+                    })
+                    .collect()
+            });
+            for (props, vth, do_iface) in bg_items {
+                let (bg_p, rg) = find_root_grid_for_bg_fill(vth, do_iface);
+                if !rg.is_null() {
+                    let _g = ModifyingGuard::enter();
+                    apply_dock_hover_mag_on_ui_thread(vth, rg, &props, &cfg, cur);
+                    com_release(rg);
+                }
+                if !bg_p.is_null() {
+                    com_release(bg_p);
+                }
+                com_release(do_iface);
+            }
+            let _ = ctx_c;
+        });
+    }
+}
+
+fn tweaks_has_xaml_effect(t: TapTweaks) -> bool {
+    t.tray_hide_flags != 0
+        || t.tray_icon_spacing != 0
+        || t.overflow_grid_cols != 0
+        || t.icon_scale_pct != 100
+}
+
+unsafe fn apply_tray_tweaks_on_ui_thread(
+    vth_statics: *mut c_void,
+    root_grid: *mut c_void,
+    props: &PropsCopy,
+    cfg: &TapConfigSnapshot,
+    active: bool,
+    was_tweaked: &mut bool,
+) {
+    if vth_statics.is_null() || root_grid.is_null() {
+        return;
+    }
+    let tweaks = cfg.tweaks();
+    let has_effect = active && tweaks_has_xaml_effect(tweaks);
+    if !has_effect && !*was_tweaked {
+        // Default settings: touch ZERO XAML properties.
+        return;
+    }
+    let restore_only = !has_effect;
+    let hide_flags = if has_effect { tweaks.tray_hide_flags } else { 0 };
+    let spacing = if has_effect { tweaks.tray_icon_spacing } else { 0 };
+    let cols = if has_effect { tweaks.overflow_grid_cols } else { 0 };
+    let icon_sc = if has_effect { tweaks.icon_scale_pct } else { 100 };
+
+    let mut stack: Vec<(*mut c_void, u8)> = vec![(root_grid, 0)];
+    let mut visited = 0u32;
+    while let Some((elem, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 260 || depth > 11 {
+            if elem != root_grid {
+                com_release(elem);
+            }
+            continue;
+        }
+        let name = fe_get_name(elem);
+        let cls = insp_get_class_name(elem);
+
+        // #109.5 Tray visibility toggles (restore via do_clear_value when unhidden/disabled).
+        let mut hide_bit: Option<bool> = None;
+        if name.eq_ignore_ascii_case("ShowDesktopStack") {
+            hide_bit = Some((hide_flags & 1) != 0);
+        } else if name.eq_ignore_ascii_case("NotificationCenterButton")
+            || cls.ends_with("NotificationCenterButton")
+        {
+            hide_bit = Some((hide_flags & 2) != 0);
+        } else if name.eq_ignore_ascii_case("DateTimeIconContent")
+            || name.eq_ignore_ascii_case("ClockButton")
+        {
+            hide_bit = Some((hide_flags & 4) != 0);
+        } else if (name.starts_with("Language") && name.contains("IconContent"))
+            || name.eq_ignore_ascii_case("InputIndicatorButton")
+        {
+            hide_bit = Some((hide_flags & 8) != 0);
+        } else if name.eq_ignore_ascii_case("ChevronIconView")
+            || name.eq_ignore_ascii_case("OverflowButton")
+        {
+            hide_bit = Some((hide_flags & 16) != 0);
+        }
+        if let Some(collapse) = hide_bit {
+            if !props.ui_visibility.is_null() {
+                if collapse && !props.collapsed_box.is_null() {
+                    let _ = do_set_value(elem, props.ui_visibility, props.collapsed_box);
+                } else if *was_tweaked {
+                    let _ = do_clear_value(elem, props.ui_visibility);
+                }
+            }
+        }
+
+        // #109.6 Tray icon spacing.
+        if (cls.ends_with("NotifyIconView") || cls.ends_with("OmniButton"))
+            && !props.fe_margin.is_null()
+            && !props.border_thickness.is_null()
+        {
+            if spacing > 0 {
+                let half = spacing / 2;
+                set_boxed_thickness_dp(
+                    elem,
+                    props.fe_margin,
+                    props.border_thickness,
+                    half,
+                    0,
+                    half,
+                    0,
+                );
+            } else if *was_tweaked {
+                let _ = do_clear_value(elem, props.fe_margin);
+            }
+        }
+
+        // #109.6 Overflow grid column width cap.
+        if name.contains("Overflow")
+            && cls.ends_with("ItemsRepeater")
+            && !props.fe_max_width.is_null()
+        {
+            if cols > 0 {
+                let b = boxed_double(f64::from(cols) * 40.0);
+                if !b.is_null() {
+                    let _ = do_set_value(elem, props.fe_max_width, b);
+                    com_release(b);
+                }
+            } else if *was_tweaked {
+                let _ = do_clear_value(elem, props.fe_max_width);
+            }
+        }
+
+        // #109.3 Independent Icon Scale on the taskbar.
+        if (cls.ends_with("TaskListButton") || cls.ends_with("LaunchListButton"))
+            && !props.ui_render_transform.is_null()
+        {
+            if icon_sc != 100 {
+                let s = (f64::from(icon_sc) / 100.0).clamp(0.75, 1.40);
+                let xaml = format!(
+                    "<ScaleTransform xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" ScaleX=\"{s:.2}\" ScaleY=\"{s:.2}\"/>"
+                );
+                if let Some(xf) = xaml_reader_load(&xaml) {
+                    let _ = do_set_value(elem, props.ui_render_transform, xf);
+                    com_release(xf);
+                }
+            } else if *was_tweaked {
+                let _ = do_clear_value(elem, props.ui_render_transform);
+            }
+        }
+
+        let n = vth_get_children_count(vth_statics, elem);
+        for i in (0..n.min(48)).rev() {
+            let child = vth_get_child(vth_statics, elem, i);
+            if !child.is_null() {
+                stack.push((child, depth + 1));
+            }
+        }
+        if elem != root_grid {
+            com_release(elem);
+        }
+    }
+    *was_tweaked = !restore_only;
+}
+
+/// #109.2 Hover-only Gaussian/cosine dock magnification (runs strictly when pointer is over taskbar).
+unsafe fn apply_dock_hover_mag_on_ui_thread(
+    vth_statics: *mut c_void,
+    root_grid: *mut c_void,
+    props: &PropsCopy,
+    cfg: &TapConfigSnapshot,
+    cursor_bar_dip: Option<(f64, f64)>,
+) {
+    if vth_statics.is_null() || root_grid.is_null() || props.ui_render_transform.is_null() {
+        return;
+    }
+    let tweaks = cfg.tweaks();
+    let max_s = (f64::from(tweaks.dock_max_scale_pct.clamp(110, 155)) / 100.0).clamp(1.0, 1.55);
+    let base_s = (f64::from(tweaks.icon_scale_pct) / 100.0).clamp(0.75, 1.40);
+    let mut stack: Vec<(*mut c_void, u8)> = vec![(root_grid, 0)];
+    let mut visited = 0u32;
+    while let Some((elem, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 220 || depth > 9 {
+            if elem != root_grid {
+                com_release(elem);
+            }
+            continue;
+        }
+        let cls = insp_get_class_name(elem);
+        if cls.ends_with("TaskListButton") || cls.ends_with("LaunchListButton") {
+            let scale = if let Some((cx, _cy)) = cursor_bar_dip {
+                if let Some((ox, _oy)) = ui_origin_in_visual(elem, root_grid) {
+                    let (w, _) = fe_get_actual_size(elem);
+                    let dist = ((ox + w * 0.5) - cx).abs();
+                    let radius = 110.0;
+                    if dist < radius {
+                        let t = (dist / radius) * std::f64::consts::FRAC_PI_2;
+                        let boost = t.cos().powi(2);
+                        base_s * (1.0 + (max_s - 1.0) * boost)
+                    } else {
+                        base_s
+                    }
+                } else {
+                    base_s
+                }
+            } else {
+                base_s
+            };
+            let xaml = format!(
+                "<CompositeTransform xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" ScaleX=\"{scale:.3}\" ScaleY=\"{scale:.3}\"/>"
+            );
+            if let Some(xf) = xaml_reader_load(&xaml) {
+                let _ = do_set_value(elem, props.ui_render_transform, xf);
+                com_release(xf);
+            }
+        }
+        let n = vth_get_children_count(vth_statics, elem);
+        for i in 0..n.min(48) {
+            let child = vth_get_child(vth_statics, elem, i);
+            if !child.is_null() {
+                stack.push((child, depth + 1));
+            }
+        }
+        if elem != root_grid {
+            com_release(elem);
+        }
+    }
+}
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_NCACTIVATE: u32 = 0x0086;
@@ -11027,6 +12006,46 @@ unsafe extern "system" fn tray_subclass_proc(
     } else {
         LRESULT(0)
     };
+    if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 && !GLOBAL_SHUTDOWN.load(Ordering::Acquire) {
+        let ctx_snap = active_context()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        if let Some(ref c) = ctx_snap {
+            let cfg = c.snapshot();
+            if cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen {
+                let wp = &mut *(lparam.0 as *mut TapWindowPos);
+                let hiding = (wp.flags & 0x0080) != 0;
+                let showing = (wp.flags & 0x0040) != 0;
+                if !hiding && (IsWindowVisible(hwnd).as_bool() || showing) {
+                    if let Some((rx, ry, rw, rh)) = compute_forced_taskbar_rect(hwnd, cfg.tweaks()) {
+                        let mut cur = RECT::default();
+                        let got_cur =
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut cur)
+                                .is_ok();
+                        let need_pos = !got_cur
+                            || cur.left != rx
+                            || cur.top != ry
+                            || ((wp.flags & SWP_NOMOVE.0) == 0 && (wp.x != rx || wp.y != ry));
+                        let need_size = !got_cur
+                            || (cur.right - cur.left) != rw
+                            || (cur.bottom - cur.top) != rh
+                            || ((wp.flags & SWP_NOSIZE.0) == 0 && (wp.cx != rw || wp.cy != rh));
+                        if need_pos {
+                            wp.x = rx;
+                            wp.y = ry;
+                            wp.flags &= !SWP_NOMOVE.0;
+                        }
+                        if need_size {
+                            wp.cx = rw;
+                            wp.cy = rh;
+                            wp.flags &= !SWP_NOSIZE.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if msg == WM_NCDESTROY {
         if let Some(fns) = comctl_subclass_fns() {
             let _ = (fns.remove_subclass)(hwnd, Some(tray_subclass_proc), uid_subclass);
@@ -11037,6 +12056,35 @@ unsafe extern "system" fn tray_subclass_proc(
             }
         });
         return res;
+    }
+    if matches!(
+        msg,
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE
+            | windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST
+    ) && !GLOBAL_SHUTDOWN.load(Ordering::Acquire) {
+        static LAST_DOCK_WAKE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        let prev = LAST_DOCK_WAKE_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 45
+            && LAST_DOCK_WAKE_MS
+                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if let Some(ctx) = active_context().lock().ok().and_then(|g| g.as_ref().cloned()) {
+                let cfg = ctx.snapshot();
+                if !ctx.shutdown.load(Ordering::Acquire)
+                    && cfg.enabled
+                    && !cfg.shutdown
+                    && !cfg.paused_for_fullscreen
+                    && cfg.tweaks().dock_animation
+                {
+                    let ev = ctx.geom_wake_ptr.load(Ordering::Acquire);
+                    if ev != 0 {
+                        let _ = SetEvent(HANDLE(ev as *mut c_void));
+                    }
+                }
+            }
+        }
     }
     if matches!(
         msg,
@@ -11067,6 +12115,31 @@ unsafe extern "system" fn tray_subclass_proc(
             !sd && cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen
         });
         if should_enforce && IsWindowVisible(hwnd).as_bool() {
+            if msg == WM_WINDOWPOSCHANGED {
+                let tw_opt = ctx_snap.as_ref().map(|c| c.snapshot());
+                if let Some(cfg_now) = tw_opt {
+                    let tw = cfg_now.tweaks();
+                    if tw.height_px != 0 {
+                        let mut rc = RECT::default();
+                        if GetClientRect(hwnd, &mut rc).is_ok() {
+                            let cw = (rc.right - rc.left).max(1);
+                            let ch = (rc.bottom - rc.top).max(1);
+                            let bridge_cls = wide_z("Windows.UI.Composition.DesktopWindowContentBridge");
+                            if let Ok(br) = FindWindowExW(Some(hwnd), None, PCWSTR(bridge_cls.as_ptr()), None) {
+                                if !br.0.is_null() {
+                                    let mut brc = RECT::default();
+                                    let needs_resize = GetClientRect(br, &mut brc).is_err()
+                                        || (brc.right - brc.left) != cw
+                                        || (brc.bottom - brc.top) != ch;
+                                    if needs_resize {
+                                        let _ = SetWindowPos(br, None, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if matches!(msg, WM_SIZE | WM_DISPLAYCHANGE | WM_THEMECHANGED) {
                 ensure_tray_subclasses_on_ui_thread();
             }
@@ -11332,11 +12405,88 @@ unsafe fn invalidate_legacy_taskbar_children_on_ui_thread() {
     }
 }
 
+unsafe extern "system" fn bridge_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    let res = if let Some(fns) = comctl_subclass_fns() {
+        (fns.def_subclass)(hwnd, msg, wparam, lparam)
+    } else {
+        LRESULT(0)
+    };
+    if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 && !GLOBAL_SHUTDOWN.load(Ordering::Acquire) {
+        let ctx_snap = active_context()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned());
+        if let Some(ref c) = ctx_snap {
+            let cfg = c.snapshot();
+            if cfg.enabled && !cfg.shutdown && !cfg.paused_for_fullscreen {
+                let wp = &mut *(lparam.0 as *mut TapWindowPos);
+                let hiding = (wp.flags & 0x0080) != 0;
+                if !hiding {
+                    if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd) {
+                        if !parent.0.is_null() {
+                            let mut prc = RECT::default();
+                            if GetClientRect(parent, &mut prc).is_ok() {
+                                let pw = (prc.right - prc.left).max(1);
+                                let ph = (prc.bottom - prc.top).max(1);
+                                let desired = if cfg.tweaks().height_px != 0 {
+                                    Some((0, 0, pw, ph))
+                                } else {
+                                    None
+                                };
+                                if let Some((rx, ry, rw, rh)) = desired {
+                                    let mut brc = RECT::default();
+                                    let got_brc = GetClientRect(hwnd, &mut brc).is_ok();
+                                    let need_pos = (wp.flags & SWP_NOMOVE.0) == 0
+                                        && (wp.x != rx || wp.y != ry);
+                                    let need_size = !got_brc
+                                        || (brc.right - brc.left) != rw
+                                        || (brc.bottom - brc.top) != rh
+                                        || ((wp.flags & SWP_NOSIZE.0) == 0
+                                            && (wp.cx != rw || wp.cy != rh));
+                                    if need_pos {
+                                        wp.x = rx;
+                                        wp.y = ry;
+                                        wp.flags &= !SWP_NOMOVE.0;
+                                    }
+                                    if need_size {
+                                        wp.cx = rw;
+                                        wp.cy = rh;
+                                        wp.flags &= !SWP_NOSIZE.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if msg == WM_NCDESTROY {
+        if let Some(fns) = comctl_subclass_fns() {
+            let _ = (fns.remove_subclass)(hwnd, Some(bridge_subclass_proc), uid_subclass);
+        }
+        UI_STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.subclassed_bridge_hwnds.remove(&(hwnd.0 as isize));
+            }
+        });
+    }
+    res
+}
+
 unsafe fn ensure_tray_subclasses_on_ui_thread() {
     let Some(fns) = comctl_subclass_fns() else {
         return;
     };
     let cur_tid = GetCurrentThreadId();
+    let bridge_cls = wide_z("Windows.UI.Composition.DesktopWindowContentBridge");
     for hwnd in collect_taskbar_hwnds() {
         let hwnd_tid = GetWindowThreadProcessId(hwnd, None);
         if hwnd_tid != cur_tid {
@@ -11355,6 +12505,25 @@ unsafe fn ensure_tray_subclasses_on_ui_thread() {
                 }
             });
             diag_log(&format!("Subclassed taskbar hwnd=0x{:X} tid={cur_tid}", key));
+        }
+        if let Ok(br) = FindWindowExW(Some(hwnd), None, PCWSTR(bridge_cls.as_ptr()), None) {
+            if !br.0.is_null() && GetWindowThreadProcessId(br, None) == cur_tid {
+                let bkey = br.0 as isize;
+                let balready = UI_STATE.with(|cell| {
+                    cell.try_borrow()
+                        .map(|s| s.subclassed_bridge_hwnds.contains(&bkey))
+                        .unwrap_or(false)
+                });
+                if !balready
+                    && (fns.set_subclass)(br, Some(bridge_subclass_proc), BRIDGE_SUBCLASS_ID, 0) != 0
+                {
+                    UI_STATE.with(|cell| {
+                        if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.subclassed_bridge_hwnds.insert(bkey);
+                        }
+                    });
+                }
+            }
         }
         for child in collect_legacy_taskbar_children(hwnd) {
             if GetWindowThreadProcessId(child, None) != cur_tid {
@@ -11389,16 +12558,23 @@ unsafe fn remove_tray_subclasses_on_ui_thread() {
     let Some(fns) = comctl_subclass_fns() else {
         return;
     };
-    let (hwnds, legacy_hwnds): (Vec<isize>, Vec<isize>) = UI_STATE.with(|cell| {
+    let (hwnds, legacy_hwnds, bridge_hwnds): (Vec<isize>, Vec<isize>, Vec<isize>) = UI_STATE.with(|cell| {
         cell.try_borrow_mut()
             .map(|mut s| {
                 (
                     s.subclassed_hwnds.drain().collect(),
                     s.subclassed_legacy_hwnds.drain().collect(),
+                    s.subclassed_bridge_hwnds.drain().collect(),
                 )
             })
             .unwrap_or_default()
     });
+    for raw in bridge_hwnds {
+        let hwnd = HWND(raw as *mut c_void);
+        if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
+            let _ = (fns.remove_subclass)(hwnd, Some(bridge_subclass_proc), BRIDGE_SUBCLASS_ID);
+        }
+    }
     for raw in legacy_hwnds {
         let hwnd = HWND(raw as *mut c_void);
         if windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() {
@@ -11533,16 +12709,22 @@ unsafe fn dispatch_apply_to_all_ui_threads_sync(ctx: &Arc<TapContext>, wait_ms: 
     }
 }
 
-unsafe fn dispatch_refresh_island_geometry_sync(ctx: &Arc<TapContext>, wait_ms: u32) {
+unsafe fn dispatch_refresh_island_geometry_sync(ctx: &Arc<TapContext>, wait_ms: u32) -> (u64, bool) {
     let tids = ctx.ui_thread_ids();
+    let agg = Arc::new((std::sync::atomic::AtomicU64::new(0), AtomicBool::new(false)));
     let mut wait_events = Vec::new();
     for tid in tids {
         if let Some(done_ev) = SyncEvent::new() {
             let done_cb = Arc::clone(&done_ev);
             let ctx_c = Arc::clone(ctx);
+            let agg_c = Arc::clone(&agg);
             if ctx.enqueue_on_tid(tid, true, move || {
                 if !ctx_c.shutdown.load(Ordering::Acquire) {
-                    let _ = refresh_island_geometry_on_ui_thread(&ctx_c, true);
+                    let (sig, fading) = refresh_island_geometry_on_ui_thread(&ctx_c, true);
+                    agg_c.0.fetch_xor(sig, Ordering::AcqRel);
+                    if fading {
+                        agg_c.1.store(true, Ordering::Release);
+                    }
                 }
                 done_cb.signal();
             }) {
@@ -11553,6 +12735,7 @@ unsafe fn dispatch_refresh_island_geometry_sync(ctx: &Arc<TapContext>, wait_ms: 
     for ev in wait_events {
         ev.wait(wait_ms);
     }
+    (agg.0.load(Ordering::Acquire), agg.1.load(Ordering::Acquire))
 }
 
 /// Reference-counted Win32 event handle so queued UI-thread closures never call
@@ -11845,6 +13028,8 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
             let mut runtime_proc: Option<HandleGuard> = None;
             let mut last_seq = 0u32;
             let mut follow_up_deadline: Option<std::time::Instant> = None;
+            let mut settle_state = TileSettleState::idle();
+            let mut dock_was_hovered = false;
             const ROOT_RETRY_DELAYS_MS: [u64; 3] = [400, 1000, 2000];
             let mut root_retry_idx: usize = 0;
             let mut next_root_retry_at: Option<std::time::Instant> =
@@ -11913,22 +13098,40 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                     ctx.island_settle_dirty.store(false, Ordering::Release);
                     let latest = ctx.snapshot();
                     if latest.enabled && !latest.shutdown && !latest.paused_for_fullscreen {
-                        dispatch_refresh_island_geometry_sync(&ctx, 180);
-                        follow_up_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(260));
+                        let (sig, fading) = dispatch_refresh_island_geometry_sync(&ctx, 180);
+                        settle_state.arm();
+                        if settle_state.record_tick(sig, fading) {
+                            follow_up_deadline = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(16),
+                            );
+                        } else {
+                            follow_up_deadline = None;
+                        }
                     }
                 } else if ctx.island_settle_dirty.swap(false, Ordering::AcqRel) {
                     let latest = ctx.snapshot();
                     if latest.enabled && !latest.shutdown && !latest.paused_for_fullscreen {
-                        follow_up_deadline =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(260));
+                        settle_state.arm();
+                        follow_up_deadline = Some(
+                            std::time::Instant::now() + std::time::Duration::from_millis(16),
+                        );
                     }
                 } else if let Some(due) = follow_up_deadline {
                     if std::time::Instant::now() >= due {
-                        follow_up_deadline = None;
                         let latest = ctx.snapshot();
                         if latest.enabled && !latest.shutdown && !latest.paused_for_fullscreen {
-                            dispatch_refresh_island_geometry_sync(&ctx, 180);
+                            let (sig, fading) = dispatch_refresh_island_geometry_sync(&ctx, 180);
+                            if settle_state.record_tick(sig, fading) {
+                                follow_up_deadline = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(16),
+                                );
+                            } else {
+                                follow_up_deadline = None;
+                            }
+                        } else {
+                            settle_state = TileSettleState::idle();
+                            follow_up_deadline = None;
                         }
                     }
                 }
@@ -11962,6 +13165,23 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                     .last_hr
                     .store(ctx.last_hr.load(Ordering::Acquire), Ordering::Release);
 
+                let cur_snap = ctx.snapshot();
+                let dock_on = cur_snap.enabled
+                    && !cur_snap.shutdown
+                    && !cur_snap.paused_for_fullscreen
+                    && cur_snap.tweaks().dock_animation;
+                let dock_hovered = dock_on
+                    && collect_taskbar_hwnds()
+                        .into_iter()
+                        .any(|h| cursor_dip_on_taskbar_hwnd(h).is_some());
+                if dock_hovered {
+                    dispatch_dock_hover_mag_tick(&ctx, false);
+                    dock_was_hovered = true;
+                } else if dock_was_hovered {
+                    dispatch_dock_hover_mag_tick(&ctx, true);
+                    dock_was_hovered = false;
+                }
+
                 let next_wake = match (follow_up_deadline, next_root_retry_at) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -11973,10 +13193,22 @@ fn run_tap_worker(vts_addr: usize, diag_addr: usize, init_data: String, my_gen: 
                     Some(due) => {
                         let rem = due.saturating_duration_since(std::time::Instant::now());
                         let ms = u32::try_from(rem.as_millis().max(1)).unwrap_or(INFINITE);
-                        if poll_dead_rt { ms.min(1000) } else { ms }
+                        if dock_hovered {
+                            ms.min(16)
+                        } else if poll_dead_rt {
+                            ms.min(1000)
+                        } else {
+                            ms
+                        }
                     }
                     None => {
-                        if poll_dead_rt { 1000 } else { INFINITE }
+                        if dock_hovered {
+                            16
+                        } else if poll_dead_rt {
+                            1000
+                        } else {
+                            INFINITE
+                        }
                     }
                 };
                 let mut handles = Vec::with_capacity(4);
@@ -12137,7 +13369,9 @@ mod tests {
     #[test]
     fn shared_state_layout_matches_contract() {
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
-        assert_eq!(TAP_SHARED_SIZE, 528);
+        assert_eq!(TAP_SHARED_SIZE, 544);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tweaks_packed), 524);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tweaks_extra), 528);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::offset_of!(TapSharedState, shutdown), 40);
         assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_left_w_x10), 512);
@@ -12571,17 +13805,31 @@ mod tests {
 
     #[test]
     fn compute_clamped_island_rect_bounds_and_safety() {
-        assert_eq!(TAP_SHARED_VERSION, 48);
-        assert_eq!(TAP_SHARED_SIZE, 528);
+        assert_eq!(TAP_SHARED_VERSION, 53);
+        assert_eq!(TAP_SHARED_SIZE, 544);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
         assert_eq!(std::mem::offset_of!(TapSharedState, flyout_glass_packed), 520);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tweaks_packed), 524);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tweaks_extra), 528);
         assert_eq!(std::mem::offset_of!(TapSharedState, metrics_seq), 100);
         assert_eq!(std::mem::offset_of!(TapSharedState, bar_count), 104);
         assert_eq!(std::mem::offset_of!(TapSharedState, rim_intensity), 108);
         assert_eq!(std::mem::offset_of!(TapSharedState, adaptive_frost), 112);
         assert_eq!(std::mem::offset_of!(TapSharedState, compact_height), 116);
         assert_eq!(std::mem::offset_of!(TapSharedState, bars), 128);
-        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 33);
+        assert_eq!(start_menu::START_TAP_SHARED_VERSION, 35);
+        let tw = TapTweaks {
+            dock_animation: true,
+            dock_max_scale_pct: 140,
+            height_px: 52,
+            icon_scale_pct: 110,
+            tray_hide_flags: 0b10101,
+            tray_icon_spacing: 6,
+            overflow_grid_cols: 5,
+        };
+        let (p, e) = pack_tap_tweaks(tw);
+        assert_eq!(p & 0x03, 0);
+        assert_eq!(unpack_tap_tweaks(p, e), tw);
         assert_eq!(
             blend_adaptive_tint(0x000000, 0xFFFFFF, 0.78),
             0xC7C7C7
@@ -12695,6 +13943,7 @@ mod tests {
             is_task_btn: bool,
         ) -> IslandChildSpan {
             IslandChildSpan {
+                key: 0,
                 x0,
                 x1: x0 + w,
                 y0,
@@ -13112,40 +14361,68 @@ mod tests {
     fn tiles_extract_rects_and_frost_palette_match_wallpaper() {
         let spans = vec![
             IslandChildSpan {
-                x0: 400.0, x1: 444.0, y0: 0.0, y1: 48.0, opacity: 1.0,
+                key: 101, x0: 400.0, x1: 444.0, y0: 0.0, y1: 48.0, opacity: 1.0,
                 is_start: true, is_task_btn: false, is_system_tray: false,
             },
             IslandChildSpan {
-                x0: 446.0, x1: 552.0, y0: 0.0, y1: 48.0, opacity: 1.0,
+                key: 102, x0: 446.0, x1: 552.0, y0: 0.0, y1: 48.0, opacity: 1.0,
                 is_start: false, is_task_btn: false, is_system_tray: false,
             },
-            // Overlapping duplicate ignored.
+            // Overlapping duplicate ignored (lower opacity than sibling).
             IslandChildSpan {
-                x0: 450.0, x1: 540.0, y0: 0.0, y1: 48.0, opacity: 1.0,
+                key: 103, x0: 450.0, x1: 540.0, y0: 0.0, y1: 48.0, opacity: 0.9,
                 is_start: false, is_task_btn: false, is_system_tray: false,
             },
-            // Fading-out button ignored.
+            // Nearly invisible fading-out button (<0.08) ignored.
             IslandChildSpan {
-                x0: 556.0, x1: 600.0, y0: 0.0, y1: 48.0, opacity: 0.2,
+                key: 104, x0: 556.0, x1: 600.0, y0: 0.0, y1: 48.0, opacity: 0.04,
+                is_start: false, is_task_btn: true, is_system_tray: false,
+            },
+            // Mid-fade button (0.45) kept so its glass tile fades in lockstep with its icon.
+            IslandChildSpan {
+                key: 105, x0: 604.0, x1: 648.0, y0: 0.0, y1: 48.0, opacity: 0.45,
+                is_start: false, is_task_btn: true, is_system_tray: false,
+            },
+            // Shrinking closing button (<28 dip) ignored so it never freezes as a sliver.
+            IslandChildSpan {
+                key: 109, x0: 650.0, x1: 672.0, y0: 0.0, y1: 48.0, opacity: 1.0,
                 is_start: false, is_task_btn: true, is_system_tray: false,
             },
             // Offscreen button ignored.
             IslandChildSpan {
-                x0: -10044.0, x1: -10000.0, y0: 0.0, y1: 48.0, opacity: 1.0,
+                key: 106, x0: -10044.0, x1: -10000.0, y0: 0.0, y1: 48.0, opacity: 1.0,
                 is_start: false, is_task_btn: true, is_system_tray: false,
             },
             // Tray extension ignored.
             IslandChildSpan {
-                x0: 1400.0, x1: 1650.0, y0: 0.0, y1: 48.0, opacity: 1.0,
+                key: 107, x0: 1400.0, x1: 1650.0, y0: 0.0, y1: 48.0, opacity: 1.0,
                 is_start: false, is_task_btn: false, is_system_tray: true,
             },
+            // Full-opacity replacement at same slot replaces low-opacity duplicate.
             IslandChildSpan {
-                x0: 556.0, x1: 600.0, y0: 0.0, y1: 48.0, opacity: 1.0,
+                key: 108, x0: 556.0, x1: 600.0, y0: 0.0, y1: 48.0, opacity: 1.0,
                 is_start: false, is_task_btn: true, is_system_tray: false,
             },
         ];
-        let rects = super::extract_tiles_item_rects(&spans, (400.0, 600.0), 1706.0, 48.0);
-        assert_eq!(rects, vec![(400.0, 444.0), (446.0, 552.0), (556.0, 600.0)]);
+        let rects = super::extract_tiles_item_rects(&spans, (400.0, 650.0), 1706.0, 48.0);
+        assert_eq!(
+            rects,
+            vec![
+                (101, 400.0, 444.0, 1.0),
+                (102, 446.0, 552.0, 1.0),
+                (108, 556.0, 600.0, 1.0),
+                (105, 604.0, 648.0, 0.45),
+            ]
+        );
+
+        let mut settle = super::TileSettleState::idle();
+        settle.arm();
+        assert!(settle.record_tick(111, true));
+        assert!(settle.record_tick(222, false));
+        assert!(settle.record_tick(222, false));
+        assert!(settle.record_tick(222, false));
+        assert!(settle.record_tick(222, false));
+        assert!(!settle.record_tick(222, false)); // Disarmed after 4 stable non-fading ticks.
 
         let light_cfg = TapConfigSnapshot {
             adaptive_frost: true,
@@ -13163,6 +14440,15 @@ mod tests {
         assert_eq!(pl.blur_sigma, 20.0);
         assert_eq!(pd.blur_sigma, 20.0);
         assert!(pl.tray_alpha < pd.tray_alpha);
+        // Verify uniform tile tint/rim packing matches right-side TrayTile liquid_glass_brush inputs.
+        let pack = |rgb: u32, a: f32| {
+            (((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24) | (rgb & 0x00FF_FFFF)
+        };
+        let tl_tint = pack(pl.base_rgb, pl.tray_alpha);
+        assert_eq!(tl_tint & 0x00FF_FFFF, pl.base_rgb & 0x00FF_FFFF);
+        assert_eq!((tl_tint >> 24) & 0xFF, (pl.tray_alpha * 255.0).round() as u32);
+        assert_eq!(pl.saturation, 1.35);
+        assert_eq!(pd.saturation, 1.35);
     }
 
     #[test]
@@ -13239,6 +14525,81 @@ mod tests {
         assert_eq!(
             desired_taskbar_element_theme(true, TAP_MODE_CLEAR, false, true, 0xCCFF_FFFF),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn expanded_task_button_owner_excludes_search_and_tiles_styles_buttons() {
+        for (ty, name) in [
+            ("Taskbar.TaskListButton", "TaskListButton"),
+            ("Taskbar.ExperienceToggleButton", "LaunchListButton"),
+            ("Taskbar.StartButton", "StartButton"),
+            ("Taskbar.ToggleButton", "TaskViewButton"),
+            ("Windows.UI.Xaml.Controls.Button", "StartButton"),
+            ("Windows.UI.Xaml.Controls.Button", "TaskViewButton"),
+        ] {
+            assert!(is_task_button_owner(ty, name), "expected owner match for ({ty}, {name})");
+        }
+        // Wide Search box owns SearchPillBg; its inner BackgroundElement must stay excluded to avoid double borders.
+        assert!(!is_task_button_owner("SearchUx.SearchUI.SearchButtonControl", "SearchButton"));
+        assert!(!is_task_button_owner("Taskbar.TaskbarFrame", "TaskbarFrame"));
+
+        let cfg = TapConfigSnapshot {
+            enabled: true,
+            mode: TAP_MODE_TILES,
+            ..TapConfigSnapshot::default()
+        };
+        assert!(target_kind_is_styled(TargetKind::TaskButtonBg, &cfg));
+        assert!(target_kind_is_styled(TargetKind::SearchPillBg, &cfg));
+        assert!(target_kind_is_styled(TargetKind::SearchInnerBg, &cfg));
+        assert!(target_kind_is_styled(TargetKind::TrayTile, &cfg));
+        assert!(target_kind_is_styled(TargetKind::TrayInnerBg, &cfg));
+        assert!(!target_kind_is_styled(TargetKind::SystemTrayGrid, &cfg));
+
+        for other_mode in [
+            TAP_MODE_CLEAR,
+            TAP_MODE_ISLANDS,
+            TAP_MODE_SHELF,
+            TAP_MODE_DOCK,
+            TAP_MODE_NOTCH,
+        ] {
+            let other_cfg = TapConfigSnapshot {
+                enabled: true,
+                mode: other_mode,
+                ..TapConfigSnapshot::default()
+            };
+            assert!(
+                !target_kind_is_styled(TargetKind::SearchInnerBg, &other_cfg),
+                "SearchInnerBg should only style in TAP_MODE_TILES, not mode={other_mode}"
+            );
+        }
+
+        let mut reg = TreeRegistry::default();
+        assert!(reg.record_add(0, 1, "Taskbar.TaskbarFrame", "TaskbarFrame").is_some());
+        assert!(reg.record_add(1, 2, "Windows.UI.Xaml.Controls.Grid", "RootGrid").is_some());
+        assert!(reg
+            .record_add(2, 3, "Microsoft.UI.Xaml.Controls.ItemsRepeater", "TaskbarFrameRepeater")
+            .is_none());
+        assert!(reg.record_add(3, 4, "Taskbar.TaskListButton", "TaskListButton").is_none());
+        assert_eq!(
+            reg.record_add(4, 5, "Windows.UI.Xaml.Controls.Border", "BackgroundElement"),
+            Some(TargetKind::TaskButtonBg)
+        );
+        assert!(reg.record_add(3, 6, "Taskbar.TaskbarExtensionElement", "").is_none());
+        assert!(reg.record_add(6, 7, "SearchUx.SearchUI.SearchButtonControl", "").is_none());
+        assert!(reg
+            .record_add(7, 8, "SearchUx.SearchUI.SearchPillButton", "SearchPill_2605")
+            .is_none());
+        assert!(reg
+            .record_add(8, 9, "SearchUx.SearchUI.SearchButtonRootGrid", "SearchBoxButtonRootPanel")
+            .is_none());
+        assert_eq!(
+            reg.record_add(9, 10, "Windows.UI.Xaml.Controls.Border", "BackgroundElement"),
+            Some(TargetKind::SearchInnerBg)
+        );
+        assert_eq!(
+            reg.record_add(9, 11, "Windows.UI.Xaml.Controls.Border", "SearchPillBackgroundElement"),
+            Some(TargetKind::SearchPillBg)
         );
     }
 }

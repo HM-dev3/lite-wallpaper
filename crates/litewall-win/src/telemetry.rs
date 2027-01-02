@@ -598,7 +598,7 @@ impl SystemTelemetry {
                 out.gpu_vram_total_bytes = self.last_vram_total;
             }
 
-            let full_scan = (self.gpu_node_scan_tick % 60) == 0;
+            let full_scan = (self.gpu_node_scan_tick % 180) == 0;
             self.gpu_node_scan_tick = self.gpu_node_scan_tick.wrapping_add(1);
             let mut max_pct = 0.0f64;
             let mut any_ok = false;

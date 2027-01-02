@@ -361,6 +361,11 @@ struct WidgetWindow {
     note_editing: bool,
     note_kind_is_quote: bool,
     note_draft: String,
+
+    is_web_window: bool,
+    web_host: Option<crate::webview::WebWidgetHost>,
+    web_dir: String,
+    last_web_bridge_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -374,6 +379,9 @@ struct DragState {
 
 impl WidgetWindow {
     fn destroy_win(&mut self) {
+        if let Some(mut host) = self.web_host.take() {
+            host.close();
+        }
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -696,6 +704,9 @@ impl DesktopWidgetsController {
         if is_fs {
             for win in self.windows.values_mut() {
                 if win.visible && !win.hwnd.0.is_null() {
+                    if let Some(ref host) = win.web_host {
+                        host.set_visible(false);
+                    }
                     unsafe {
                         let _ = ShowWindow(win.hwnd, SW_HIDE);
                     }
@@ -903,24 +914,30 @@ impl DesktopWidgetsController {
         self.v4_ext_net.configure(lyrics_req, gh_user, fx_param);
 
         // Poll only the hardware sensors needed by active widgets (shared SystemTelemetry!)
-        let need_cpu = active_kinds.iter().any(|k| {
-            matches!(
-                *k,
-                "glass_pill_clock" | "nothing_twin_dials" | "smart_summary" | "orbital_telemetry"
-                    | "sparkline_graph" | "thermal_power_pill" | "cpu_core_grid"
-            )
-        });
+        let has_custom_web = active_kinds.contains("custom_web");
+        let need_cpu = has_custom_web
+            || active_kinds.iter().any(|k| {
+                matches!(
+                    *k,
+                    "glass_pill_clock" | "nothing_twin_dials" | "smart_summary" | "orbital_telemetry"
+                        | "sparkline_graph" | "thermal_power_pill" | "cpu_core_grid"
+                )
+            });
         let need_ghz = active_kinds.contains("thermal_power_pill");
-        let need_ram = active_kinds.iter().any(|k| {
-            matches!(
-                *k,
-                "nothing_twin_dials" | "smart_summary" | "orbital_telemetry" | "sparkline_graph"
-            )
-        });
-        let need_gpu = active_kinds
-            .iter()
-            .any(|k| matches!(*k, "nothing_twin_dials" | "orbital_telemetry" | "sparkline_graph"));
-        let need_net = active_kinds.contains("net_speed_ping") || active_kinds.contains("sparkline_graph");
+        let need_ram = has_custom_web
+            || active_kinds.iter().any(|k| {
+                matches!(
+                    *k,
+                    "nothing_twin_dials" | "smart_summary" | "orbital_telemetry" | "sparkline_graph"
+                )
+            });
+        let need_gpu = has_custom_web
+            || active_kinds
+                .iter()
+                .any(|k| matches!(*k, "nothing_twin_dials" | "orbital_telemetry" | "sparkline_graph"));
+        let need_net = has_custom_web
+            || active_kinds.contains("net_speed_ping")
+            || active_kinds.contains("sparkline_graph");
 
         if (need_cpu || need_ghz || need_ram || need_gpu || need_net)
             && self
@@ -1078,10 +1095,12 @@ impl DesktopWidgetsController {
                     // owned by the desktop shell (preserves Win+D and prevents boot Z-order pops).
                     continue;
                 }
+                let is_web = eff_inst.kind == "custom_web";
                 if let Some(win) = create_widget_window(
                     &eff_inst.uid,
                     effective_locked,
                     entry.interactive,
+                    is_web,
                     &self.sink,
                     i32::from(lt.wYear),
                     u32::from(lt.wMonth),
@@ -1121,7 +1140,108 @@ impl DesktopWidgetsController {
                 win.hwnd,
                 effective_locked && !entry.interactive,
                 wants_keyboard,
+                win.is_web_window,
             );
+
+            if win.is_web_window {
+                let dir_str = eff_inst.param.trim().to_string();
+                let dir_path = std::path::Path::new(&dir_str);
+                let Ok(manifest) = litewall_core::widgets::parse_custom_widget_manifest(dir_path) else {
+                    if let Some(ref host) = win.web_host {
+                        host.set_visible(false);
+                    }
+                    if win.visible && !win.hwnd.0.is_null() {
+                        unsafe { let _ = ShowWindow(win.hwnd, SW_HIDE); }
+                        win.visible = false;
+                    }
+                    continue;
+                };
+                let dpi = if win.visible {
+                    dpi_for_window(win.hwnd)
+                } else {
+                    let target_pt = POINT { x: eff_x + 48, y: eff_y + 32 };
+                    let target_mon = unsafe { MonitorFromPoint(target_pt, MONITOR_DEFAULTTONEAREST) };
+                    dpi_for_monitor(target_mon).unwrap_or_else(|| dpi_for_window(win.hwnd))
+                };
+                let dpi_scale = dpi as f32 / 96.0;
+                let total_scale = dpi_scale * (f32::from(eff_inst.scale_pct.clamp(60, 200)) / 100.0);
+                let w_px = (f32::from(manifest.width) * total_scale).round().max(64.0) as i32;
+                let h_px = (f32::from(manifest.height) * total_scale).round().max(48.0) as i32;
+                let drag_h = if effective_locked {
+                    0
+                } else {
+                    (18.0 * dpi_scale).round() as i32
+                };
+                let win_h = h_px + drag_h;
+                let (mut x_px, mut y_px) = (
+                    (eff_x as f32 * dpi_scale).round() as i32,
+                    (eff_y as f32 * dpi_scale).round() as i32,
+                );
+                let clamped = clamp_to_monitor_work_area(x_px, y_px, w_px, win_h);
+                x_px = clamped.0;
+                y_px = clamped.1;
+                let px_rect = (x_px, y_px, w_px, win_h);
+                if !win.visible || win.last_px_rect != px_rect || z_order_refresh || force_z_refresh || insert_after_changed {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            win.hwnd,
+                            Some(insert_after),
+                            x_px,
+                            y_px,
+                            w_px,
+                            win_h,
+                            SWP_NOACTIVATE | if !win.visible { SWP_SHOWWINDOW } else { Default::default() },
+                        );
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                            Some(win.hwnd),
+                            None,
+                            false,
+                        );
+                    }
+                    win.visible = true;
+                    win.last_px_rect = px_rect;
+                }
+                let web_bounds = RECT { left: 0, top: drag_h, right: w_px, bottom: win_h };
+                if win.web_dir != dir_str || win.web_host.is_none() {
+                    if let Some(mut old) = win.web_host.take() {
+                        old.close();
+                    }
+                    if let Ok(host) = crate::webview::WebWidgetHost::create(
+                        win.hwnd,
+                        web_bounds,
+                        &eff_inst.uid,
+                        dir_path,
+                        &manifest.entry_rel,
+                    ) {
+                        win.web_host = Some(host);
+                        win.web_dir = dir_str;
+                        win.last_web_bridge_at = None;
+                    }
+                }
+                if let Some(ref mut host) = win.web_host {
+                    host.poll_init();
+                    host.resize(web_bounds);
+                    host.set_visible(true);
+                    if win.last_web_bridge_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        win.last_web_bridge_at = Some(Instant::now());
+                        let mut b = Json::object();
+                        b.set("cpu", f64::from(self.last_sample.cpu_pct))
+                            .set("ram", f64::from(self.last_sample.ram_pct))
+                            .set("gpu", f64::from(self.last_sample.gpu_pct))
+                            .set("netDown", self.last_sample.net_down_bps / 1024.0)
+                            .set("netUp", self.last_sample.net_up_bps / 1024.0)
+                            .set("time", format!("{:02}:{:02}", lt.wHour, lt.wMinute))
+                            .set("date", format!("{:04}-{:02}-{:02}", lt.wYear, lt.wMonth, lt.wDay))
+                            .set("mediaTitle", media_info.title.clone())
+                            .set("mediaArtist", media_info.artist.clone())
+                            .set("mediaPlaying", media_info.playing)
+                            .set("lightWallpaper", self.wallpaper_is_light);
+                        host.push_bridge_json(&b.dump());
+                    }
+                }
+                visible_now += 1;
+                continue;
+            }
 
             // Flip clock animation check
             let hm = (u32::from(lt.wHour), u32::from(lt.wMinute));
@@ -1591,7 +1711,7 @@ impl DesktopWidgetsController {
                                         .store(false, Ordering::Release);
                                 }
                             }
-                            apply_window_ex_style(win.hwnd, false, false);
+                            apply_window_ex_style(win.hwnd, false, false, win.is_web_window);
                         }
                     }
                 }
@@ -2057,7 +2177,7 @@ impl DesktopWidgetsController {
                         (*win.payload).spotlight_active.store(true, Ordering::Release);
                     }
                 }
-                apply_window_ex_style(win.hwnd, false, true);
+                apply_window_ex_style(win.hwnd, false, true, win.is_web_window);
                 win.spotlight_results = self.spotlight_provider.query(&win.spotlight_query);
                 win.spotlight_sel = 0;
                 focus_widget_window_for_typing(win.hwnd);
@@ -2081,7 +2201,7 @@ impl DesktopWidgetsController {
                             (*win.payload).spotlight_active.store(false, Ordering::Release);
                         }
                     }
-                    apply_window_ex_style(win.hwnd, false, false);
+                    apply_window_ex_style(win.hwnd, false, false, win.is_web_window);
                 }
             }
             WidgetAction::SetVolumePct | WidgetAction::SetBrightnessPct => {}
@@ -2284,7 +2404,7 @@ impl DesktopWidgetsController {
                 (*win.payload).spotlight_active.store(true, Ordering::Release);
             }
         }
-        apply_window_ex_style(win.hwnd, false, true);
+        apply_window_ex_style(win.hwnd, false, true, win.is_web_window);
         focus_widget_window_for_typing(win.hwnd);
     }
 
@@ -2305,7 +2425,7 @@ impl DesktopWidgetsController {
                         .store(keep_kbd, Ordering::Release);
                 }
             }
-            apply_window_ex_style(win.hwnd, false, keep_kbd);
+            apply_window_ex_style(win.hwnd, false, keep_kbd, win.is_web_window);
             (
                 win.note_kind_is_quote,
                 std::mem::take(&mut win.note_draft),
@@ -2379,7 +2499,7 @@ impl DesktopWidgetsController {
                         (*win.payload).spotlight_active.store(false, Ordering::Release);
                     }
                 }
-                apply_window_ex_style(win.hwnd, false, false);
+                apply_window_ex_style(win.hwnd, false, false, win.is_web_window);
             }
             0x26 => {
                 // VK_UP
@@ -2412,7 +2532,7 @@ impl DesktopWidgetsController {
                         (*win.payload).spotlight_active.store(false, Ordering::Release);
                     }
                 }
-                apply_window_ex_style(win.hwnd, false, false);
+                apply_window_ex_style(win.hwnd, false, false, win.is_web_window);
             }
             _ => {}
         }
@@ -3572,7 +3692,7 @@ fn focus_widget_window_for_typing(hwnd: HWND) {
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
-    apply_window_ex_style(hwnd, false, true);
+    apply_window_ex_style(hwnd, false, true, false);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -3601,12 +3721,16 @@ fn focus_widget_window_for_typing(hwnd: HWND) {
     }
 }
 
-fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool) {
+fn apply_window_ex_style(hwnd: HWND, click_through: bool, spotlight_active: bool, is_web_window: bool) {
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
     let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    let mut next = BASE_EX_STYLE;
+    let mut next = if is_web_window {
+        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0
+    } else {
+        BASE_EX_STYLE
+    };
     if click_through && !spotlight_active {
         next |= WS_EX_TRANSPARENT.0;
     }
@@ -3662,6 +3786,7 @@ fn create_widget_window(
     uid: &str,
     locked: bool,
     interactive: bool,
+    is_web_window: bool,
     sink: &Arc<Mutex<SharedEventSink>>,
     year: i32,
     month: u32,
@@ -3672,10 +3797,15 @@ fn create_widget_window(
     let class_w = to_wide(WIDGET_WINDOW_CLASS);
     let title_w = to_wide("");
     let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-    let ex_style = if locked && !interactive {
-        BASE_EX_STYLE | WS_EX_TRANSPARENT.0
+    let base_ex = if is_web_window {
+        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0
     } else {
         BASE_EX_STYLE
+    };
+    let ex_style = if locked && !interactive {
+        base_ex | WS_EX_TRANSPARENT.0
+    } else {
+        base_ex
     };
     let payload = Box::into_raw(Box::new(WindowAtomPayload {
         uid: uid.to_string(),
@@ -3713,6 +3843,17 @@ fn create_widget_window(
         }
         return None;
     }
+    if is_web_window {
+        let margins = windows::Win32::UI::Controls::MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
+    }
     Some(WidgetWindow {
         hwnd,
         payload,
@@ -3747,6 +3888,10 @@ fn create_widget_window(
         note_editing: false,
         note_kind_is_quote: false,
         note_draft: String::new(),
+        is_web_window,
+        web_host: None,
+        web_dir: String::new(),
+        last_web_bridge_at: None,
     })
 }
 
@@ -3819,6 +3964,41 @@ unsafe extern "system" fn widget_wndproc(
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cursor));
             LRESULT(1)
+        }
+        0x000F => {
+            // Paint subtle monochrome drag-handle strip above unlocked custom WebView2 widgets (#107).
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::Graphics::Gdi::{
+                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+            };
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.0.is_null() {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                );
+                if (ex & (WS_EX_LAYERED.0 as isize)) == 0 && !payload.locked.load(Ordering::Acquire) {
+                    let w = (rc.right - rc.left).max(1);
+                    let h = ((18.0 * (dpi_for_window(hwnd).max(96) as f32 / 96.0)).round() as i32)
+                        .min((rc.bottom - rc.top).max(1));
+                    let strip = RECT { left: 0, top: 0, right: w, bottom: h };
+                    let bg = CreateSolidBrush(COLORREF(0x0018_1818));
+                    let _ = FillRect(hdc, &strip, bg);
+                    let _ = DeleteObject(bg.into());
+                    let gw = (36.min(w / 2)).max(12);
+                    let gx = (w - gw) / 2;
+                    let gy = (h / 2) - 1;
+                    let grip = RECT { left: gx, top: gy, right: gx + gw, bottom: gy + 2 };
+                    let gb = CreateSolidBrush(COLORREF(0x0078_7878));
+                    let _ = FillRect(hdc, &grip, gb);
+                    let _ = DeleteObject(gb.into());
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let x_px = (l.0 & 0xFFFF) as i16 as i32;
@@ -3973,7 +4153,7 @@ mod tests {
         let res = ctrl
             .capture_all_widgets(&temp_dir, &mut tel, 60.0, "video", "")
             .expect("capture_all_widgets should succeed");
-        assert_eq!(res.num_field("count"), Some(55.0));
+        assert_eq!(res.num_field("count"), Some(56.0));
         let sheet = Path::new(res.str_field("contact_sheet").unwrap());
         assert!(sheet.is_file());
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3987,7 +4167,7 @@ mod tests {
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             )
         };
-        assert_eq!(WIDGET_CATALOG.len(), 55);
+        assert_eq!(WIDGET_CATALOG.len(), 56);
         for entry in WIDGET_CATALOG {
             let still = render_widget_preview_still(entry, None)
                 .unwrap_or_else(|| panic!("preview still missing for {}", entry.slug));
@@ -4186,7 +4366,7 @@ mod tests {
         assert!(!should_accept_keyboard_input(false, false));
 
         let sink = Arc::new(Mutex::new(SharedEventSink::default()));
-        let mut win = create_widget_window("quote_test", false, true, &sink, 2026, 12)
+        let mut win = create_widget_window("quote_test", false, true, false, &sink, 2026, 12)
             .expect("create quote widget window");
         win.spotlight_active = false;
         win.note_editing = true;

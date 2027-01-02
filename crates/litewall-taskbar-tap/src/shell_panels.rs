@@ -51,7 +51,7 @@ const IID_ICONTROL: GUID = GUID::from_u128(0xA8912263_2951_4F58_A9C5_5A134EAA7F0
 const IID_ICONTROL_STATICS7: GUID = GUID::from_u128(0xAEE1CA45_C910_5DAB_A266_FDF50C0BEDD2);
 
 pub(crate) const PANELS_TAP_SHARED_MAGIC: u32 = 0x4C57_504E; // 'LWPN'
-pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 9;
+pub(crate) const PANELS_TAP_SHARED_VERSION: u32 = 11;
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PANEL_STYLE_CLEAR: u32 = 0;
@@ -120,7 +120,9 @@ pub(crate) struct ShellPanelsTapSharedState {
     pub(crate) diag_advise_hr: AtomicI32,
     pub(crate) adaptive_tint_rgb: AtomicU32,
     pub(crate) wallpaper_is_light: AtomicU32,
-    pub(crate) _reserved: [u32; 6],
+    pub(crate) suppress_native_toasts: AtomicU32,
+    pub(crate) _reserved_slot: AtomicU32,
+    pub(crate) _reserved: [u32; 4],
 }
 const _: () = assert!(std::mem::size_of::<ShellPanelsTapSharedState>() == 128);
 
@@ -142,6 +144,7 @@ struct PanelConfigSnapshot {
     shutdown: bool,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    suppress_native_toasts: bool,
 }
 
 impl PanelConfigSnapshot {
@@ -163,6 +166,7 @@ impl PanelConfigSnapshot {
             shutdown: s.shutdown.load(Ordering::Acquire) != 0,
             adaptive_tint_rgb: s.adaptive_tint_rgb.load(Ordering::Acquire) & 0x00FF_FFFF,
             wallpaper_is_light: s.wallpaper_is_light.load(Ordering::Acquire) != 0,
+            suppress_native_toasts: s.suppress_native_toasts.load(Ordering::Acquire) != 0,
         }
     }
 }
@@ -175,6 +179,7 @@ pub(crate) enum PanelTargetKind {
     MediaRoot,
     JumpListSurface,
     ToastSurface,
+    StandaloneToastBanner,
     TransparentInnerPlate,
     QuickSettingsTile,
     QuickSettingsSplitLeft,
@@ -340,7 +345,15 @@ pub(crate) fn classify_panel_node_with_split_hint(
         ))
         || elem_type.ends_with("FlexibleItemView")
     {
+        if !in_notif_or_cal && elem_name != "ItemOpaquePlating" {
+            return Some(PanelTargetKind::StandaloneToastBanner);
+        }
         return Some(PanelTargetKind::ToastSurface);
+    }
+    if !in_notif_or_cal
+        && (elem_name == "FlexibleNormalToastView" || elem_type.ends_with("FlexibleToastView"))
+    {
+        return Some(PanelTargetKind::StandaloneToastBanner);
     }
     if elem_type.ends_with("FocusSessionControl") {
         return Some(PanelTargetKind::FocusSection);
@@ -961,7 +974,7 @@ unsafe fn set_collapsed_vis(
 
 fn panel_cfg_sig(cfg: &PanelConfigSnapshot) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let bytes: [u8; 16] = [
+    let bytes: [u8; 17] = [
         u8::from(cfg.enabled),
         cfg.style as u8,
         cfg.opacity as u8,
@@ -978,6 +991,7 @@ fn panel_cfg_sig(cfg: &PanelConfigSnapshot) -> u64 {
         (cfg.adaptive_tint_rgb >> 8) as u8,
         cfg.adaptive_tint_rgb as u8,
         u8::from(cfg.wallpaper_is_light),
+        u8::from(cfg.suppress_native_toasts),
     ];
     for b in bytes {
         h ^= u64::from(b);
@@ -1087,6 +1101,7 @@ unsafe fn apply_panel_target_on_ui(
     if !skip_work {
         let do_iface = t.do_iface;
         let (bg_dp, bb_dp, bt_dp, cr_dp) = panel_target_dps(&t, &p);
+        let is_standalone_toast = t.kind == PanelTargetKind::StandaloneToastBanner;
         let is_surface_target = !matches!(
             t.kind,
             PanelTargetKind::FocusSection
@@ -1111,7 +1126,8 @@ unsafe fn apply_panel_target_on_ui(
                 t.orig_border_thickness
                     .ensure_captured(do_iface, bt_dp, p.unset_key);
                 t.orig_corner.ensure_captured(do_iface, cr_dp, p.unset_key);
-            } else {
+            }
+            if !is_surface_target || is_standalone_toast {
                 t.orig_vis
                     .ensure_captured(do_iface, p.visibility, p.unset_key);
                 t.orig_opacity
@@ -1265,6 +1281,47 @@ unsafe fn apply_panel_target_on_ui(
                     }
                     set_corner_radius_dp(do_iface, cr_dp, p.border_corner, params.corner_radius);
                     styled_now = true;
+                } else {
+                    restore_saved_target(&mut t, &p);
+                }
+            }
+            PanelTargetKind::StandaloneToastBanner => {
+                if cfg.suppress_native_toasts {
+                    let d_op = crate::boxed_double(0.0);
+                    if !d_op.is_null() {
+                        if !p.opacity.is_null() {
+                            let _ = do_set_value(do_iface, p.opacity, d_op);
+                        }
+                        com_release(d_op);
+                    }
+                    set_collapsed_vis(do_iface, p.visibility, &t.orig_vis, true);
+                    styled_now = true;
+                } else if cfg.style_toasts {
+                    t.orig_vis.restore(do_iface, p.visibility, false);
+                    t.orig_opacity.restore(do_iface, p.opacity, false);
+                    let (brush_opt, _) = liquid_glass_brush(
+                        t.insp,
+                        params.blur_sigma,
+                        params.saturation,
+                        params.tint_rgb,
+                        (params.tint_alpha + 0.06).min(0.85),
+                        params.fallback_argb,
+                    );
+                    let hr = set_brush_dp(do_iface, bg_dp, brush_opt);
+                    if hr.is_ok() {
+                        styled_now = true;
+                        ctx.inc_apply_ok();
+                    }
+                    if let Some(rim) = liquid_rim_brush(
+                        params.rim_top,
+                        params.rim_upper,
+                        params.rim_lower,
+                        params.rim_bot,
+                    ) {
+                        let _ = set_brush_dp(do_iface, bb_dp, Some(rim));
+                    }
+                    set_boxed_thickness_dp(do_iface, bt_dp, p.border_thickness, 1, 1, 1, 1);
+                    set_corner_radius_dp(do_iface, cr_dp, p.border_corner, params.corner_radius);
                 } else {
                     restore_saved_target(&mut t, &p);
                 }
@@ -2117,6 +2174,7 @@ unsafe extern "system" fn ptc_on_vtc(
             | PanelTargetKind::ControlCenterRoot
             | PanelTargetKind::MediaRoot
             | PanelTargetKind::ToastSurface
+            | PanelTargetKind::StandaloneToastBanner
             | PanelTargetKind::TransparentInnerPlate
     );
     if watch_props && !do2_iface.is_null() {
@@ -2635,7 +2693,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShellPanelsTapSharedState>(), 128);
         assert_eq!(std::mem::offset_of!(ShellPanelsTapSharedState, shutdown), 60);
         assert_eq!(PANELS_TAP_SHARED_MAGIC, 0x4C57_504E);
-        assert_eq!(PANELS_TAP_SHARED_VERSION, 9);
+        assert_eq!(PANELS_TAP_SHARED_VERSION, 11);
     }
 
     #[test]
@@ -2734,6 +2792,18 @@ mod tests {
         );
         assert_eq!(
             classify_panel_node("Windows.UI.Xaml.Controls.Border", "ToastBackgroundBorder", &[]),
+            Some(PanelTargetKind::StandaloneToastBanner)
+        );
+        assert_eq!(
+            classify_panel_node("ActionCenter.FlexibleToastView", "FlexibleNormalToastView", &[]),
+            Some(PanelTargetKind::StandaloneToastBanner)
+        );
+        assert_eq!(
+            classify_panel_node(
+                "Windows.UI.Xaml.Controls.Border",
+                "ToastBackgroundBorder",
+                &[("Windows.UI.Xaml.Controls.Grid", "NotificationCenterGrid")]
+            ),
             Some(PanelTargetKind::ToastSurface)
         );
         assert_eq!(

@@ -2,7 +2,7 @@
 //! Uses WinUI 3 `InitializeXamlDiagnosticsEx` + reversible PE IAT hooks inside `explorer.exe`
 //! on Windows 11, plus a clean immediate DWM backdrop fallback on Windows 10/11.
 
-use crate::explorer_blur::ExplorerBlurController;
+use crate::explorer_blur::{CustomAppGlassController, ExplorerBlurController};
 use crate::session::windows_build;
 use crate::strings::to_wide;
 use crate::taskbar::{
@@ -986,7 +986,9 @@ pub struct ExplorerController {
     styled_cabinets: HashSet<isize>,
     last_reassert_at: Option<Instant>,
     last_blur_nudge_at: Option<Instant>,
+    last_custom_glass_at: Option<Instant>,
     blur: ExplorerBlurController,
+    custom_glass: CustomAppGlassController,
     notify_hwnd: AtomicIsize,
     notify_msg: AtomicU32,
     adaptive_tint_rgb: u32,
@@ -1011,7 +1013,9 @@ impl ExplorerController {
             styled_cabinets: HashSet::new(),
             last_reassert_at: None,
             last_blur_nudge_at: None,
+            last_custom_glass_at: None,
             blur: ExplorerBlurController::new(),
+            custom_glass: CustomAppGlassController::new(),
             notify_hwnd: AtomicIsize::new(0),
             notify_msg: AtomicU32::new(0),
             adaptive_tint_rgb: 0,
@@ -1102,13 +1106,42 @@ impl ExplorerController {
         }
     }
 
+    pub fn tick_custom_glass(&mut self, rules: &[litewall_core::explorer::CustomGlassAppRule]) {
+        self.last_custom_glass_at = Some(Instant::now());
+        self.custom_glass.sync(rules, self.wallpaper_is_light);
+    }
+
+    pub fn tick_custom_glass_throttled(
+        &mut self,
+        rules: &[litewall_core::explorer::CustomGlassAppRule],
+        force: bool,
+    ) -> Option<Instant> {
+        if rules.is_empty() {
+            return None;
+        }
+        const IV: Duration = Duration::from_millis(8000);
+        let now = Instant::now();
+        let due = force
+            || self
+                .last_custom_glass_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= IV);
+        if due {
+            self.last_custom_glass_at = Some(now);
+            self.custom_glass.sync(rules, self.wallpaper_is_light);
+        }
+        Some(self.last_custom_glass_at.unwrap_or(now) + IV)
+    }
+
     pub fn apply(&mut self, s: &ExplorerSettings) {
         self.enabled = s.enabled;
         self.blur_amount = s.blur_amount.min(40);
         self.drive_shape = s.drive_shape.clone();
         self.icon_style = s.icon_style.clone();
+        // Per-app glass rules (#95) work independently of File Explorer Crystal glass.
+        self.custom_glass
+            .sync(&s.custom_glass_apps, self.wallpaper_is_light);
         if !s.enabled {
-            self.restore();
+            self.restore_explorer_only();
             return;
         }
         // Sync GPU GaussianBlur + caption-button contrast pill behind each visible CabinetWClass.
@@ -1231,7 +1264,7 @@ impl ExplorerController {
         }
     }
 
-    pub fn restore(&mut self) {
+    fn restore_explorer_only(&mut self) {
         self.enabled = false;
         self.styled_cabinets.clear();
         self.blur.restore();
@@ -1245,6 +1278,11 @@ impl ExplorerController {
             self.wallpaper_is_light,
         );
         self.fallback_windows = 0;
+    }
+
+    pub fn restore(&mut self) {
+        self.custom_glass.restore();
+        self.restore_explorer_only();
     }
 
     pub fn status(&self) -> (TapStatus, u32, u32, bool, i32) {

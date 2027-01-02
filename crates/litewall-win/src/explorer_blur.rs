@@ -1228,6 +1228,338 @@ impl Drop for ExplorerBlurController {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SavedAppGlass {
+    dwm_backdrop: u32,
+    dwm_dark: u32,
+    had_layered: bool,
+    orig_alpha: u8,
+    applied_backdrop: u32,
+    applied_dark: u32,
+    applied_alpha: u8,
+}
+
+fn is_protected_glass_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "explorer.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "lockapp.exe"
+            | "dwm.exe"
+            | "csrss.exe"
+            | "litewallpaper.exe"
+            | "litewallpaperruntime.exe"
+            | "litewallpaper.runtime.exe"
+    )
+}
+
+fn is_protected_glass_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "CabinetWClass"
+    )
+}
+
+fn dwm_backdrop_code(backdrop: &str) -> u32 {
+    match backdrop {
+        "mica" => 2,
+        "acrylic" => 3,
+        "tabbed" => 4,
+        _ => 3,
+    }
+}
+
+fn hwnd_process_basename_lower(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let base = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (!base.is_empty()).then_some(base)
+}
+
+fn restore_single_app_glass(hwnd: HWND, saved: SavedAppGlass) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+    };
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(38),
+            (&saved.dwm_backdrop as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            (&saved.dwm_dark as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if saved.had_layered {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), saved.orig_alpha, LWA_ALPHA);
+        } else if (ex & WS_EX_LAYERED.0) != 0 {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED.0) as i32);
+        }
+    }
+}
+
+/// Applies and cleanly restores per-app DWM backdrop + dark titlebar + optional alpha rules (#95).
+#[derive(Default)]
+pub struct CustomAppGlassController {
+    applied: HashMap<isize, SavedAppGlass>,
+    last_rules: Vec<litewall_core::explorer::CustomGlassAppRule>,
+    last_light: bool,
+    last_scan_at: Option<Instant>,
+}
+
+impl CustomAppGlassController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sync(
+        &mut self,
+        rules: &[litewall_core::explorer::CustomGlassAppRule],
+        wallpaper_is_light: bool,
+    ) {
+        if rules.is_empty() {
+            if !self.applied.is_empty() || !self.last_rules.is_empty() {
+                self.restore();
+            }
+            return;
+        }
+        let changed = self.last_rules != rules || self.last_light != wallpaper_is_light;
+        if !changed
+            && self
+                .last_scan_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1900))
+        {
+            return;
+        }
+        self.last_scan_at = Some(Instant::now());
+        self.last_rules = rules.to_vec();
+        self.last_light = wallpaper_is_light;
+
+        struct ScanCtx<'a> {
+            rules: &'a [litewall_core::explorer::CustomGlassAppRule],
+            matched: Vec<(HWND, u32, u8)>,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+            let ctx = &mut *(lparam.0 as *mut ScanCtx<'_>);
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return true.into();
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return true.into();
+            }
+            let mut cls_buf = [0u16; 96];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            if cls_len <= 0 {
+                return true.into();
+            }
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if is_protected_glass_class(&cls) {
+                return true.into();
+            }
+            let Some(exe) = hwnd_process_basename_lower(hwnd) else {
+                return true.into();
+            };
+            if is_protected_glass_exe(&exe) {
+                return true.into();
+            }
+            if let Some(rule) = ctx.rules.iter().find(|r| r.exe == exe) {
+                let alpha = ((u16::from(rule.opacity_pct.clamp(55, 100)) * 255) / 100) as u8;
+                ctx.matched
+                    .push((hwnd, dwm_backdrop_code(&rule.backdrop), alpha));
+            }
+            true.into()
+        }
+
+        let mut ctx = ScanCtx {
+            rules,
+            matched: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_cb),
+                LPARAM(&mut ctx as *mut ScanCtx<'_> as isize),
+            );
+        }
+
+        let dark_val = u32::from(!wallpaper_is_light);
+        let mut live_keys = HashSet::new();
+        for (hwnd, bd, alpha) in ctx.matched {
+            let key = hwnd.0 as isize;
+            live_keys.insert(key);
+            let saved = self.applied.entry(key).or_insert_with(|| unsafe {
+                use windows::Win32::Foundation::COLORREF;
+                use windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetLayeredWindowAttributes, GetWindowLongW, GWL_EXSTYLE,
+                };
+                let mut orig_bd = 0u32;
+                let _ = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(38),
+                    (&mut orig_bd as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let mut orig_dark = 0u32;
+                let _ = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(20),
+                    (&mut orig_dark as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                let had_layered = (ex & WS_EX_LAYERED.0) != 0;
+                let mut orig_alpha = 255u8;
+                if had_layered {
+                    let mut cr = COLORREF(0);
+                    let mut fl = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                    let _ = GetLayeredWindowAttributes(hwnd, Some(&mut cr), Some(&mut orig_alpha), Some(&mut fl));
+                }
+                SavedAppGlass {
+                    dwm_backdrop: orig_bd,
+                    dwm_dark: orig_dark,
+                    had_layered,
+                    orig_alpha,
+                    applied_backdrop: u32::MAX,
+                    applied_dark: u32::MAX,
+                    applied_alpha: 0,
+                }
+            });
+            if saved.applied_backdrop != bd
+                || saved.applied_dark != dark_val
+                || saved.applied_alpha != alpha
+            {
+                unsafe {
+                    use windows::Win32::Foundation::COLORREF;
+                    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE,
+                        LWA_ALPHA,
+                    };
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWINDOWATTRIBUTE(38),
+                        (&bd as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWINDOWATTRIBUTE(20),
+                        (&dark_val as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    if alpha < 255 {
+                        if (ex & WS_EX_LAYERED.0) == 0 {
+                            let _ = SetWindowLongW(
+                                hwnd,
+                                GWL_EXSTYLE,
+                                (ex | WS_EX_LAYERED.0) as i32,
+                            );
+                        }
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    } else if saved.had_layered {
+                        let _ = SetLayeredWindowAttributes(
+                            hwnd,
+                            COLORREF(0),
+                            saved.orig_alpha,
+                            LWA_ALPHA,
+                        );
+                    } else if (ex & WS_EX_LAYERED.0) != 0 {
+                        let _ = SetWindowLongW(
+                            hwnd,
+                            GWL_EXSTYLE,
+                            (ex & !WS_EX_LAYERED.0) as i32,
+                        );
+                    }
+                }
+                saved.applied_backdrop = bd;
+                saved.applied_dark = dark_val;
+                saved.applied_alpha = alpha;
+            }
+        }
+
+        let stale: Vec<isize> = self
+            .applied
+            .keys()
+            .copied()
+            .filter(|k| !live_keys.contains(k))
+            .collect();
+        for k in stale {
+            if let Some(saved) = self.applied.remove(&k) {
+                restore_single_app_glass(HWND(k as *mut std::ffi::c_void), saved);
+            }
+        }
+    }
+
+    pub fn restore(&mut self) {
+        for (k, saved) in self.applied.drain() {
+            restore_single_app_glass(HWND(k as *mut std::ffi::c_void), saved);
+        }
+        self.last_rules.clear();
+        self.last_scan_at = None;
+    }
+}
+
+impl Drop for CustomAppGlassController {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

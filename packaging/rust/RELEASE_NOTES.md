@@ -1,3 +1,28 @@
+# Lite Wallpaper 4.1.6 — Release Notes
+
+0 MB Covered Hibernation, Island Toasts, Taskbar Tweaks, NV12 Fix & Community Hub!
+
+## Highlights in 4.1.6
+
+- **0 MB Hibernation & Wake (#105):** Maximized apps pause to 0 MB VRAM (~0.6% CPU) and wake cleanly on Win+D.
+- **Island Toasts & Controls (#102, #101, #99):** Locale-safe toast cloak, accent sliders & glass contrast.
+- **Island Panic & NV12 Fix (#117, #118):** Guards volume slider clamps and fixes non-mod-16 video green bars.
+- **Taskbar & Start Fixes (#109, #116, #88):** Hover dock wake, DPI power pill, auto-hide & retry watchdog.
+- **Verification & Discord Community:** Redesigned YouTube verification modal with optional Discord invite.
+- **Studio & Widget Polish (#110, #107):** Saves Tweaks tab, adds web widget drag strip & cleaner status.
+
+## What Is Included
+
+- `LiteWallpaper.exe` — Pure Monochrome Sunlit Direct2D studio app with Dark/Light mode & native `--uninstall`. Exits completely (`0 MB`) when closed.
+- `LiteWallpaper.Runtime.exe` — Headless live wallpaper & desktop-tools runtime.
+- `LiteWallpaper.TaskbarTap.dll` — Windows 11 Explorer XAML visual tap helper (Taskbar `v53` / Start `v35` / Panels `v11` / Explorer `v9`).
+- `LiteWallpaper.LockTap.dll` — Optional in-process `LogonUI.exe` XAML live lock screen helper.
+- `LiteWallpaper.LockSvc.exe` — Optional `AUTO_START` `LocalSystem` lock & fast-boot helper service.
+- `LiteWallpaper.Cursors.pak` — Bundled archive containing 8 animated cursor packs (streamed on demand).
+- `LiteWallpaper-4.1.6-Setup.exe` — Hardened monochrome Setup Wizard built directly on GitHub Actions CI embedding the SHA-256 verified script-free portable package.
+
+---
+
 # Lite Wallpaper 4.1.5 — Release Notes
 
 Draggable & Lockable Island, Start Menu Freeze Fix, Instant Explorer Blur & Lock Color Fix!

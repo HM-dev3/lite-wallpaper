@@ -106,7 +106,8 @@ pub fn backdrop_is_uncertain(status: i32, kind: u32) -> bool {
     }
     // DWM_SYSTEMBACKDROP_TYPE: 0 = DWMSBT_AUTO, 1 = DWMSBT_NONE (explicitly opaque),
     // 2 = MAINWINDOW (Mica), 3 = TRANSIENTWINDOW (Acrylic), 4 = TABBEDWINDOW.
-    kind > 1
+    // Only Acrylic (3) composites live animated desktop content behind a maximized window.
+    kind == 3
 }
 
 #[derive(Debug, Clone)]
@@ -119,7 +120,19 @@ pub struct HostCapability {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_host_backend, HostBackend, HostSignals};
+    use super::{backdrop_is_uncertain, choose_host_backend, HostBackend, HostSignals};
+
+    #[test]
+    fn backdrop_is_uncertain_flags_only_acrylic_and_unexpected_errors() {
+        assert!(!backdrop_is_uncertain(0, 0));
+        assert!(!backdrop_is_uncertain(0, 1));
+        assert!(!backdrop_is_uncertain(0, 2));
+        assert!(backdrop_is_uncertain(0, 3));
+        assert!(!backdrop_is_uncertain(0, 4));
+        assert!(!backdrop_is_uncertain(0x8007_0057u32 as i32, 3));
+        assert!(!backdrop_is_uncertain(0x8000_4001u32 as i32, 3));
+        assert!(backdrop_is_uncertain(0x8000_4005u32 as i32, 0));
+    }
 
     #[test]
     fn choose_host_backend_allows_classic_workerw_under_raised_progman_without_direct_icons() {

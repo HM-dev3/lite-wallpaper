@@ -1465,6 +1465,7 @@ pub fn render_widget(
     match inst.kind.as_str() {
         "mond_clock" => render_mond_clock(c, inst, w, h, data, &pal),
         "mond_rainmeter" => render_mond_rainmeter_clock(c, inst, w, h, data, &pal),
+        "custom_web" => render_custom_web_preview(c, inst, w, h, data, &pal),
         "valli_clock" => render_valli_clock(c, inst, w, h, data, &pal),
         "glass_pill_clock" => render_glass_pill_clock(c, inst, w, h, data, &pal),
         "flip_clock" => render_flip_clock(c, inst, w, h, data, &pal),
@@ -2146,6 +2147,61 @@ fn draw_anurati_word(
         draw_anurati_glyph(c, ch, cx, top_y, gw, eff_gh, rgb, alpha, sw);
         cx += gw + track_ratio * eff_gh;
     }
+}
+
+fn render_custom_web_preview(
+    c: &mut PremulWidgetCanvas,
+    inst: &WidgetInstance,
+    w: f32,
+    h: f32,
+    data: &WidgetRenderData<'_>,
+    pal: &Palette,
+) {
+    draw_surface(c, inst, w, h, 18.0, data);
+    c.fill_rr(1.0, 1.0, w - 2.0, h - 2.0, 18.0, 0x101012, 0.72);
+    c.stroke_rr(1.0, 1.0, w - 2.0, h - 2.0, 18.0, pal.ink, 0.24, 1.0);
+    c.draw_text(
+        "</>",
+        0.0,
+        h * 0.18,
+        w,
+        46.0,
+        FontFamilyKind::Mono,
+        32.0,
+        2,
+        AlignKind::Center,
+        pal.ink,
+        0.96,
+        pal.halo,
+    );
+    c.draw_text(
+        "CUSTOM HTML WIDGET",
+        12.0,
+        h * 0.56,
+        w - 24.0,
+        24.0,
+        FontFamilyKind::Ui,
+        13.5,
+        2,
+        AlignKind::Center,
+        pal.ink,
+        0.94,
+        pal.halo,
+    );
+    c.draw_text(
+        "HTML · CSS · JS · Live Bridge",
+        12.0,
+        h * 0.72,
+        w - 24.0,
+        20.0,
+        FontFamilyKind::Ui,
+        10.5,
+        1,
+        AlignKind::Center,
+        pal.ink,
+        0.62,
+        pal.halo,
+    );
 }
 
 fn render_mond_rainmeter_clock(

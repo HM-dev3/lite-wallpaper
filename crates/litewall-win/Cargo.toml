@@ -68,6 +68,7 @@ windows = { workspace = true, features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
   "Foundation",
+  "Devices_Radios",
   "Foundation_Collections",
   "Foundation_Numerics",
   "Graphics",

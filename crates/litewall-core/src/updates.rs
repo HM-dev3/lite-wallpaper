@@ -1463,6 +1463,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_v416_release_manifest_and_highlights_for_all_clients() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let manifest = format!(
+            r###"{{"tag_name":"v4.1.6","url":"https://api.github.com/repos/HM-dev3/lite-wallpaper/releases/1000009","html_url":"https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.6","body":"## 0 MB Covered Hibernation, Island Toasts, Taskbar Tweaks, NV12 Fix & Community Hub!\n\n### Highlights in 4.1.6\n- **0 MB Hibernation & Wake (#105):** Maximized apps pause to 0 MB VRAM (~0.6% CPU) and wake cleanly on Win+D.\n- **Island Toasts & Controls (#102, #101, #99):** Locale-safe toast cloak, accent sliders & glass contrast.\n- **Island Panic & NV12 Fix (#117, #118):** Guards volume slider clamps and fixes non-mod-16 video green bars.\n- **Taskbar & Start Fixes (#109, #116, #88):** Hover dock wake, DPI power pill, auto-hide & retry watchdog.\n- **Verification & Discord Community:** Redesigned YouTube verification modal with optional Discord invite.\n- **Studio & Widget Polish (#110, #107):** Saves Tweaks tab, adds web widget drag strip & cleaner status.","assets":[{{"name":"LiteWallpaper-4.1.6-Setup.exe","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.6/LiteWallpaper-4.1.6-Setup.exe","digest":"sha256:{digest}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/HM-dev3/lite-wallpaper/releases/download/v4.1.6/SHA256SUMS.txt"}}],"draft":false,"prerelease":false}}"###
+        );
+        let info = parse_release_manifest(&manifest).expect("v4.1.6 manifest");
+        assert_eq!(info.version, "4.1.6");
+        assert_eq!(
+            info.url,
+            "https://github.com/HM-dev3/lite-wallpaper/releases/tag/v4.1.6"
+        );
+        for old in [
+            "4.1.5", "4.1.4", "4.1.3", "4.1.2", "4.1.1", "4.1.0", "4.0.6", "4.0.5", "4.0.4",
+            "4.0.3", "4.0.2", "4.0.1", "4.0.0", "3.0.4", "3.0.0", "2.1.0", "2.0.0",
+        ] {
+            assert!(is_newer(old, &info.version), "not newer than {old}");
+        }
+        assert!(info.notes.chars().count() <= 117);
+        assert_eq!(info.details.len(), 6);
+        for d in &info.details {
+            assert!(!d.contains("..."), "unexpected truncation: {d}");
+            assert!(!d.starts_with('#') && !d.contains('*') && !d.contains('`'));
+        }
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            assert_eq!(info.installer_name, "LiteWallpaper-4.1.6-Setup.exe");
+            assert_eq!(info.installer_sha256, digest);
+            assert!(info.checksums_url.ends_with("/SHA256SUMS.txt"));
+        }
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         assert_eq!(
             sha256_hex(b""),

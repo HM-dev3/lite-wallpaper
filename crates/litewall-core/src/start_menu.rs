@@ -37,6 +37,7 @@ pub struct StartMenuSettings {
     pub hide_footer: bool,
     pub win11_xaml_tap: bool,
     pub float_gap: u16,
+    pub power_buttons: bool,
 }
 
 impl Default for StartMenuSettings {
@@ -53,6 +54,7 @@ impl Default for StartMenuSettings {
             hide_footer: false,
             win11_xaml_tap: true,
             float_gap: 0,
+            power_buttons: false,
         }
     }
 }
@@ -113,7 +115,8 @@ impl StartMenuSettings {
             .set("hide_search", self.hide_search)
             .set("hide_footer", self.hide_footer)
             .set("win11_xaml_tap", self.win11_xaml_tap)
-            .set("float_gap", f64::from(self.float_gap.min(24)));
+            .set("float_gap", f64::from(self.float_gap.min(24)))
+            .set("power_buttons", self.power_buttons);
         value
     }
 
@@ -133,6 +136,7 @@ impl StartMenuSettings {
                 "hide_footer",
                 "win11_xaml_tap",
                 "float_gap",
+                "power_buttons",
             ],
         )?;
         let mut legacy_schema = false;
@@ -169,6 +173,7 @@ impl StartMenuSettings {
         parse_bool(value, "win11_xaml_tap", &mut out.win11_xaml_tap)?;
         out.float_gap =
             parse_u32_range(value, "float_gap", 0, 24, u32::from(out.float_gap))? as u16;
+        parse_bool(value, "power_buttons", &mut out.power_buttons)?;
         // Migrate the old Minimal preset, which hid the Start Menu footer (issue #58).
         if legacy_schema
             && out.size == "compact"
@@ -232,6 +237,7 @@ mod tests {
         s.hide_search = true;
         s.hide_footer = true;
         s.float_gap = 12;
+        s.power_buttons = true;
 
         let parsed = StartMenuSettings::parse(&s.json()).unwrap();
         assert_eq!(parsed, s);

@@ -38,7 +38,7 @@ use crate::{
     insp_get_class_name, is_ui_element, liquid_glass_brush, liquid_rim_brush, parse_init_data,
     prismatic_rim_brush, resolve_handle_for_inspectable, ro_get_static, set_boxed_thickness_dp,
     set_brush_dp, set_corner_radius_dp, set_solid_brush_dp, set_type_matched_brush_dp, solid_brush,
-    static_get_dp, ui_is_visible, vth_get_child, vth_get_children_count, vth_get_parent, wide_z,
+    static_get_dp, ui_is_visible, ui_origin_in_visual, vth_get_child, vth_get_children_count, vth_get_parent, wide_z,
     xaml_reader_load, BstrGuard, HandleGuard, IDependencyObject2Vtbl, IDependencyObjectVtbl,
     IDependencyPropertyChangedCallbackVtbl, IUnknownVtbl, IVisualTreeServiceCallback2Vtbl,
     IVisualTreeServiceVtbl, IXamlDiagnosticsVtbl, MappingViewGuard, ParentChildRelation,
@@ -54,7 +54,7 @@ const E_POINTER: HRESULT = HRESULT(-2147467261); // 0x80004003
 const E_NOINTERFACE: HRESULT = HRESULT(-2147467262); // 0x80004002
 
 pub(crate) const START_TAP_SHARED_MAGIC: u32 = 0x4C57_534D; // 'LWSM'
-pub(crate) const START_TAP_SHARED_VERSION: u32 = 33;
+pub(crate) const START_TAP_SHARED_VERSION: u32 = 35;
 
 const STYLE_CLEAR: u32 = 0;
 const STYLE_GLASS: u32 = 1;
@@ -105,7 +105,14 @@ pub(crate) struct StartTapSharedState {
     pub(crate) float_gap: AtomicU32,
     pub(crate) adaptive_tint_rgb: AtomicU32,
     pub(crate) wallpaper_is_light: AtomicU32,
-    pub(crate) _reserved: [u32; 8],
+    pub(crate) _reserved_slot: AtomicU32,
+    pub(crate) power_buttons: AtomicU32,
+    pub(crate) card_left_dip_x10: AtomicI32,
+    pub(crate) card_top_dip_x10: AtomicI32,
+    pub(crate) card_right_dip_x10: AtomicI32,
+    pub(crate) card_bottom_dip_x10: AtomicI32,
+    pub(crate) card_rect_valid: AtomicU32,
+    pub(crate) _reserved: [u32; 1],
 }
 const _: () = assert!(std::mem::size_of::<StartTapSharedState>() == 128);
 
@@ -572,6 +579,8 @@ struct StartConfigSnapshot {
     float_gap: u32,
     adaptive_tint_rgb: u32,
     wallpaper_is_light: bool,
+    #[allow(dead_code)]
+    power_buttons: bool,
     shutdown: bool,
 }
 
@@ -591,6 +600,7 @@ impl StartConfigSnapshot {
             float_gap: s.float_gap.load(Ordering::Acquire).min(24),
             adaptive_tint_rgb: s.adaptive_tint_rgb.load(Ordering::Acquire) & 0x00FF_FFFF,
             wallpaper_is_light: s.wallpaper_is_light.load(Ordering::Acquire) != 0,
+            power_buttons: s.power_buttons.load(Ordering::Acquire) != 0,
             shutdown: s.shutdown.load(Ordering::Acquire) != 0,
         }
     }
@@ -3308,8 +3318,6 @@ unsafe fn apply_target_on_ui_thread(
                     let compact_h = cfg.hide_recommended && cfg.hide_all_apps;
                     let allow_compact_h = compact_h && dims.clamp_compact_height;
                     if obj_name == "FrameRoot" || obj_type.ends_with("StartBlendedFlexFrame") {
-                        // Never clamp or re-align outer flex containers — doing so slices both
-                        // the left side of MainMenu and the right/bottom of Phone Link Companion.
                         target
                             .orig_width
                             .restore(target.do_iface, props.fe_width, false);
@@ -3325,6 +3333,7 @@ unsafe fn apply_target_on_ui_thread(
                         target
                             .orig_max_height
                             .restore(target.do_iface, props.fe_max_height, false);
+                        // Always restore native bottom taskbar alignment.
                         target
                             .orig_horiz_align
                             .restore(target.do_iface, props.fe_horiz_align, false);
@@ -3462,6 +3471,36 @@ unsafe fn apply_target_on_ui_thread(
                             target
                                 .orig_margin
                                 .restore(target.do_iface, props.fe_margin, false);
+                        }
+                    }
+                    // Publish actual rendered Start card bounds (DIP relative to XAML root) for StartPowerPill.
+                    if matches!(obj_name.as_str(), "MainMenu" | "FrameRoot")
+                        || obj_type.ends_with("StartSizingFrame")
+                    {
+                        if let Some(shared) = ctx.shared() {
+                            let (aw, ah) = fe_get_actual_size(target.insp);
+                            if aw >= 240.0 && ah >= 180.0 {
+                                let mut root = target.do_iface;
+                                com_add_ref(root);
+                                for _ in 0..10 {
+                                    let p = vth_get_parent(props.vth_statics, root);
+                                    if p.is_null() {
+                                        break;
+                                    }
+                                    com_release(root);
+                                    root = p;
+                                }
+                                if let Some((ox, oy)) = ui_origin_in_visual(target.insp, root) {
+                                    if ox.is_finite() && oy.is_finite() {
+                                        shared.card_left_dip_x10.store((ox * 10.0).round() as i32, Ordering::Relaxed);
+                                        shared.card_top_dip_x10.store((oy * 10.0).round() as i32, Ordering::Relaxed);
+                                        shared.card_right_dip_x10.store(((ox + aw) * 10.0).round() as i32, Ordering::Relaxed);
+                                        shared.card_bottom_dip_x10.store(((oy + ah) * 10.0).round() as i32, Ordering::Relaxed);
+                                        shared.card_rect_valid.store(1, Ordering::Release);
+                                    }
+                                }
+                                com_release(root);
+                            }
                         }
                     }
                     if obj_name == "RootGrid" || obj_name == "MainMenu" {
@@ -5167,7 +5206,7 @@ mod tests {
     fn start_shared_state_matches_tap_dll_contract() {
         assert_eq!(std::mem::size_of::<StartTapSharedState>(), 128);
         assert_eq!(START_TAP_SHARED_MAGIC, 0x4C57_534D);
-        assert_eq!(START_TAP_SHARED_VERSION, 33);
+        assert_eq!(START_TAP_SHARED_VERSION, 35);
     }
 
     #[test]

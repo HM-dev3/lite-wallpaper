@@ -49,6 +49,13 @@ pub const YOUTUBE_CHANNEL_LINK: SupportLink = SupportLink {
     url: "https://www.youtube.com/@Hasib_on",
 };
 
+pub const DISCORD_COMMUNITY_LINK: SupportLink = SupportLink {
+    name: "Discord Community",
+    label: "Join Discord",
+    subtitle: "discord.gg/mwfHqfJZp",
+    url: "https://discord.gg/mwfHqfJZp",
+};
+
 pub struct WallpaperSources;
 
 impl WallpaperSources {
@@ -214,5 +221,18 @@ mod tests {
         assert!(!SocialLinks::all
             .iter()
             .any(|link| link.url == YOUTUBE_CHANNEL_LINK.url));
+    }
+
+    #[test]
+    fn discord_community_link_is_exact_safe_and_separate_from_social_links() {
+        use super::DISCORD_COMMUNITY_LINK;
+        assert_eq!(
+            DISCORD_COMMUNITY_LINK.url,
+            "https://discord.gg/mwfHqfJZp"
+        );
+        assert!(litewall_core::build::safe_link(DISCORD_COMMUNITY_LINK.url));
+        assert!(!SocialLinks::all
+            .iter()
+            .any(|link| link.url == DISCORD_COMMUNITY_LINK.url));
     }
 }

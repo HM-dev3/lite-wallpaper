@@ -1167,12 +1167,13 @@ fn deep_audit_core_fixes_and_automation_logic() {
     assert_eq!(parsed_big.str_field("big").unwrap().len(), 64000);
     assert_eq!(parsed_big.str_field("utf").unwrap(), "☃");
 
-    // 2. DWMSBT_NONE (1) is explicitly opaque, 2/3/4 are uncertain
+    // 2. DWMSBT_AUTO (0), DWMSBT_NONE (1), and Mica (2/4, static wallpaper sample) are opaque
+    //    to live desktop motion; only DWMSBT_TRANSIENTWINDOW (3, Acrylic) is uncertain.
     assert!(!backdrop_is_uncertain(0, 0));
     assert!(!backdrop_is_uncertain(0, 1));
-    assert!(backdrop_is_uncertain(0, 2));
+    assert!(!backdrop_is_uncertain(0, 2));
     assert!(backdrop_is_uncertain(0, 3));
-    assert!(backdrop_is_uncertain(0, 4));
+    assert!(!backdrop_is_uncertain(0, 4));
 
     // 3. OutputTopology keeps INVALID_HOST on unsupported/failed outputs
     struct NoopOps;

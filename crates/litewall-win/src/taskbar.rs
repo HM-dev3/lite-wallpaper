@@ -68,8 +68,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 const TAP_SHARED_MAGIC: u32 = 0x4C57_5450;
-const TAP_SHARED_VERSION: u32 = 48;
-const TAP_SHARED_SIZE: usize = 528;
+const TAP_SHARED_VERSION: u32 = 53;
+const TAP_SHARED_SIZE: usize = 544;
 const TAP_BAR_SLOTS: usize = 8;
 pub(crate) const MAX_TAP_RETRIES: u32 = 6;
 const TAP_OK_TIMEOUT_MS: u64 = 2000;
@@ -149,9 +149,32 @@ struct TapSharedState {
     smooth_hud_left_w_x10: AtomicU32,
     smooth_hud_right_w_x10: AtomicU32,
     flyout_glass_packed: AtomicU32,
-    _tail_pad: [u32; 1],
+    tweaks_packed: AtomicU32,
+    tweaks_extra: AtomicU32,
+    _tweaks_pad: [u32; 3],
 }
 const _: () = assert!(std::mem::size_of::<TapSharedState>() == TAP_SHARED_SIZE);
+
+pub fn pack_tap_tweaks(s: &TaskbarSettings) -> (u32, u32) {
+    let h = if s.height_px == 0 {
+        0u32
+    } else {
+        u32::from(s.height_px.clamp(36, 68))
+    };
+    let cols = if s.overflow_grid_cols == 0 {
+        0u32
+    } else {
+        u32::from(s.overflow_grid_cols.clamp(3, 8))
+    };
+    // Bits 0..2 reserved (always 0 = native bottom taskbar).
+    let packed = (u32::from(s.dock_animation) << 2)
+        | ((u32::from(s.dock_max_scale_pct.clamp(110, 155)) & 0xFF) << 3)
+        | ((h & 0xFF) << 11)
+        | ((u32::from(s.icon_scale_pct.clamp(75, 140)) & 0xFF) << 19)
+        | ((s.tray_hide_flags() & 0x1F) << 27);
+    let extra = (u32::from(s.tray_icon_spacing.min(16)) & 0xFF) | ((cols & 0xFF) << 8);
+    (packed, extra)
+}
 
 pub fn pack_flyout_glass(s: &ShellPanelsSettings) -> u32 {
     let en = u32::from(s.enabled);
@@ -684,6 +707,8 @@ struct TapConfigParams {
     smooth_hud_left_w_x10: u32,
     smooth_hud_right_w_x10: u32,
     flyout_glass_packed: u32,
+    tweaks_packed: u32,
+    tweaks_extra: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -821,7 +846,7 @@ pub(crate) fn classify_tap_terminal_status(
     }
 }
 
-pub(crate) fn is_taskbar_auto_hide_enabled() -> bool {
+pub fn is_taskbar_auto_hide_enabled() -> bool {
     if TapBridge::current_shell_pid() == 0 {
         return false;
     }
@@ -1430,6 +1455,8 @@ impl TapBridge {
                     || s.paused_for_fullscreen.load(Ordering::Acquire)
                         != u32::from(cfg.paused_for_fullscreen)
                     || s.flyout_glass_packed.load(Ordering::Acquire) != cfg.flyout_glass_packed
+                    || s.tweaks_packed.load(Ordering::Acquire) != cfg.tweaks_packed
+                    || s.tweaks_extra.load(Ordering::Acquire) != cfg.tweaks_extra
             });
             if force || shm_drifted || self.last_pushed.as_ref() != Some(cfg) || !already_attached {
                 if let Some(cur_seq) = self.shared().map(|s| s.seq.load(Ordering::Acquire)) {
@@ -1466,6 +1493,10 @@ impl TapBridge {
                             .store(cfg.smooth_hud_right_w_x10, Ordering::Release);
                         s.flyout_glass_packed
                             .store(cfg.flyout_glass_packed, Ordering::Release);
+                        s.tweaks_packed
+                            .store(cfg.tweaks_packed, Ordering::Release);
+                        s.tweaks_extra
+                            .store(cfg.tweaks_extra, Ordering::Release);
                         s.seq.store(next_seq, Ordering::Release);
                         if !self.config_event.0.is_null() {
                             unsafe {
@@ -2707,6 +2738,11 @@ pub struct TaskbarController {
     swca_missing: bool,
     last_transparency_enabled: bool,
     auto_hide_was_tucked: bool,
+    saved_work_areas: HashMap<isize, RECT>,
+    last_work_area_apply: Option<std::time::Instant>,
+    saved_glom: Option<(Option<u32>, Option<u32>)>,
+    last_height_px: u8,
+    last_combine_mode: String,
 }
 
 impl Default for TaskbarController {
@@ -2737,6 +2773,11 @@ impl TaskbarController {
             swca_missing: false,
             last_transparency_enabled: true,
             auto_hide_was_tucked: false,
+            saved_work_areas: HashMap::new(),
+            last_work_area_apply: None,
+            saved_glom: None,
+            last_height_px: 0,
+            last_combine_mode: "always".into(),
         }
     }
 
@@ -2868,6 +2909,8 @@ impl TaskbarController {
             self.applied.remove(&raw);
         }
 
+        // Apply icon combine mode on both Windows 10 and Windows 11 (#97 / #109.3).
+        self.apply_combine_mode_if_changed(&settings.combine_mode);
         let mut primary_style = "normal".to_string();
         if build >= 22000 {
             let any_maximized = if settings.maximized_style == "same" {
@@ -2903,6 +2946,7 @@ impl TaskbarController {
                 auto_hide,
             );
             let tap_hide_border = (settings.hide_border || primary_style != "clear") && !is_opaque;
+            let (tweaks_packed, tweaks_extra) = pack_tap_tweaks(settings);
             let cfg = TapConfigParams {
                 enabled: primary_style != "normal",
                 mode,
@@ -2923,6 +2967,8 @@ impl TaskbarController {
                 smooth_hud_left_w_x10: self.smooth_hud_left_w_x10,
                 smooth_hud_right_w_x10: self.smooth_hud_right_w_x10,
                 flyout_glass_packed: self.flyout_glass_packed,
+                tweaks_packed,
+                tweaks_extra,
             };
             self.tap_wanted = settings.win11_xaml_tap;
             let pre_status = self.tap.telemetry(settings.win11_xaml_tap).status;
@@ -2955,11 +3001,15 @@ impl TaskbarController {
             } else {
                 self.tap.sync(settings.win11_xaml_tap, &cfg, force)
             };
-            let force_win32 = force || tap_pushed;
-
             let telem = self.tap.telemetry(settings.win11_xaml_tap);
             let tap_status = telem.status;
             let tap_attached = tap_status == TapStatus::Attached;
+            self.apply_height_work_area(
+                &bars,
+                settings.height_px,
+                tap_attached,
+            );
+            let force_win32 = force || tap_pushed;
             let fallback_win32 = matches!(
                 tap_status,
                 TapStatus::DllMissing | TapStatus::PolicyBlocked | TapStatus::Failed(_)
@@ -3133,8 +3183,333 @@ impl TaskbarController {
         self.restore_with_wait(250);
     }
 
+    fn nudge_maximized_user_windows(target_mon: isize) {
+        struct Ctx {
+            target_mon: isize,
+            own_pid: u32,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lp: windows::Win32::Foundation::LPARAM) -> windows::core::BOOL {
+            let ctx = &*(lp.0 as *const Ctx);
+            if !IsWindowVisible(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+                return true.into();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.own_pid {
+                return true.into();
+            }
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if mon.0 as isize != ctx.target_mon {
+                return true.into();
+            }
+            let mut cls = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut cls);
+            if len > 0 {
+                let name = String::from_utf16_lossy(&cls[..len as usize]);
+                if matches!(
+                    name.as_str(),
+                    "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Progman"
+                        | "WorkerW"
+                        | "TaskListThumbnailWnd"
+                ) {
+                    return true.into();
+                }
+            }
+            let mut cloaked: u32 = 0;
+            let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(14),
+                (&mut cloaked as *mut u32).cast(),
+                4,
+            );
+            if cloaked != 0 {
+                return true.into();
+            }
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendNotifyMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,
+                windows::Win32::Foundation::WPARAM(
+                    windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA.0 as usize,
+                ),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+            true.into()
+        }
+        let ctx = Ctx {
+            target_mon,
+            own_pid: unsafe { GetCurrentProcessId() },
+        };
+        unsafe {
+            let _ = EnumWindows(Some(cb), windows::Win32::Foundation::LPARAM((&ctx as *const Ctx) as isize));
+        }
+    }
+
+    fn restore_work_areas(&mut self) {
+        if !self.saved_work_areas.is_empty() {
+            let restored: Vec<(isize, RECT)> = self.saved_work_areas.drain().collect();
+            for (_mon, rc) in &restored {
+                let mut r = *rc;
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                        windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA,
+                        0,
+                        Some((&mut r as *mut RECT).cast()),
+                        windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                    );
+                }
+            }
+            for (mon, _) in restored {
+                Self::nudge_maximized_user_windows(mon);
+            }
+            if !self.is_tap_attached() {
+                for bar in enum_taskbars(true) {
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let mon = unsafe { MonitorFromWindow(bar.hwnd, MONITOR_DEFAULTTONEAREST) };
+                    if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+                        let scale = dpi_for_window(bar.hwnd).max(96) as f32 / 96.0;
+                        let base_h = if windows_build() >= 22000 { 48.0 } else { 40.0 };
+                        let bh = (base_h * scale).round() as i32;
+                        let m = mi.rcMonitor;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                bar.hwnd,
+                                None,
+                                m.left,
+                                m.bottom - bh,
+                                m.right - m.left,
+                                bh,
+                                SWP_NOZORDER
+                                    | SWP_NOACTIVATE
+                                    | SWP_FRAMECHANGED
+                                    | windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.last_height_px = 0;
+        self.last_work_area_apply = None;
+    }
+
+    fn apply_height_work_area(
+        &mut self,
+        bars: &[TaskbarWindow],
+        height_px: u8,
+        tap_attached: bool,
+    ) {
+        if height_px == 0 || is_taskbar_auto_hide_enabled() {
+            if !self.saved_work_areas.is_empty() {
+                self.restore_work_areas();
+            }
+            return;
+        }
+        let height_changed = self.last_height_px != height_px;
+        if !height_changed
+            && self
+                .last_work_area_apply
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))
+        {
+            return;
+        }
+        if !bars.iter().any(|bar| {
+            let mon = unsafe { MonitorFromWindow(bar.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+                return false;
+            }
+            let m = mi.rcMonitor;
+            let scale = dpi_for_window(bar.hwnd).max(96) as f32 / 96.0;
+            let bar_h = (height_px as f32 * scale).round().max(32.0) as i32;
+            let expected_wa = RECT {
+                left: m.left,
+                top: m.top,
+                right: m.right,
+                bottom: m.bottom - bar_h,
+            };
+            let (bx, by, bw, bh) = (m.left, m.bottom - bar_h, m.right - m.left, bar_h);
+            let rect_matches = bar.rect.left == bx
+                && bar.rect.top == by
+                && (bar.rect.right - bar.rect.left) == bw
+                && (bar.rect.bottom - bar.rect.top) == bh;
+            let wa_matches = mi.rcWork.left == expected_wa.left
+                && mi.rcWork.top == expected_wa.top
+                && mi.rcWork.right == expected_wa.right
+                && mi.rcWork.bottom == expected_wa.bottom;
+            !rect_matches || !wa_matches || height_changed || self.saved_work_areas.is_empty()
+        }) {
+            return;
+        }
+        for bar in bars {
+            let mon = unsafe { MonitorFromWindow(bar.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mon_key = mon.0 as isize;
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+                continue;
+            }
+            self.saved_work_areas.entry(mon_key).or_insert(mi.rcWork);
+            let m = mi.rcMonitor;
+            let scale = dpi_for_window(bar.hwnd).max(96) as f32 / 96.0;
+            let bar_h = (height_px as f32 * scale).round().max(32.0) as i32;
+            let mut wa = RECT {
+                left: m.left,
+                top: m.top,
+                right: m.right,
+                bottom: m.bottom - bar_h,
+            };
+            let (bx, by, bw, bh) = (m.left, m.bottom - bar_h, m.right - m.left, bar_h);
+            let rect_matches = bar.rect.left == bx
+                && bar.rect.top == by
+                && (bar.rect.right - bar.rect.left) == bw
+                && (bar.rect.bottom - bar.rect.top) == bh;
+            let wa_matches = mi.rcWork.left == wa.left
+                && mi.rcWork.top == wa.top
+                && mi.rcWork.right == wa.right
+                && mi.rcWork.bottom == wa.bottom;
+            let should_move_win32 = !rect_matches && (!tap_attached || !height_changed);
+            if should_move_win32 {
+                unsafe {
+                    let _ = SetWindowPos(
+                        bar.hwnd,
+                        None,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        SWP_NOZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_FRAMECHANGED
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
+                    );
+                }
+            }
+            if !wa_matches {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+                        windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA,
+                        0,
+                        Some((&mut wa as *mut RECT).cast()),
+                        windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                    );
+                }
+            }
+            if height_changed || !wa_matches {
+                Self::nudge_maximized_user_windows(mon_key);
+            }
+        }
+        self.last_height_px = height_px;
+        self.last_work_area_apply = Some(std::time::Instant::now());
+    }
+
+    fn read_reg_dword(sub: &str, name: &str) -> Option<u32> {
+        let sw = to_wide(sub);
+        let nw = to_wide(name);
+        let mut data = 0u32;
+        let mut sz = 4u32;
+        let st = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sw.as_ptr()),
+                PCWSTR(nw.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut data as *mut u32).cast()),
+                Some(&mut sz),
+            )
+        };
+        (st.0 == 0).then_some(data)
+    }
+
+    fn write_reg_dword(sub: &str, name: &str, val: Option<u32>) {
+        let sw = to_wide(sub);
+        let nw = to_wide(name);
+        unsafe {
+            match val {
+                Some(v) => {
+                    let _ = windows::Win32::System::Registry::RegSetKeyValueW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(sw.as_ptr()),
+                        PCWSTR(nw.as_ptr()),
+                        windows::Win32::System::Registry::REG_DWORD.0,
+                        Some((&v as *const u32).cast()),
+                        4,
+                    );
+                }
+                None => {
+                    let _ = windows::Win32::System::Registry::RegDeleteKeyValueW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(sw.as_ptr()),
+                        PCWSTR(nw.as_ptr()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn broadcast_tray_settings() {
+        let param = to_wide("TraySettings");
+        let mut _res = 0usize;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
+                windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST,
+                0x001A,
+                windows::Win32::Foundation::WPARAM(0),
+                LPARAM(param.as_ptr() as isize),
+                windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG,
+                400,
+                Some(&mut _res),
+            );
+        }
+    }
+
+    fn apply_combine_mode_if_changed(&mut self, mode: &str) {
+        if self.last_combine_mode == mode {
+            return;
+        }
+        const ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+        if mode == "always" {
+            self.restore_combine_mode();
+            self.last_combine_mode = mode.to_string();
+            return;
+        }
+        if self.saved_glom.is_none() {
+            self.saved_glom = Some((
+                Self::read_reg_dword(ADV, "TaskbarGlomLevel"),
+                Self::read_reg_dword(ADV, "MMTaskbarGlomLevel"),
+            ));
+        }
+        let glom = litewall_core::taskbar::taskbar_combine_glom_level(mode);
+        Self::write_reg_dword(ADV, "TaskbarGlomLevel", Some(glom));
+        Self::write_reg_dword(ADV, "MMTaskbarGlomLevel", Some(glom));
+        Self::broadcast_tray_settings();
+        self.last_combine_mode = mode.to_string();
+    }
+
+    fn restore_combine_mode(&mut self) {
+        if let Some((orig_main, orig_mm)) = self.saved_glom.take() {
+            const ADV: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            Self::write_reg_dword(ADV, "TaskbarGlomLevel", orig_main);
+            Self::write_reg_dword(ADV, "MMTaskbarGlomLevel", orig_mm);
+            Self::broadcast_tray_settings();
+        }
+        self.last_combine_mode = "always".into();
+    }
+
     fn restore_with_wait(&mut self, wait_ms: u64) {
         let build = windows_build();
+        self.restore_combine_mode();
+        self.restore_work_areas();
         self.tap.restore_only(wait_ms);
         let mut hwnds: HashSet<isize> = self.applied.keys().copied().collect();
         for bar in enum_taskbars(true) {
@@ -3483,7 +3858,7 @@ mod tests {
 
     #[test]
     fn shared_state_matches_tap_dll_contract() {
-        assert_eq!(TAP_SHARED_VERSION, 48);
+        assert_eq!(TAP_SHARED_VERSION, 53);
         assert_eq!(std::mem::size_of::<LegacyTapSharedState>(), 128);
         assert_eq!(std::mem::size_of::<TapBarMetricsSlot>(), 48);
         assert_eq!(std::mem::size_of::<TapSharedState>(), TAP_SHARED_SIZE);
@@ -3491,6 +3866,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_left_w_x10), 512);
         assert_eq!(std::mem::offset_of!(TapSharedState, smooth_hud_right_w_x10), 516);
         assert_eq!(std::mem::offset_of!(TapSharedState, flyout_glass_packed), 520);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tweaks_packed), 524);
+        assert_eq!(std::mem::offset_of!(TapSharedState, tweaks_extra), 528);
         assert_eq!(std::mem::offset_of!(TapSharedState, tap_attached), 44);
         assert_eq!(std::mem::offset_of!(TapSharedState, styled_bars), 48);
         assert_eq!(std::mem::offset_of!(TapSharedState, runtime_pid), 60);

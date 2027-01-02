@@ -1039,6 +1039,7 @@ pub struct TaskbarHudController {
     win32_geoms: HashMap<isize, (Instant, Win32TaskbarGeometry)>,
     last_live_bounds: HashMap<isize, (u8, TaskbarLiveBounds)>,
     cached_taskbars: (Option<Instant>, bool, Vec<crate::taskbar::TaskbarWindow>),
+    cached_fs_state: HashMap<isize, (Instant, bool)>,
 }
 
 impl Default for TaskbarHudController {
@@ -1075,6 +1076,7 @@ impl TaskbarHudController {
             win32_geoms: HashMap::new(),
             last_live_bounds: HashMap::new(),
             cached_taskbars: (None, false, Vec::new()),
+            cached_fs_state: HashMap::new(),
         }
     }
 
@@ -1323,8 +1325,30 @@ impl TaskbarHudController {
             // only for true exclusive D3D fullscreen.
             let is_fs = if islands_mode {
                 crate::desktop::exclusive_d3d_fullscreen_active()
+            } else if let Some(&(at, cached)) = self.cached_fs_state.get(&key) {
+                let fg_desktop = unsafe {
+                    let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                    if fg.0.is_null() {
+                        true
+                    } else {
+                        let mut cls = [0u16; 32];
+                        let n = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, &mut cls);
+                        let s = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+                        s == "Progman" || s == "WorkerW"
+                    }
+                };
+                let iv = Duration::from_millis(if fg_desktop { 2000 } else { 400 });
+                if at.elapsed() < iv {
+                    cached
+                } else {
+                    let v = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
+                    self.cached_fs_state.insert(key, (Instant::now(), v));
+                    v
+                }
             } else {
-                monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid)
+                let v = monitor_has_fullscreen(bar.hwnd, bar.monitor, own_pid);
+                self.cached_fs_state.insert(key, (Instant::now(), v));
+                v
             };
             if !is_horizontal || auto_hidden || is_fs {
                 if let Some(win) = self.windows.get_mut(&key) {

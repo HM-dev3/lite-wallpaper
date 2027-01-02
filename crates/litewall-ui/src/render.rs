@@ -11,9 +11,12 @@ use crate::layout::{
     BTN_LS_CHOOSE_WALLPAPER, BTN_LS_SOURCE_CURRENT,
     BTN_PREFS_TAB_ABOUT, BTN_PREFS_TAB_AUTOMATION, BTN_PREFS_TAB_GENERAL,
     BTN_PREF_PROF_ADAPTIVE, BTN_PREF_PROF_CINEMA, BTN_PREF_PROF_ECO, BTN_STUDIO_THEME_DARK,
-    BTN_STUDIO_THEME_LIGHT, BTN_TOPBAR_PREVIEW_MODE,
+    BTN_STUDIO_THEME_LIGHT, BTN_TB_COMBINE_BASE, BTN_TOPBAR_PREVIEW_MODE,
+    CHK_TB_DOCK_ANIM, CHK_TB_HIDE_BELL, CHK_TB_HIDE_CHEVRON, CHK_TB_HIDE_CLOCK,
+    CHK_TB_HIDE_DESKTOP, CHK_TB_HIDE_INPUT,
     DESKTOP_TAB_CURSORS, DESKTOP_TAB_EXPLORER, DESKTOP_TAB_LOCK_SCREEN, DESKTOP_TAB_SHELL_PANELS,
-    DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TOP_BAR,
+    DESKTOP_TAB_START_MENU, DESKTOP_TAB_STATS, DESKTOP_TAB_TASKBAR_TWEAKS,
+    DESKTOP_TAB_TOP_BAR,
     DESKTOP_TAB_TOP_BAR_BEHAVIOR, DESKTOP_TAB_WHEEL, INSPECTOR_TAB_ADJUST, LIBRARY_ROW_HEIGHT,
     PAGE_DESKTOP, PAGE_PLAYLISTS, PAGE_PREFERENCES, PAGE_WALLPAPER, PAGE_WIDGETS,
     PREFS_TAB_ABOUT, PREFS_TAB_AUTOMATION,
@@ -88,6 +91,18 @@ pub struct View {
     pub tb_hide_border: bool,
     pub tb_adaptive_frost: bool,
     pub tb_solid_maximized: bool,
+    pub tb_combine_mode: String,
+    pub tb_dock_animation: bool,
+    pub tb_dock_max_scale_pct: u8,
+    pub tb_height_px: u8,
+    pub tb_icon_scale_pct: u8,
+    pub tb_hide_tray_show_desktop: bool,
+    pub tb_hide_tray_bell: bool,
+    pub tb_hide_tray_clock: bool,
+    pub tb_hide_tray_input: bool,
+    pub tb_hide_tray_chevron: bool,
+    pub tb_tray_icon_spacing: u8,
+    pub tb_overflow_grid_cols: u8,
 
     pub sm_enabled: bool,
     pub sm_style: String,
@@ -233,6 +248,18 @@ impl Default for View {
             tb_hide_border: true,
             tb_adaptive_frost: true,
             tb_solid_maximized: false,
+            tb_combine_mode: "always".into(),
+            tb_dock_animation: false,
+            tb_dock_max_scale_pct: 130,
+            tb_height_px: 0,
+            tb_icon_scale_pct: 100,
+            tb_hide_tray_show_desktop: false,
+            tb_hide_tray_bell: false,
+            tb_hide_tray_clock: false,
+            tb_hide_tray_input: false,
+            tb_hide_tray_chevron: false,
+            tb_tray_icon_spacing: 0,
+            tb_overflow_grid_cols: 0,
             sm_enabled: true,
             sm_style: "bento".into(),
             sm_opacity: 42,
@@ -598,6 +625,97 @@ fn taskbar_style_glyph(c: &mut Canvas, r: Rect, id: i32, selected: bool, color: 
     }
 }
 
+fn taskbar_combine_glyph(c: &mut Canvas, r: Rect, idx: i32, selected: bool, color: u32) {
+    let fw = 62.0_f32.min(r.w - 14.0);
+    let fh = 24.0;
+    let fx = r.x + (r.w - fw) * 0.5;
+    let fy = r.y + 6.0;
+    let ink = if selected { WHITE } else { color };
+    c.fill_rgba(Rect::new(fx, fy, fw, fh), PURE_BLACK, 0.44, 5.0);
+    c.border_rgba(Rect::new(fx, fy, fw, fh), WHITE, if selected { 0.42 } else { 0.14 }, 0.9, 5.0);
+    let iy = fy + fh - 11.0;
+    let ih = 7.5;
+    match idx {
+        0 => {
+            // Icons only: 4 compact squares
+            let total = 4.0 * 7.5 + 3.0 * 4.0;
+            let sx = fx + (fw - total) * 0.5;
+            for i in 0..4 {
+                let tx = sx + i as f32 * 11.5;
+                c.fill_rgba(Rect::new(tx, iy, 7.5, ih), SURFACE_ACTIVE, 0.95, 2.0);
+                c.border_rgba(Rect::new(tx, iy, 7.5, ih), ink, 0.82, 0.8, 2.0);
+                if i == 1 {
+                    c.fill(Rect::new(tx + 1.5, iy + ih - 1.5, 4.5, 1.1), WHITE, 0.5);
+                }
+            }
+        }
+        1 => {
+            // When full: 1 labeled capsule + 2 compact icon tiles
+            let total = 22.0 + 3.5 + 7.5 + 3.5 + 7.5;
+            let sx = fx + (fw - total) * 0.5;
+            let p0 = Rect::new(sx, iy, 22.0, ih);
+            c.fill_rgba(p0, SURFACE_ACTIVE, 0.95, 2.5);
+            c.border_rgba(p0, ink, 0.88, 0.85, 2.5);
+            c.fill_rgba(Rect::new(p0.x + 2.4, p0.y + 2.0, 3.5, 3.5), ink, 0.92, 0.8);
+            c.fill_rgba(Rect::new(p0.x + 7.8, p0.y + 2.9, 11.2, 1.7), ink, 0.72, 0.8);
+            for k in 0..2 {
+                let tx = p0.right() + 3.5 + k as f32 * 11.0;
+                c.fill_rgba(Rect::new(tx, iy, 7.5, ih), SURFACE_ACTIVE, 0.88, 2.0);
+                c.border_rgba(Rect::new(tx, iy, 7.5, ih), ink, 0.74, 0.75, 2.0);
+            }
+        }
+        _ => {
+            // With labels: 2 wide icon + text pills
+            let pw = ((fw - 13.0) * 0.5).clamp(18.0, 26.0);
+            let sx = fx + (fw - (pw * 2.0 + 3.5)) * 0.5;
+            for k in 0..2 {
+                let p = Rect::new(sx + k as f32 * (pw + 3.5), iy, pw, ih);
+                c.fill_rgba(p, SURFACE_ACTIVE, 0.95, 2.5);
+                c.border_rgba(p, ink, if k == 0 { 0.92 } else { 0.76 }, 0.85, 2.5);
+                c.fill_rgba(Rect::new(p.x + 2.4, p.y + 2.0, 3.5, 3.5), ink, 0.92, 0.8);
+                c.fill_rgba(Rect::new(p.x + 7.8, p.y + 2.9, (pw - 10.6).max(5.0), 1.7), ink, 0.72, 0.8);
+            }
+        }
+    }
+}
+
+fn taskbar_tweak_toggle_icon(c: &mut Canvas, id: i32, x: f32, y: f32, size: f32, color: u32) {
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    match id {
+        CHK_TB_DOCK_ANIM => {
+            // 3-bar magnification wave
+            c.fill_rgba(Rect::new(x + 1.0, cy + 0.5, 2.6, 4.0), color, 0.72, 1.0);
+            c.fill_rgba(Rect::new(cx - 1.8, y + 1.5, 3.6, size - 3.0), color, 0.96, 1.2);
+            c.fill_rgba(Rect::new(x + size - 3.6, cy + 0.5, 2.6, 4.0), color, 0.72, 1.0);
+        }
+        CHK_TB_HIDE_CHEVRON => {
+            c.line_rgba(cx - 3.5, cy + 1.6, cx, cy - 2.0, color, 0.92, 1.3);
+            c.line_rgba(cx, cy - 2.0, cx + 3.5, cy + 1.6, color, 0.92, 1.3);
+        }
+        CHK_TB_HIDE_INPUT => {
+            let r = Rect::new(x + 1.2, y + 1.6, size - 2.4, size - 3.2);
+            c.border_rgba(r, color, 0.88, 1.0, 2.2);
+            c.label_rgba("A", r, 7.2, color, 0.94, true, true);
+        }
+        CHK_TB_HIDE_CLOCK => {
+            c.circle_rgba(cx, cy, size * 0.40, color, 0.90, 1.1);
+            c.line_rgba(cx, cy, cx, cy - 2.8, color, 0.92, 1.05);
+            c.line_rgba(cx, cy, cx + 2.4, cy + 0.8, color, 0.88, 1.05);
+        }
+        CHK_TB_HIDE_BELL => {
+            c.fill_rgba(Rect::new(cx - 2.8, y + 2.5, 5.6, 5.0), color, 0.84, 2.6);
+            c.line_rgba(cx - 4.0, y + 7.8, cx + 4.0, y + 7.8, color, 0.92, 1.2);
+            c.dot_rgba(cx, y + 9.8, 1.15, color, 0.92);
+        }
+        _ => {
+            // Show Desktop corner sliver
+            c.border_rgba(Rect::new(x + 1.0, y + 2.0, size - 2.0, size - 4.0), color, 0.72, 0.95, 2.0);
+            c.fill_rgba(Rect::new(x + size - 3.4, y + 3.0, 1.8, size - 6.0), color, 0.96, 0.8);
+        }
+    }
+}
+
 fn start_menu_style_glyph(c: &mut Canvas, r: Rect, id: i32, selected: bool, color: u32) {
     let fw = 48.0_f32.min(r.w - 16.0);
     let fh = 20.0;
@@ -853,6 +971,245 @@ fn mini_tray_cluster(c: &mut Canvas, right_x: f32, cy: f32, rgb: u32, alpha: f32
     c.line_rgba(wx - 4.0, cy - 2.0, wx + 4.0, cy - 2.0, rgb, alpha * 0.75, 1.0);
 }
 
+fn mini_taskbar_tray_cluster(
+    c: &mut Canvas,
+    right_x: f32,
+    cy: f32,
+    rgb: u32,
+    alpha: f32,
+    time_str: &str,
+    v: &View,
+) -> Option<f32> {
+    let gap = 2.0 + (f32::from(v.tb_tray_icon_spacing.min(16)) / 16.0) * 5.0;
+    let mut rx = right_x;
+    if !v.tb_hide_tray_show_desktop {
+        c.fill_rgba(Rect::new(rx - 2.0, cy - 5.5, 1.6, 11.0), rgb, alpha * 0.58, 0.8);
+        rx -= 4.5;
+    }
+    if !v.tb_hide_tray_bell {
+        let bx = rx - 5.0;
+        c.fill_rgba(Rect::new(bx - 2.0, cy - 2.5, 4.0, 3.6), rgb, alpha * 0.82, 1.8);
+        c.line_rgba(bx - 3.0, cy + 1.4, bx + 3.0, cy + 1.4, rgb, alpha * 0.88, 1.0);
+        c.dot_rgba(bx, cy + 2.8, 0.9, rgb, alpha * 0.88);
+        rx -= 10.0 + gap * 0.5;
+    }
+    if !v.tb_hide_tray_clock {
+        c.label_rgba(time_str, Rect::new(rx - 28.0, cy - 7.5, 28.0, 15.0), 7.8, rgb, alpha, true, true);
+        rx -= 29.0 + gap * 0.6;
+    }
+    // Battery glyph
+    let bx = rx - 12.0;
+    c.border_rgba(Rect::new(bx, cy - 3.0, 10.0, 6.0), rgb, alpha * 0.85, 0.85, 1.3);
+    c.fill_rgba(Rect::new(bx + 1.6, cy - 1.5, 5.6, 3.0), rgb, alpha, 0.5);
+    c.fill_rgba(Rect::new(bx + 10.4, cy - 1.4, 1.2, 2.8), rgb, alpha * 0.75, 0.5);
+    rx = bx - (2.0 + gap * 0.45);
+    // Speaker glyph
+    let sx = rx - 7.0;
+    c.fill_rgba(Rect::new(sx, cy - 2.0, 2.5, 4.0), rgb, alpha, 0.5);
+    c.line_rgba(sx + 2.5, cy - 1.8, sx + 4.8, cy - 3.3, rgb, alpha, 0.95);
+    c.line_rgba(sx + 2.5, cy + 1.8, sx + 4.8, cy + 3.3, rgb, alpha, 0.95);
+    c.line_rgba(sx + 4.8, cy - 3.3, sx + 4.8, cy + 3.3, rgb, alpha, 0.95);
+    rx = sx - (2.0 + gap * 0.45);
+    // Wi-Fi arcs
+    let wx = rx - 4.0;
+    c.dot_rgba(wx, cy + 2.4, 0.95, rgb, alpha);
+    c.line_rgba(wx - 2.2, cy + 0.4, wx + 2.2, cy + 0.4, rgb, alpha * 0.85, 0.95);
+    c.line_rgba(wx - 3.6, cy - 1.9, wx + 3.6, cy - 1.9, rgb, alpha * 0.75, 0.95);
+    rx = wx - (5.0 + gap * 0.45);
+    if !v.tb_hide_tray_input {
+        c.label_rgba("EN", Rect::new(rx - 14.0, cy - 7.0, 14.0, 14.0), 6.8, rgb, alpha * 0.82, true, true);
+        rx -= 14.5 + gap * 0.4;
+    }
+    if !v.tb_hide_tray_chevron {
+        let cx = rx - 5.0;
+        c.line_rgba(cx - 2.8, cy + 1.2, cx, cy - 1.6, rgb, alpha * 0.82, 1.05);
+        c.line_rgba(cx, cy - 1.6, cx + 2.8, cy + 1.2, rgb, alpha * 0.82, 1.05);
+        Some(cx)
+    } else {
+        None
+    }
+}
+
+fn draw_taskbar_tweaks_diagrams(c: &mut Canvas, pad: f32, riw: f32, rhalf: f32, v: &View) {
+    let draw_well = |c: &mut Canvas, r: Rect| {
+        c.fill_rgba(r, PURE_BLACK, 0.30, 8.0);
+        c.border_rgba(r, WHITE, 0.10, 0.8, 8.0);
+    };
+
+    // 1. Dock-Wave Magnification Mini Diagram (y=192..222, left col)
+    let dock_r = Rect::new(pad, 192.0, rhalf, 30.0);
+    draw_well(c, dock_r);
+    let max_sc = (f32::from(v.tb_dock_max_scale_pct.clamp(110, 155)) / 100.0).clamp(1.1, 1.55);
+    let base_sq = 7.5;
+    let rail_y = dock_r.bottom() - 5.0;
+    c.line_rgba(dock_r.x + 8.0, rail_y + 1.2, dock_r.x + 76.0, rail_y + 1.2, WHITE, 0.14, 1.0);
+    for i in 0..5 {
+        let dist = (i as f32 - 2.0).abs();
+        let boost = if v.tb_dock_animation {
+            let t = (dist / 2.2).clamp(0.0, 1.0);
+            ((1.0 - t) * std::f32::consts::FRAC_PI_2).sin().powi(2)
+        } else {
+            0.0
+        };
+        let sz = base_sq * (1.0 + (max_sc - 1.0) * boost * 1.45);
+        let cx = dock_r.x + 14.0 + i as f32 * 14.0;
+        let sq = Rect::new(cx - sz * 0.5, rail_y - sz - boost * 2.2, sz, sz);
+        let is_peak = v.tb_dock_animation && i == 2;
+        c.fill_rgba(sq, WHITE, if v.tb_dock_animation { if is_peak { 0.86 } else { 0.28 + boost * 0.34 } } else { 0.22 }, 2.2);
+        if is_peak {
+            c.dot_rgba(cx, rail_y - 0.5, 1.1, WHITE, 0.90);
+        }
+    }
+    let dock_txt = if v.tb_dock_animation { "Hover wave" } else { "Static" };
+    c.label_rgba(
+        dock_txt,
+        Rect::new(dock_r.x + 80.0, dock_r.y, (dock_r.w - 86.0).max(20.0), dock_r.h),
+        8.0,
+        WHITE,
+        if v.tb_dock_animation { 0.72 } else { 0.42 },
+        false,
+        false,
+    );
+
+    // 2. Bar Height x Icon Scale Ruler Mini Diagram (y=200..222, right col)
+    let prop_r = Rect::new(pad + rhalf + 14.0, 200.0, rhalf, 22.0);
+    draw_well(c, prop_r);
+    let h_dip = if v.tb_height_px == 0 { 48.0 } else { f32::from(v.tb_height_px.clamp(36, 68)) };
+    let mini_h = (8.0 + ((h_dip - 36.0) / 32.0) * 7.5).clamp(7.5, 15.5);
+    let bar_x = prop_r.x + 14.0;
+    let bar_y = prop_r.y + (prop_r.h - mini_h) * 0.5;
+    let mini_bar = Rect::new(bar_x, bar_y, 58.0, mini_h);
+    // Vertical height ruler bracket on left
+    c.line_rgba(prop_r.x + 8.0, bar_y, prop_r.x + 8.0, bar_y + mini_h, WHITE, 0.55, 0.9);
+    c.line_rgba(prop_r.x + 6.0, bar_y, prop_r.x + 10.0, bar_y, WHITE, 0.55, 0.9);
+    c.line_rgba(prop_r.x + 6.0, bar_y + mini_h, prop_r.x + 10.0, bar_y + mini_h, WHITE, 0.55, 0.9);
+    c.fill_rgba(mini_bar, WHITE, 0.12, 3.0);
+    c.border_rgba(mini_bar, WHITE, 0.34, 0.8, 3.0);
+    let isz = (4.6 * (f32::from(v.tb_icon_scale_pct.clamp(75, 140)) / 100.0)).clamp(3.2, (mini_h - 2.4).max(3.5));
+    for i in 0..3 {
+        let ix = mini_bar.x + 12.0 + i as f32 * 16.0 - isz * 0.5;
+        let iy = mini_bar.y + (mini_bar.h - isz) * 0.5;
+        c.fill_rgba(Rect::new(ix, iy, isz, isz), WHITE, 0.82, 1.3);
+    }
+    let prop_lbl = if v.tb_height_px == 0 {
+        format!("Auto · {}%", v.tb_icon_scale_pct)
+    } else {
+        format!("{}px · {}%", v.tb_height_px, v.tb_icon_scale_pct)
+    };
+    c.label_rgba(
+        &prop_lbl,
+        Rect::new(mini_bar.right() + 7.0, prop_r.y, (prop_r.right() - mini_bar.right() - 10.0).max(24.0), prop_r.h),
+        7.8,
+        WHITE,
+        0.64,
+        false,
+        false,
+    );
+
+    // 3. Live Interactive System Tray Map Strip (y=252..284, full width)
+    let tray_r = Rect::new(pad, 252.0, riw, 32.0);
+    draw_well(c, tray_r);
+    c.label_rgba("LIVE TRAY", Rect::new(tray_r.x + 10.0, tray_r.y, 60.0, tray_r.h), 7.2, WHITE, 0.42, true, false);
+    let inner_x = tray_r.x + 68.0;
+    let inner_w = (tray_r.right() - inner_x - 8.0).max(160.0);
+    let slots: [(&str, bool, f32); 6] = [
+        ("^", v.tb_hide_tray_chevron, 0.12),
+        ("EN", v.tb_hide_tray_input, 0.13),
+        ("Wi-Fi · Vol · Bat", false, 0.31),
+        ("12:45", v.tb_hide_tray_clock, 0.17),
+        ("Bell", v.tb_hide_tray_bell, 0.15),
+        ("|", v.tb_hide_tray_show_desktop, 0.12),
+    ];
+    let mut sx = inner_x;
+    for (i, &(label, hidden, frac)) in slots.iter().enumerate() {
+        let sw = inner_w * frac - 3.0;
+        let sr = Rect::new(sx, tray_r.y + 5.0, sw.max(16.0), tray_r.h - 10.0);
+        let is_core = i == 2;
+        if is_core {
+            c.fill_rgba(sr, WHITE, 0.04, 5.0);
+        } else if hidden {
+            c.fill_rgba(sr, PURE_BLACK, 0.40, 5.0);
+            c.border_rgba(sr, WHITE, 0.10, 0.7, 5.0);
+        } else {
+            c.fill_rgba(sr, WHITE, 0.11, 5.0);
+            c.border_rgba(sr, WHITE, 0.28, 0.75, 5.0);
+        }
+        c.label_rgba(
+            label,
+            sr,
+            if is_core { 7.0 } else { 7.8 },
+            WHITE,
+            if is_core { 0.56 } else if hidden { 0.22 } else { 0.90 },
+            !is_core,
+            true,
+        );
+        if hidden && !is_core {
+            c.line_rgba(sr.x + 5.0, sr.bottom() - 5.0, sr.right() - 5.0, sr.y + 5.0, WHITE, 0.42, 0.95);
+        }
+        sx += sw + 3.5;
+    }
+
+    // 4. Tray Spacing Diagram (y=430..458, left col)
+    let sp_r = Rect::new(pad, 430.0, rhalf, 28.0);
+    draw_well(c, sp_r);
+    let sp_gap = 3.5 + (f32::from(v.tb_tray_icon_spacing.min(16)) / 16.0) * 11.0;
+    let total_dots = 4.0 * 6.0 + 3.0 * sp_gap;
+    let dsx = sp_r.x + (sp_r.w - total_dots) * 0.5;
+    let dcy = sp_r.y + sp_r.h * 0.5;
+    for i in 0..4 {
+        let dx = dsx + i as f32 * (6.0 + sp_gap);
+        c.fill_rgba(Rect::new(dx, dcy - 4.0, 6.0, 8.0), WHITE, 0.76, 2.0);
+        if i < 3 && v.tb_tray_icon_spacing > 0 {
+            let gx0 = dx + 6.0 + 1.5;
+            let gx1 = dx + 6.0 + sp_gap - 1.5;
+            if gx1 > gx0 + 1.0 {
+                c.line_rgba(gx0, dcy, gx1, dcy, WHITE, 0.36, 0.9);
+            }
+        }
+    }
+
+    // 5. Overflow Grid Popup Diagram (y=430..458, right col)
+    let ov_r = Rect::new(pad + rhalf + 14.0, 430.0, rhalf, 28.0);
+    draw_well(c, ov_r);
+    let cols = if v.tb_overflow_grid_cols == 0 {
+        5
+    } else {
+        usize::from(v.tb_overflow_grid_cols.clamp(3, 8))
+    };
+    let tile = 5.0;
+    let tgap = 2.6;
+    let gw = cols as f32 * tile + (cols - 1) as f32 * tgap + 8.0;
+    let gh = 2.0 * tile + tgap + 6.0;
+    let pop = Rect::new(ov_r.x + 10.0, ov_r.y + (ov_r.h - gh) * 0.5, gw.min(ov_r.w - 64.0), gh);
+    c.fill_rgba(pop, WHITE, 0.10, 3.5);
+    c.border_rgba(pop, WHITE, 0.32, 0.75, 3.5);
+    let inner_cols = ((pop.w - 6.0) / (tile + tgap)).floor().max(1.0) as usize;
+    let draw_cols = cols.min(inner_cols);
+    let grid_x = pop.x + (pop.w - (draw_cols as f32 * tile + (draw_cols - 1) as f32 * tgap)) * 0.5;
+    let grid_y = pop.y + 3.0;
+    for r in 0..2 {
+        for col in 0..draw_cols {
+            let tx = grid_x + col as f32 * (tile + tgap);
+            let ty = grid_y + r as f32 * (tile + tgap);
+            c.fill_rgba(Rect::new(tx, ty, tile, tile), WHITE, if r == 0 && col == 0 { 0.90 } else { 0.58 }, 1.2);
+        }
+    }
+    let ov_lbl = if v.tb_overflow_grid_cols == 0 {
+        "Auto (5 cols)".to_string()
+    } else {
+        format!("{} cols", cols)
+    };
+    c.label_rgba(
+        &ov_lbl,
+        Rect::new(pop.right() + 7.0, ov_r.y, (ov_r.right() - pop.right() - 10.0).max(28.0), ov_r.h),
+        7.8,
+        WHITE,
+        0.64,
+        false,
+        false,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_shell_icon(
     c: &mut Canvas,
@@ -894,7 +1251,7 @@ fn fill_flat_bottom_panel(
 }
 
 fn draw_stage_spec_badge(c: &mut Canvas, stage: Rect, text: &str) {
-    let bw = (text.len() as f32 * 5.1 + 20.0).clamp(96.0, stage.w - 24.0);
+    let bw = (text.len() as f32 * 5.1 + 20.0).clamp(96.0, (stage.w - 24.0).max(96.0));
     let badge = Rect::new(stage.x + 12.0, stage.y + 10.0, bw, 20.0);
     c.fill_rgba(badge, PURE_BLACK, 0.56, 10.0);
     c.border_rgba(badge, WHITE, 0.14, 0.8, 10.0);
@@ -1095,7 +1452,13 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
     let style = normalize_tb_style_id(&v.taskbar_style);
     let op = (f32::from(v.tb_opacity.min(100)) / 100.0).clamp(0.0, 1.0);
     let rim_a = (f32::from(v.tb_rim.min(100)) / 100.0).clamp(0.0, 1.0);
-    let bar_h: f32 = if v.tb_compact { 30.0 } else { 40.0 };
+    let bar_h: f32 = if v.tb_height_px > 0 {
+        (26.0 + ((f32::from(v.tb_height_px.clamp(36, 68)) - 36.0) / 32.0) * 22.0).clamp(26.0, 48.0)
+    } else if v.tb_compact {
+        30.0
+    } else {
+        40.0
+    };
     let is_bottom_anchored = matches!(style, "shelf" | "notch");
     let rad = if v.tb_radius == 0 {
         match style {
@@ -1119,7 +1482,43 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
     };
     let by = stage.bottom() - margin_b - bar_h;
     let ay = by + bar_h * 0.5;
-    let icon_sz = if v.tb_compact { 15.0 } else { 18.0 };
+    let base_icon_sz = if v.tb_compact { 15.0 } else { 18.0 };
+    let icon_sz = (base_icon_sz * (f32::from(v.tb_icon_scale_pct.clamp(75, 140)) / 100.0))
+        .clamp(11.0, (bar_h - 6.0).max(12.0));
+    let dock_peak_boost = if v.tb_dock_animation {
+        ((f32::from(v.tb_dock_max_scale_pct.clamp(110, 155)) / 100.0) - 1.0).clamp(0.08, 0.55)
+    } else {
+        0.0
+    };
+    let draw_app_slot = |c: &mut Canvas, idx: usize, cx_i: f32, cy_i: f32, sz: f32| -> f32 {
+        let boost = if v.tb_dock_animation {
+            let d = (idx as f32 - 2.0).abs();
+            let t = (d / 1.9).clamp(0.0, 1.0);
+            ((1.0 - t) * std::f32::consts::FRAC_PI_2).sin().powi(2) * dock_peak_boost
+        } else {
+            0.0
+        };
+        let eff_sz = (sz * (1.0 + boost)).min(bar_h + 6.0);
+        let eff_y = cy_i - boost * 9.0;
+        let show_lbl = match v.tb_combine_mode.as_str() {
+            "never" => true,
+            "when_full" => idx == 1,
+            _ => false,
+        };
+        if show_lbl {
+            let pw = if idx == 1 { 40.0 } else { 36.0 };
+            let pr = Rect::new(cx_i - pw * 0.35, eff_y - (eff_sz * 0.5 + 2.5), pw, eff_sz + 5.0);
+            c.fill_rgba(pr, WHITE, if idx == 1 { 0.16 } else { 0.08 }, 5.0);
+            c.border_rgba(pr, WHITE, if idx == 1 { 0.34 } else { 0.16 }, 0.75, 5.0);
+            draw_shell_icon(c, icons, idx, pr.x + eff_sz * 0.5 + 3.0, eff_y, eff_sz - 1.0, WHITE, 0.96);
+            c.fill_rgba(Rect::new(pr.x + eff_sz + 5.0, eff_y - 1.2, (pw - eff_sz - 8.5).max(8.0), 2.4), WHITE, 0.72, 1.2);
+            pw + 3.0
+        } else {
+            draw_shell_icon(c, icons, idx, cx_i, eff_y, eff_sz, WHITE, 0.96);
+            28.0
+        }
+    };
+    let chevron_anchor_x: Option<f32>;
 
     if !v.tb_enabled {
         let bar = Rect::new(stage.x, stage.bottom() - bar_h, stage.w, bar_h);
@@ -1138,7 +1537,7 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
                 c.fill(Rect::new(ix - 4.5, bar.bottom() - 4.5, 9.0, 2.0), WHITE, 1.0);
             }
         }
-        mini_tray_cluster(c, bar.right() - 8.0, ny, WHITE, 0.84, "00:15");
+        let _ = mini_taskbar_tray_cluster(c, bar.right() - 8.0, ny, WHITE, 0.84, "00:15", v);
         draw_stage_spec_badge(c, stage, "Native Windows Taskbar");
         return;
     }
@@ -1168,19 +1567,20 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
             c.fill_rgba(sbox, WHITE, 0.12, 9.0);
             mini_search_icon(c, sbox.x + 9.0, ay, 2.5, WHITE, 0.76);
             c.label_rgba("Search", Rect::new(sbox.x + 15.0, sbox.y, 34.0, 18.0), 7.2, WHITE, 0.72, false, false);
+            let mut ix = sbox.right() + 18.0;
             for i in 0..5 {
-                let ix = sbox.right() + 18.0 + i as f32 * 28.0;
-                if ix < bar.right() - 102.0 {
-                    if i == 1 {
+                if ix < bar.right() - 108.0 {
+                    if i == 1 && v.tb_combine_mode == "always" {
                         c.fill_rgba(Rect::new(ix - 12.0, by + 4.0, 24.0, bar_h - 8.0), WHITE, 0.10, 6.0);
                         c.fill(Rect::new(ix - 5.0, bar.bottom() - 4.5, 10.0, 2.0), WHITE, 1.0);
                     }
-                    draw_shell_icon(c, icons, i, ix, ay, icon_sz, WHITE, 0.96);
+                    let step = draw_app_slot(c, i, ix, ay, icon_sz);
+                    ix += step;
                 }
             }
-            let div_x = bar.right() - 90.0;
+            let div_x = bar.right() - 96.0;
             c.line_rgba(div_x, by + 8.0, div_x, bar.bottom() - 8.0, WHITE, 0.20, 1.0);
-            mini_tray_cluster(c, bar.right() - 8.0, ay, WHITE, 0.88, "00:15");
+            chevron_anchor_x = mini_taskbar_tray_cluster(c, bar.right() - 8.0, ay, WHITE, 0.88, "00:15", v);
         }
         "tiles" => {
             // Tiles: fully transparent bar backdrop with separate rounded glass cards per icon & tray chip
@@ -1204,34 +1604,50 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
             tx = sbox.right() + 5.0;
 
             for i in 0..5 {
-                if tx + 27.0 > stage.right() - 108.0 { break; }
-                let card = Rect::new(tx, tile_y, 27.0, tile_h);
-                c.fill_rgba(card, if i == 1 { 0x262626 } else { frost_rgb }, (tile_a + if i == 1 { 0.14 } else { 0.0 }).min(0.90), tr);
+                let lbl_w = match v.tb_combine_mode.as_str() {
+                    "never" => 44.0,
+                    "when_full" if i == 1 => 44.0,
+                    _ => 27.0,
+                };
+                if tx + lbl_w > stage.right() - 118.0 { break; }
+                let card = Rect::new(tx, tile_y, lbl_w, tile_h);
+                let boost = if v.tb_dock_animation {
+                    let d = (i as f32 - 2.0).abs();
+                    let t = (d / 1.9).clamp(0.0, 1.0);
+                    ((1.0 - t) * std::f32::consts::FRAC_PI_2).sin().powi(2) * dock_peak_boost
+                } else {
+                    0.0
+                };
+                let draw_card = Rect::new(
+                    card.x - boost * 3.0,
+                    card.y - boost * 7.0,
+                    card.w + boost * 6.0,
+                    card.h + boost * 4.0,
+                );
+                c.fill_rgba(draw_card, if i == 1 { 0x262626 } else { frost_rgb }, (tile_a + if i == 1 { 0.14 } else { 0.0 }).min(0.90), tr);
                 if v.tb_adaptive_frost {
-                    c.fill_vertical(card, tr, (WHITE, sheen_a * 0.8), (WHITE, 0.0));
+                    c.fill_vertical(draw_card, tr, (WHITE, sheen_a * 0.8), (WHITE, 0.0));
                 }
                 if rim_a > 0.01 {
-                    c.border_rgba(card, WHITE, if i == 1 { (border_a + 0.18).min(0.95) } else { border_a }, 0.95, tr);
+                    c.border_rgba(draw_card, WHITE, if i == 1 { (border_a + 0.18).min(0.95) } else { border_a }, 0.95, tr);
                 }
-                draw_shell_icon(c, icons, i, card.x + card.w * 0.5, ay, icon_sz - 1.5, WHITE, 0.96);
+                let eff_isz = ((icon_sz - 1.5) * (1.0 + boost)).clamp(10.0, (draw_card.h - 4.0).max(10.0));
+                if lbl_w > 30.0 {
+                    draw_shell_icon(c, icons, i, draw_card.x + eff_isz * 0.5 + 4.0, draw_card.y + draw_card.h * 0.5, eff_isz, WHITE, 0.96);
+                    c.fill_rgba(Rect::new(draw_card.x + eff_isz + 7.0, draw_card.y + draw_card.h * 0.5 - 1.2, (draw_card.w - eff_isz - 12.0).max(8.0), 2.4), WHITE, 0.72, 1.2);
+                } else {
+                    draw_shell_icon(c, icons, i, draw_card.x + draw_card.w * 0.5, draw_card.y + draw_card.h * 0.5, eff_isz, WHITE, 0.96);
+                }
                 if i == 1 {
-                    c.fill(Rect::new(card.x + 8.5, card.bottom() - 3.5, 10.0, 2.0), WHITE, 1.0);
+                    c.fill(Rect::new(draw_card.x + draw_card.w * 0.5 - 5.0, draw_card.bottom() - 3.5, 10.0, 2.0), WHITE, 1.0);
                 }
-                tx += 32.0;
+                tx += lbl_w + 5.0;
             }
-            let status_chip = Rect::new(stage.right() - 100.0, tile_y, 48.0, tile_h);
-            let clock_chip = Rect::new(stage.right() - 47.0, tile_y, 36.0, tile_h);
-            for chip in [status_chip, clock_chip] {
-                c.fill_rgba(chip, frost_rgb, tile_a, tr);
-                if rim_a > 0.01 { c.border_rgba(chip, WHITE, border_a, 0.95, tr); }
-            }
-            // Compact glyphs in status chip
-            c.dot_rgba(status_chip.x + 11.0, ay + 2.2, 1.1, WHITE, 0.85);
-            c.line_rgba(status_chip.x + 8.0, ay - 1.2, status_chip.x + 14.0, ay - 1.2, WHITE, 0.78, 1.0);
-            c.fill_rgba(Rect::new(status_chip.x + 20.0, ay - 2.2, 3.0, 4.4), WHITE, 0.86, 0.5);
-            c.border_rgba(Rect::new(status_chip.x + 29.0, ay - 3.2, 11.0, 6.4), WHITE, 0.82, 0.9, 1.4);
-            c.fill_rgba(Rect::new(status_chip.x + 31.0, ay - 1.5, 6.0, 3.0), WHITE, 0.90, 0.5);
-            c.label_rgba("00:15", clock_chip, 8.0, WHITE, 0.90, true, true);
+            let tray_chip_w = 104.0 - if v.tb_hide_tray_clock { 24.0 } else { 0.0 } - if v.tb_hide_tray_bell { 10.0 } else { 0.0 } - if v.tb_hide_tray_input { 14.0 } else { 0.0 } - if v.tb_hide_tray_chevron { 10.0 } else { 0.0 } + (f32::from(v.tb_tray_icon_spacing.min(16)) * 0.9);
+            let tray_chip = Rect::new((stage.right() - tray_chip_w - 10.0).max(tx + 6.0), tile_y, tray_chip_w.min(stage.right() - tx - 14.0).max(40.0), tile_h);
+            c.fill_rgba(tray_chip, frost_rgb, tile_a, tr);
+            if rim_a > 0.01 { c.border_rgba(tray_chip, WHITE, border_a, 0.95, tr); }
+            chevron_anchor_x = mini_taskbar_tray_cluster(c, tray_chip.right() - 4.0, ay, WHITE, 0.90, "00:15", v);
         }
         "islands" => {
             // Smooth: cohesive centered row of floating glass micro-islands with 3D shadows & luminous rims.
@@ -1287,7 +1703,7 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
                 }
             }
             // Tray pill
-            mini_tray_cluster(c, tray_r.right() - 6.0, pa, WHITE, 0.88, "16:29");
+            chevron_anchor_x = mini_taskbar_tray_cluster(c, tray_r.right() - 4.0, pa, WHITE, 0.88, "16:29", v);
             // Storage ring pill
             if stor_r.right() <= stage.right() - 4.0 {
                 c.circle_rgba(stor_r.x + 12.0, pa, 6.2, WHITE, 0.18, 1.6);
@@ -1325,7 +1741,7 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
                     draw_shell_icon(c, icons, i, ix, ay, icon_sz, WHITE, 0.96);
                 }
             }
-            mini_tray_cluster(c, tray_r.right() - 6.0, ay, WHITE, 0.88, "00:15");
+            chevron_anchor_x = mini_taskbar_tray_cluster(c, tray_r.right() - 4.0, ay, WHITE, 0.88, "00:15", v);
         }
         "notch" => {
             // Notch: sleek bottom-anchored dark OLED monolith with concave outward bottom flares
@@ -1374,7 +1790,7 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
                     draw_shell_icon(c, icons, i, ix, ay, icon_sz, WHITE, 0.96);
                 }
             }
-            mini_tray_cluster(c, bar.right() - 8.0, ay, WHITE, 0.88, "00:15");
+            chevron_anchor_x = mini_taskbar_tray_cluster(c, bar.right() - 8.0, ay, WHITE, 0.88, "00:15", v);
         }
         _ => {
             // Clear: transparent crystal bar (optional floating capsule & optional top line)
@@ -1398,12 +1814,38 @@ fn draw_taskbar_preview(c: &mut Canvas, stage: Rect, v: &View) {
             c.fill_rgba(sbox, WHITE, 0.12, 9.0);
             mini_search_icon(c, sbox.x + 9.0, ay, 2.5, WHITE, 0.78);
             c.label_rgba("Search", Rect::new(sbox.x + 15.0, sbox.y, 35.0, 18.0), 7.2, WHITE, 0.74, false, false);
+            let mut ix = cx - 14.0;
             for i in 0..5 {
-                let ix = cx - 14.0 + i as f32 * 28.0;
-                if i == 1 { c.fill(Rect::new(ix - 4.5, bar.bottom() - 4.5, 9.0, 2.0), WHITE, 1.0); }
-                draw_shell_icon(c, icons, i, ix, ay, icon_sz, WHITE, 0.96);
+                if ix < bar.right() - 106.0 {
+                    if i == 1 && v.tb_combine_mode == "always" {
+                        c.fill(Rect::new(ix - 4.5, bar.bottom() - 4.5, 9.0, 2.0), WHITE, 1.0);
+                    }
+                    ix += draw_app_slot(c, i, ix, ay, icon_sz);
+                }
             }
-            mini_tray_cluster(c, bar.right() - 8.0, ay, WHITE, 0.88, "00:15");
+            chevron_anchor_x = mini_taskbar_tray_cluster(c, bar.right() - 8.0, ay, WHITE, 0.88, "00:15", v);
+        }
+    }
+
+    // Floating overflow popup grid preview when tuning Overflow Grid Columns on Tweaks tab.
+    if v.inspector_tab == DESKTOP_TAB_TASKBAR_TWEAKS && v.tb_overflow_grid_cols > 0 && !v.tb_hide_tray_chevron {
+        let cols = usize::from(v.tb_overflow_grid_cols.clamp(3, 8));
+        let tile = 13.0;
+        let gap = 4.0;
+        let pop_w = cols as f32 * tile + (cols - 1) as f32 * gap + 14.0;
+        let pop_h = 2.0 * tile + gap + 14.0;
+        let anchor = chevron_anchor_x.unwrap_or(stage.right() - 92.0);
+        let pop_x = (anchor - pop_w * 0.5).clamp(stage.x + 10.0, (stage.right() - pop_w - 10.0).max(stage.x + 10.0));
+        let pop = Rect::new(pop_x, by - pop_h - 8.0, pop_w, pop_h);
+        c.fill_rgba(pop, 0x101010, 0.86, 8.0);
+        c.border_rgba(pop, WHITE, 0.28, 0.9, 8.0);
+        for row in 0..2 {
+            for col in 0..cols {
+                let tx = pop.x + 7.0 + col as f32 * (tile + gap);
+                let ty = pop.y + 7.0 + row as f32 * (tile + gap);
+                c.fill_rgba(Rect::new(tx, ty, tile, tile), WHITE, 0.14, 3.0);
+                mini_vector_app_icon(c, row * cols + col, tx + tile * 0.5, ty + tile * 0.5, 7.5, WHITE, 0.88);
+            }
         }
     }
 
@@ -1744,7 +2186,7 @@ pub fn telemetry_pill_w(telemetry: &str, update_version: &str, s: &Scene, header
         if max_room < 110.0 {
             0.0
         } else {
-            (telemetry.len() as f32 * 5.6 + 26.0).clamp(112.0, max_room)
+            (telemetry.len() as f32 * 5.6 + 26.0).clamp(112.0, max_room.max(112.0))
         }
     }
 }
@@ -1982,6 +2424,7 @@ const SVG_TIKTOK: &str = "M12.525.02c1.31-.02 2.61-.01 3.91-.02.08 1.53.63 3.09 
 const SVG_FACEBOOK: &str = "M12 1C5.925 1 1 5.925 1 12s4.925 11 11 11 11-4.925 11-11S18.075 1 12 1zM15.8 12.9l.45-2.9h-2.8V8.1c0-.8.38-1.57 1.64-1.57h1.27V4.06s-1.15-.2-2.25-.2c-2.3 0-3.8 1.4-3.8 3.92V10H7.75v2.9h2.56v7.1h3.14v-7.1h2.35z";
 const SVG_WAVES: &str = "M2 6.8c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0c1.8-1.8 3.4-1.8 5 0v2.3c-1.6-1.8-3.2-1.8-5 0-2.5 2.6-5 2.6-7.5 0s-5-2.6-7.5 0V6.8zM2 11.4c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0c1.8-1.8 3.4-1.8 5 0v2.3c-1.6-1.8-3.2-1.8-5 0-2.5 2.6-5 2.6-7.5 0s-5-2.6-7.5 0v-2.3zM2 16c2.5-2.6 5-2.6 7.5 0s5 2.6 7.5 0c1.8-1.8 3.4-1.8 5 0v2.3c-1.6-1.8-3.2-1.8-5 0-2.5 2.6-5 2.6-7.5 0s-5-2.6-7.5 0V16z";
 const SVG_MOTION_FRAME: &str = "M5.5 4h13C20.43 4 22 5.57 22 7.5v9c0 1.93-1.57 3.5-3.5 3.5h-13C3.57 20 2 18.43 2 16.5v-9C2 5.57 3.57 4 5.5 4zm0 2C4.67 6 4 6.67 4 7.5v9c0 .83.67 1.5 1.5 1.5h13c.83 0 1.5-.67 1.5-1.5v-9c0-.83-.67-1.5-1.5-1.5h-13zM10 8.8v6.4l5.4-3.2L10 8.8z";
+const SVG_DISCORD: &str = "M20.317 4.37c-1.53-.702-3.17-1.219-4.885-1.515-.03-.005-.06.009-.076.036-.211.375-.444.864-.608 1.25-1.845-.276-3.68-.276-5.487 0-.163-.393-.405-.874-.617-1.25-.016-.027-.046-.041-.076-.036-1.714.295-3.354.812-4.885 1.515-.014.006-.025.016-.033.028C.533 9.046-.32 13.58.099 18.057c.002.022.015.043.033.056 2.053 1.508 4.041 2.423 5.993 3.029.03.01.063-.001.082-.027.462-.63.873-1.295 1.226-1.994.022-.042.001-.093-.043-.11-.653-.247-1.274-.549-1.872-.892-.049-.028-.052-.098-.008-.131.126-.094.252-.192.372-.291.022-.018.052-.022.078-.01 3.928 1.793 8.18 1.793 12.061 0 .026-.012.056-.009.079.01.12.099.246.198.373.292.044.033.041.103-.007.131-.598.35-1.22.645-1.873.891-.044.017-.064.068-.042.111.36.698.772 1.363 1.225 1.993.019.026.052.037.082.028 1.961-.607 3.95-1.522 6.002-3.029.019-.013.031-.034.033-.055.5-5.177-.838-9.674-3.549-13.66-.006-.013-.018-.023-.032-.029zM8.02 15.331c-1.183 0-2.157-1.086-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.419 0 1.333-.956 2.419-2.157 2.419zm7.975 0c-1.183 0-2.157-1.086-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.095 2.157 2.419 0 1.333-.946 2.419-2.157 2.419z";
 
 pub fn youtube_help_pill(c: &mut Canvas, r: Rect, v: &Component) {
     let hover = v.hover || v.pressed;
@@ -2483,7 +2926,7 @@ fn desktop_live_preview(c: &mut Canvas, stage: Rect, v: &View) {
             }
             // Active Lock Wallpaper pill at bottom-left
             let pill_txt = format!("Wallpaper · {}", v.ls_source_label);
-            let pill_w = (pill_txt.len() as f32 * 5.2 + 22.0).clamp(110.0, stage.w - 28.0);
+            let pill_w = (pill_txt.len() as f32 * 5.2 + 22.0).clamp(110.0, (stage.w - 28.0).max(110.0));
             let pill = Rect::new(stage.x + 12.0, stage.bottom() - 32.0, pill_w, 20.0);
             c.fill_rgba(pill, PURE_BLACK, 0.58, 10.0);
             c.label_rgba(&pill_txt, Rect::new(pill.x + 8.0, pill.y, pill.w - 16.0, pill.h), 8.2, WHITE, 0.80, false, false);
@@ -2986,14 +3429,15 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 eyebrow(c, "MODULES & DISPLAY", Rect::new(pad, 247.0, riw, 11.0));
             }
             DESKTOP_TAB_TOP_BAR_BEHAVIOR => {
-                eyebrow(c, "OPEN TRIGGER", Rect::new(pad, 35.0, riw, 11.0));
-                eyebrow(c, "GLOBAL HOTKEY", Rect::new(pad, 118.0, riw, 11.0));
-                whisper_divider(c, pad, 166.0, pad + riw);
-                eyebrow(c, "DEFAULT POSITION", Rect::new(pad, 172.0, riw, 11.0));
-                whisper_divider(c, pad, 284.0, pad + riw);
-                eyebrow(c, "HIDE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 290.0, riw, 11.0));
-                eyebrow(c, "MOVE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 334.0, riw, 11.0));
-                eyebrow(c, "MOVE TARGET POSITION", Rect::new(pad, 378.0, riw, 11.0));
+                eyebrow(c, "OPEN TRIGGER", Rect::new(pad, 33.0, riw, 11.0));
+                eyebrow(c, "GLOBAL HOTKEY", Rect::new(pad, 109.0, riw, 11.0));
+                whisper_divider(c, pad, 152.0, pad + riw);
+                eyebrow(c, "DEFAULT POSITION", Rect::new(pad, 157.0, riw, 11.0));
+                whisper_divider(c, pad, 262.0, pad + riw);
+                eyebrow(c, "NOTIFICATION DISPLAY", Rect::new(pad, 266.0, riw, 11.0));
+                eyebrow(c, "HIDE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 325.0, riw, 11.0));
+                eyebrow(c, "MOVE ON APPS (COMMA-SEPARATED)", Rect::new(pad, 362.0, riw, 11.0));
+                eyebrow(c, "MOVE TARGET POSITION", Rect::new(pad, 399.0, riw, 11.0));
             }
             DESKTOP_TAB_START_MENU => {
                 eyebrow(c, "START MENU FINISH (WINDOWS 11)", Rect::new(pad, 14.0, riw, 12.0));
@@ -3013,6 +3457,8 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 eyebrow(c, "ICON & CARD FRAMING", Rect::new(pad, 168.0, riw, 11.0));
                 whisper_divider(c, pad, 224.0, pad + riw);
                 eyebrow(c, "EXPLORER CHROME", Rect::new(pad, 230.0, riw, 11.0));
+                whisper_divider(c, pad, 304.0, pad + riw);
+                eyebrow(c, "PER-APP GLASS RULES", Rect::new(pad, 309.0, riw, 11.0));
             }
             DESKTOP_TAB_STATS => {
                 eyebrow(c, "LIVE HARDWARE METRICS & UNITS", Rect::new(pad, 12.0, riw, 12.0));
@@ -3037,11 +3483,21 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 whisper_divider(c, pad, 222.0, pad + riw);
                 eyebrow(c, "LAUNCHER SHORTCUTS", Rect::new(pad, 226.0, riw, 12.0));
             }
+            DESKTOP_TAB_TASKBAR_TWEAKS => {
+                eyebrow(c, "APP BUTTON GROUPING", Rect::new(pad, 34.0, riw, 11.0));
+                whisper_divider(c, pad, 108.0, pad + riw);
+                eyebrow(c, "DOCK MOTION & PROPORTIONS", Rect::new(pad, 114.0, riw, 11.0));
+                whisper_divider(c, pad, 232.0, pad + riw);
+                eyebrow(c, "SYSTEM TRAY VISIBILITY", Rect::new(pad, 238.0, riw, 11.0));
+                whisper_divider(c, pad, 372.0, pad + riw);
+                eyebrow(c, "TRAY SPACING & OVERFLOW POPUP", Rect::new(pad, 378.0, riw, 11.0));
+                c.with_dark_scope(|c| draw_taskbar_tweaks_diagrams(c, pad, riw, rhalf, v));
+            }
             _ => {
-                eyebrow(c, "TASKBAR GLASS STYLE", Rect::new(pad, 14.0, riw, 12.0));
-                whisper_divider(c, pad, 212.0, pad + riw);
-                eyebrow(c, "BEHAVIOR", Rect::new(pad, 214.0, riw, 12.0));
-                whisper_divider(c, pad, 328.0, pad + riw);
+                eyebrow(c, "TASKBAR GLASS STYLE", Rect::new(pad, 34.0, riw, 11.0));
+                whisper_divider(c, pad, 216.0, pad + riw);
+                eyebrow(c, "BEHAVIOR", Rect::new(pad, 218.0, riw, 11.0));
+                whisper_divider(c, pad, 330.0, pad + riw);
             }
         }
     } else if !right && v.page == PAGE_DESKTOP {
@@ -3083,6 +3539,9 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                 }
                 DESKTOP_TAB_WHEEL => {
                     "Pop open a radial orbit menu anywhere on screen with real app icons, folders, and wallpaper presets."
+                }
+                DESKTOP_TAB_TASKBAR_TWEAKS => {
+                    "Fine-tune button grouping, hover dock magnification, bar height, icon scale, tray visibility, spacing, and overflow grid — every diagram updates live."
                 }
                 _ => {
                     "Sculpts your Windows taskbar into clear, unified, tiles, smooth, shelf, or notch glass — click any style on the right to preview live."
@@ -3130,7 +3589,7 @@ pub fn content(c: &mut Canvas, s: &Scene, v: &View, right: bool) {
                     if v.widget_enabled { " · LIVE" } else { "" }
                 )
             };
-            let bw = (badge_txt.len() as f32 * 5.2 + 22.0).clamp(130.0, stage.w - 24.0);
+            let bw = (badge_txt.len() as f32 * 5.2 + 22.0).clamp(130.0, (stage.w - 24.0).max(130.0));
             let badge = Rect::new(stage.x + 12.0, stage.y + 10.0, bw, 20.0);
             c.fill_rgba(badge, PURE_BLACK, 0.56, 10.0);
             c.label_rgba(&badge_txt, Rect::new(badge.x + 8.0, badge.y, badge.w - 16.0, badge.h), 8.2, WHITE, 0.84, true, false);
@@ -3345,6 +3804,7 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
     let fit_segment = (245..=247).contains(&v.id) || v.id == 254;
     let style_preview_tile = (402..=404).contains(&v.id)
         || (620..=622).contains(&v.id)
+        || (BTN_TB_COMBINE_BASE..=BTN_TB_COMBINE_BASE + 2).contains(&v.id)
         || (465..=467).contains(&v.id)
         || (628..=630).contains(&v.id)
         || (704..=711).contains(&v.id);
@@ -3541,6 +4001,8 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         let tint = if v.enabled { TEXT2 } else { FAINT };
         if (402..=404).contains(&v.id) || (620..=622).contains(&v.id) {
             taskbar_style_glyph(c, r, v.id, v.selected, tint);
+        } else if (BTN_TB_COMBINE_BASE..=BTN_TB_COMBINE_BASE + 2).contains(&v.id) {
+            taskbar_combine_glyph(c, r, v.id - BTN_TB_COMBINE_BASE, v.selected, tint);
         } else if (465..=467).contains(&v.id) || (628..=630).contains(&v.id) {
             start_menu_style_glyph(c, r, v.id, v.selected, tint);
         } else if (704..=711).contains(&v.id) {
@@ -3548,7 +4010,13 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
         } else {
             fit_glyph(c, r, &v.label, v.selected, tint);
         }
-        let label_y = if style_preview_tile { r.y + 30.0 } else { r.y + 21.0 };
+        let label_y = if (BTN_TB_COMBINE_BASE..=BTN_TB_COMBINE_BASE + 2).contains(&v.id) {
+            r.y + 34.0
+        } else if style_preview_tile {
+            r.y + 30.0
+        } else {
+            r.y + 21.0
+        };
         c.label(
             &v.label,
             Rect::new(r.x + 2.0, label_y, r.w - 4.0, (r.bottom() - label_y - 2.0).max(13.0)),
@@ -3578,6 +4046,24 @@ pub fn button(c: &mut Canvas, r: Rect, v: &Component) {
             hud_metric_icon(
                 c,
                 v.id - 484,
+                r.x + 6.0,
+                r.y + (r.h - 12.0) / 2.0,
+                12.0,
+                if v.enabled { TEXT2 } else { MUTED },
+            );
+            24.0
+        } else if matches!(
+            v.id,
+            CHK_TB_DOCK_ANIM
+                | CHK_TB_HIDE_CHEVRON
+                | CHK_TB_HIDE_INPUT
+                | CHK_TB_HIDE_CLOCK
+                | CHK_TB_HIDE_BELL
+                | CHK_TB_HIDE_DESKTOP
+        ) {
+            taskbar_tweak_toggle_icon(
+                c,
+                v.id,
                 r.x + 6.0,
                 r.y + (r.h - 12.0) / 2.0,
                 12.0,
@@ -3787,28 +4273,52 @@ pub fn library_item(c: &mut Canvas, r: Rect, v: &Component, detail: &str, status
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WelcomeModalLayout {
     pub card: Rect,
+    pub yt_section: Rect,
     pub subscribe: Rect,
+    pub discord: Rect,
     pub progress: Rect,
     pub status: Rect,
 }
 
 pub fn welcome_modal_layout(win_w: f32, win_h: f32) -> WelcomeModalLayout {
-    let card_w = (win_w - 48.0).clamp(380.0, 540.0);
-    let card_h = (win_h - 48.0).clamp(296.0, 332.0);
+    let card_w = (win_w - 48.0).clamp(420.0, 560.0);
+    let card_h = (win_h - 36.0).clamp(408.0, 436.0);
     let x = ((win_w - card_w) * 0.5).max(16.0);
     let y = ((win_h - card_h) * 0.5).max(16.0);
     let card = Rect::new(x, y, card_w, card_h);
-    let pad_x = 32.0;
-    let btn_w = (card_w - pad_x * 2.0).max(200.0);
-    let status = Rect::new(card.x + pad_x, card.bottom() - 38.0, btn_w, 20.0);
-    let progress = Rect::new(card.x + pad_x, status.y - 12.0, btn_w, 3.0);
-    let subscribe = Rect::new(card.x + pad_x, progress.y - 54.0, btn_w, 42.0);
-    WelcomeModalLayout { card, subscribe, progress, status }
+    let pad_x = 28.0;
+    let inner_w = (card_w - pad_x * 2.0).max(240.0);
+    let yt_section = Rect::new(card.x + pad_x, card.y + 90.0, inner_w, 140.0);
+    let subscribe = Rect::new(
+        yt_section.x + 14.0,
+        yt_section.bottom() - 50.0,
+        yt_section.w - 28.0,
+        38.0,
+    );
+    let discord = Rect::new(card.x + pad_x, yt_section.bottom() + 12.0, inner_w, 112.0);
+    let status = Rect::new(card.x + pad_x, card.bottom() - 32.0, inner_w, 18.0);
+    let progress = Rect::new(card.x + pad_x, status.y - 11.0, inner_w, 3.0);
+    WelcomeModalLayout {
+        card,
+        yt_section,
+        subscribe,
+        discord,
+        progress,
+        status,
+    }
 }
 
 pub fn welcome_modal_hit(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
     let m = welcome_modal_layout(win_w, win_h);
-    if m.subscribe.contains(x, y) { 1 } else if m.card.contains(x, y) { 0 } else { -1 }
+    if m.subscribe.contains(x, y) {
+        1
+    } else if m.discord.contains(x, y) {
+        2
+    } else if m.card.contains(x, y) {
+        0
+    } else {
+        -1
+    }
 }
 
 pub struct WelcomeModalState<'a> {
@@ -3822,41 +4332,145 @@ pub struct WelcomeModalState<'a> {
 pub fn welcome_modal(c: &mut Canvas, win_w: f32, win_h: f32, state: &WelcomeModalState<'_>) {
     const LOCK_MS: u64 = 2000;
     let m = welcome_modal_layout(win_w, win_h);
+    let opened = state.subscribed_elapsed_ms.is_some();
     c.offset(0.0, 0.0);
-    c.fill_rgba(Rect::new(0.0, 0.0, win_w, win_h), PURE_BLACK, 0.84, 0.0);
-    c.fill_rgba(Rect::new(m.card.x + 2.0, m.card.y + 10.0, m.card.w, m.card.h), PURE_BLACK, 0.72, 18.0);
-    c.fill_vertical(m.card, 18.0, (0x161616, 0.99), (0x070707, 0.99));
-    c.border_rgba(m.card, WHITE, 0.22, 1.1, 18.0);
-    c.catchlight_bar(m.card, 0.14, 0.48);
+    c.fill_rgba(Rect::new(0.0, 0.0, win_w, win_h), PURE_BLACK, 0.86, 0.0);
+    c.fill_rgba(
+        Rect::new(m.card.x + 2.0, m.card.y + 12.0, m.card.w, m.card.h),
+        PURE_BLACK,
+        0.74,
+        16.0,
+    );
+    c.fill_vertical(m.card, 16.0, (0x141414, 0.995), (0x080808, 0.995));
+    c.fill_radial_light(
+        m.card,
+        m.card.x + m.card.w * 0.5,
+        m.card.y - 16.0,
+        m.card.w * 0.72,
+        180.0,
+        (WHITE, 0.055),
+        (WHITE, 0.018),
+        (WHITE, 0.0),
+    );
+    c.border_rgba(m.card, WHITE, 0.18, 1.0, 16.0);
+    c.catchlight_bar(m.card, 0.12, 0.42);
 
-    let badge = Rect::new(m.card.x + (m.card.w - 56.0) * 0.5, m.card.y + 24.0, 56.0, 38.0);
-    c.fill_rgba(badge, WHITE, 0.08, 11.0);
-    c.border_rgba(badge, WHITE, 0.28, 1.0, 11.0);
-    c.label("▶", Rect::new(badge.x + 2.0, badge.y, badge.w - 2.0, badge.h), 16.0, WHITE, true, true);
+    // Header band (left-aligned editorial hierarchy)
+    let pad_x = 28.0;
+    let hx = m.card.x + pad_x;
+    let badge = Rect::new(hx, m.card.y + 24.0, 36.0, 36.0);
+    c.fill_rgba(badge, WHITE, 0.06, 10.0);
+    c.border_rgba(badge, WHITE, 0.18, 1.0, 10.0);
+    c.fill_svg_path(
+        Rect::new(badge.x + 9.0, badge.y + 9.0, 18.0, 18.0),
+        SVG_YOUTUBE_PLAY,
+        24.0,
+        WHITE,
+        0.95,
+    );
 
-    let pad_x = m.card.x + 28.0;
-    let content_w = m.card.w - 56.0;
     let short = litewall_core::updates::short_version(state.version);
     let eb = if state.is_update {
-        format!("UPDATED TO LITE WALLPAPER {short}")
+        format!("UPDATED  ·  LITE WALLPAPER {short}")
     } else {
-        format!("WELCOME TO LITE WALLPAPER {short}")
+        format!("INSTALL COMPLETE  ·  LITE WALLPAPER {short}")
     };
-    c.label_rgba(&eb, Rect::new(pad_x, badge.bottom() + 14.0, content_w, 14.0), 10.0, WHITE, 0.44, true, true);
-    c.label("Support the Creator on YouTube", Rect::new(pad_x, badge.bottom() + 30.0, content_w, 28.0), 19.0, WHITE, true, true);
-    c.label("Lite Wallpaper is free & open source — built and maintained by Hasib.", Rect::new(pad_x, badge.bottom() + 62.0, content_w, 18.0), 11.5, TEXT2, false, true);
-    c.label("Subscribe on YouTube (@Hasib_on) for release showcases, guides & updates.", Rect::new(pad_x, badge.bottom() + 80.0, content_w, 18.0), 11.5, TEXT2, false, true);
+    let pill_w = if opened { 80.0 } else { 116.0 };
+    let header_pill = Rect::new(m.card.right() - pad_x - pill_w, m.card.y + 29.0, pill_w, 22.0);
+    let title_w = (header_pill.x - (badge.right() + 14.0) - 10.0).max(120.0);
+    c.label_rgba(
+        &eb,
+        Rect::new(badge.right() + 14.0, m.card.y + 22.0, title_w, 14.0),
+        9.2,
+        WHITE,
+        0.46,
+        true,
+        false,
+    );
+    c.label(
+        "Quick Verification",
+        Rect::new(badge.right() + 14.0, m.card.y + 37.0, title_w, 26.0),
+        17.0,
+        WHITE,
+        true,
+        false,
+    );
 
-    let pill_w = 190.0_f32.min(content_w);
-    let pill = Rect::new(m.card.x + (m.card.w - pill_w) * 0.5, badge.bottom() + 106.0, pill_w, 24.0);
-    if pill.bottom() + 12.0 <= m.subscribe.y {
-        c.fill_rgba(pill, WHITE, 0.05, 12.0);
-        c.label_rgba("youtube.com/@Hasib_on", pill, 10.5, WHITE, 0.62, false, true);
-    }
+    c.fill_rgba(header_pill, WHITE, if opened { 0.10 } else { 0.05 }, 11.0);
+    c.border_rgba(header_pill, WHITE, if opened { 0.28 } else { 0.14 }, 1.0, 11.0);
+    c.label_rgba(
+        if opened { "VERIFIED" } else { "FREE & OPEN SOURCE" },
+        header_pill,
+        8.0,
+        WHITE,
+        if opened { 0.90 } else { 0.62 },
+        true,
+        true,
+    );
 
+    // 1px hairline divider
+    c.fill_rgba(
+        Rect::new(hx, m.card.y + 78.0, m.card.w - pad_x * 2.0, 1.0),
+        WHITE,
+        0.08,
+        0.0,
+    );
+
+    // Step 1: Required YouTube verification section
+    c.fill_rgba(m.yt_section, WHITE, 0.032, 12.0);
+    c.border_rgba(m.yt_section, WHITE, if opened { 0.22 } else { 0.11 }, 1.0, 12.0);
+    let yx = m.yt_section.x + 16.0;
+    let yw = m.yt_section.w - 32.0;
+    let req_pill_w = if opened { 62.0 } else { 68.0 };
+    let req_pill = Rect::new(m.yt_section.right() - 16.0 - req_pill_w, m.yt_section.y + 13.0, req_pill_w, 18.0);
+    c.label_rgba(
+        "STEP 1  ·  YOUTUBE",
+        Rect::new(yx, m.yt_section.y + 14.0, (req_pill.x - yx - 8.0).max(80.0), 16.0),
+        8.5,
+        WHITE,
+        0.46,
+        true,
+        false,
+    );
+    c.fill_rgba(req_pill, WHITE, if opened { 0.14 } else { 0.08 }, 9.0);
+    c.label_rgba(
+        if opened { "OPENED" } else { "REQUIRED" },
+        req_pill,
+        8.0,
+        WHITE,
+        if opened { 0.94 } else { 0.78 },
+        true,
+        true,
+    );
+    c.label(
+        "Subscribe to @Hasib_on",
+        Rect::new(yx, m.yt_section.y + 32.0, yw, 20.0),
+        13.0,
+        WHITE,
+        true,
+        false,
+    );
+    c.label(
+        "Lite Wallpaper is independently built and completely free with no paywalls.",
+        Rect::new(yx, m.yt_section.y + 53.0, yw, 15.0),
+        10.5,
+        TEXT2,
+        false,
+        false,
+    );
+    c.label(
+        "Subscribing supports ongoing updates, release showcases, and setup guides.",
+        Rect::new(yx, m.yt_section.y + 68.0, yw, 15.0),
+        10.5,
+        TEXT2,
+        false,
+        false,
+    );
+
+    // Solid monochrome primary YouTube action button
     c.fill_vertical(
         m.subscribe,
-        10.0,
+        9.0,
         (
             if state.pressed_hit == 1 {
                 WHITE_PRESS
@@ -3876,32 +4490,133 @@ pub fn welcome_modal(c: &mut Canvas, win_w: f32, win_h: f32, state: &WelcomeModa
             1.0,
         ),
     );
+    let yt_btn_text = if opened {
+        "YouTube Channel Opened  ·  Verifying"
+    } else {
+        "Open YouTube & Subscribe  ↗"
+    };
+    let yt_icon_x = m.subscribe.x + ((m.subscribe.w - 224.0) * 0.5).max(16.0);
+    c.fill_svg_path(
+        Rect::new(yt_icon_x, m.subscribe.y + (m.subscribe.h - 16.0) * 0.5, 16.0, 16.0),
+        SVG_YOUTUBE_PLAY,
+        24.0,
+        INK_DARK,
+        0.96,
+    );
     c.label(
-        if state.subscribed_elapsed_ms.is_some() { "YouTube Channel Opened ✓" } else { "Subscribe on YouTube ↗" },
-        m.subscribe,
-        13.0,
+        yt_btn_text,
+        Rect::new(m.subscribe.x + 14.0, m.subscribe.y, m.subscribe.w - 14.0, m.subscribe.h),
+        12.2,
         INK_DARK,
         true,
         true,
     );
 
+    // Optional Discord Community card
+    let d_hover = state.hover_hit == 2 || state.pressed_hit == 2;
+    c.fill_rgba(m.discord, WHITE, if d_hover { 0.060 } else { 0.026 }, 12.0);
+    c.border_rgba(m.discord, WHITE, if d_hover { 0.30 } else { 0.10 }, 1.0, 12.0);
+
+    let dx = m.discord.x + 16.0;
+    let d_tile = Rect::new(dx, m.discord.y + 15.0, 30.0, 30.0);
+    c.fill_rgba(d_tile, WHITE, 0.07, 8.0);
+    c.fill_svg_path(
+        Rect::new(d_tile.x + 6.5, d_tile.y + 6.5, 17.0, 17.0),
+        SVG_DISCORD,
+        24.0,
+        WHITE,
+        0.94,
+    );
+
+    let join_pill = Rect::new(m.discord.right() - 16.0 - 82.0, m.discord.y + 16.0, 82.0, 28.0);
+    c.fill_rgba(join_pill, WHITE, if d_hover { 0.14 } else { 0.08 }, 8.0);
+    c.border_rgba(join_pill, WHITE, if d_hover { 0.36 } else { 0.22 }, 1.0, 8.0);
+    c.label("Join  ↗", join_pill, 10.5, WHITE, true, true);
+
+    let d_tx = d_tile.right() + 12.0;
+    c.label(
+        "Discord Community",
+        Rect::new(d_tx, m.discord.y + 13.0, 126.0, 18.0),
+        12.2,
+        WHITE,
+        true,
+        false,
+    );
+    let opt_pill = Rect::new(d_tx + 126.0, m.discord.y + 13.5, 60.0, 16.0);
+    if opt_pill.right() + 8.0 <= join_pill.x {
+        c.fill_rgba(opt_pill, WHITE, 0.07, 8.0);
+        c.label_rgba("OPTIONAL", opt_pill, 7.6, WHITE, 0.56, true, true);
+    }
+    c.label_rgba(
+        "discord.gg/mwfHqfJZp",
+        Rect::new(d_tx, m.discord.y + 31.0, (join_pill.x - d_tx - 8.0).max(80.0), 15.0),
+        9.4,
+        WHITE,
+        0.46,
+        false,
+        false,
+    );
+
+    let d_body_w = m.discord.w - 32.0;
+    c.label(
+        "Have an issue, feature suggestion, or question while getting set up?",
+        Rect::new(dx, m.discord.y + 60.0, d_body_w, 16.0),
+        10.2,
+        TEXT2,
+        false,
+        false,
+    );
+    c.label(
+        "Join our Discord server — the community there can help you out.",
+        Rect::new(dx, m.discord.y + 76.0, d_body_w, 16.0),
+        10.2,
+        TEXT2,
+        false,
+        false,
+    );
+
+    // Progress & footer status
     if let Some(elapsed_ms) = state.subscribed_elapsed_ms {
         c.fill_rgba(m.progress, WHITE, 0.14, 1.5);
         let frac = (elapsed_ms.min(LOCK_MS) as f32) / (LOCK_MS as f32);
         if frac > 0.0 {
-            c.fill(Rect::new(m.progress.x, m.progress.y, (m.progress.w * frac).max(3.0).min(m.progress.w), m.progress.h), WHITE, 1.5);
+            c.fill(
+                Rect::new(
+                    m.progress.x,
+                    m.progress.y,
+                    (m.progress.w * frac).max(3.0).min(m.progress.w),
+                    m.progress.h,
+                ),
+                WHITE,
+                1.5,
+            );
         }
     } else {
         c.fill_rgba(m.progress, WHITE, 0.08, 1.5);
     }
 
     match state.subscribed_elapsed_ms {
-        None => c.label_rgba("Click Subscribe on YouTube to unlock Lite Wallpaper.", m.status, 11.0, WHITE, 0.48, false, true),
+        None => c.label_rgba(
+            "Complete Step 1 above to continue into Lite Wallpaper. Discord is optional.",
+            m.status,
+            10.2,
+            WHITE,
+            0.48,
+            false,
+            true,
+        ),
         Some(ms) if ms < LOCK_MS => {
             let rem = (LOCK_MS - ms).div_ceil(1000).clamp(1, 2);
-            c.label(&format!("Unlocking Lite Wallpaper in {rem}s…"), m.status, 11.0, WHITE, true, true);
+            c.label(
+                &format!("Verifying and unlocking Lite Wallpaper in {rem}s..."),
+                m.status,
+                10.4,
+                WHITE,
+                true,
+                true,
+            );
         }
-        Some(_) => c.label("Unlocking Lite Wallpaper…", m.status, 11.0, WHITE, true, true),
+        Some(_) => c.label("Unlocking Lite Wallpaper...", m.status, 10.4, WHITE, true, true),
     }
 }
 
@@ -5073,12 +5788,17 @@ mod tests {
             let m = super::welcome_modal_layout(w, h);
             assert!(m.card.x >= 16.0 && m.card.y >= 16.0, "{w}x{h}");
             assert!(m.card.right() <= w - 16.0 && m.card.bottom() <= h - 16.0, "{w}x{h}");
+            assert!(m.card.contains(m.yt_section.x + 1.0, m.yt_section.y + 1.0));
             assert!(m.card.contains(m.subscribe.x + 1.0, m.subscribe.y + 1.0));
+            assert!(m.card.contains(m.discord.x + 1.0, m.discord.y + 1.0));
             assert!(m.card.contains(m.progress.x + 1.0, m.progress.y + 1.0));
             assert!(m.card.contains(m.status.x + 1.0, m.status.y + 1.0));
-            assert!(m.subscribe.bottom() < m.progress.y);
-            assert!(m.progress.bottom() < m.status.y);
+            assert!(m.yt_section.bottom() < m.discord.y, "{w}x{h}");
+            assert!(m.discord.bottom() < m.progress.y, "{w}x{h}");
+            assert!(m.subscribe.bottom() < m.yt_section.bottom(), "{w}x{h}");
+            assert!(m.progress.bottom() < m.status.y, "{w}x{h}");
             assert_eq!(super::welcome_modal_hit(m.subscribe.x + 5.0, m.subscribe.y + 5.0, w, h), 1);
+            assert_eq!(super::welcome_modal_hit(m.discord.x + 5.0, m.discord.y + 5.0, w, h), 2);
             assert_eq!(super::welcome_modal_hit(m.status.x + 5.0, m.status.y + 5.0, w, h), 0);
             assert_eq!(super::welcome_modal_hit(m.card.x + 5.0, m.card.y + 5.0, w, h), 0);
             assert_eq!(super::welcome_modal_hit(2.0, 2.0, w, h), -1);
@@ -5145,6 +5865,59 @@ mod tests {
         let mut disabled = base;
         disabled.tb_enabled = false;
         assert_ne!(h_base, hash_desktop_preview(&disabled), "tb_enabled had no visual effect");
+    }
+
+    #[test]
+    fn taskbar_tweaks_preview_distinguishes_all_tweak_controls() {
+        let mut base = super::View::default();
+        base.inspector_tab = crate::layout::DESKTOP_TAB_TASKBAR_TWEAKS;
+        base.taskbar_style = "tiles".into();
+        let h_base = hash_desktop_preview(&base);
+
+        let mut cmb_full = base.clone();
+        cmb_full.tb_combine_mode = "when_full".into();
+        assert_ne!(h_base, hash_desktop_preview(&cmb_full), "combine_mode when_full had no effect");
+
+        let mut cmb_never = base.clone();
+        cmb_never.tb_combine_mode = "never".into();
+        assert_ne!(h_base, hash_desktop_preview(&cmb_never), "combine_mode never had no effect");
+
+        let mut dock = base.clone();
+        dock.tb_dock_animation = true;
+        let h_dock = hash_desktop_preview(&dock);
+        assert_ne!(h_base, h_dock, "tb_dock_animation had no effect");
+
+        let mut dock_big = dock.clone();
+        dock_big.tb_dock_max_scale_pct = 155;
+        assert_ne!(h_dock, hash_desktop_preview(&dock_big), "tb_dock_max_scale_pct had no effect");
+
+        let mut tall = base.clone();
+        tall.tb_height_px = 60;
+        assert_ne!(h_base, hash_desktop_preview(&tall), "tb_height_px had no effect");
+
+        let mut big_ic = base.clone();
+        big_ic.tb_icon_scale_pct = 130;
+        assert_ne!(h_base, hash_desktop_preview(&big_ic), "tb_icon_scale_pct had no effect");
+
+        for (label, f) in [
+            ("hide_desktop", (|v: &mut super::View| v.tb_hide_tray_show_desktop = true) as fn(&mut super::View)),
+            ("hide_bell", |v: &mut super::View| v.tb_hide_tray_bell = true),
+            ("hide_clock", |v: &mut super::View| v.tb_hide_tray_clock = true),
+            ("hide_input", |v: &mut super::View| v.tb_hide_tray_input = true),
+            ("hide_chevron", |v: &mut super::View| v.tb_hide_tray_chevron = true),
+        ] {
+            let mut m = base.clone();
+            f(&mut m);
+            assert_ne!(h_base, hash_desktop_preview(&m), "{label} had no effect");
+        }
+
+        let mut spaced = base.clone();
+        spaced.tb_tray_icon_spacing = 12;
+        assert_ne!(h_base, hash_desktop_preview(&spaced), "tb_tray_icon_spacing had no effect");
+
+        let mut ov = base;
+        ov.tb_overflow_grid_cols = 4;
+        assert_ne!(h_base, hash_desktop_preview(&ov), "tb_overflow_grid_cols had no effect");
     }
 
     #[test]

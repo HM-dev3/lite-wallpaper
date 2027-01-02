@@ -19,6 +19,20 @@ pub const UI_TASKBAR_STYLES: &[(&str, &str)] = &[
 ];
 pub const MAXIMIZED_STYLES: &[&str] = &["same", "normal", "acrylic", "blur", "opaque", "clear"];
 pub const START_MENU_STYLES: &[&str] = &["same", "normal", "acrylic", "blur"];
+pub const TASKBAR_COMBINE_MODES: &[(&str, &str)] = &[
+    ("always", "Icons Only"),
+    ("when_full", "When Full"),
+    ("never", "With Labels"),
+];
+
+/// Maps combine mode to Windows `TaskbarGlomLevel` registry DWORD (`0=always`, `1=when_full`, `2=never`).
+pub fn taskbar_combine_glom_level(mode: &str) -> u32 {
+    match mode {
+        "when_full" => 1,
+        "never" => 2,
+        _ => 0,
+    }
+}
 
 pub const TINT_PRESETS: &[(&str, u32)] = &[
     ("Dark", 0x101010),
@@ -47,6 +61,18 @@ pub struct TaskbarSettings {
     pub rim_intensity: u8,
     pub adaptive_frost: bool,
     pub compact_height: bool,
+    pub combine_mode: String,
+    pub dock_animation: bool,
+    pub dock_max_scale_pct: u8,
+    pub height_px: u8,
+    pub icon_scale_pct: u8,
+    pub hide_tray_show_desktop: bool,
+    pub hide_tray_bell: bool,
+    pub hide_tray_clock: bool,
+    pub hide_tray_input: bool,
+    pub hide_tray_chevron: bool,
+    pub tray_icon_spacing: u8,
+    pub overflow_grid_cols: u8,
 }
 
 impl Default for TaskbarSettings {
@@ -69,7 +95,29 @@ impl Default for TaskbarSettings {
             rim_intensity: 100,
             adaptive_frost: true,
             compact_height: true,
+            combine_mode: "always".into(),
+            dock_animation: false,
+            dock_max_scale_pct: 130,
+            height_px: 0,
+            icon_scale_pct: 100,
+            hide_tray_show_desktop: false,
+            hide_tray_bell: false,
+            hide_tray_clock: false,
+            hide_tray_input: false,
+            hide_tray_chevron: false,
+            tray_icon_spacing: 0,
+            overflow_grid_cols: 0,
         }
+    }
+}
+
+impl TaskbarSettings {
+    pub fn tray_hide_flags(&self) -> u32 {
+        (u32::from(self.hide_tray_show_desktop))
+            | (u32::from(self.hide_tray_bell) << 1)
+            | (u32::from(self.hide_tray_clock) << 2)
+            | (u32::from(self.hide_tray_input) << 3)
+            | (u32::from(self.hide_tray_chevron) << 4)
     }
 }
 
@@ -182,7 +230,19 @@ impl TaskbarSettings {
             .set("win11_xaml_tap", self.win11_xaml_tap)
             .set("rim_intensity", f64::from(self.rim_intensity.min(100)))
             .set("adaptive_frost", self.adaptive_frost)
-            .set("compact_height", self.compact_height);
+            .set("compact_height", self.compact_height)
+            .set("combine_mode", self.combine_mode.clone())
+            .set("dock_animation", self.dock_animation)
+            .set("dock_max_scale_pct", f64::from(self.dock_max_scale_pct.clamp(110, 155)))
+            .set("height_px", f64::from(if self.height_px == 0 { 0 } else { self.height_px.clamp(36, 68) }))
+            .set("icon_scale_pct", f64::from(self.icon_scale_pct.clamp(75, 140)))
+            .set("hide_tray_show_desktop", self.hide_tray_show_desktop)
+            .set("hide_tray_bell", self.hide_tray_bell)
+            .set("hide_tray_clock", self.hide_tray_clock)
+            .set("hide_tray_input", self.hide_tray_input)
+            .set("hide_tray_chevron", self.hide_tray_chevron)
+            .set("tray_icon_spacing", f64::from(self.tray_icon_spacing.min(16)))
+            .set("overflow_grid_cols", f64::from(if self.overflow_grid_cols == 0 { 0 } else { self.overflow_grid_cols.clamp(3, 8) }));
         value
     }
 
@@ -208,6 +268,20 @@ impl TaskbarSettings {
                 "rim_intensity",
                 "adaptive_frost",
                 "compact_height",
+                // Legacy ignored key so pre-existing taskbar.json files still parse cleanly.
+                "position",
+                "combine_mode",
+                "dock_animation",
+                "dock_max_scale_pct",
+                "height_px",
+                "icon_scale_pct",
+                "hide_tray_show_desktop",
+                "hide_tray_bell",
+                "hide_tray_clock",
+                "hide_tray_input",
+                "hide_tray_chevron",
+                "tray_icon_spacing",
+                "overflow_grid_cols",
             ],
         )?;
         if let Some(schema) = value.get("schema").and_then(Json::as_f64) {
@@ -244,6 +318,33 @@ impl TaskbarSettings {
             parse_u32_range(value, "rim_intensity", 0, 100, u32::from(out.rim_intensity))? as u8;
         parse_bool(value, "adaptive_frost", &mut out.adaptive_frost)?;
         parse_bool(value, "compact_height", &mut out.compact_height)?;
+        out.combine_mode = field(value, "combine_mode", &out.combine_mode)?;
+        if !TASKBAR_COMBINE_MODES.iter().any(|&(id, _)| id == out.combine_mode) {
+            return Err(Error::new("invalid taskbar combine_mode"));
+        }
+        parse_bool(value, "dock_animation", &mut out.dock_animation)?;
+        out.dock_max_scale_pct =
+            parse_u32_range(value, "dock_max_scale_pct", 110, 155, u32::from(out.dock_max_scale_pct))? as u8;
+        let raw_h = parse_u32_range(value, "height_px", 0, 68, u32::from(out.height_px))? as u8;
+        if raw_h != 0 && raw_h < 36 {
+            return Err(Error::new("invalid taskbar height_px range"));
+        }
+        out.height_px = raw_h;
+        out.icon_scale_pct =
+            parse_u32_range(value, "icon_scale_pct", 75, 140, u32::from(out.icon_scale_pct))? as u8;
+        parse_bool(value, "hide_tray_show_desktop", &mut out.hide_tray_show_desktop)?;
+        parse_bool(value, "hide_tray_bell", &mut out.hide_tray_bell)?;
+        parse_bool(value, "hide_tray_clock", &mut out.hide_tray_clock)?;
+        parse_bool(value, "hide_tray_input", &mut out.hide_tray_input)?;
+        parse_bool(value, "hide_tray_chevron", &mut out.hide_tray_chevron)?;
+        out.tray_icon_spacing =
+            parse_u32_range(value, "tray_icon_spacing", 0, 16, u32::from(out.tray_icon_spacing))? as u8;
+        let raw_cols =
+            parse_u32_range(value, "overflow_grid_cols", 0, 8, u32::from(out.overflow_grid_cols))? as u8;
+        if raw_cols != 0 && raw_cols < 3 {
+            return Err(Error::new("invalid taskbar overflow_grid_cols range"));
+        }
+        out.overflow_grid_cols = raw_cols;
         // Map legacy style names and normalize older backdrop styles to Clear.
         out.style = match out.style.as_str() {
             "smooth" => "islands".into(),
@@ -340,6 +441,32 @@ mod tests {
         let mut bad_key = s.json();
         bad_key.set("unknown", true);
         assert!(TaskbarSettings::parse(&bad_key).is_err());
+
+        // Windhawk-style tweaks roundtrip & validation.
+        s.combine_mode = "never".into();
+        s.dock_animation = true;
+        s.dock_max_scale_pct = 140;
+        s.height_px = 52;
+        s.icon_scale_pct = 115;
+        s.hide_tray_show_desktop = true;
+        s.hide_tray_bell = true;
+        s.tray_icon_spacing = 6;
+        s.overflow_grid_cols = 5;
+        let tw_parsed = TaskbarSettings::parse(&s.json()).unwrap();
+        assert_eq!(tw_parsed, s);
+        assert_eq!(taskbar_combine_glom_level("always"), 0);
+        assert_eq!(taskbar_combine_glom_level("when_full"), 1);
+        assert_eq!(taskbar_combine_glom_level("never"), 2);
+        assert_eq!(tw_parsed.tray_hide_flags(), 0b00011);
+        // Legacy "position" key is silently ignored on load and omitted on save.
+        let mut legacy_pos = s.json();
+        legacy_pos.set("position", "top");
+        let parsed_legacy_pos = TaskbarSettings::parse(&legacy_pos).unwrap();
+        assert_eq!(parsed_legacy_pos, s);
+        assert!(parsed_legacy_pos.json().get("position").is_none());
+        let mut bad_h = s.json();
+        bad_h.set("height_px", 24);
+        assert!(TaskbarSettings::parse(&bad_h).is_err());
     }
 
     #[test]
