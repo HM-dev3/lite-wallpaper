@@ -28,9 +28,9 @@
 </p>
 
 <p>
-  <a href="#download-v410">Download</a> ·
+  <a href="#download-v416">Download</a> ·
   <a href="#3d-motion-graphics--real-live-footage-showcase-v410">3D Showcase</a> ·
-  <a href="#dynamic-island--every-shape-surface-mascot--glow">Dynamic Island</a> ·
+  <a href="#dynamic-island--every-shape-surface-edge-dock--hub">Dynamic Island</a> ·
   <a href="#visual-showcase">Screenshots</a> ·
   <a href="#core-engineering-capabilities">Capabilities</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -76,15 +76,15 @@ Deterministic Three.js 3D obsidian motion graphics paired with **real unedited W
 
 ---
 
-## Dynamic Island — Every Shape, Surface, Mascot & Glow
+## Dynamic Island — Every Shape, Surface, Edge-Dock & Hub
 
-Switch instantly between **Notch**, **Dynamic**, **Twin**, **Orb**, and **Edge** shapes across **Glass**, **Adaptive**, **Obsidian**, **Clear**, and **Frame** surfaces with animated mascots (**Eyes**, **Cat**, **Pulse**, **Off**) and **8 ambient aura glow themes** — all sharing a single hardware `ID3D11Device` with `Alt+Drag` free positioning, hover delays, click-only/hotkey triggers, and per-app rules:
+Switch instantly between **Notch**, **Dynamic**, **Twin**, **Orb**, and **Edge** shapes across **Glass**, **Adaptive**, **Obsidian**, **Clear**, and **Frame** surfaces with redesigned animated mascots (**Eyes**, **Cat**, **Pulse**, **Off**), **8 ambient aura glow themes**, **direct drag & padlock toggle**, **automatic edge-docking** on any screen edge, **live toast replacement & Alerts inbox**, **real-time download progress**, **active call mic/speaker controls**, and real **Wi-Fi / Bluetooth / Dark Mode / Focus DND** quick tiles — all sharing a single hardware `ID3D11Device` with hover delays, click-only/hotkey triggers, and per-app rules:
 
 <div align="center">
   <a href="./docs/images/real-island-modes.png">
-    <img src="./docs/images/real-island-modes.png" alt="Lite Wallpaper 4.1.0 Dynamic Island — 6 Real Windows 11 Modes, Surfaces, Mascots & Aura Glows" width="100%" />
+    <img src="./docs/images/real-island-modes.png" alt="Lite Wallpaper 4.1.6 Dynamic Island — 6 Real Windows 11 Modes, Edge-Dock, Focus & Control Center" width="100%" />
   </a>
-  <p><sub>Real unedited Windows 11 captures: Notch (Obsidian + Eyes) · Dynamic (Glass + Cat) · Twin (Obsidian + Pulse) · Orb (Adaptive + Eyes) · Notch (Glass + Eyes) · Expanded Hub (Emerald Aura Glow).</sub></p>
+  <p><sub>Real unedited Windows 11 v4.1.6 captures: Notch (Glass + Tracking Eyes) · Dynamic (Obsidian + Cute Cat) · Twin (Clear + Pulse &amp; Battery Ring) · Left Edge Side-Dock (Flush Concave Notch) · Expanded Focus Hub (Labeled Pill Nav) · Expanded Control Center (Emerald Glass + Real Tiles).</sub></p>
 </div>
 
 ---
@@ -112,40 +112,40 @@ Most live-wallpaper utilities bundle Chromium/WebView hosts or C++ helper daemon
 
 ---
 
-## What's New in 4.1.0
+## What's New in 4.1.6
 
-- **Liquid Glass File Explorer (`Explorer TAP v7`):** Seamless edge-to-edge clipped frosted titlebar aligned to `DWMWA_CAPTION_BUTTON_BOUNDS`, adjustable Crystal blur (`0–24`), tint opacity, corner radius (`0–28`), drive storage bar shapes (`Capsule`, `Segmented`, `Hairline`, `Chamfer`, `Classic`), pill icon framing, clean scrollbars, hidden command dividers, and clean COM teardown (`SiteReleaseGuard` + `WM_MUX_CLEANUP`).
-- **Liquid Glass Shell Panels (`Panels TAP v6`):** Pure Liquid Glass Notification Center, Calendar, Toast, and Quick Settings with real `0–40 px` adjustable blur (`CreateBackdropBrush()` + property-change callbacks), tray overflow (`^`) white-background fix, and PLM-suspended `ShellExperienceHost` standby detection (`Notif: standby`, instant `Win+N` wake).
-- **Reworked Taskbar Glass (`Taskbar TAP v43` / `Start TAP v30`):** Distinct **true concave Notch** vs **Shelf**, reworked **Frosted Tiles** matching right-side tray capsules, **SmoothIslands** with 320 ms timer-based transient stabilization (zero ±11 DIP jitter), and adaptive `wallpaper_is_light` dark-ink HUD metrics.
-- **70× Lower Idle CPU, ~20.6 MB RAM & 8.6× Faster Startup:** Verified live on Windows 11 Build 26300 — idle core CPU dropped **`21.76% → 0.31%`** (`0.02%` total), Working Set settled at **`20.55–21.18 MB`** (`23.29–26.06 MB` private), page faults fell **`250×–1,156×`** (`~43,500/s → 37.6–173.7/s`), and cold shell startup fell **`1,293.7 ms → 136.2 ms`** (`low_end_mode` blur degradation included for older PCs).
-- **Locked Curated Defaults & Hidden Instant Boot:** Fresh installs start out-of-the-box with curated `Tiles` taskbar, `Clear` Start Menu, `Liquid Glass` Panels (`blur=40`), `Crystal` File Explorer (`blur=16`, `Segmented`, `Pill`), Dynamic Island, and hidden `LiteWallpaper.LockSvc` child launches.
-- **Studio Polish, Island Cleanup & Library Deduplication:** New **Desktop → Panels** and **Desktop → Explorer** Studio tabs, real monochrome vector brand/social icons, removed legacy Dynamic Island **Menu Bar** mode (auto-migrating existing configs cleanly to **Notch**), and idempotent `deduplicate_optimized_entries` preserving `favorite`/`pinned` flags on optimized videos.
+- **0 MB Covered VRAM Hibernation & Clean Wake (#105):** Maximized opaque apps (including Mica and captioned `WS_EX_NOREDIRECTIONBITMAP` windows) pause wallpapers to **0 MB VRAM** (~0.6% idle core CPU) with clean `Win+D` / minimize wake, PID-scoped toast hooks (`0.0 ms` idle/drag CPU), and relaxed `1500 ms` WPN polling.
+- **Dynamic Island Toasts, Downloads, Calls & Real Controls (#102, #101, #99, #117):** Locale-safe toast replacement with Alerts inbox, live download speed tracking, WASAPI mic mute for calls, real Wi-Fi/Bluetooth/Dark Mode/DND tiles, direct drag + padlock toggle, flush edge-docking, accent-colored sliders, glass contrast sampling, and slider-hover panic guards.
+- **Non-Mod-16 NV12 Fix (#118):** Edge-safe UV crop using coded height removes bottom green padding bars on software NV12 video frames, with clearer `"Paused · Desktop covered"` status text.
+- **Taskbar & Start Menu Tweaks (#109, #116, #88):** Disable grouping (`Icons Only` / `When Full` / `With Labels`), hover dock zoom, independent height & icon scale, Start Menu quick power buttons, tray icon toggles, tray spacing / overflow grid, and Start TAP v35 reliability watchdog.
+- **Custom HTML Widgets, Wallpaper Engine Importer & Per-App Glass (#107, #112, #95):** `Widgets → + HTML Widget` (`widget.json` / `SucroseInfo.json`, WebView2 only when active, `18 DIP` drag strip), `Stage → + Folder` Wallpaper Engine `project.json` importer (video, web, uncompressed `.pkg`/preview fallback), and `Desktop → Explorer → Per-App Glass Rules`.
+- **Redesigned Verification Modal & Optional Discord:** Editorial monochrome YouTube verification modal plus an optional [Discord Community](https://discord.gg/mwfHqfJZp) for help, troubleshooting, and suggestions.
 
 Full details: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## Download v4.1.0
+## Download v4.1.6
 
 Get the latest official release directly from [GitHub Releases](https://github.com/HM-dev3/lite-wallpaper/releases/latest) (see [CHANGELOG.md](CHANGELOG.md)):
 
 | Artifact | Purpose | Details |
 | --- | --- | --- |
-| **`LiteWallpaper-4.1.0-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
-| **`LiteWallpaper-4.1.0-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
-| **`lite-wallpaper_4.1.0_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.1.0_amd64.deb` |
-| **`LiteWallpaper-4.1.0-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
+| **`LiteWallpaper-4.1.6-Setup.exe`** | **Guided Installer (Recommended)** | Hardened monochrome Setup Wizard embedding the cryptographically verified portable ZIP; customizable folder, Start Menu/Desktop shortcuts, startup task, and shell icon refresh |
+| **`LiteWallpaper-4.1.6-windows-x64.zip`** | **Portable Package (Script-Free)** | Pure native archive — extract and run `LiteWallpaper.exe` directly (zero `.cmd`/`.ps1` scripts; native `LiteWallpaper.exe --uninstall`) |
+| **`lite-wallpaper_4.1.6_amd64.deb`** | **Linux KDE (Debian/Ubuntu)** | `sudo apt install ./lite-wallpaper_4.1.6_amd64.deb` |
+| **`LiteWallpaper-4.1.6-linux-x86_64.tar.gz`** | **Linux KDE (portable)** | Extract and run the bundled installer (`--user` / `--system`); see [linux/README.md](linux/README.md) |
 | **`SHA256SUMS.txt`** | **Integrity Verification** | SHA-256 checksums for all release downloads |
 
 Verify downloaded binaries before installation:
 
 ```powershell
 # Check SHA-256 digests against SHA256SUMS.txt
-Get-FileHash .\LiteWallpaper-4.1.0-Setup.exe -Algorithm SHA256
-Get-FileHash .\LiteWallpaper-4.1.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.1.6-Setup.exe -Algorithm SHA256
+Get-FileHash .\LiteWallpaper-4.1.6-windows-x64.zip -Algorithm SHA256
 
 # Verify the Setup Wizard's embedded payload & release commit offline
-.\LiteWallpaper-4.1.0-Setup.exe --verify-payload
+.\LiteWallpaper-4.1.6-Setup.exe --verify-payload
 ```
 
 > **Unsigned binary & Smart App Control notice:** Release executables do not carry a paid Authenticode signature yet. Compare SHA-256 checksums, build logs from GitHub Actions CI, and commit provenance from `HM-dev3/lite-wallpaper`. Note that Windows 11 Smart App Control in strict *On* mode may block unsigned binaries even when clean in VirusTotal/Defender. See [SECURITY.md](SECURITY.md).
@@ -180,9 +180,9 @@ Get-FileHash .\LiteWallpaper-4.1.0-windows-x64.zip -Algorithm SHA256
   <tr>
     <td width="33%" valign="top">
       <a href="./docs/images/real-dynamic-island.png">
-        <img src="./docs/images/real-dynamic-island.png" alt="Expanded Dynamic Island Control Center over Celestial Veil Live Wallpaper" width="100%" />
+        <img src="./docs/images/real-dynamic-island.png" alt="Expanded v4.1.6 Dynamic Island Control Center over Samurai Warrior Live Wallpaper" width="100%" />
       </a>
-      <p align="center"><strong>Expanded Dynamic Island Hub</strong><br /><sub>Brightness &amp; volume sliders, media transport, Lock, Shot &amp; Studio quick actions</sub></p>
+      <p align="center"><strong>Expanded Control Center (v4.1.6)</strong><br /><sub>Obsidian glass with cyan accent tiles (Wi-Fi, BT, DND, Theme), sliders, Mic/Snip/Lock/Studio &amp; padlock</sub></p>
     </td>
     <td width="33%" valign="top">
       <a href="./docs/images/real-widgets-cursors.png">
@@ -243,9 +243,9 @@ Every screen inside **Lite Wallpaper 4.1.0** is crafted in a restrained **Pure M
   <tr>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-desktop-island.png">
-        <img src="./docs/images/ui-desktop-island.png" alt="Desktop Studio — Dynamic Island & Top Control Bar" width="100%" />
+        <img src="./docs/images/ui-desktop-island.png" alt="Desktop Studio v4.1.6 — Dynamic Island & Top Control Bar" width="100%" />
       </a>
-      <p align="center"><strong>Dynamic Island &amp; Top Control Bar</strong><br /><sub>5 shapes, 5 surfaces, 4 mascots, 8 ambient glows, 24h toggle &amp; Trigger/Placement tab</sub></p>
+      <p align="center"><strong>Dynamic Island &amp; Top Control Bar (v4.1.6)</strong><br /><sub>5 shapes, 5 surfaces, 4 mascots, 8 glows, Focus tab, 24h toggle &amp; Trigger/Placement</sub></p>
     </td>
     <td width="50%" valign="top">
       <a href="./docs/images/ui-desktop-tools.png">
@@ -403,8 +403,8 @@ flowchart LR
 
 ### Interactive Setup vs Portable Mode
 
-1. **Setup Wizard:** Double-click `LiteWallpaper-4.1.0-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
-2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.1.0-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
+1. **Setup Wizard:** Double-click `LiteWallpaper-4.1.6-Setup.exe`, pick your directory, shortcuts, and **Start with Windows** option, then click **Install**.
+2. **Script-Free Portable Mode:** Extract `LiteWallpaper-4.1.6-windows-x64.zip` and run `LiteWallpaper.exe` directly (no `.cmd`/`.ps1` scripts included).
 3. **Uninstall:** Remove natively via **Settings > Apps > Lite Wallpaper** or run `LiteWallpaper.exe --uninstall`. Your library, playlists, widgets, and settings in `%LOCALAPPDATA%\LiteWallpaper` stay intact.
 
 ### Command-Line Interfaces
@@ -414,7 +414,7 @@ flowchart LR
 | `LiteWallpaper.exe` | `--capture <out.png> --page <0..4> --tab <0..2> --size <WxH>` | Render deterministic UI page screenshot to PNG |
 | `LiteWallpaper.exe` | `--preview <media> <poster.png> <meta.json>` | Inspect media streams & generate WIC/MF poster frame |
 | `LiteWallpaper.Runtime.exe` | `--start` / `--autostart` / `--status` / `--pause` / `--resume` / `--restore` | Direct headless runtime control and JSON status inspection |
-| `LiteWallpaper-4.1.0-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
+| `LiteWallpaper-4.1.6-Setup.exe` | `--verify-payload` | Cryptographically verify embedded ZIP hash, manifest & commit SHA without installing |
 
 ---
 
@@ -440,9 +440,9 @@ cargo build --release --workspace
 
 # 4. Package portable ZIP, compile Setup Wizard, and verify bit-for-bit integrity
 $commit = (git rev-parse HEAD).Trim()
-./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.1.0 -Version '4.1.0'
-./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.1.0-windows-x64.zip -OutputExe dist\LiteWallpaper-4.1.0-Setup.exe
-./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.1.0-windows-x64.zip -SetupExe dist\LiteWallpaper-4.1.0-Setup.exe -ExpectCommit $commit -ExpectVersion '4.1.0'
+./tools/lite-wallpaper/package-rust.ps1 -BinaryDirectory target\release -Destination dist\LiteWallpaper-4.1.6 -Version '4.1.6'
+./tools/lite-wallpaper/build-setup.ps1 -PackageZip dist\LiteWallpaper-4.1.6-windows-x64.zip -OutputExe dist\LiteWallpaper-4.1.6-Setup.exe
+./tools/lite-wallpaper/check-package.ps1 -PackageZip dist\LiteWallpaper-4.1.6-windows-x64.zip -SetupExe dist\LiteWallpaper-4.1.6-Setup.exe -ExpectCommit $commit -ExpectVersion '4.1.6'
 ```
 
 ---
