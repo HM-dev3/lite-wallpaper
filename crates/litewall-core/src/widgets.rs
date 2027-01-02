@@ -2396,6 +2396,143 @@ pub fn parse_quote_entry(raw: &str, index: usize) -> (String, String) {
     (chosen.to_string(), "CUSTOM".into())
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomWidgetManifest {
+    pub title: String,
+    pub entry_rel: String,
+    pub entry_path: std::path::PathBuf,
+    pub width: u16,
+    pub height: u16,
+}
+
+fn validate_widget_rel_entry(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::new("Widget entry path is empty"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(Error::new("Widget entry path must be relative"));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' {
+        return Err(Error::new("Widget entry path must not include drive prefix"));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(Error::new("Widget entry path must not contain '..'"));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(Error::new("Widget entry path is empty"));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Parses a local HTML/CSS/JS custom desktop widget folder supporting `widget.json`,
+/// `SucroseInfo.json`, or a bare `index.html`.
+pub fn parse_custom_widget_manifest(dir: &std::path::Path) -> Result<CustomWidgetManifest> {
+    if !dir.is_dir() {
+        return Err(Error::new("Widget folder does not exist"));
+    }
+    let folder_title = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Custom Widget".into());
+
+    let (title, entry_rel, width, height) = if dir.join("widget.json").is_file() {
+        let raw = std::fs::read_to_string(dir.join("widget.json"))
+            .map_err(|e| Error::new(format!("read widget.json: {e}")))?;
+        let val = Json::parse(&raw)?;
+        let title = val
+            .get("title")
+            .or_else(|| val.get("name"))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| folder_title.clone());
+        let entry = val
+            .get("entry")
+            .or_else(|| val.get("html"))
+            .or_else(|| val.get("file"))
+            .and_then(Json::as_str)
+            .unwrap_or("index.html");
+        let w = val
+            .get("width")
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(120.0, 1200.0) as u16)
+            .unwrap_or(320);
+        let h = val
+            .get("height")
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(60.0, 900.0) as u16)
+            .unwrap_or(180);
+        (title, validate_widget_rel_entry(entry)?, w, h)
+    } else if dir.join("SucroseInfo.json").is_file() {
+        let raw = std::fs::read_to_string(dir.join("SucroseInfo.json"))
+            .map_err(|e| Error::new(format!("read SucroseInfo.json: {e}")))?;
+        let val = Json::parse(&raw)?;
+        let title = val
+            .get("Title")
+            .or_else(|| val.get("title"))
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| folder_title.clone());
+        let entry = val
+            .get("Source")
+            .or_else(|| val.get("source"))
+            .and_then(Json::as_str)
+            .unwrap_or("index.html");
+        let w = val
+            .get("Width")
+            .or_else(|| val.get("width"))
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(120.0, 1200.0) as u16)
+            .unwrap_or(320);
+        let h = val
+            .get("Height")
+            .or_else(|| val.get("height"))
+            .and_then(Json::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(60.0, 900.0) as u16)
+            .unwrap_or(180);
+        (title, validate_widget_rel_entry(entry)?, w, h)
+    } else if dir.join("index.html").is_file() {
+        (folder_title, "index.html".to_string(), 320, 180)
+    } else {
+        return Err(Error::new(
+            "Folder must contain widget.json, SucroseInfo.json, or index.html",
+        ));
+    };
+
+    let entry_path = dir.join(entry_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !entry_path.is_file() {
+        return Err(Error::new(format!(
+            "Custom widget entry file not found: {entry_rel}"
+        )));
+    }
+    Ok(CustomWidgetManifest {
+        title,
+        entry_rel,
+        entry_path,
+        width,
+        height,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2839,138 +2976,3 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CustomWidgetManifest {
-    pub title: String,
-    pub entry_rel: String,
-    pub entry_path: std::path::PathBuf,
-    pub width: u16,
-    pub height: u16,
-}
-
-fn validate_widget_rel_entry(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(Error::new("Widget entry path is empty"));
-    }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
-        return Err(Error::new("Widget entry path must be relative"));
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
-        return Err(Error::new("Widget entry path must not include drive prefix"));
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return Err(Error::new("Widget entry path must not contain '..'"));
-        }
-        parts.push(seg);
-    }
-    if parts.is_empty() {
-        return Err(Error::new("Widget entry path is empty"));
-    }
-    Ok(parts.join("/"))
-}
-
-/// Parses a local HTML/CSS/JS custom desktop widget folder supporting `widget.json`,
-/// `SucroseInfo.json`, or a bare `index.html`.
-pub fn parse_custom_widget_manifest(dir: &std::path::Path) -> Result<CustomWidgetManifest> {
-    if !dir.is_dir() {
-        return Err(Error::new("Widget folder does not exist"));
-    }
-    let folder_title = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Custom Widget".into());
-
-    let (title, entry_rel, width, height) = if dir.join("widget.json").is_file() {
-        let raw = std::fs::read_to_string(dir.join("widget.json"))
-            .map_err(|e| Error::new(format!("read widget.json: {e}")))?;
-        let val = Json::parse(&raw)?;
-        let title = val
-            .get("title")
-            .or_else(|| val.get("name"))
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| folder_title.clone());
-        let entry = val
-            .get("entry")
-            .or_else(|| val.get("html"))
-            .or_else(|| val.get("file"))
-            .and_then(Json::as_str)
-            .unwrap_or("index.html");
-        let w = val
-            .get("width")
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite())
-            .map(|v| v.round().clamp(120.0, 1200.0) as u16)
-            .unwrap_or(320);
-        let h = val
-            .get("height")
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite())
-            .map(|v| v.round().clamp(60.0, 900.0) as u16)
-            .unwrap_or(180);
-        (title, validate_widget_rel_entry(entry)?, w, h)
-    } else if dir.join("SucroseInfo.json").is_file() {
-        let raw = std::fs::read_to_string(dir.join("SucroseInfo.json"))
-            .map_err(|e| Error::new(format!("read SucroseInfo.json: {e}")))?;
-        let val = Json::parse(&raw)?;
-        let title = val
-            .get("Title")
-            .or_else(|| val.get("title"))
-            .and_then(Json::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| folder_title.clone());
-        let entry = val
-            .get("Source")
-            .or_else(|| val.get("source"))
-            .and_then(Json::as_str)
-            .unwrap_or("index.html");
-        let w = val
-            .get("Width")
-            .or_else(|| val.get("width"))
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite())
-            .map(|v| v.round().clamp(120.0, 1200.0) as u16)
-            .unwrap_or(320);
-        let h = val
-            .get("Height")
-            .or_else(|| val.get("height"))
-            .and_then(Json::as_f64)
-            .filter(|v| v.is_finite())
-            .map(|v| v.round().clamp(60.0, 900.0) as u16)
-            .unwrap_or(180);
-        (title, validate_widget_rel_entry(entry)?, w, h)
-    } else if dir.join("index.html").is_file() {
-        (folder_title, "index.html".to_string(), 320, 180)
-    } else {
-        return Err(Error::new(
-            "Folder must contain widget.json, SucroseInfo.json, or index.html",
-        ));
-    };
-
-    let entry_path = dir.join(entry_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if !entry_path.is_file() {
-        return Err(Error::new(format!(
-            "Custom widget entry file not found: {entry_rel}"
-        )));
-    }
-    Ok(CustomWidgetManifest {
-        title,
-        entry_rel,
-        entry_path,
-        width,
-        height,
-    })
-}

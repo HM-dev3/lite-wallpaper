@@ -538,172 +538,6 @@ pub fn parse_web_source(input: &str) -> Result<WebWallpaperSource> {
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_all_youtube_variants_into_virtual_host_html() {
-        let urls = [
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            "https://www.youtube.com/watch?si=abc123&v=dQw4w9WgXcQ&list=PL1234",
-            "https://youtu.be/dQw4w9WgXcQ?si=xyz&t=12",
-            "https://youtube.com/shorts/dQw4w9WgXcQ",
-            "https://m.youtube.com/live/dQw4w9WgXcQ",
-            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
-            "https://www.youtube.com/embed/dQw4w9WgXcQ",
-            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
-            "\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"",
-            "Watch this https://youtu.be/dQw4w9WgXcQ!",
-        ];
-        for url in urls {
-            let src = parse_web_source(url).expect(url);
-            assert!(src.is_youtube, "{url}");
-            assert_eq!(src.youtube_id.as_deref(), Some("dQw4w9WgXcQ"), "{url}");
-            let html = src.html_doc.as_deref().unwrap();
-            assert!(html.contains("www.youtube.com/embed/dQw4w9WgXcQ"), "{url}");
-            assert!(html.contains("strict-origin-when-cross-origin"), "{url}");
-            assert!(html.contains("lw-go"), "{url}");
-        }
-        let thumbs = youtube_thumbnail_urls("dQw4w9WgXcQ");
-        assert_eq!(thumbs[0], "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg");
-        assert_eq!(thumbs[1], "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
-        assert_eq!(
-            youtube_oembed_url("dQw4w9WgXcQ"),
-            "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&format=json"
-        );
-        let poster_html = youtube_host_page_html_with_poster("dQw4w9WgXcQ", Some(90), true);
-        assert!(poster_html.contains("https://litewall.local/poster.png"));
-        assert!(poster_html.contains("&start=90"));
-        let js = youtube_watch_injector_js();
-        assert!(js.contains(".ytp-large-play-button"));
-        assert!(js.contains(".ytp-youtube-button"));
-        assert!(js.contains(".html5-video-player > :not(.html5-video-container)"));
-        assert!(js.contains("litewall-curtain"));
-        assert!(js.contains("__litewallPaused"));
-        assert!(js.contains("3500"));
-        let with_start = parse_web_source("https://youtu.be/dQw4w9WgXcQ?t=1m30s").unwrap();
-        assert_eq!(with_start.start_secs, Some(90));
-        assert!(with_start.html_doc.unwrap().contains("&start=90"));
-    }
-
-    #[test]
-    fn parses_https_and_local_html_and_rejects_dangerous_schemes() {
-        let web = parse_web_source("https://example.com/shader").unwrap();
-        assert!(!web.is_youtube);
-        assert!(web.html_doc.is_none());
-        assert_eq!(web.title, "example.com");
-
-        let local = parse_web_source(r"C:\Walls\clock.html").unwrap();
-        assert_eq!(local.resolved_url, "file:///C:/Walls/clock.html");
-        assert_eq!(local.title, "clock.html");
-
-        for bad in [
-            "",
-            "javascript:alert(1)",
-            "data:text/html,<h1>x</h1>",
-            "vbscript:msgbox(1)",
-            "file:///C:/Windows/System32/calc.exe",
-            "https://user:pass@example.com/",
-            "https://notahost",
-            r"C:\Walls\..\secret.html",
-            "ftp://example.com/a",
-        ] {
-            assert!(parse_web_source(bad).is_err(), "should reject: {bad}");
-        }
-    }
-
-    #[test]
-    fn parses_wallpaper_engine_video_web_and_pkg_scene_projects() {
-        let base = std::env::temp_dir().join(format!("lw-we-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-
-        // Video project
-        let vid_dir = base.join("vid");
-        std::fs::create_dir_all(&vid_dir).unwrap();
-        let vid_file = vid_dir.join("loop.mp4");
-        std::fs::write(&vid_file, b"mp4").unwrap();
-        let pv = parse_wallpaper_engine_project(
-            &vid_dir,
-            r#"{"title":"Rain Loop","type":"video","file":"loop.mp4","preview":"preview.jpg"}"#,
-        )
-        .unwrap();
-        assert_eq!(pv.title, "Rain Loop");
-        assert_eq!(pv.kind, WallpaperEngineImportKind::Video(vid_file));
-
-        // Web project
-        let web_dir = base.join("web");
-        std::fs::create_dir_all(&web_dir).unwrap();
-        let web_file = web_dir.join("index.html");
-        std::fs::write(&web_file, b"<html></html>").unwrap();
-        let pw = parse_wallpaper_engine_project(
-            &web_dir,
-            r#"{"title":"Shader Clock","type":"web","file":"index.html"}"#,
-        )
-        .unwrap();
-        assert_eq!(pw.kind, WallpaperEngineImportKind::Web(web_file));
-
-        // Scene project with uncompressed PKGV0001 .pkg media extraction
-        let sc_dir = base.join("scene");
-        std::fs::create_dir_all(&sc_dir).unwrap();
-        let payload = b"FAKE_MP4_PAYLOAD_0123456789";
-        let mut pkg = Vec::new();
-        let magic = b"PKGV0001";
-        pkg.extend_from_slice(&(magic.len() as u32).to_le_bytes());
-        pkg.extend_from_slice(magic);
-        pkg.extend_from_slice(&1u32.to_le_bytes());
-        let name = b"materials/bg.mp4";
-        pkg.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        pkg.extend_from_slice(name);
-        pkg.extend_from_slice(&0u32.to_le_bytes());
-        pkg.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        pkg.extend_from_slice(payload);
-        std::fs::write(sc_dir.join("scene.pkg"), &pkg).unwrap();
-        let ps = parse_wallpaper_engine_project(
-            &sc_dir,
-            r#"{"title":"Pkg Scene","type":"scene","file":"scene.pkg"}"#,
-        )
-        .unwrap();
-        match ps.kind {
-            WallpaperEngineImportKind::SceneExtracted {
-                media_path,
-                from_pkg,
-            } => {
-                assert!(from_pkg);
-                assert_eq!(std::fs::read(&media_path).unwrap(), payload);
-            }
-            other => panic!("unexpected kind: {other:?}"),
-        }
-
-        // Shader-only scene falls back to preview.*
-        let fb_dir = base.join("scene_fb");
-        std::fs::create_dir_all(&fb_dir).unwrap();
-        let prev = fb_dir.join("preview.gif");
-        std::fs::write(&prev, b"GIF89a").unwrap();
-        let pf = parse_wallpaper_engine_project(
-            &fb_dir,
-            r#"{"title":"Shader Only","type":"scene","file":"scene.pkg","preview":"preview.gif"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            pf.kind,
-            WallpaperEngineImportKind::SceneExtracted {
-                media_path: prev,
-                from_pkg: false
-            }
-        );
-
-        // Path traversal rejected
-        assert!(parse_wallpaper_engine_project(
-            &vid_dir,
-            r#"{"title":"Bad","type":"video","file":"../secret.mp4"}"#
-        )
-        .is_err());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WallpaperEngineImportKind {
@@ -919,3 +753,171 @@ pub fn parse_wallpaper_engine_project(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_youtube_variants_into_virtual_host_html() {
+        let urls = [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?si=abc123&v=dQw4w9WgXcQ&list=PL1234",
+            "https://youtu.be/dQw4w9WgXcQ?si=xyz&t=12",
+            "https://youtube.com/shorts/dQw4w9WgXcQ",
+            "https://m.youtube.com/live/dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "\"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"",
+            "Watch this https://youtu.be/dQw4w9WgXcQ!",
+        ];
+        for url in urls {
+            let src = parse_web_source(url).expect(url);
+            assert!(src.is_youtube, "{url}");
+            assert_eq!(src.youtube_id.as_deref(), Some("dQw4w9WgXcQ"), "{url}");
+            let html = src.html_doc.as_deref().unwrap();
+            assert!(html.contains("www.youtube.com/embed/dQw4w9WgXcQ"), "{url}");
+            assert!(html.contains("strict-origin-when-cross-origin"), "{url}");
+            assert!(html.contains("lw-go"), "{url}");
+        }
+        let thumbs = youtube_thumbnail_urls("dQw4w9WgXcQ");
+        assert_eq!(thumbs[0], "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg");
+        assert_eq!(thumbs[1], "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg");
+        assert_eq!(
+            youtube_oembed_url("dQw4w9WgXcQ"),
+            "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&format=json"
+        );
+        let poster_html = youtube_host_page_html_with_poster("dQw4w9WgXcQ", Some(90), true);
+        assert!(poster_html.contains("https://litewall.local/poster.png"));
+        assert!(poster_html.contains("&start=90"));
+        let js = youtube_watch_injector_js();
+        assert!(js.contains(".ytp-large-play-button"));
+        assert!(js.contains(".ytp-youtube-button"));
+        assert!(js.contains(".html5-video-player > :not(.html5-video-container)"));
+        assert!(js.contains("litewall-curtain"));
+        assert!(js.contains("__litewallPaused"));
+        assert!(js.contains("3500"));
+        let with_start = parse_web_source("https://youtu.be/dQw4w9WgXcQ?t=1m30s").unwrap();
+        assert_eq!(with_start.start_secs, Some(90));
+        assert!(with_start.html_doc.unwrap().contains("&start=90"));
+    }
+
+    #[test]
+    fn parses_https_and_local_html_and_rejects_dangerous_schemes() {
+        let web = parse_web_source("https://example.com/shader").unwrap();
+        assert!(!web.is_youtube);
+        assert!(web.html_doc.is_none());
+        assert_eq!(web.title, "example.com");
+
+        let local = parse_web_source(r"C:\Walls\clock.html").unwrap();
+        assert_eq!(local.resolved_url, "file:///C:/Walls/clock.html");
+        assert_eq!(local.title, "clock.html");
+
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "vbscript:msgbox(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "https://user:pass@example.com/",
+            "https://notahost",
+            r"C:\Walls\..\secret.html",
+            "ftp://example.com/a",
+        ] {
+            assert!(parse_web_source(bad).is_err(), "should reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_wallpaper_engine_video_web_and_pkg_scene_projects() {
+        let base = std::env::temp_dir().join(format!("lw-we-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Video project
+        let vid_dir = base.join("vid");
+        std::fs::create_dir_all(&vid_dir).unwrap();
+        let vid_file = vid_dir.join("loop.mp4");
+        std::fs::write(&vid_file, b"mp4").unwrap();
+        let pv = parse_wallpaper_engine_project(
+            &vid_dir,
+            r#"{"title":"Rain Loop","type":"video","file":"loop.mp4","preview":"preview.jpg"}"#,
+        )
+        .unwrap();
+        assert_eq!(pv.title, "Rain Loop");
+        assert_eq!(pv.kind, WallpaperEngineImportKind::Video(vid_file));
+
+        // Web project
+        let web_dir = base.join("web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        let web_file = web_dir.join("index.html");
+        std::fs::write(&web_file, b"<html></html>").unwrap();
+        let pw = parse_wallpaper_engine_project(
+            &web_dir,
+            r#"{"title":"Shader Clock","type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+        assert_eq!(pw.kind, WallpaperEngineImportKind::Web(web_file));
+
+        // Scene project with uncompressed PKGV0001 .pkg media extraction
+        let sc_dir = base.join("scene");
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        let payload = b"FAKE_MP4_PAYLOAD_0123456789";
+        let mut pkg = Vec::new();
+        let magic = b"PKGV0001";
+        pkg.extend_from_slice(&(magic.len() as u32).to_le_bytes());
+        pkg.extend_from_slice(magic);
+        pkg.extend_from_slice(&1u32.to_le_bytes());
+        let name = b"materials/bg.mp4";
+        pkg.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        pkg.extend_from_slice(name);
+        pkg.extend_from_slice(&0u32.to_le_bytes());
+        pkg.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        pkg.extend_from_slice(payload);
+        std::fs::write(sc_dir.join("scene.pkg"), &pkg).unwrap();
+        let ps = parse_wallpaper_engine_project(
+            &sc_dir,
+            r#"{"title":"Pkg Scene","type":"scene","file":"scene.pkg"}"#,
+        )
+        .unwrap();
+        match ps.kind {
+            WallpaperEngineImportKind::SceneExtracted {
+                media_path,
+                from_pkg,
+            } => {
+                assert!(from_pkg);
+                assert_eq!(std::fs::read(&media_path).unwrap(), payload);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+
+        // Shader-only scene falls back to preview.*
+        let fb_dir = base.join("scene_fb");
+        std::fs::create_dir_all(&fb_dir).unwrap();
+        let prev = fb_dir.join("preview.gif");
+        std::fs::write(&prev, b"GIF89a").unwrap();
+        let pf = parse_wallpaper_engine_project(
+            &fb_dir,
+            r#"{"title":"Shader Only","type":"scene","file":"scene.pkg","preview":"preview.gif"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pf.kind,
+            WallpaperEngineImportKind::SceneExtracted {
+                media_path: prev,
+                from_pkg: false
+            }
+        );
+
+        // Path traversal rejected
+        assert!(parse_wallpaper_engine_project(
+            &vid_dir,
+            r#"{"title":"Bad","type":"video","file":"../secret.mp4"}"#
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
